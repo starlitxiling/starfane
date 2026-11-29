@@ -316,7 +316,7 @@
  .ws-head-left{display:flex;align-items:center;gap:7px;min-width:140px;flex:1 1 auto}
  .ws-head-title{font-size:16px;font-weight:650;letter-spacing:-0.015em;color:var(--ink);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:64px}
  .ws-model-pill{display:block;max-width:145px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--ink-2)}
- .ws-head-right{display:flex;align-items:center;gap:8px;flex-shrink:0}
+ .ws-head-right{display:flex;align-items:center;gap:8px;flex-shrink:0;flex-wrap:wrap;max-width:100%}
  .ws-telemetry{display:inline-flex;align-items:center;gap:6px;font:500 12px/1 var(--mono);color:var(--ink-2);font-variant-numeric:tabular-nums;white-space:nowrap}
  .ws-tel-pill{display:inline-flex;align-items:center;gap:5px;padding:4px 8px;border-radius:var(--r-pill);background:var(--bg-subtle);border:1px solid var(--border)}
  .ws-tel-pill.ws-tel-usage{cursor:pointer;font:inherit;color:var(--ink-2);transition:background var(--ease),border-color var(--ease),color var(--ease)}
@@ -854,7 +854,7 @@
   .ws-mob-agent.a-shell{background:var(--shell-soft);color:var(--shell)}
   .ws-mob-ctx{font:600 11px/1.2 var(--mono);flex-shrink:0;font-variant-numeric:tabular-nums}
   .ws-mob-host{font:500 11px/1.2 var(--mono);color:var(--ink-2);min-width:0}
-  .ws-head-right{gap:4px;flex-shrink:0}
+  .ws-head-right{gap:4px;flex-shrink:0;flex-wrap:nowrap}
   .ws-chat-head .ws-telemetry,.ws-chat-head .view-seg{display:none}
   .ws-head-right .ws-outline-mob-btn{min-height:40px;min-width:44px;padding:0 8px;font-size:12px;gap:4px}
   .ws-head-right .ws-mob-mode-btn{display:inline-flex;min-height:40px;min-width:44px;padding:0 9px;font-size:12px;gap:4px}

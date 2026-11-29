@@ -183,6 +183,7 @@ impl Core {
                 .filter(|s| {
                     if s.session_id == ev.session_id
                         || s.is_subagent
+                        || !s.is_local_host()
                         || s.state == SessionState::Ended
                     {
                         return false;
@@ -659,7 +660,9 @@ fn apply_event(
         matched_legacy_id = st
             .sessions
             .values()
-            .filter(|s| s.discovered_only && !s.is_subagent && s.agent == ev.agent)
+            .filter(|s| {
+                s.discovered_only && !s.is_subagent && s.is_local_host() && s.agent == ev.agent
+            })
             .find(|s| {
                 super::state::transcript_matches_session(
                     ev.agent,
@@ -928,5 +931,41 @@ mod tests {
             st.sessions.contains_key(&leg66),
             "CwdMatch must not hijack discovered_only placeholder with a different transcript"
         );
+    }
+
+    #[test]
+    fn apply_hook_event_never_merges_remote_discovered_session_with_same_uuid() {
+        let mut st = State::default();
+        let conv = "7d7da2f3-b998-4a47-a6ce-c34175f0dba7";
+        let remote_sid = SessionId::new("mac-xiling:tmux-%41");
+        let remote_pane = PaneId::new("mac-xiling:%41");
+        let remote_tp = format!(
+            "/Users/xiling/.gemini/antigravity-cli/brain/{conv}/.system_generated/logs/transcript.jsonl"
+        );
+
+        let mut remote_rec = new_record(
+            remote_sid.clone(),
+            &mk_agy_idle_event("mac-xiling:tmux-%41", 100),
+            Some(remote_pane),
+            PaneResolution::Env,
+            None,
+        );
+        remote_rec.discovered_only = true;
+        remote_rec.state = SessionState::Idle;
+        remote_rec.host_id = Some(HostId::new("mac-xiling"));
+        remote_rec.transcript_path = Some(remote_tp);
+        st.sessions.insert(remote_sid.clone(), remote_rec);
+
+        let mut local_ev = mk_agy_idle_event(conv, 200);
+        local_ev.transcript_path = Some(format!(
+            "/Users/wujie/.gemini/antigravity-cli/brain/{conv}/.system_generated/logs/transcript.jsonl"
+        ));
+        apply_event(&mut st, &local_ev, None, None, PaneResolution::Unknown);
+
+        assert!(
+            st.sessions.contains_key(&remote_sid),
+            "local hook event sharing a migrated UUID must never merge or delete remote session"
+        );
+        assert_eq!(st.sessions[&remote_sid].state, SessionState::Idle);
     }
 }

@@ -780,6 +780,7 @@ export function parseTerminalTurns(raw, agent) {
     if (!t.trim() || PURE_BOX_RE.test(t) || EMPTY_PROMPT_RE.test(t) || TUI_CHROME_RE.test(t) || WORKED_FOR_RE.test(t)) lines.pop();
     else break;
   }
+  const isAgy = String(agent || '').toLowerCase() === 'agy';
   const turns = [];
   let buf = [];
   const flushAsst = () => {
@@ -787,15 +788,49 @@ export function parseTerminalTurns(raw, agent) {
     if (md) turns.push({ role: 'assistant', text: md });
     buf = [];
   };
+  let prevNonEmpty = '';
   for (let i = 0; i < lines.length; i++) {
     const l = lines[i];
     const pm = l.match(/^\s*[❯›]\s+(.+)$/);
     if (pm && !/^Ask Codex to do anything$/i.test(pm[1].trim()) && !isTuiMenuSelectionLine(lines, i, pm[1])) {
       flushAsst();
       turns.push({ role: 'user', text: pm[1].trim() });
-    } else {
-      buf.push(l);
+      prevNonEmpty = l.trim();
+      continue;
     }
+    const agyPrompt = isAgy && PURE_BOX_RE.test(prevNonEmpty) ? l.match(/^\s*>\s+(.+)$/) : null;
+    if (agyPrompt && !isTuiMenuSelectionLine(lines, i, agyPrompt[1])) {
+      let promptText = agyPrompt[1].trim();
+      let j = i + 1;
+      while (j < lines.length) {
+        const nextRaw = lines[j];
+        const nextTrim = nextRaw.trim();
+        if (
+          !/^  \S/.test(nextRaw)
+          || PURE_BOX_RE.test(nextTrim)
+          || EMPTY_PROMPT_RE.test(nextTrim)
+          || TUI_CHROME_RE.test(nextTrim)
+          || WORKED_FOR_RE.test(nextTrim)
+          || /^\s*[○●▸•…❯›>]/.test(nextRaw)
+        ) {
+          break;
+        }
+        const prevLine = lines[j - 1];
+        if (prevLine.length >= 80 && !/\s$/.test(prevLine) && !/^[A-Z]/.test(nextTrim)) {
+          promptText += nextTrim;
+        } else {
+          promptText = joinWrappedText(promptText, nextTrim);
+        }
+        j++;
+      }
+      flushAsst();
+      turns.push({ role: 'user', text: promptText });
+      prevNonEmpty = lines[j - 1].trim() || prevNonEmpty;
+      i = j - 1;
+      continue;
+    }
+    buf.push(l);
+    if (l.trim()) prevNonEmpty = l.trim();
   }
   flushAsst();
   return turns;

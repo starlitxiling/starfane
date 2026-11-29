@@ -10,7 +10,7 @@ use super::metrics::{
     resolve_claude_transcript_by_pids_in, resolve_codex_transcript_by_id_opt_home,
     transcript_birth_ms, AgyDiscoveredChild,
 };
-use super::state::{is_subagent_active, PaneWatch, State};
+use super::state::{is_subagent_active, unqualified_session_id, PaneWatch, State};
 use super::transcript::{resolve_transcript_path_with_home, TranscriptWatermark};
 use super::{lock, util, Core};
 use starfane_proto::*;
@@ -170,7 +170,7 @@ fn hash_tail(text: &str) -> u64 {
     h.finish()
 }
 
-/// Locate a real hook-backed session matching `path_str` on `pane`. When `allow_revive_ended`
+/// Locate a real local hook-backed session matching `path_str` on `pane`. When `allow_revive_ended`
 /// is true (authoritative PID/rollout/lock evidence for the live pane), an `Ended` real session
 /// (e.g. closed transiently by CLI hot-reload while the tmux pane remained open) may be revived.
 pub(crate) fn find_matching_or_revivable_real_session(
@@ -181,7 +181,8 @@ pub(crate) fn find_matching_or_revivable_real_session(
     allow_revive_ended: bool,
 ) -> Option<(SessionId, bool)> {
     let matches = |s: &SessionRecord| {
-        !s.discovered_only
+        s.is_local_host()
+            && !s.discovered_only
             && !s.is_subagent
             && pane_agent.is_none_or(|a| s.agent == a)
             && (s.pane.is_none() || s.pane.as_ref() == Some(pane))
@@ -222,18 +223,20 @@ pub(crate) struct SyncDelta {
 #[derive(Debug, Clone)]
 struct ClaimedSessionRef {
     sid: SessionId,
+    match_sid: SessionId,
     agent: AgentKind,
     pane: Option<PaneId>,
     discovered_only: bool,
     transcript_path: Option<String>,
 }
 
-fn snapshot_claim_refs(st: &State) -> Vec<ClaimedSessionRef> {
+fn snapshot_claim_refs_for_host(st: &State, host_id: &str) -> Vec<ClaimedSessionRef> {
     st.sessions
         .values()
-        .filter(|s| !s.is_subagent && s.is_local_host())
+        .filter(|s| !s.is_subagent && s.effective_host_id() == host_id)
         .map(|s| ClaimedSessionRef {
             sid: s.session_id.clone(),
+            match_sid: unqualified_session_id(host_id, &s.session_id),
             agent: s.agent,
             pane: (s.state != SessionState::Ended)
                 .then(|| s.pane.clone())
@@ -242,6 +245,10 @@ fn snapshot_claim_refs(st: &State) -> Vec<ClaimedSessionRef> {
             transcript_path: s.transcript_path.clone(),
         })
         .collect()
+}
+
+fn snapshot_claim_refs(st: &State) -> Vec<ClaimedSessionRef> {
+    snapshot_claim_refs_for_host(st, LOCAL_HOST_ID)
 }
 
 fn is_transcript_claimed_in_refs(
@@ -259,7 +266,7 @@ fn is_transcript_claimed_in_refs(
             if r.pane.as_ref() != owner_pane
                 && super::state::transcript_matches_session(
                     r.agent,
-                    &r.sid,
+                    &r.match_sid,
                     r.transcript_path.as_deref(),
                     Some(candidate_tp),
                 )
@@ -276,14 +283,14 @@ fn is_transcript_claimed_in_refs(
     false
 }
 
-/// True when `candidate_tp` is already owned by a real hook session (active OR `Ended`) on
-/// another/no pane, or by a sibling live `discovered_only` pane.
+/// True when `candidate_tp` is already owned on the **same host** by a real hook session
+/// (active OR `Ended`) on another/no pane, or by a sibling live `discovered_only` pane.
 pub(crate) fn is_transcript_claimed_by_other(
     st: &State,
     owner: &SessionRecord,
     candidate_tp: &str,
 ) -> bool {
-    let refs = snapshot_claim_refs(st);
+    let refs = snapshot_claim_refs_for_host(st, owner.effective_host_id());
     is_transcript_claimed_in_refs(
         &refs,
         &owner.session_id,
@@ -5986,6 +5993,170 @@ esc to cancel
         assert_eq!(
             st.sessions[&agy_sid].last_error.as_deref(),
             Some("hook tool approval requested")
+        );
+    }
+
+    fn mk_claim_test_session(
+        sid: &str,
+        pane: Option<&str>,
+        host_id: Option<&str>,
+        discovered_only: bool,
+        state: SessionState,
+        tp: Option<&str>,
+    ) -> SessionRecord {
+        SessionRecord {
+            session_id: SessionId::new(sid),
+            agent: AgentKind::Agy,
+            pane: pane.map(PaneId::new),
+            pane_resolution: PaneResolution::Env,
+            cwd: Some("/repo".into()),
+            git_root: None,
+            model: None,
+            effort: None,
+            state,
+            state_since_ms: 1_000,
+            last_event_id: None,
+            last_event_ms: 1_000,
+            last_message: None,
+            last_error: None,
+            parent_session_id: None,
+            is_subagent: false,
+            subagent_count: 0,
+            active_subagents: 0,
+            stage: None,
+            unread_inbox: 0,
+            confidence: if discovered_only {
+                Confidence::Heuristic
+            } else {
+                Confidence::Exact
+            },
+            tmux_target: None,
+            tmux_label: None,
+            discovered_only,
+            transcript_path: tp.map(str::to_string),
+            metrics: None,
+            host_id: host_id.map(HostId::new),
+            host_display_name: None,
+            mux_kind: Some("tmux".into()),
+            resume_id: None,
+            suspended_at_ms: None,
+        }
+    }
+
+    #[test]
+    fn is_transcript_claimed_by_other_is_scoped_per_host() {
+        let mut st = State::default();
+        let conv = "7d7da2f3-b998-4a47-a6ce-c34175f0dba7";
+        let local_tp = format!("/Users/wujie/.gemini/antigravity-cli/brain/{conv}/.system_generated/logs/transcript.jsonl");
+        let remote_tp = format!("/Users/xiling/.gemini/antigravity-cli/brain/{conv}/.system_generated/logs/transcript.jsonl");
+
+        // Local Ended real session + local Active real session holding the migrated UUID must NOT block `mac-xiling`.
+        let local_ended = mk_claim_test_session(
+            conv,
+            Some("%62"),
+            None,
+            false,
+            SessionState::Ended,
+            Some(&local_tp),
+        );
+        st.sessions
+            .insert(local_ended.session_id.clone(), local_ended);
+
+        let remote_owner = mk_claim_test_session(
+            "mac-xiling:tmux-%41",
+            Some("mac-xiling:%41"),
+            Some("mac-xiling"),
+            true,
+            SessionState::Idle,
+            Some(&remote_tp),
+        );
+        st.sessions
+            .insert(remote_owner.session_id.clone(), remote_owner.clone());
+
+        assert!(
+            !is_transcript_claimed_by_other(&st, &remote_owner, &remote_tp),
+            "local Ended session with migrated UUID must not block remote host transcript"
+        );
+
+        let local_active = mk_claim_test_session(
+            conv,
+            Some("%63"),
+            None,
+            false,
+            SessionState::Idle,
+            Some(&local_tp),
+        );
+        st.sessions
+            .insert(local_active.session_id.clone(), local_active);
+        assert!(
+            !is_transcript_claimed_by_other(&st, &remote_owner, &remote_tp),
+            "active local session with same UUID must not block remote host transcript"
+        );
+
+        // Same-host sibling discovered_only pane claiming the exact same remote path MUST block.
+        let same_host_sib = mk_claim_test_session(
+            "mac-xiling:tmux-%42",
+            Some("mac-xiling:%42"),
+            Some("mac-xiling"),
+            true,
+            SessionState::Idle,
+            Some(&remote_tp),
+        );
+        st.sessions
+            .insert(same_host_sib.session_id.clone(), same_host_sib);
+        assert!(
+            is_transcript_claimed_by_other(&st, &remote_owner, &remote_tp),
+            "sibling live pane on the same remote host holding identical path must block"
+        );
+
+        // Remove discovered sibling, add real Peer hook session on `mac-xiling` on another pane -> MUST block.
+        st.sessions.remove(&SessionId::new("mac-xiling:tmux-%42"));
+        let remote_real = mk_claim_test_session(
+            &format!("mac-xiling:{conv}"),
+            Some("mac-xiling:%43"),
+            Some("mac-xiling"),
+            false,
+            SessionState::Idle,
+            Some(&remote_tp),
+        );
+        st.sessions
+            .insert(remote_real.session_id.clone(), remote_real);
+        assert!(
+            is_transcript_claimed_by_other(&st, &remote_owner, &remote_tp),
+            "real session on the same remote host must claim the transcript"
+        );
+    }
+
+    #[test]
+    fn find_matching_or_revivable_real_session_ignores_remote_host_sessions() {
+        let mut st = State::default();
+        let conv = "7d7da2f3-b998-4a47-a6ce-c34175f0dba7";
+        let remote_tp = format!("/Users/xiling/.gemini/antigravity-cli/brain/{conv}/.system_generated/logs/transcript.jsonl");
+        let local_tp = format!("/Users/wujie/.gemini/antigravity-cli/brain/{conv}/.system_generated/logs/transcript.jsonl");
+
+        let mut remote_real = mk_claim_test_session(
+            &format!("mac-xiling:{conv}"),
+            None,
+            Some("mac-xiling"),
+            false,
+            SessionState::Idle,
+            Some(&remote_tp),
+        );
+        remote_real.pane_resolution = PaneResolution::Unknown;
+        st.sessions
+            .insert(remote_real.session_id.clone(), remote_real);
+
+        let local_pane = PaneId::new("%62");
+        assert_eq!(
+            find_matching_or_revivable_real_session(
+                &st,
+                &local_pane,
+                Some(AgentKind::Agy),
+                &local_tp,
+                true,
+            ),
+            None,
+            "local discovery must never match or revive a remote host session"
         );
     }
 }

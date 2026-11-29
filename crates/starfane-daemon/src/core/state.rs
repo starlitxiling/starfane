@@ -473,36 +473,47 @@ impl State {
     }
 
     /// Deduplicate any split `(discovered_only tmux-%N, real hook session)` pairs that share
-    /// the same pane or transcript/rollout UUID (used on startup snapshot load).
+    /// the same pane or transcript/rollout UUID on the same host (used on startup snapshot load).
     pub fn dedup_split_sessions(&mut self) -> bool {
-        let real_ids: Vec<(SessionId, AgentKind, Option<PaneId>, Option<String>)> = self
+        struct RealSplitRef {
+            id: SessionId,
+            host: String,
+            agent: AgentKind,
+            pane: Option<PaneId>,
+            tp: Option<String>,
+        }
+        let real_ids: Vec<RealSplitRef> = self
             .sessions
             .values()
             .filter(|s| !s.discovered_only && !s.is_subagent && s.state != SessionState::Ended)
-            .map(|s| {
-                (
-                    s.session_id.clone(),
-                    s.agent,
-                    s.pane.clone(),
-                    s.transcript_path.clone(),
-                )
+            .map(|s| RealSplitRef {
+                id: s.session_id.clone(),
+                host: s.effective_host_id().to_string(),
+                agent: s.agent,
+                pane: s.pane.clone(),
+                tp: s.transcript_path.clone(),
             })
             .collect();
         let mut pairs: Vec<(SessionId, SessionId)> = Vec::new();
-        for (real_id, agent, pane, tp) in &real_ids {
+        for real in &real_ids {
+            let match_sid = unqualified_session_id(&real.host, &real.id);
             for leg in self.sessions.values() {
-                if !leg.discovered_only || leg.is_subagent || leg.agent != *agent {
+                if !leg.discovered_only
+                    || leg.is_subagent
+                    || leg.agent != real.agent
+                    || leg.effective_host_id() != real.host.as_str()
+                {
                     continue;
                 }
-                let pane_match = pane.is_some() && leg.pane == *pane;
+                let pane_match = real.pane.is_some() && leg.pane == real.pane;
                 let tr_match = transcript_matches_session(
-                    *agent,
-                    real_id,
-                    tp.as_deref(),
+                    real.agent,
+                    &match_sid,
+                    real.tp.as_deref(),
                     leg.transcript_path.as_deref(),
                 );
                 if pane_match || tr_match {
-                    pairs.push((leg.session_id.clone(), real_id.clone()));
+                    pairs.push((leg.session_id.clone(), real.id.clone()));
                 }
             }
         }
@@ -592,6 +603,20 @@ impl State {
         roots.dedup();
         roots
     }
+}
+
+/// Strip ONLY an explicit `<host_id>:` federation prefix when `host_id != LOCAL_HOST_ID`,
+/// preserving special local prefixes such as `zj:` or `bind:`.
+pub(crate) fn unqualified_session_id(host_id: &str, sid: &SessionId) -> SessionId {
+    if host_id != LOCAL_HOST_ID {
+        let prefix = format!("{host_id}:");
+        if let Some(stripped) = sid.as_str().strip_prefix(&prefix) {
+            if !stripped.is_empty() {
+                return SessionId::new(stripped);
+            }
+        }
+    }
+    sid.clone()
 }
 
 /// True when a `discovered_only` session's `transcript_path` matches a real hook session either
@@ -796,5 +821,49 @@ mod tests {
 
         let ee = &st.sessions[&SessionId::new("ended-exact")];
         assert_eq!(ee.tmux_target.as_deref(), Some("learning:2.1"));
+    }
+
+    #[test]
+    fn dedup_split_sessions_never_merges_across_hosts() {
+        let mut st = State::default();
+        let conv = "7d7da2f3-b998-4a47-a6ce-c34175f0dba7";
+        let local_tp = format!(
+            "/Users/wujie/.gemini/antigravity-cli/brain/{conv}/.system_generated/logs/transcript.jsonl"
+        );
+        let remote_tp = format!(
+            "/Users/xiling/.gemini/antigravity-cli/brain/{conv}/.system_generated/logs/transcript.jsonl"
+        );
+
+        let mut local_real = mk_rec(conv, AgentKind::Agy, Some("%62"), false);
+        local_real.transcript_path = Some(local_tp.clone());
+        st.sessions
+            .insert(local_real.session_id.clone(), local_real);
+
+        let mut remote_leg = mk_rec(
+            "mac-xiling:tmux-%41",
+            AgentKind::Agy,
+            Some("mac-xiling:%41"),
+            true,
+        );
+        remote_leg.host_id = Some(HostId::new("mac-xiling"));
+        remote_leg.transcript_path = Some(remote_tp);
+        st.sessions
+            .insert(remote_leg.session_id.clone(), remote_leg);
+
+        // Same-host split legacy record SHOULD still merge into `local_real`.
+        let mut local_leg = mk_rec("tmux-%62", AgentKind::Agy, Some("%62"), true);
+        local_leg.transcript_path = Some(local_tp);
+        st.sessions.insert(local_leg.session_id.clone(), local_leg);
+
+        assert!(st.dedup_split_sessions());
+        assert!(!st.sessions.contains_key(&SessionId::new("tmux-%62")));
+        assert!(st.sessions.contains_key(&SessionId::new(conv)));
+        assert!(
+            st.sessions
+                .contains_key(&SessionId::new("mac-xiling:tmux-%41")),
+            "dedup_split_sessions must not merge or delete remote host discovered session"
+        );
+        // Second call has no cross-host merge left to do.
+        assert!(!st.dedup_split_sessions());
     }
 }
