@@ -8,7 +8,10 @@ use starfane_proto::*;
 use std::time::Duration;
 
 /// Soft character budget for the last assistant turn embedded in a Feishu session card.
-const MAX_FEISHU_OUTPUT_CHARS: usize = 1800;
+const MAX_FEISHU_OUTPUT_CHARS: usize = 24_000;
+/// Maximum number of ready away `TurnComplete` sessions delivered as individual replyable cards
+/// per flush window before older overflow sessions collapse into a summary card.
+const MAX_AWAY_INDIVIDUAL_NOTICES: usize = 6;
 /// Cross-session content fingerprint deduplication window (30 seconds) to guarantee that
 /// even if two events fire for the same turn, Feishu receives at most one card.
 const NOTICE_CONTENT_DEDUP_MS: u64 = 30_000;
@@ -204,7 +207,9 @@ impl Core {
     }
 
     /// Flush all queued away `TurnComplete` notices: drop watched or superseded ones, deliver
-    /// a single notice directly when `ready.len() == 1`, or coalesce into one digest card when `>= 2`.
+    /// individual replyable cards when `ready.len() <= MAX_AWAY_INDIVIDUAL_NOTICES`, or keep the
+    /// newest `MAX_AWAY_INDIVIDUAL_NOTICES - 1` sessions as full replyable cards while collapsing
+    /// only the older excess remainder into one summary card.
     pub(crate) async fn flush_away_digest(&self) {
         let pending = {
             let mut st = lock(&self.inner.state);
@@ -239,15 +244,26 @@ impl Core {
         if ready.is_empty() {
             return;
         }
+        ready.sort_by(|(a, _), (b, _)| {
+            a.state_since_ms
+                .cmp(&b.state_since_ms)
+                .then_with(|| a.session_id.as_str().cmp(b.session_id.as_str()))
+        });
         for (cur, _) in &ready {
             self.mark_notified(&cur.session_id, EventKind::TurnComplete);
         }
-        if ready.len() == 1 {
-            let (_, single) = ready.into_iter().next().expect("checked len == 1");
-            self.notify(single);
+        if ready.len() <= MAX_AWAY_INDIVIDUAL_NOTICES {
+            for (_, notice) in ready {
+                self.notify(notice);
+            }
         } else {
+            let overflow_len = ready.len() - (MAX_AWAY_INDIVIDUAL_NOTICES - 1);
+            let newest = ready.split_off(overflow_len);
             let digest = build_away_digest_notice(&ready, id::now_ms());
             self.notify(digest);
+            for (_, notice) in newest {
+                self.notify(notice);
+            }
         }
     }
 
@@ -864,20 +880,21 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn away_digest_coalesces_multi_session_burst_into_single_card() {
-        let dir = std::env::temp_dir().join(format!("starfane-router-digest-{}", id::new_id("T")));
+    async fn away_digest_sends_individual_replyable_cards_and_coalesces_only_large_overflow() {
+        let dir1 =
+            std::env::temp_dir().join(format!("starfane-router-digest1-{}", id::new_id("T")));
         let mut cfg = StarfaneConfig::default();
         cfg.feishu.enabled = true;
         cfg.notify.away_digest_after_secs = 600;
-        let core = Core::new(&DaemonConfig {
-            socket: dir.join("starfane.sock"),
-            state_dir: dir.join("state"),
+        let core1 = Core::new(&DaemonConfig {
+            socket: dir1.join("starfane.sock"),
+            state_dir: dir1.join("state"),
             web_dir: None,
-            config: cfg,
+            config: cfg.clone(),
             foreground: true,
         })
         .unwrap();
-        let mut rx = core.take_notice_rx().unwrap();
+        let mut rx1 = core1.take_notice_rx().unwrap();
 
         let make_ev = |sid: &SessionId| NormalizedEvent {
             v: PROTO_VERSION,
@@ -899,7 +916,7 @@ mod tests {
 
         // Case 1: Single idle session -> emits 1 individual card keeping `reply_session`.
         let s1 = mk_session("real-1", None, Some("win-1"), "/tmp/p1");
-        super::super::lock(&core.inner.state)
+        super::super::lock(&core1.inner.state)
             .sessions
             .insert(s1.session_id.clone(), s1.clone());
         let n1 = build_notice_with_output(
@@ -908,22 +925,23 @@ mod tests {
             &make_ev(&s1.session_id),
             Some("single output"),
         );
-        core.enqueue_away_turn_complete(s1.clone(), n1, 600);
-        core.flush_away_digest().await;
-        let single = rx.try_recv().expect("expected single notice");
+        core1.enqueue_away_turn_complete(s1.clone(), n1, 600);
+        core1.flush_away_digest().await;
+        let single = rx1.try_recv().expect("expected single notice");
         assert!(single.reply_session.is_some());
-        assert!(rx.try_recv().is_err());
+        assert!(rx1.try_recv().is_err());
 
-        // Case 2: 5 idle sessions complete together -> coalesced into 1 digest card.
+        // Case 2: 5 idle sessions complete together (<= 6) -> 5 individual replyable cards!
         for i in 2..=6 {
             let sid = SessionId::new(format!("real-{i}"));
-            let s = mk_session(
+            let mut s = mk_session(
                 sid.as_str(),
                 None,
                 Some(&format!("win-{i}")),
                 &format!("/tmp/p{i}"),
             );
-            super::super::lock(&core.inner.state)
+            s.state_since_ms = 1000 + (i as u64) * 100;
+            super::super::lock(&core1.inner.state)
                 .sessions
                 .insert(sid.clone(), s.clone());
             let n = build_notice_with_output(
@@ -932,17 +950,113 @@ mod tests {
                 &make_ev(&sid),
                 Some(&format!("output {i}")),
             );
-            core.enqueue_away_turn_complete(s, n, 600);
+            core1.enqueue_away_turn_complete(s, n, 600);
         }
-        core.flush_away_digest().await;
-        let digest = rx.try_recv().expect("expected coalesced digest card");
-        assert!(digest.title.contains("5 个会话已完成"), "{}", digest.title);
-        assert!(digest.reply_session.is_none());
-        assert!(digest.body_md.contains("win-2"));
-        assert!(digest.body_md.contains("win-6"));
-        assert!(rx.try_recv().is_err(), "must emit only 1 card for burst");
+        core1.flush_away_digest().await;
+        let mut received = Vec::new();
+        while let Ok(item) = rx1.try_recv() {
+            received.push(item);
+        }
+        assert_eq!(received.len(), 5, "expected 5 individual cards");
+        for (idx, card_notice) in received.iter().enumerate() {
+            let i = idx + 2;
+            assert!(
+                card_notice.reply_session.is_some(),
+                "card {i} must keep reply_session"
+            );
+            assert!(card_notice.body_md.contains(&format!("win-{i}")));
+            assert!(card_notice.body_md.contains(&format!("output {i}")));
+        }
 
-        let _ = std::fs::remove_dir_all(&dir);
+        // Case 3: 8 idle sessions complete together (> 6) -> 1 overflow digest (3 oldest)
+        // + 5 individual replyable cards (5 newest), staying within the 6-per-min rate limit.
+        let dir2 =
+            std::env::temp_dir().join(format!("starfane-router-digest2-{}", id::new_id("T")));
+        let core2 = Core::new(&DaemonConfig {
+            socket: dir2.join("starfane.sock"),
+            state_dir: dir2.join("state"),
+            web_dir: None,
+            config: cfg,
+            foreground: true,
+        })
+        .unwrap();
+        let mut rx2 = core2.take_notice_rx().unwrap();
+        for i in 1..=8 {
+            let sid = SessionId::new(format!("burst-{i}"));
+            let mut s = mk_session(
+                sid.as_str(),
+                None,
+                Some(&format!("win-b{i}")),
+                &format!("/tmp/b{i}"),
+            );
+            s.state_since_ms = 1000 + (i as u64) * 100;
+            super::super::lock(&core2.inner.state)
+                .sessions
+                .insert(sid.clone(), s.clone());
+            let n = build_notice_with_output(
+                NoticeKind::TurnComplete,
+                &s,
+                &make_ev(&sid),
+                Some(&format!("burst output {i}")),
+            );
+            core2.enqueue_away_turn_complete(s, n, 600);
+        }
+        core2.flush_away_digest().await;
+        let mut burst_cards = Vec::new();
+        while let Ok(item) = rx2.try_recv() {
+            burst_cards.push(item);
+        }
+        assert_eq!(
+            burst_cards.len(),
+            6,
+            "expected 1 digest + 5 individual cards"
+        );
+        let digest = &burst_cards[0];
+        assert!(digest.title.contains("3 个会话已完成"), "{}", digest.title);
+        assert!(digest.reply_session.is_none());
+        assert!(digest.body_md.contains("win-b1"));
+        assert!(digest.body_md.contains("win-b3"));
+        assert!(!digest.body_md.contains("win-b4"));
+        for (idx, card_notice) in burst_cards[1..].iter().enumerate() {
+            let i = idx + 4;
+            assert!(
+                card_notice.reply_session.is_some(),
+                "newest card {i} must stay replyable"
+            );
+            assert!(card_notice.body_md.contains(&format!("win-b{i}")));
+            assert!(card_notice.body_md.contains(&format!("burst output {i}")));
+        }
+
+        let _ = std::fs::remove_dir_all(&dir1);
+        let _ = std::fs::remove_dir_all(&dir2);
+    }
+
+    #[test]
+    fn build_notice_preserves_4000_char_output_without_1800_truncation() {
+        let s = mk_session("long-1", Some("%12"), Some("win-long"), "/tmp/proj");
+        let ev = NormalizedEvent {
+            v: PROTO_VERSION,
+            id: EventId::new("E-LONG"),
+            ts_ms: 10_000,
+            agent: AgentKind::Agy,
+            kind: EventKind::TurnComplete,
+            confidence: Confidence::Exact,
+            session_id: s.session_id.clone(),
+            subagent_id: None,
+            pane: s.pane.clone(),
+            cwd: s.cwd.clone(),
+            model: None,
+            native_event: "AfterAgent".into(),
+            transcript_path: None,
+            bind_token: None,
+            detail: EventDetail::default(),
+        };
+        let long_msg = format!("开头正文\n{}\n结尾标记_4000", "巡检条目。".repeat(800));
+        assert!(long_msg.chars().count() > 4000);
+        let notice = build_notice_with_output(NoticeKind::TurnComplete, &s, &ev, Some(&long_msg));
+        assert!(notice.body_md.contains("开头正文"));
+        assert!(notice.body_md.contains("结尾标记_4000"));
+        assert!(!notice.body_md.contains("输出较长已截断"));
     }
 
     #[test]
