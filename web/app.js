@@ -52,6 +52,7 @@ import {
   pvModeOf,
   resolvedTheme,
   rootSessions,
+  systemTheme,
 } from './js/store.js';
 import { renderTop } from './js/topbar.js';
 import { viewInbox, viewPipelines, viewReviews } from './js/views.js';
@@ -107,7 +108,8 @@ function computeTopSig(alerts) {
     0,
   );
   const upMin = S.uptimeMs != null ? Math.floor(S.uptimeMs / 60000) : -1;
-  return `${getLang()}|${resolvedTheme()}|${UI.themePref}|${UI.view}|${cs}|${S.conn}|${S.restarting ? 1 : 0}|${S.uiUpdateAvailable ? 1 : 0}|${S.version}|${S.lastSeq}|${upMin}|${liveSessions}|${alerts}|${activePipes}|${pendingVerdicts}|${notifyTopSig()}`;
+  const localQuotaTs = S.quotaByHost.get('local')?.updated_ms || 0;
+  return `${getLang()}|${resolvedTheme()}|${UI.themePref}|${UI.themeMenu ? 1 : 0}|${systemTheme()}|${UI.view}|${cs}|${S.conn}|${S.restarting ? 1 : 0}|${S.uiUpdateAvailable ? 1 : 0}|${S.version}|${S.lastSeq}|${upMin}|${liveSessions}|${alerts}|${activePipes}|${pendingVerdicts}|${localQuotaTs}|${S.quotaLoading.size}|${notifyTopSig()}`;
 }
 
 function renderView() {
@@ -323,11 +325,13 @@ document.addEventListener('toggle', (e) => {
   }
 }, true);
 document.addEventListener('click', (e) => {
+  if (UI.themeMenu && !e.target.closest('.theme-wrap')) { UI.themeMenu = false; schedule(); }
   if (UI.muteMenu && !e.target.closest('.mute-wrap')) { UI.muteMenu = false; schedule(); }
   if (UI.slash.open && !e.target.closest('.composer-card')) closeSlashMenu();
 });
 window.addEventListener('hashchange', route);
 document.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape' && UI.themeMenu) { UI.themeMenu = false; schedule(); return; }
   if (e.key === 'Escape' && UI.muteMenu) { UI.muteMenu = false; schedule(); return; }
   if (e.key === 'Escape' && UI.drawer) { closeDrawer(); return; }
   if (e.key === 'Escape' && UI.mobileSessionsOpen) { UI.mobileSessionsOpen = false; schedule(); return; }

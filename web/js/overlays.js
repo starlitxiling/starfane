@@ -1,5 +1,5 @@
 // starfane web console — Right Inspection Drawer & Modals (Spawn, Pipeline, Auth, Rename Host, Close Window)
-import { AGENTS, NON_TMUX_GROUP, PLAYBOOK_STAGES, SEVERITIES, TOKEN_KEY, effortLabel } from './constants.js';
+import { AGENTS, AGENT_DISPLAY, NON_TMUX_GROUP, PLAYBOOK_STAGES, SEVERITIES, TOKEN_KEY, effortLabel } from './constants.js';
 import { L, getLang, localeTag } from './i18n.js';
 import {
   $,
@@ -28,6 +28,7 @@ import {
   kvGrid,
   metricsSrcLabel,
   modelTag,
+  muteUntilLabel,
   pct,
   plainList,
   selectField,
@@ -53,11 +54,13 @@ import {
   loadHandoffs,
   loadModels,
   loadPreview,
+  loadQuotaCache,
   loadSessionOutput,
   loadTmuxSessions,
   loadUsage,
   pauseHostRetryApi,
   probeHostApi,
+  refreshQuota,
   refreshReview,
   renameHostApi,
   resumeSessionApi,
@@ -799,7 +802,15 @@ export function renderModal() {
     lastModalKey = 'usage';
     lastModalCoreSig = '';
     lastModalListSig = '';
-    if (S.usageState === 'idle') loadUsage(S.usageDays);
+    const tab = UI.usageTab === 'quota' ? 'quota' : 'tokens';
+    if (tab === 'quota') {
+      const hid = S.quotaHost || 'local';
+      if (!S.quotaByHost.has(hid) && !S.quotaLoading.has(`${hid}:all`) && !S.quotaErrByHost.has(hid)) {
+        loadQuotaCache(hid);
+      }
+    } else if (S.usageState === 'idle') {
+      loadUsage(S.usageDays);
+    }
     d.replaceChildren(usageModalBody());
   } else {
     const pv = UI.parsePreviews[`modal:${want}`];
@@ -833,9 +844,335 @@ function usageKpiCard(title, totals) {
     cache > 0 ? h('div', { class: 'usage-kpi-sub' }, L(`缓存命中 ${fmtTokens(cache)}`, `Cache read ${fmtTokens(cache)}`)) : null);
 }
 
+function fmtQuotaReset(resetAtMs) {
+  if (!isFin(resetAtMs) || resetAtMs <= 0) return '';
+  const diff = resetAtMs - Date.now();
+  const stamp = muteUntilLabel(resetAtMs);
+  if (diff <= 60_000) {
+    return L(`即将重置 (${stamp})`, `Resetting soon (${stamp})`);
+  }
+  const totalMins = Math.floor(diff / 60_000);
+  const days = Math.floor(totalMins / (60 * 24));
+  const hours = Math.floor((totalMins % (60 * 24)) / 60);
+  const mins = totalMins % 60;
+  let rel = '';
+  if (days > 0) {
+    rel = hours > 0 ? L(`${days}天${hours}小时`, `${days}d ${hours}h`) : L(`${days}天`, `${days}d`);
+  } else if (hours > 0) {
+    rel = mins > 0 ? L(`${hours}小时${mins}分`, `${hours}h ${mins}m`) : L(`${hours}小时`, `${hours}h`);
+  } else {
+    rel = L(`${Math.max(1, mins)}分钟`, `${Math.max(1, mins)}m`);
+  }
+  return L(`${rel}后重置 · ${stamp}`, `Resets in ${rel} · ${stamp}`);
+}
+
+function fmtCreditsVal(v) {
+  if (!isFin(v)) return '0';
+  return Math.abs(v - Math.round(v)) < 0.05 ? String(Math.round(v)) : v.toFixed(1);
+}
+
+function quotaSourceLabel(src) {
+  return {
+    agy_cli: L('本地 agy CLI', 'Local agy CLI'),
+    ssh_agy_cli: L('远程 SSH · agy CLI', 'Remote SSH · agy CLI'),
+    peer_daemon: L('Peer Daemon 转发', 'Peer Daemon'),
+    stub: L('预留接口', 'Stub'),
+  }[src] || String(src || '');
+}
+
+function quotaStatusMeta(status) {
+  return {
+    ok: { cls: 'is-ok', label: L('已获取', 'Live') },
+    idle: { cls: 'is-idle', label: L('未查询', 'Not queried') },
+    not_configured: { cls: 'is-warn', label: L('账号未就绪', 'Not configured') },
+    error: { cls: 'is-err', label: L('查询失败', 'Error') },
+    not_implemented: { cls: 'is-stub', label: L('接口已预留', 'Interface Ready') },
+  }[status] || { cls: 'is-idle', label: String(status || 'idle') };
+}
+
+function isQuotaAgentLoading(hid, agent) {
+  return S.quotaLoading.has(`${hid}:all`) || S.quotaLoading.has(`${hid}:${agent}`);
+}
+
+function isQuotaHostLoading(hid) {
+  return S.quotaLoading.has(`${hid}:all`)
+    || [...S.quotaLoading].some((k) => k.startsWith(`${hid}:`));
+}
+
+function renderQuotaBucket(b) {
+  const rem = isFin(b?.remaining_pct) ? Math.max(0, Math.min(100, b.remaining_pct)) : null;
+  const used = isFin(b?.used_pct) ? Math.max(0, Math.min(100, b.used_pct)) : null;
+  const tone = rem == null || b?.disabled
+    ? 'muted'
+    : rem >= 50
+      ? 'good'
+      : rem >= 20
+        ? 'warn'
+        : 'low';
+  const winTag = b?.window === '5h'
+    ? '5h'
+    : b?.window === 'weekly'
+      ? L('周限额', 'Weekly')
+      : String(b?.window || '');
+  const resetText = isFin(b?.reset_at_ms) && b.reset_at_ms > 0
+    ? fmtQuotaReset(b.reset_at_ms)
+    : L('当前窗口尚未触发消耗（满额待用）', 'Window not triggered yet (100% ready)');
+
+  return h('div', { class: 'quota-bucket-row' },
+    h('div', { class: 'quota-bucket-head' },
+      h('div', { class: 'quota-bucket-title' },
+        winTag ? h('span', { class: 'tag soft-slate mono quota-win-tag' }, winTag) : null,
+        h('span', { class: 'quota-bucket-name' }, b?.name || b?.id || L('配额窗口', 'Quota Window'))),
+      h('div', { class: 'quota-bucket-nums tabular' },
+        rem != null
+          ? h('strong', { class: `quota-pct is-${tone}` }, L(`剩余 ${rem.toFixed(1)}%`, `${rem.toFixed(1)}% left`))
+          : h('span', { class: 'muted' }, '—'),
+        used != null
+          ? h('span', { class: 'quota-used-sub' }, L(`已用 ${used.toFixed(1)}%`, `${used.toFixed(1)}% used`))
+          : null)),
+    h('div', {
+      class: 'quota-meter-track',
+      role: 'progressbar',
+      'aria-valuemin': '0',
+      'aria-valuemax': '100',
+      'aria-valuenow': rem != null ? String(Math.round(rem)) : '0',
+    },
+    h('div', {
+      class: `quota-meter-fill is-${tone}`,
+      style: `width:${rem != null ? rem : 0}%`,
+    })),
+    h('div', { class: 'quota-bucket-reset' }, resetText));
+}
+
+function renderQuotaGroup(g) {
+  const models = Array.isArray(g?.models) ? g.models : [];
+  const buckets = Array.isArray(g?.buckets) ? g.buckets : [];
+  return h('div', { class: 'quota-group-card' },
+    h('div', { class: 'quota-group-head' },
+      h('div', { class: 'quota-group-name' }, g?.name || L('模型配额池', 'Model Pool')),
+      models.length
+        ? h('div', { class: 'quota-model-chips' },
+          models.map((m) => h('span', { class: 'quota-model-chip mono' }, m)))
+        : null),
+    buckets.length
+      ? h('div', { class: 'quota-buckets' }, buckets.map(renderQuotaBucket))
+      : h('p', { class: 'muted', style: 'font-size:12px' }, L('暂无细分额度窗口', 'No window buckets reported')));
+}
+
+function renderQuotaAgentCard(rep, hid) {
+  const ag = String(rep?.agent || '');
+  const title = AGENT_DISPLAY[ag] || ag.toUpperCase();
+  const stMeta = quotaStatusMeta(rep?.status);
+  const busy = isQuotaAgentLoading(hid, ag);
+  const credits = rep?.credits;
+  const hostName = hostDisplayName(hid);
+
+  let actionEl = null;
+  if (rep?.supported) {
+    const label = busy
+      ? L('查询中…', 'Querying…')
+      : rep.status === 'idle'
+        ? L('查询额度', 'Query Quota')
+        : rep.status === 'ok'
+          ? L('刷新', 'Refresh')
+          : L('重试', 'Retry');
+    actionEl = btn(label, {
+      cls: `sm${rep.status === 'idle' ? ' primary' : ''}`,
+      disabled: busy,
+      onclick: () => refreshQuota(hid, ag),
+    });
+  }
+
+  let bodyEl;
+  if (rep?.status === 'ok') {
+    const groups = Array.isArray(rep.groups) ? rep.groups : [];
+    bodyEl = h('div', { class: 'stack' },
+      rep.plan_note
+        ? h('div', { class: 'quota-plan-note' }, rep.plan_note)
+        : null,
+      groups.length
+        ? h('div', { class: 'quota-groups' }, groups.map(renderQuotaGroup))
+        : emptyState(L('暂无分组配额数据', 'No quota groups returned'), L('CLI 未返回模型池明细。', 'No model pools were present in the CLI output.')));
+  } else if (rep?.status === 'idle') {
+    bodyEl = h('div', { class: 'quota-idle-box' },
+      h('div', { class: 'quota-idle-title' }, L(`尚未在「${hostName}」查询 ${title} 额度`, `${title} quota has not been queried on "${hostName}" yet`)),
+      h('div', { class: 'quota-idle-sub' }, L(
+        '严格按需触发（打开弹窗不发外部请求）。点击「查询额度」将调用只读 CLI 采集 5 小时 / 周额度窗口与 AI Credits，消耗 0 模型额度。',
+        'Strictly on-demand (opening this view runs zero CLI queries). Click "Query Quota" to fetch 5h/weekly windows and AI Credits read-only with 0 token spend.',
+      )));
+  } else if (rep?.status === 'not_implemented') {
+    bodyEl = h('div', { class: 'quota-stub-box' },
+      h('p', { class: 'quota-stub-msg' }, rep.message || L(
+        '暂未配置该 Agent 账号；后端 QuotaProvider 与前端展示接口已预留，接入账号后可直接按需查询。',
+        'Account not connected yet. Backend QuotaProvider and UI slots are ready for on-demand integration.',
+      )),
+      h('div', { class: 'quota-stub-slots muted' },
+        h('span', { class: 'quota-model-chip' }, L('5h 限额窗口', '5h Window')),
+        h('span', { class: 'quota-model-chip' }, L('周限额窗口', 'Weekly Window')),
+        h('span', { class: 'quota-model-chip' }, L('重置倒计时', 'Reset Countdown')),
+        h('span', { class: 'quota-model-chip' }, L('套餐 / Credits', 'Plan / Credits'))));
+  } else {
+    const toneCls = rep?.status === 'error' ? 'err' : 'warn';
+    bodyEl = h('div', { class: `callout ${toneCls}` },
+      h('div', null, rep?.message || L('额度查询未完成', 'Quota query did not complete')));
+  }
+
+  const showFoot = rep?.supported && (isFin(rep?.fetched_at_ms) || isFin(rep?.duration_ms));
+  const footEl = showFoot
+    ? h('div', { class: 'quota-card-foot muted tabular' },
+      rep.fetched_at_ms ? span(null, L(`采集于 ${clock(rep.fetched_at_ms)}（${ago(rep.fetched_at_ms)}）`, `Fetched ${clock(rep.fetched_at_ms)} (${ago(rep.fetched_at_ms)})`)) : null,
+      isFin(rep.duration_ms) ? span('mono', L(`耗时 ${fmtMs(rep.duration_ms)}`, `${fmtMs(rep.duration_ms)}`)) : null,
+      rep.source ? span('tag soft-slate', quotaSourceLabel(rep.source)) : null,
+      rep.status === 'ok'
+        ? span(`tag ${rep.cached ? 'soft-amber' : 'soft-green'}`, rep.cached ? L('内存缓存', 'Cached') : L('本次实时', 'Live'))
+        : null)
+    : null;
+
+  return h('section', { class: `quota-agent-card is-${rep?.status || 'idle'}`, 'data-agent': ag },
+    h('div', { class: 'quota-card-head' },
+      h('div', { class: 'quota-card-title' },
+        agentTag(ag),
+        h('strong', null, title),
+        span(`quota-status-pill ${stMeta.cls}`, stMeta.label)),
+      h('div', { class: 'quota-card-acts' },
+        credits
+          ? h('span', {
+            class: 'quota-credits-pill mono tabular',
+            title: credits.label || 'AI Credits',
+          }, `${credits.label || 'Credits'}: ${fmtCreditsVal(credits.remaining)}`)
+          : null,
+        actionEl)),
+    bodyEl,
+    footEl);
+}
+
+function quotaTabBody() {
+  const hosts = sortedHosts();
+  let hid = S.quotaHost || 'local';
+  if (!hosts.some((x) => x.id === hid)) {
+    hid = hosts[0]?.id || 'local';
+    S.quotaHost = hid;
+  }
+  const snap = S.quotaByHost.get(hid) || null;
+  const hostErr = S.quotaErrByHost.get(hid) || null;
+  const loadingAny = isQuotaHostLoading(hid);
+
+  const hostPills = h('div', { class: 'quota-host-pills', role: 'tablist', 'aria-label': L('选择查询主机', 'Select Host') },
+    hosts.map((hostRec) => {
+      const active = hostRec.id === hid;
+      const dotCls = hostRec.status === 'offline' ? 'offline' : hostRec.status === 'degraded' ? 'degraded' : 'live';
+      return h('button', {
+        type: 'button',
+        role: 'tab',
+        class: `quota-host-pill${active ? ' on' : ''}`,
+        'aria-selected': active ? 'true' : 'false',
+        title: hostRec.id === 'local' ? hostDisplayName(hostRec.id) : `${hostDisplayName(hostRec.id)} (${hostRec.id})`,
+        onclick: () => {
+          S.quotaHost = hostRec.id;
+          if (!S.quotaByHost.has(hostRec.id) && !S.quotaErrByHost.has(hostRec.id)) {
+            loadQuotaCache(hostRec.id);
+          }
+          APP.rerender();
+        },
+      },
+      h('i', { class: `dot dot-${dotCls}`, 'aria-hidden': 'true' }),
+      span(null, hostDisplayName(hostRec.id)));
+    }));
+
+  const toolbar = h('div', { class: 'quota-toolbar' },
+    hostPills,
+    h('div', { class: 'quota-toolbar-right' },
+      span('tag soft-slate quota-policy-badge', L('按需查询 · 不后台轮询', 'On-demand · No polling'))));
+
+  let cardsEl;
+  if (!snap && !hostErr) {
+    cardsEl = skeleton(5);
+  } else if (snap) {
+    const agents = Array.isArray(snap.agents) ? snap.agents : [];
+    const liveAgents = agents.filter((a) => a?.supported);
+    const stubAgents = agents.filter((a) => !a?.supported);
+    cardsEl = h('div', { class: 'stack' },
+      liveAgents.map((r) => renderQuotaAgentCard(r, hid)),
+      stubAgents.length
+        ? h('div', { class: 'quota-stub-grid' }, stubAgents.map((r) => renderQuotaAgentCard(r, hid)))
+        : null);
+  } else {
+    cardsEl = null;
+  }
+
+  return h('div', { class: 'stack' },
+    toolbar,
+    hostErr
+      ? errorBanner(
+        L(`查询「${hostDisplayName(hid)}」额度失败：${hostErr}`, `Failed to query quota on "${hostDisplayName(hid)}": ${hostErr}`),
+        L('重试', 'Retry'),
+        () => refreshQuota(hid, 'agy'),
+      )
+      : null,
+    cardsEl);
+}
+
 const USAGE_AGENT_ORDER = ['claude', 'codex', 'agy'];
 
 function usageModalBody() {
+  const activeTab = UI.usageTab === 'quota' ? 'quota' : 'tokens';
+  const modeTabs = h('div', { class: 'view-seg usage-mode-seg', role: 'tablist', 'aria-label': L('统计与额度切换', 'Usage & Quota View') },
+    h('button', {
+      type: 'button',
+      role: 'tab',
+      class: activeTab === 'tokens' ? 'on' : '',
+      'aria-selected': activeTab === 'tokens' ? 'true' : 'false',
+      onclick: () => {
+        UI.usageTab = 'tokens';
+        if (S.usageState === 'idle') loadUsage(S.usageDays);
+        APP.rerender();
+      },
+    }, L('Token 消耗', 'Token Usage')),
+    h('button', {
+      type: 'button',
+      role: 'tab',
+      class: activeTab === 'quota' ? 'on' : '',
+      'aria-selected': activeTab === 'quota' ? 'true' : 'false',
+      onclick: () => {
+        UI.usageTab = 'quota';
+        const hid = S.quotaHost || 'local';
+        if (!S.quotaByHost.has(hid) && !S.quotaErrByHost.has(hid)) loadQuotaCache(hid);
+        APP.rerender();
+      },
+    }, L('账号额度', 'Account Quota')));
+
+  if (activeTab === 'quota') {
+    const hid = S.quotaHost || 'local';
+    const snap = S.quotaByHost.get(hid);
+    const loadingAny = isQuotaHostLoading(hid);
+    const agyRep = (snap?.agents || []).find((a) => a?.agent === 'agy');
+    const headBtnLabel = loadingAny
+      ? L('查询中…', 'Querying…')
+      : !agyRep || agyRep.status === 'idle'
+        ? L('立即查询额度', 'Query Quota')
+        : L('刷新额度', 'Refresh Quota');
+    const headBtnCls = !agyRep || agyRep.status === 'idle' ? 'primary sm' : 'sm';
+    return h('div', { class: 'modal-shell usage-modal' },
+      h('div', { class: 'sheet-handle', 'aria-hidden': 'true' }),
+      h('div', { class: 'modal-head' },
+        h('div', { class: 'stack-xs' },
+          modeTabs,
+          h('span', { class: 'muted', style: 'font-size:11.5px' }, L('仅在您主动点击查询或刷新时读取各主机 Agent 账户限额，绝不后台轮询。', 'Queries host CLI account limits only when you explicitly click Query or Refresh.'))),
+        h('div', { class: 'usage-head-acts' },
+          btn(headBtnLabel, {
+            cls: headBtnCls,
+            disabled: loadingAny,
+            onclick: () => refreshQuota(hid, null),
+          }),
+          btn(L('关闭', 'Close'), { cls: 'ghost sm', onclick: closeModal }))),
+      h('div', { class: 'modal-body stack' }, quotaTabBody()),
+      h('div', { class: 'modal-foot' },
+        snap?.updated_ms
+          ? h('span', { class: 'muted tabular', style: 'font-size:12px;margin-right:auto' }, L(`最近查询 ${clock(snap.updated_ms)}（${ago(snap.updated_ms)}）`, `Last queried ${clock(snap.updated_ms)} (${ago(snap.updated_ms)})`))
+          : h('span', { class: 'muted', style: 'font-size:12px;margin-right:auto' }, L('按需实时查询 · 尚未拉取本次会话快照', 'On-demand · no live fetch yet in this session')),
+        btn(L('关闭', 'Close'), { cls: 'primary', onclick: closeModal })));
+  }
+
   const days = S.usageDays || 14;
   const data = S.usage;
   const loading = S.usageState === 'loading';
@@ -1025,7 +1362,7 @@ function usageModalBody() {
     h('div', { class: 'sheet-handle', 'aria-hidden': 'true' }),
     h('div', { class: 'modal-head' },
       h('div', { class: 'stack-xs' },
-        h('h3', null, L('Token 消耗统计', 'Token Usage')),
+        modeTabs,
         data?.tz_offset ? h('span', { class: 'muted mono', style: 'font-size:11.5px' }, L(`统计时区 UTC${data.tz_offset} · 按本地日历切分`, `Timezone UTC${data.tz_offset} · local calendar day`)) : null),
       h('div', { class: 'usage-head-acts' },
         rangeBtns,

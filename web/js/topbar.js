@@ -16,7 +16,7 @@ import {
   toast,
   tomorrowAt9Ms,
 } from './dom.js';
-import { act, connectSSE, loadNotifiers, loadUsage, muteNotifiersApi, pollHealth, reloadForUpdate, testNotifierApi } from './api.js';
+import { act, connectSSE, loadNotifiers, loadQuotaCache, loadUsage, muteNotifiersApi, pollHealth, reloadForUpdate, testNotifierApi } from './api.js';
 import {
   APP,
   S,
@@ -25,6 +25,7 @@ import {
   alertCount,
   allPipelines,
   applyNotifiersSnapshot,
+  applyTheme,
   channelMuteUntil,
   connState,
   effectiveMuteUntil,
@@ -35,6 +36,7 @@ import {
   resolvedTheme,
   rootSessions,
   setMute,
+  systemTheme,
   toggleTheme,
 } from './store.js';
 
@@ -50,7 +52,7 @@ function svgNode(tag, attrs = {}, kids = []) {
   return el;
 }
 
-function themeIcon(isDark) {
+function themeModeIcon(mode) {
   const base = {
     class: 'top-theme-ico',
     viewBox: '0 0 24 24',
@@ -63,14 +65,20 @@ function themeIcon(isDark) {
     'stroke-linejoin': 'round',
     'aria-hidden': 'true',
   };
-  if (isDark) {
+  if (mode === 'auto') {
     return svgNode('svg', base, [
-      svgNode('circle', { cx: 12, cy: 12, r: 4 }),
-      svgNode('path', { d: 'M12 2.5v2M12 19.5v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2.5 12h2M19.5 12h2M4.93 19.07l1.41-1.41M17.66 6.34l1.41-1.41' }),
+      svgNode('rect', { x: 2.5, y: 4, width: 19, height: 12.5, rx: 2.2 }),
+      svgNode('path', { d: 'M8 20h8M12 16.5V20' }),
+    ]);
+  }
+  if (mode === 'dark') {
+    return svgNode('svg', base, [
+      svgNode('path', { d: 'M20.5 14.5A8.5 8.5 0 0 1 9.5 3.5a8.5 8.5 0 1 0 11 11z' }),
     ]);
   }
   return svgNode('svg', base, [
-    svgNode('path', { d: 'M20.5 14.5A8.5 8.5 0 0 1 9.5 3.5a8.5 8.5 0 1 0 11 11z' }),
+    svgNode('circle', { cx: 12, cy: 12, r: 4 }),
+    svgNode('path', { d: 'M12 2.5v2M12 19.5v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2.5 12h2M19.5 12h2M4.93 19.07l1.41-1.41M17.66 6.34l1.41-1.41' }),
   ]);
 }
 
@@ -472,6 +480,58 @@ function buildTopbarPillState(now) {
   };
 }
 
+function buildThemePopover() {
+  const pref = UI.themePref;
+  const sysDark = systemTheme() === 'dark';
+  const opts = [
+    {
+      mode: 'auto',
+      label: L('跟随系统', 'System'),
+      sub: L(sysDark ? '当前系统为夜间' : '当前系统为日间', sysDark ? 'Currently dark' : 'Currently light'),
+      toastMsg: L('已设为跟随系统外观', 'Switched to system theme'),
+    },
+    {
+      mode: 'light',
+      label: L('日间模式', 'Light'),
+      sub: L('始终使用浅色界面', 'Always use light appearance'),
+      toastMsg: L('已切换为日间模式', 'Switched to light mode'),
+    },
+    {
+      mode: 'dark',
+      label: L('夜间模式', 'Dark'),
+      sub: L('始终使用深色界面', 'Always use dark appearance'),
+      toastMsg: L('已切换为夜间模式', 'Switched to dark mode'),
+    },
+  ];
+  return h('div', {
+    class: 'theme-pop',
+    role: 'menu',
+    'aria-label': L('主题外观设置', 'Theme appearance'),
+  },
+  h('div', { class: 'theme-pop-head' }, L('外观主题', 'Appearance')),
+  ...opts.map((opt) => {
+    const active = pref === opt.mode;
+    return h('button', {
+      type: 'button',
+      role: 'menuitemradio',
+      class: `theme-opt${active ? ' is-active' : ''}`,
+      'aria-checked': active ? 'true' : 'false',
+      'data-theme-opt': opt.mode,
+      onclick: () => {
+        applyTheme(opt.mode, { persist: true });
+        UI.themeMenu = false;
+        toast(opt.toastMsg, 'ok');
+        APP.rerender();
+      },
+    },
+    span('theme-opt-ico', themeModeIcon(opt.mode)),
+    h('span', { class: 'theme-opt-txt' },
+      span('theme-opt-lbl', opt.label),
+      span('theme-opt-sub', opt.sub)),
+    active ? span('theme-opt-check', '✓') : null);
+  }));
+}
+
 export function renderTop() {
   const cs = connState();
   const liveSessions = rootSessions().filter((s) => !s.is_subagent && s.state !== 'ended' && !!s.pane).length;
@@ -513,19 +573,31 @@ export function renderTop() {
       type: 'button',
       class: 'btn sm pill top-usage-btn',
       onclick: () => {
+        UI.usageTab = 'tokens';
         UI.modal = 'usage';
-        loadUsage(S.usageDays);
+        if (S.usageState === 'idle') loadUsage(S.usageDays);
+        APP.rerender();
+      },
+    });
+    const quotaBtn = h('button', {
+      type: 'button',
+      class: 'btn sm pill top-quota-btn',
+      onclick: () => {
+        UI.usageTab = 'quota';
+        UI.modal = 'usage';
+        const hid = S.quotaHost || 'local';
+        if (!S.quotaByHost.has(hid)) loadQuotaCache(hid);
         APP.rerender();
       },
     });
     const themeBtn = h('button', {
       type: 'button',
       class: 'btn sm pill top-theme-btn',
+      'aria-haspopup': 'menu',
+      'aria-expanded': 'false',
       onclick: (e) => {
         if (e.shiftKey) {
-          toggleTheme({ resetAuto: true });
-          toast(L('已恢复跟随系统外观', 'Switched to system theme'), 'ok');
-        } else {
+          UI.themeMenu = false;
           const next = toggleTheme();
           toast(
             next === 'dark'
@@ -533,10 +605,15 @@ export function renderTop() {
               : L('已切换为日间模式', 'Switched to light mode'),
             'ok',
           );
+        } else {
+          UI.themeMenu = !UI.themeMenu;
+          if (UI.themeMenu) UI.muteMenu = false;
         }
         APP.rerender();
       },
     });
+    const themePopSlot = h('div');
+    const themeWrap = h('div', { class: 'theme-wrap' }, themeBtn, themePopSlot);
     const muteBtn = h('button', {
       type: 'button',
       class: 'btn sm pill',
@@ -544,7 +621,10 @@ export function renderTop() {
       'aria-expanded': 'false',
       onclick: () => {
         UI.muteMenu = !UI.muteMenu;
-        if (UI.muteMenu) loadNotifiers({ silent: true });
+        if (UI.muteMenu) {
+          UI.themeMenu = false;
+          loadNotifiers({ silent: true });
+        }
         APP.rerender();
       },
     });
@@ -555,10 +635,10 @@ export function renderTop() {
         h('img', { class: 'logo', src: '/assets/logo.svg', alt: '', width: 26, height: 26 }),
         h('span', null, 'starfane')),
       nav,
-      h('div', { class: 'top-tools' }, connPill, updateBtn, usageBtn, themeBtn, muteWrap),
+      h('div', { class: 'top-tools' }, connPill, updateBtn, usageBtn, quotaBtn, themeWrap, muteWrap),
     );
     const mobileNav = $('#mobile-nav');
-    TOP = { bar, nav, mobileNav, connPill, updateBtn, usageBtn, themeBtn, muteBtn, mutePopSlot, popKey: '' };
+    TOP = { bar, nav, mobileNav, connPill, updateBtn, usageBtn, quotaBtn, themeBtn, themePopSlot, themePopKey: '', muteBtn, mutePopSlot, popKey: '' };
     UI.topShell = TOP;
   }
   TOP.nav.replaceChildren(...VIEWS.map((v, i) => h('a', {
@@ -606,16 +686,63 @@ export function renderTop() {
     ? L(`今日总消耗 ${fmtTokens(todayTok)} tokens（输入 ${fmtTokens(S.todayUsage?.input_tokens || 0)} · 输出 ${fmtTokens(S.todayUsage?.output_tokens || 0)}），点击查看每日与会话用量`, `Today ${fmtTokens(todayTok)} tokens (in ${fmtTokens(S.todayUsage?.input_tokens || 0)} · out ${fmtTokens(S.todayUsage?.output_tokens || 0)}) — click for usage stats`)
     : L('查看每日与会话 Token 消耗统计', 'View daily & per-session token usage');
 
+  if (TOP.quotaBtn) {
+    const qSnap = S.quotaByHost.get('local');
+    const agyRep = (qSnap?.agents || []).find((a) => a?.agent === 'agy');
+    const remPcts = [];
+    if (agyRep?.status === 'ok') {
+      for (const g of (agyRep.groups || [])) {
+        for (const b of (g?.buckets || [])) {
+          if (!b?.disabled && isFin(b?.remaining_pct)) remPcts.push(b.remaining_pct);
+        }
+      }
+    }
+    const minRem = remPcts.length ? Math.round(Math.min(...remPcts)) : null;
+    const anyLoading = [...S.quotaLoading].some((k) => k.endsWith(':all') || k.endsWith(':agy'));
+    TOP.quotaBtn.textContent = anyLoading
+      ? L('查额中…', 'Quota…')
+      : minRem != null
+        ? L(`额度 ${minRem}%`, `Quota ${minRem}%`)
+        : L('额度', 'Quota');
+    TOP.quotaBtn.title = minRem != null
+      ? L(`本机 AGY 最低剩余额度 ${minRem}% · 点击按需查看或刷新各主机 Agent 额度`, `Lowest remaining AGY quota ${minRem}% — click to inspect or refresh`)
+      : L('按需查询各主机 Agent 账号额度（不后台轮询）', 'On-demand agent account quota inspector (no background polling)');
+  }
+
   const isDark = resolvedTheme() === 'dark';
-  const prefTag = UI.themePref === 'auto' ? L('（跟随系统）', ' (Auto)') : '';
-  const themeAction = isDark ? L('切换为日间模式', 'Switch to light mode') : L('切换为夜间模式', 'Switch to dark mode');
-  TOP.themeBtn.className = `btn sm pill top-theme-btn${isDark ? ' is-dark' : ''}`;
-  TOP.themeBtn.setAttribute('aria-pressed', isDark ? 'true' : 'false');
-  TOP.themeBtn.setAttribute('aria-label', themeAction);
-  TOP.themeBtn.title = isDark
-    ? L(`当前：夜间模式${prefTag} · 点击切换日间模式（Shift+点击恢复跟随系统）`, `Theme: Dark${prefTag} · Click for light mode (Shift+click for auto)`)
-    : L(`当前：日间模式${prefTag} · 点击切换夜间模式（Shift+点击恢复跟随系统）`, `Theme: Light${prefTag} · Click for dark mode (Shift+click for auto)`);
-  TOP.themeBtn.replaceChildren(themeIcon(isDark));
+  const pref = UI.themePref;
+  const modeLabel = pref === 'auto'
+    ? L(`跟随系统（当前${isDark ? '夜间' : '日间'}）`, `System (${isDark ? 'Dark' : 'Light'})`)
+    : isDark
+      ? L('夜间模式', 'Dark mode')
+      : L('日间模式', 'Light mode');
+  TOP.themeBtn.className = `btn sm pill top-theme-btn${pref === 'auto' ? ' is-auto' : ''}${isDark ? ' is-dark' : ''}`;
+  TOP.themeBtn.setAttribute('aria-expanded', UI.themeMenu ? 'true' : 'false');
+  TOP.themeBtn.setAttribute('aria-label', L(`外观主题：${modeLabel}`, `Theme: ${modeLabel}`));
+  TOP.themeBtn.title = L(
+    `当前主题：${modeLabel} · 点击选择「跟随系统 / 日间 / 夜间」（Shift+点击直接切换）`,
+    `Theme: ${modeLabel} · Click to choose System / Light / Dark (Shift+click to toggle)`,
+  );
+  TOP.themeBtn.replaceChildren(themeModeIcon(pref));
+
+  const themePopKey = UI.themeMenu
+    ? `open:${getLang()}:${pref}:${systemTheme()}`
+    : 'closed';
+  if (TOP.themePopKey !== themePopKey) {
+    TOP.themePopKey = themePopKey;
+    if (UI.themeMenu) {
+      TOP.themePopSlot.replaceChildren(
+        h('div', {
+          class: 'theme-backdrop',
+          'aria-hidden': 'true',
+          onclick: () => { UI.themeMenu = false; APP.rerender(); },
+        }),
+        buildThemePopover(),
+      );
+    } else {
+      TOP.themePopSlot.replaceChildren();
+    }
+  }
 
   const now = Date.now();
   const pill = buildTopbarPillState(now);
@@ -623,7 +750,7 @@ export function renderTop() {
   TOP.muteBtn.className = pill.cls;
   TOP.muteBtn.setAttribute('aria-expanded', UI.muteMenu ? 'true' : 'false');
   TOP.muteBtn.replaceChildren(...pill.kids);
-  TOP.bar.classList.toggle('has-mute-open', Boolean(UI.muteMenu));
+  TOP.bar.classList.toggle('has-mute-open', Boolean(UI.muteMenu || UI.themeMenu));
 
   const busySig = [...UI.busy]
     .filter((k) => k === 'mute' || k.startsWith('mute:') || k.startsWith('notify-test:'))

@@ -1075,6 +1075,86 @@ export async function loadUsage(days = S.usageDays, { silent = false } = {}) {
   }
 }
 
+const QUOTA_AGENT_ORDER = ['agy', 'claude', 'codex'];
+
+function mergeQuotaSnapshot(prevSnap, nextSnap, hostId) {
+  const map = new Map();
+  for (const r of (prevSnap?.agents || [])) {
+    if (r?.agent) map.set(r.agent, r);
+  }
+  for (const r of (nextSnap?.agents || [])) {
+    if (r?.agent) map.set(r.agent, r);
+  }
+  const agents = [];
+  for (const ag of QUOTA_AGENT_ORDER) {
+    if (map.has(ag)) {
+      agents.push(map.get(ag));
+      map.delete(ag);
+    }
+  }
+  for (const r of map.values()) agents.push(r);
+  let updatedMs = nextSnap?.updated_ms ?? null;
+  for (const r of agents) {
+    if (typeof r?.fetched_at_ms === 'number' && Number.isFinite(r.fetched_at_ms)) {
+      updatedMs = updatedMs == null ? r.fetched_at_ms : Math.max(updatedMs, r.fetched_at_ms);
+    }
+  }
+  return {
+    host_id: nextSnap?.host_id || hostId,
+    agents,
+    updated_ms: updatedMs,
+  };
+}
+
+/** Pure read-only cache lookup (`GET /api/quota`). Never triggers background CLI queries. */
+export async function loadQuotaCache(hostId = S.quotaHost) {
+  const hid = String(hostId || 'local').trim() || 'local';
+  try {
+    const res = await api('GET', `/api/quota?host=${enc(hid)}`);
+    if (res) S.quotaByHost.set(hid, res);
+    S.quotaErrByHost.delete(hid);
+    return res;
+  } catch (e) {
+    S.quotaErrByHost.set(hid, errText(e));
+    return undefined;
+  } finally {
+    APP.schedulePassive();
+  }
+}
+
+/** Explicit user-initiated quota query (`POST /api/quota/refresh`). Never called automatically. */
+export async function refreshQuota(hostId = S.quotaHost, agent = null) {
+  const hid = String(hostId || 'local').trim() || 'local';
+  const agKey = agent ? String(agent).trim().toLowerCase() : 'all';
+  const busyKey = `${hid}:${agKey}`;
+  if (S.quotaLoading.has(busyKey)) return undefined;
+  S.quotaLoading.add(busyKey);
+  S.quotaErrByHost.delete(hid);
+  APP.schedulePassive();
+  try {
+    const body = agent ? { host_id: hid, agent: agKey } : { host_id: hid };
+    const res = await api('POST', '/api/quota/refresh', body);
+    const merged = mergeQuotaSnapshot(S.quotaByHost.get(hid), res, hid);
+    S.quotaByHost.set(hid, merged);
+    S.quotaErrByHost.delete(hid);
+    return merged;
+  } catch (e) {
+    if (e instanceof ApiError && e.status === 403) {
+      const msg = L('当前控制台处于只读模式，无法刷新账号额度', 'Console is read-only — cannot refresh quota');
+      S.quotaErrByHost.set(hid, msg);
+      toast(msg, 'warn');
+    } else {
+      const msg = errText(e);
+      S.quotaErrByHost.set(hid, msg);
+      toast(L(`查询额度失败：${msg}`, `Quota query failed: ${msg}`), 'err');
+    }
+    return undefined;
+  } finally {
+    S.quotaLoading.delete(busyKey);
+    APP.schedulePassive();
+  }
+}
+
 export async function suspendSessionApi(sessionId, { allowFresh = false } = {}) {
   const sid = String(sessionId || '').trim();
   if (!sid) return undefined;

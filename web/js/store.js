@@ -131,6 +131,10 @@ export const S = {
   usageState: 'idle',
   usageErr: null,
   usageSelDate: null,
+  quotaHost: 'local',
+  quotaByHost: new Map(),
+  quotaLoading: new Set(),
+  quotaErrByHost: new Map(),
   activity: [],
   muteUntil: Number(localStorage.getItem('starfane_mute_until') || 0),
   channelMutes: {},
@@ -165,6 +169,7 @@ export const UI = {
   view: 'workspace',
   arg: null,
   modal: null,
+  usageTab: 'tokens',
   drawer: null,
   renameHostId: null,
   suspendFreshSessionId: null,
@@ -202,6 +207,7 @@ export const UI = {
   outlineCollapsed: localStorage.getItem(OUTLINE_COLLAPSED_KEY) === '1',
   mobileSessionsOpen: false,
   jumpLockUntil: 0,
+  themeMenu: false,
   muteMenu: false,
   muteTarget: 'all',
   muteCustomVal: '45',
@@ -212,6 +218,8 @@ export const UI = {
 };
 
 export const resolvedTheme = () => resolveTheme(UI.themePref);
+
+export const systemTheme = () => (THEME_MEDIA?.matches ? 'dark' : 'light');
 
 export function applyTheme(pref = UI.themePref, { persist = true } = {}) {
   const cleanPref = pref === 'dark' || pref === 'light' ? pref : 'auto';
@@ -243,9 +251,8 @@ export function toggleTheme({ resetAuto = false } = {}) {
 
 if (THEME_MEDIA) {
   const onSystemThemeChange = () => {
-    if (UI.themePref !== 'auto') return;
-    applyTheme('auto', { persist: false });
-    APP.rerender();
+    if (UI.themePref === 'auto') applyTheme('auto', { persist: false });
+    if (UI.themePref === 'auto' || UI.themeMenu) APP.rerender();
   };
   if (typeof THEME_MEDIA.addEventListener === 'function') {
     THEME_MEDIA.addEventListener('change', onSystemThemeChange);
