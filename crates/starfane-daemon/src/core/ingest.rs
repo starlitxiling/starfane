@@ -343,6 +343,9 @@ fn touch(rec: &mut SessionRecord, ev: &NormalizedEvent, next: SessionState) {
     if rec.state != next {
         rec.state = next;
         rec.state_since_ms = ev.ts_ms;
+        if next != SessionState::Suspended {
+            rec.suspended_at_ms = None;
+        }
     }
     if ev.kind == EventKind::Error {
         if let Some(err) = ev
@@ -483,7 +486,12 @@ fn apply_event(
         if ev.kind == EventKind::SubagentEnd {
             parent.active_subagents = parent.active_subagents.saturating_sub(1);
         }
-        let parent_next = parent.state.next_from_subagent(ev.kind);
+        let parent_next =
+            if parent.state == SessionState::Suspended && ev.kind != EventKind::SubagentStart {
+                SessionState::Suspended
+            } else {
+                parent.state.next_from_subagent(ev.kind)
+            };
         touch(parent, ev, parent_next);
         let parent_snapshot = parent.clone();
 
@@ -768,6 +776,26 @@ fn apply_event(
             stage: *stage,
         });
     }
+    // Do not let SIGHUP teardown hooks (`SessionEnd` / trailing completion/interrupt) clobber an
+    // explicitly `Suspended` session back into `Ended` right after `respawn-pane -k`.
+    if rec.state == SessionState::Suspended {
+        const SUSPEND_TEARDOWN_GRACE_MS: u64 = 15_000;
+        let in_teardown_window = rec
+            .suspended_at_ms
+            .is_some_and(|susp| ev.ts_ms <= susp.saturating_add(SUSPEND_TEARDOWN_GRACE_MS));
+        let is_teardown_ev = matches!(
+            ev.kind,
+            EventKind::SessionEnd | EventKind::Interrupted | EventKind::Ignored
+        ) || (in_teardown_window
+            && matches!(
+                ev.kind,
+                EventKind::TurnComplete | EventKind::Error | EventKind::ToolEnd
+            ));
+        if is_teardown_ev {
+            rec.last_event_id = Some(ev.id.clone());
+            return applied;
+        }
+    }
     let next = rec.state.next(ev.kind);
     touch(rec, ev, next);
     let snapshot = rec.clone();
@@ -967,5 +995,67 @@ mod tests {
             "local hook event sharing a migrated UUID must never merge or delete remote session"
         );
         assert_eq!(st.sessions[&remote_sid].state, SessionState::Idle);
+    }
+
+    #[test]
+    fn suspended_session_ignores_teardown_session_end_and_wakes_on_session_start() {
+        let mut st = State::default();
+        let sid = SessionId::new("caf24c63-6741-485f-93fd-9c64ea1e0e1a");
+        let pane = PaneId::new("%9");
+        let mut start_ev = mk_agy_idle_event(sid.as_str(), 9_000);
+        start_ev.agent = AgentKind::Claude;
+        start_ev.kind = EventKind::SessionStart;
+        start_ev.native_event = "SessionStart".into();
+
+        let mut rec = new_record(
+            sid.clone(),
+            &start_ev,
+            Some(pane.clone()),
+            PaneResolution::Env,
+            None,
+        );
+        rec.state = SessionState::Suspended;
+        rec.suspended_at_ms = Some(10_000);
+        st.sessions.insert(sid.clone(), rec);
+
+        // Simulated Claude teardown `SessionEnd` arriving +132ms after `suspend_session` killed the CLI.
+        let mut end_ev = start_ev.clone();
+        end_ev.id = EventId::new("E-END-1");
+        end_ev.ts_ms = 10_132;
+        end_ev.kind = EventKind::SessionEnd;
+        end_ev.native_event = "SessionEnd".into();
+        let r_end = apply_event(
+            &mut st,
+            &end_ev,
+            None,
+            Some(pane.clone()),
+            PaneResolution::Env,
+        );
+        assert!(r_end.updated.is_empty());
+        assert!(r_end.route.is_none());
+        assert_eq!(st.sessions[&sid].state, SessionState::Suspended);
+        assert_eq!(st.sessions[&sid].suspended_at_ms, Some(10_000));
+
+        // Late trailing `TurnComplete` inside teardown grace window also stays `Suspended`.
+        let mut late_turn = start_ev.clone();
+        late_turn.id = EventId::new("E-TURN-LATE");
+        late_turn.ts_ms = 10_500;
+        late_turn.kind = EventKind::TurnComplete;
+        apply_event(
+            &mut st,
+            &late_turn,
+            None,
+            Some(pane.clone()),
+            PaneResolution::Env,
+        );
+        assert_eq!(st.sessions[&sid].state, SessionState::Suspended);
+
+        // Genuine wake-up via `SessionStart` clears `suspended_at_ms` and transitions out of `Suspended`.
+        let mut wake_ev = start_ev;
+        wake_ev.id = EventId::new("E-WAKE-1");
+        wake_ev.ts_ms = 30_000;
+        apply_event(&mut st, &wake_ev, None, Some(pane), PaneResolution::Env);
+        assert_eq!(st.sessions[&sid].state, SessionState::Starting);
+        assert_eq!(st.sessions[&sid].suspended_at_ms, None);
     }
 }

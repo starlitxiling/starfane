@@ -4012,16 +4012,29 @@ impl Core {
                 updated_main = Some(rec.clone());
                 updated.push(rec.clone());
             }
-            for child in st.sessions.values_mut() {
-                if child.is_subagent
-                    && child.parent_session_id.as_ref() == Some(session_id)
-                    && child.state != SessionState::Ended
+            for (other_sid, other) in st.sessions.iter_mut() {
+                if other_sid != session_id
+                    && other.is_subagent
+                    && other.parent_session_id.as_ref() == Some(session_id)
+                    && other.state != SessionState::Ended
                 {
-                    child.state = SessionState::Ended;
-                    child.state_since_ms = now_ms;
-                    child.last_event_ms = now_ms;
-                    child.last_error = None;
-                    updated.push(child.clone());
+                    other.state = SessionState::Ended;
+                    other.state_since_ms = now_ms;
+                    other.last_event_ms = now_ms;
+                    other.last_error = None;
+                    updated.push(other.clone());
+                } else if other_sid != session_id
+                    && other.discovered_only
+                    && other.agent.is_shell()
+                    && other.is_local_host()
+                    && other.pane.as_ref() == Some(&new_pane)
+                    && other.state != SessionState::Ended
+                {
+                    // Drop any transient discovered shell card created while respawning the waiter pane.
+                    other.state = SessionState::Ended;
+                    super::state::clear_tmux_binding(other);
+                    other.state_since_ms = now_ms;
+                    updated.push(other.clone());
                 }
             }
             st.pane_watch.remove(&pane);
