@@ -45,7 +45,7 @@ log = { version = "0.4", default-features = false }
 [profile.dev]
 debug = "line-tables-only"
 split-debuginfo = "unpacked"
-incremental = false
+incremental = true
 
 [profile.dev.package."*"]
 debug = 0
@@ -54,7 +54,7 @@ opt-level = 1
 [profile.test]
 debug = "line-tables-only"
 split-debuginfo = "unpacked"
-incremental = false
+incremental = true
 
 [profile.release]
 opt-level = "s"
@@ -62,3 +62,11 @@ lto = "thin"
 codegen-units = 1
 strip = "symbols"
 panic = "abort"
+
+# Fast local deployment profile (parallel codegen + incremental, no LTO)
+[profile.release-fast]
+inherits = "release"
+lto = false
+codegen-units = 16
+incremental = true
+strip = "none"
