@@ -436,10 +436,10 @@ function drawerMetricsCard(m) {
     h('div', { class: 'sec-h', style: 'margin:0' }, L('性能与上下文', 'Performance & Context')),
     kvGrid([
       [L('上下文占用', 'Context usage'), h('span', { class: 'row tabular' }, ctxVal, pctVal != null ? ctxBar(pctVal, false) : null)],
-      [L('生成速度 (TPS)', 'Generation speed (TPS)'), span('tabular', tpsVal != null ? `${tpsVal.toFixed(1)} tok/s` : '—')],
+      [L('生成速度 (TPS)', 'Generation speed (TPS)'), h('span', { class: 'tabular', title: L('含思考与可见输出 token', 'Includes thinking and visible output tokens') }, tpsVal != null ? `${tpsVal.toFixed(1)} tok/s` : '—')],
       [L('最近首字延迟 (TTFT)', 'Latest TTFT'), span(`tabular${latestTtftCls}`, ttftVal != null ? fmtMs(ttftVal) : '—')],
       [L('平均首字延迟', 'Average TTFT'), span(`tabular${avgTtftCls}`, avgTtftText)],
-      [L('最近回合', 'Last turn'), span('tabular', lastTurn)],
+      [L('速度统计样本', 'Speed sample'), span('tabular', lastTurn)],
       [L('会话总消耗', 'Session total'), tot != null ? span('tabular', `${fmtTokens(tot)} tokens`) : span('muted', '—')],
       [L('用量明细', 'Token breakdown'), span('tabular', totals)],
       [L('数据来源', 'Telemetry source'), span('tabular muted', srcLine)],

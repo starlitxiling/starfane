@@ -269,10 +269,10 @@ export function buildTelemetryStrip(s) {
     ctxTipParts.push(L(`累计输入 ${fmtTokens(m?.total_input_tokens)} · 输出 ${fmtTokens(m?.total_output_tokens)}`, `Total in ${fmtTokens(m?.total_input_tokens)} · out ${fmtTokens(m?.total_output_tokens)}`));
   }
   const tpsTipParts = [];
-  if (ttftVal != null) tpsTipParts.push(L(`首字延迟 TTFT：${fmtMs(ttftVal)}`, `TTFT: ${fmtMs(ttftVal)}`));
   if (isFin(m?.last_output_tokens) && isFin(m?.last_duration_ms)) {
-    tpsTipParts.push(L(`最近回合：${fmtTokens(m.last_output_tokens)} tok / ${fmtMs(m.last_duration_ms)}`, `Last turn: ${fmtTokens(m.last_output_tokens)} tok / ${fmtMs(m.last_duration_ms)}`));
+    tpsTipParts.push(L(`速度样本（含思考）：${fmtTokens(m.last_output_tokens)} tok / ${fmtMs(m.last_duration_ms)}`, `Speed sample (incl. thinking): ${fmtTokens(m.last_output_tokens)} tok / ${fmtMs(m.last_duration_ms)}`));
   }
+  if (ttftVal != null) tpsTipParts.push(L(`最近首字 TTFT：${fmtMs(ttftVal)}`, `Latest TTFT: ${fmtMs(ttftVal)}`));
   if (m?.source && m.source !== 'none') tpsTipParts.push(`${L('来源：', 'Source: ')}${metricsSrcLabel(m.source)}`);
   const ttftTipParts = [];
   if (ttftVal != null) {

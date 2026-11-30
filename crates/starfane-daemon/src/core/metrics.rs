@@ -26,6 +26,20 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 pub(crate) const MIN_STREAM_TPS_DURATION_MS: u64 = 1_500;
 /// Minimum output tokens for reliable sustained TPS.
 pub(crate) const MIN_STREAM_TPS_OUTPUT_TOKENS: u64 = 150;
+/// Minimum AGY streaming generation duration (ms) to avoid pre-TTFT pre-buffered bursts.
+pub(crate) const MIN_AGY_STREAM_TPS_DURATION_MS: u64 = 3_500;
+/// Minimum AGY output tokens for reliable sustained streaming TPS.
+pub(crate) const MIN_AGY_STREAM_TPS_OUTPUT_TOKENS: u64 = 400;
+/// Maximum AGY post-TTFT duration (ms) inspected by the pre-TTFT buffered-burst filter.
+pub(crate) const AGY_BUFFERED_BURST_MAX_GEN_MS: u64 = 6_000;
+/// Minimum total-to-stream ratio (`gen * ratio < total`) below which short AGY turns are burst-filtered.
+pub(crate) const AGY_BUFFERED_BURST_RATIO: u64 = 5;
+/// Maximum number of recent reliable AGY turns averaged (token-weighted) for headline TPS.
+pub(crate) const AGY_TPS_WINDOW_TURNS: usize = 3;
+/// Maximum step index distance from the latest reliable AGY turn included in the smoothing window.
+pub(crate) const AGY_TPS_WINDOW_MAX_STEP_SPAN: usize = 10;
+/// Maximum turns a reliable TPS reading may stay sticky before yielding to a fresher fallback turn.
+pub(crate) const MAX_RELIABLE_TPS_STALENESS_TURNS: usize = 4;
 /// Minimum visible (non-reasoning) output tokens for Codex streaming TPS.
 pub(crate) const MIN_CODEX_STREAM_VISIBLE_TOKENS: u64 = 80;
 /// Minimum duration (ms) for fallback TPS when no reliable streaming turn exists yet.
@@ -568,6 +582,57 @@ pub(crate) fn parse_agy_step_timing_tsv(text: &str) -> Vec<AgyStepTiming> {
     out
 }
 
+/// Select between an older `reliable` TPS sample `(turn_idx, tps, out, dur)` and the latest
+/// `fallback` sample, expiring `reliable` once more than `MAX_RELIABLE_TPS_STALENESS_TURNS` newer
+/// turns have completed with a fresher fallback sample.
+fn choose_non_stale_tps(
+    reliable: Option<(usize, f32, u64, u64)>,
+    fallback: Option<(usize, f32, u64, u64)>,
+    last_turn: usize,
+) -> Option<(f32, u64, u64)> {
+    if let Some((rel_turn, tps, out, dur)) = reliable {
+        let is_stale = last_turn.saturating_sub(rel_turn) > MAX_RELIABLE_TPS_STALENESS_TURNS
+            && fallback.is_some_and(|(fb_turn, ..)| fb_turn > rel_turn);
+        if is_stale {
+            return fallback.map(|(_, fb_tps, fb_out, fb_dur)| (fb_tps, fb_out, fb_dur));
+        }
+        return Some((tps, out, dur));
+    }
+    fallback.map(|(_, fb_tps, fb_out, fb_dur)| (fb_tps, fb_out, fb_dur))
+}
+
+/// Choose headline AGY TPS from sustained streaming samples `(pos, out_tokens, gen_ms)` using a
+/// token-weighted recent window, falling back to `fallback_latest` if no recent reliable turn exists.
+fn choose_agy_headline_tps(
+    reliable_samples: &[(usize, u64, u64)],
+    fallback_latest: Option<(usize, f32, u64, u64)>,
+    last_pos: usize,
+) -> Option<(f32, u64, u64)> {
+    if let Some(&(last_rel_pos, _, _)) = reliable_samples.last() {
+        let is_stale = last_pos.saturating_sub(last_rel_pos) > MAX_RELIABLE_TPS_STALENESS_TURNS
+            && fallback_latest.is_some_and(|(fb_pos, ..)| fb_pos > last_rel_pos);
+        if !is_stale {
+            let mut win_out: u64 = 0;
+            let mut win_gen: u64 = 0;
+            for &(pos, out, gen) in reliable_samples.iter().rev().take(AGY_TPS_WINDOW_TURNS) {
+                if last_rel_pos.saturating_sub(pos) > AGY_TPS_WINDOW_MAX_STEP_SPAN {
+                    break;
+                }
+                win_out = win_out.saturating_add(out);
+                win_gen = win_gen.saturating_add(gen);
+            }
+            if win_out > 0 && win_gen > 0 {
+                let raw = (win_out as f64) / ((win_gen as f64) / 1000.0);
+                if raw.is_finite() && raw > 0.0 && raw <= MAX_PLAUSIBLE_TPS {
+                    let rounded = ((raw * 10.0).round() / 10.0) as f32;
+                    return Some((rounded, win_out, win_gen));
+                }
+            }
+        }
+    }
+    fallback_latest.map(|(_, tps, out, tot)| (tps, out, tot))
+}
+
 /// Convert decoded AGY `steps.metadata` timings into `SessionMetrics` (`source: "agy_db"`),
 /// preserving cumulative totals & context window from `base_transcript` while recording
 /// per-turn TTFT + sustained streaming TPS with buffered-burst filtering.
@@ -584,14 +649,14 @@ pub(crate) fn agy_step_timings_to_metrics(
     sorted.sort_by_key(|t| t.idx);
 
     let mut recent_turns: Vec<TurnMetricSample> = Vec::new();
-    let mut reliable_tps: Option<(f32, u64, u64)> = None;
-    let mut fallback_tps: Option<(f32, u64, u64)> = None;
+    let mut reliable_samples: Vec<(usize, u64, u64)> = Vec::new();
+    let mut fallback_latest: Option<(usize, f32, u64, u64)> = None;
     let mut latest_db_ctx: Option<u64> = None;
     let mut latest_ts: Option<u64> = None;
     let mut sum_in: u64 = 0;
     let mut sum_out: u64 = 0;
 
-    for t in &sorted {
+    for (pos, t) in sorted.iter().enumerate() {
         let out = if t.output_tokens > 0 {
             t.output_tokens
         } else {
@@ -622,15 +687,19 @@ pub(crate) fn agy_step_timings_to_metrics(
             _ => None,
         };
 
-        let is_buffered_burst = total_ms
-            .is_some_and(|tot| gen_ms.is_some_and(|g| g.saturating_mul(20) < tot && out < 400));
+        let is_buffered_burst = total_ms.is_some_and(|tot| {
+            gen_ms.is_some_and(|g| {
+                g < AGY_BUFFERED_BURST_MAX_GEN_MS
+                    && g.saturating_mul(AGY_BUFFERED_BURST_RATIO) < tot
+            })
+        });
         let stream_tps = if !is_buffered_burst {
             gen_ms.and_then(|g| {
                 compute_tps_checked(
                     out,
                     g,
-                    MIN_STREAM_TPS_OUTPUT_TOKENS,
-                    MIN_STREAM_TPS_DURATION_MS,
+                    MIN_AGY_STREAM_TPS_OUTPUT_TOKENS,
+                    MIN_AGY_STREAM_TPS_DURATION_MS,
                 )
             })
         } else {
@@ -639,7 +708,7 @@ pub(crate) fn agy_step_timings_to_metrics(
 
         let (turn_tps, turn_dur) = if let Some(st) = stream_tps {
             let g = gen_ms.unwrap_or(0);
-            reliable_tps = Some((st, out, g));
+            reliable_samples.push((pos, out, g));
             (Some(st), gen_ms)
         } else {
             let fb = total_ms.and_then(|tot| {
@@ -650,11 +719,9 @@ pub(crate) fn agy_step_timings_to_metrics(
                     MIN_FALLBACK_TPS_DURATION_MS,
                 )
             });
-            if reliable_tps.is_none() {
-                if let Some(f_tps) = fb {
-                    let tot = total_ms.unwrap_or(0);
-                    fallback_tps = Some((f_tps, out, tot));
-                }
+            if let Some(f_tps) = fb {
+                let tot = total_ms.unwrap_or(0);
+                fallback_latest = Some((pos, f_tps, out, tot));
             }
             (fb, total_ms.or(gen_ms))
         };
@@ -696,7 +763,11 @@ pub(crate) fn agy_step_timings_to_metrics(
         .and_then(|b| b.total_output_tokens)
         .or((sum_out > 0).then_some(sum_out));
 
-    let chosen_tps = reliable_tps.or(fallback_tps);
+    let chosen_tps = choose_agy_headline_tps(
+        &reliable_samples,
+        fallback_latest,
+        sorted.len().saturating_sub(1),
+    );
     let ttft_ms = recent_turns.iter().rev().find_map(|t| t.ttft_ms);
     let avg_ttft_ms = compute_avg_ttft_ms(&recent_turns);
     let updated_ms = latest_ts
@@ -2252,8 +2323,11 @@ struct CodexFold {
     saw_reasoning_item: bool,
     closed_via_usage_record: bool,
     latest_event_ts: Option<u64>,
+    turn_seq: usize,
     reliable_tps: Option<(f32, u64, u64)>,
+    reliable_tps_turn: usize,
     fallback_tps: Option<(f32, u64, u64)>,
+    fallback_tps_turn: usize,
     latest_ttft_ms: Option<u64>,
     recent_turns: Vec<TurnMetricSample>,
     prev_total_out: Option<u64>,
@@ -2263,6 +2337,8 @@ struct CodexFold {
 
 impl CodexFold {
     fn record_turn(&mut self, ts_ms: Option<u64>, out_tok: u64, reasoning_tok: u64) {
+        self.turn_seq = self.turn_seq.saturating_add(1);
+        let cur_turn = self.turn_seq;
         let ttft_ms = match (self.req_start_ts, self.first_item_ts) {
             (Some(r), Some(fi)) if fi > r => {
                 let d = fi - r;
@@ -2319,12 +2395,12 @@ impl CodexFold {
 
         let (turn_tps, turn_out, turn_dur) = if let Some((tps, tok, dur)) = stream_res {
             self.reliable_tps = Some((tps, tok, dur));
+            self.reliable_tps_turn = cur_turn;
             (Some(tps), Some(tok), Some(dur))
         } else {
-            if self.reliable_tps.is_none() {
-                if let Some((tps, tok, dur)) = fb_res {
-                    self.fallback_tps = Some((tps, tok, dur));
-                }
+            if let Some((tps, tok, dur)) = fb_res {
+                self.fallback_tps = Some((tps, tok, dur));
+                self.fallback_tps_turn = cur_turn;
             }
             (
                 fb_res.map(|x| x.0),
@@ -2724,6 +2800,7 @@ impl TelemetryFold {
                         MIN_FALLBACK_TPS_DURATION_MS,
                     ) {
                         f.fallback_tps = Some((tps, out_tok, dur));
+                        f.fallback_tps_turn = f.turn_seq;
                         if let Some(t) = ts_ms {
                             push_turn_sample(
                                 &mut f.recent_turns,
@@ -2854,8 +2931,9 @@ impl TelemetryFold {
         let mut total_cache_read: u64 = 0;
         let mut latest_ctx: Option<u64> = None;
         let mut latest_model: Option<String> = None;
-        let mut reliable_tps: Option<(f32, u64, u64)> = None;
-        let mut fallback_tps: Option<(f32, u64, u64)> = None;
+        let mut turn_idx: usize = 0;
+        let mut reliable_tps: Option<(usize, f32, u64, u64)> = None;
+        let mut fallback_tps: Option<(usize, f32, u64, u64)> = None;
         let mut recent_turns: Vec<TurnMetricSample> = Vec::new();
 
         for id in &f.order {
@@ -2916,12 +2994,15 @@ impl TelemetryFold {
                 None
             };
 
+            if ttft_ms.is_some() || stream_tps.is_some() || fb_tps.is_some() || m.output_tokens > 0
+            {
+                turn_idx = turn_idx.saturating_add(1);
+            }
+
             if let Some(tps) = stream_tps {
-                reliable_tps = Some((tps, m.output_tokens, dur));
-            } else if reliable_tps.is_none() {
-                if let Some(tps) = fb_tps {
-                    fallback_tps = Some((tps, m.output_tokens, dur));
-                }
+                reliable_tps = Some((turn_idx, tps, m.output_tokens, dur));
+            } else if let Some(tps) = fb_tps {
+                fallback_tps = Some((turn_idx, tps, m.output_tokens, dur));
             }
 
             let turn_tps = stream_tps.or(fb_tps);
@@ -2947,7 +3028,7 @@ impl TelemetryFold {
             (Some(u), Some(w)) => pct_1dp(u, w),
             _ => None,
         };
-        let chosen_tps = reliable_tps.or(fallback_tps);
+        let chosen_tps = choose_non_stale_tps(reliable_tps, fallback_tps, turn_idx);
         let ttft_ms = recent_turns.iter().rev().find_map(|t| t.ttft_ms);
         let avg_ttft_ms = compute_avg_ttft_ms(&recent_turns);
 
@@ -2984,7 +3065,13 @@ impl TelemetryFold {
             (Some(u), Some(w)) => pct_1dp(u, w),
             _ => None,
         };
-        let chosen_tps = f.reliable_tps.or(f.fallback_tps);
+        let chosen_tps = choose_non_stale_tps(
+            f.reliable_tps
+                .map(|(t, o, d)| (f.reliable_tps_turn, t, o, d)),
+            f.fallback_tps
+                .map(|(t, o, d)| (f.fallback_tps_turn, t, o, d)),
+            f.turn_seq,
+        );
         let ttft_ms = f
             .latest_ttft_ms
             .or_else(|| f.recent_turns.iter().rev().find_map(|t| t.ttft_ms));
@@ -5373,5 +5460,250 @@ n/Users/demo/.gemini/antigravity-cli/presence/11111111-2222-3333-4444-5555555555
             extract_codex_status_title("GPT-6.2-Sol high · ~/work · 75% context left\n"),
             None
         );
+    }
+
+    #[test]
+    fn agy_tps_filters_short_prebuffered_bursts_and_smooths_recent_window() {
+        let base_ts = 1_795_700_000_000u64;
+        // Turn 0: reliable (10s, 1200 tok -> 120.0 tok/s)
+        // Turn 1: reliable (15s, 1950 tok -> 130.0 tok/s)
+        // Turn 2: too short for AGY sustained stream (gen=2.2s < 3.5s, out=550, ttft=10s) -> fallback
+        // Turn 3: pre-TTFT buffered burst (ttft=22s, gen=4.1s < 6s, gen*5=20.5s < 26.1s, out=1329) -> fallback
+        let timings = vec![
+            AgyStepTiming {
+                idx: 1,
+                created_at_ms: Some(base_ts),
+                first_token_at_ms: Some(base_ts + 8_000),
+                completed_at_ms: Some(base_ts + 18_000),
+                input_tokens: 2_000,
+                output_tokens: 1_200,
+                cache_read_tokens: 50_000,
+                thinking_tokens: 200,
+                visible_tokens: 1_000,
+            },
+            AgyStepTiming {
+                idx: 2,
+                created_at_ms: Some(base_ts + 30_000),
+                first_token_at_ms: Some(base_ts + 38_000),
+                completed_at_ms: Some(base_ts + 53_000),
+                input_tokens: 2_000,
+                output_tokens: 1_950,
+                cache_read_tokens: 52_000,
+                thinking_tokens: 350,
+                visible_tokens: 1_600,
+            },
+            AgyStepTiming {
+                idx: 3,
+                created_at_ms: Some(base_ts + 60_000),
+                first_token_at_ms: Some(base_ts + 70_000),
+                completed_at_ms: Some(base_ts + 72_200),
+                input_tokens: 2_000,
+                output_tokens: 550,
+                cache_read_tokens: 54_000,
+                thinking_tokens: 300,
+                visible_tokens: 250,
+            },
+            AgyStepTiming {
+                idx: 4,
+                created_at_ms: Some(base_ts + 80_000),
+                first_token_at_ms: Some(base_ts + 102_000),
+                completed_at_ms: Some(base_ts + 106_100),
+                input_tokens: 2_000,
+                output_tokens: 1_329,
+                cache_read_tokens: 56_000,
+                thinking_tokens: 591,
+                visible_tokens: 738,
+            },
+        ];
+
+        let m = agy_step_timings_to_metrics(&timings, Some("gemini-pro-orchestrator"), None, 999)
+            .unwrap();
+        // Token-weighted window across reliable turns 1 & 2: (1200 + 1950) / (10s + 15s) = 126.0
+        assert_eq!(m.tps, Some(126.0));
+        assert_eq!(m.last_output_tokens, Some(3_150));
+        assert_eq!(m.last_duration_ms, Some(25_000));
+        assert_eq!(m.recent_turns[2].tps, Some(45.1)); // 550 / 12.2s fallback
+        assert_eq!(m.recent_turns[3].tps, Some(50.9)); // 1329 / 26.1s fallback
+
+        // 3 very long reliable turns (3 * 120s = 360s > MAX_TPS_DURATION_MS) must still compute headline TPS.
+        let long_turns: Vec<AgyStepTiming> = (0..3u64)
+            .map(|i| AgyStepTiming {
+                idx: (i + 1) as i64,
+                created_at_ms: Some(base_ts + i * 200_000),
+                first_token_at_ms: Some(base_ts + i * 200_000 + 5_000),
+                completed_at_ms: Some(base_ts + i * 200_000 + 125_000),
+                input_tokens: 3_000,
+                output_tokens: 12_000,
+                cache_read_tokens: 100_000,
+                thinking_tokens: 2_000,
+                visible_tokens: 10_000,
+            })
+            .collect();
+        let ml = agy_step_timings_to_metrics(&long_turns, None, None, 999).unwrap();
+        assert_eq!(ml.tps, Some(100.0));
+        assert_eq!(ml.last_output_tokens, Some(36_000));
+        assert_eq!(ml.last_duration_ms, Some(360_000));
+
+        // Reliable sample > 10 steps older than latest reliable turn is excluded from window span.
+        let mut gapped = vec![AgyStepTiming {
+            idx: 1,
+            created_at_ms: Some(base_ts),
+            first_token_at_ms: Some(base_ts + 4_000),
+            completed_at_ms: Some(base_ts + 14_000),
+            input_tokens: 1_000,
+            output_tokens: 2_000,
+            cache_read_tokens: 10_000,
+            thinking_tokens: 500,
+            visible_tokens: 1_500,
+        }];
+        for k in 2..=12u64 {
+            let t0 = base_ts + k * 20_000;
+            gapped.push(AgyStepTiming {
+                idx: k as i64,
+                created_at_ms: Some(t0),
+                first_token_at_ms: Some(t0 + 2_000),
+                completed_at_ms: Some(t0 + 4_000),
+                input_tokens: 1_000,
+                output_tokens: 100,
+                cache_read_tokens: 10_000,
+                thinking_tokens: 50,
+                visible_tokens: 50,
+            });
+        }
+        let latest_t0 = base_ts + 13 * 20_000;
+        gapped.push(AgyStepTiming {
+            idx: 13,
+            created_at_ms: Some(latest_t0),
+            first_token_at_ms: Some(latest_t0 + 4_000),
+            completed_at_ms: Some(latest_t0 + 14_000),
+            input_tokens: 1_000,
+            output_tokens: 1_000,
+            cache_read_tokens: 10_000,
+            thinking_tokens: 200,
+            visible_tokens: 800,
+        });
+        let mg = agy_step_timings_to_metrics(&gapped, None, None, 999).unwrap();
+        assert_eq!(mg.tps, Some(100.0));
+        assert_eq!(mg.last_output_tokens, Some(1_000));
+        assert_eq!(mg.last_duration_ms, Some(10_000));
+    }
+
+    #[test]
+    fn agy_tps_expires_stale_reliable_tps_after_subsequent_fallback_turns() {
+        let base_ts = 1_795_710_000_000u64;
+        let mut timings = vec![AgyStepTiming {
+            idx: 1,
+            created_at_ms: Some(base_ts),
+            first_token_at_ms: Some(base_ts + 3_000),
+            completed_at_ms: Some(base_ts + 7_000),
+            input_tokens: 2_000,
+            output_tokens: 1_000,
+            cache_read_tokens: 20_000,
+            thinking_tokens: 200,
+            visible_tokens: 800,
+        }];
+        for k in 2..=5u64 {
+            let t0 = base_ts + k * 20_000;
+            timings.push(AgyStepTiming {
+                idx: k as i64,
+                created_at_ms: Some(t0),
+                first_token_at_ms: Some(t0 + 2_000),
+                completed_at_ms: Some(t0 + 4_000),
+                input_tokens: 2_000,
+                output_tokens: 240,
+                cache_read_tokens: 22_000,
+                thinking_tokens: 100,
+                visible_tokens: 140,
+            });
+        }
+        // Within <= 4 subsequent turns: still retains reliable 250.0 tok/s.
+        let m4 = agy_step_timings_to_metrics(&timings, None, None, 999).unwrap();
+        assert_eq!(m4.tps, Some(250.0));
+
+        // 5th subsequent fallback turn expires stale reliable TPS in favor of fresh 60.0 tok/s.
+        let t6 = base_ts + 6 * 20_000;
+        timings.push(AgyStepTiming {
+            idx: 6,
+            created_at_ms: Some(t6),
+            first_token_at_ms: Some(t6 + 2_000),
+            completed_at_ms: Some(t6 + 4_000),
+            input_tokens: 2_000,
+            output_tokens: 240,
+            cache_read_tokens: 24_000,
+            thinking_tokens: 100,
+            visible_tokens: 140,
+        });
+        let m5 = agy_step_timings_to_metrics(&timings, None, None, 999).unwrap();
+        assert_eq!(m5.tps, Some(60.0));
+        assert_eq!(m5.last_output_tokens, Some(240));
+        assert_eq!(m5.last_duration_ms, Some(4_000));
+    }
+
+    #[test]
+    fn codex_and_claude_expire_stale_reliable_tps_after_subsequent_fallback_turns() {
+        // Codex: 1 reliable turn (200.0 tok/s) followed by 4 fallback turns -> still 200.0;
+        // 5th fallback turn (60.0 tok/s) -> switches to 60.0.
+        let mut codex_prefix = String::from(
+            r#"{"timestamp":"2026-11-25T09:00:00.000Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"go"}]}}
+{"timestamp":"2026-11-25T09:00:02.000Z","type":"event_msg","payload":{"type":"item_completed","item":{"type":"AgentMessage","id":"a0"}}}
+{"timestamp":"2026-11-25T09:00:07.000Z","type":"token_usage_record","payload":{"usage":{"input_tokens":10000,"output_tokens":1000,"reasoning_output_tokens":0}}}
+"#,
+        );
+        for k in 1..=4u64 {
+            let min = 1 + k;
+            codex_prefix.push_str(&format!(
+                r#"{{"timestamp":"2026-11-25T09:0{min}:00.000Z","type":"response_item","payload":{{"type":"message","role":"user","content":[{{"type":"input_text","text":"step"}}]}}}}"#
+            ));
+            codex_prefix.push('\n');
+            codex_prefix.push_str(&format!(
+                r#"{{"timestamp":"2026-11-25T09:0{min}:02.000Z","type":"event_msg","payload":{{"type":"item_completed","item":{{"type":"Reasoning","id":"r{k}"}}}}}}"#
+            ));
+            codex_prefix.push('\n');
+            codex_prefix.push_str(&format!(
+                r#"{{"timestamp":"2026-11-25T09:0{min}:04.000Z","type":"token_usage_record","payload":{{"usage":{{"input_tokens":12000,"output_tokens":240,"reasoning_output_tokens":200}}}}}}"#
+            ));
+            codex_prefix.push('\n');
+        }
+        let cx4 = extract_transcript_metrics(AgentKind::Codex, &codex_prefix, 999).unwrap();
+        assert_eq!(cx4.tps, Some(200.0));
+
+        codex_prefix.push_str(
+            r#"{"timestamp":"2026-11-25T09:06:00.000Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"step5"}]}}
+{"timestamp":"2026-11-25T09:06:02.000Z","type":"event_msg","payload":{"type":"item_completed","item":{"type":"Reasoning","id":"r5"}}}
+{"timestamp":"2026-11-25T09:06:04.000Z","type":"token_usage_record","payload":{"usage":{"input_tokens":12000,"output_tokens":240,"reasoning_output_tokens":200}}}
+"#,
+        );
+        let cx5 = extract_transcript_metrics(AgentKind::Codex, &codex_prefix, 999).unwrap();
+        assert_eq!(cx5.tps, Some(60.0));
+        assert_eq!(cx5.last_output_tokens, Some(240));
+        assert_eq!(cx5.last_duration_ms, Some(4_000));
+
+        // Claude: 1 reliable turn (400 tok / 2s = 200.0) followed by 4 fallback turns (60 tok / 2s = 30.0) -> still 200.0;
+        // 5th fallback turn -> switches to 30.0.
+        let mut claude_jsonl = String::from(
+            r#"{"type":"user","timestamp":"2026-11-25T10:00:00.000Z","message":{"role":"user","content":"go"}}
+{"type":"assistant","timestamp":"2026-11-25T10:00:02.000Z","message":{"id":"m0","model":"claude-opus-5-5","stop_reason":"end_turn","content":[{"type":"text","text":"done"}],"usage":{"input_tokens":1000,"cache_read_input_tokens":0,"cache_creation_input_tokens":0,"output_tokens":400}}}
+"#,
+        );
+        for k in 1..=4u64 {
+            let min = 1 + k;
+            claude_jsonl.push_str(&format!(
+                r#"{{"type":"user","timestamp":"2026-11-25T10:0{min}:00.000Z","message":{{"role":"user","content":"step"}}}}
+{{"type":"assistant","timestamp":"2026-11-25T10:0{min}:02.000Z","message":{{"id":"m{k}","model":"claude-opus-5-5","stop_reason":"end_turn","content":[{{"type":"text","text":"ok"}}],"usage":{{"input_tokens":1000,"cache_read_input_tokens":0,"cache_creation_input_tokens":0,"output_tokens":60}}}}}}
+"#
+            ));
+        }
+        let cl4 = extract_transcript_metrics(AgentKind::Claude, &claude_jsonl, 999).unwrap();
+        assert_eq!(cl4.tps, Some(200.0));
+
+        claude_jsonl.push_str(
+            r#"{"type":"user","timestamp":"2026-11-25T10:06:00.000Z","message":{"role":"user","content":"step5"}}
+{"type":"assistant","timestamp":"2026-11-25T10:06:02.000Z","message":{"id":"m5","model":"claude-opus-5-5","stop_reason":"end_turn","content":[{"type":"text","text":"ok"}],"usage":{"input_tokens":1000,"cache_read_input_tokens":0,"cache_creation_input_tokens":0,"output_tokens":60}}}
+"#,
+        );
+        let cl5 = extract_transcript_metrics(AgentKind::Claude, &claude_jsonl, 999).unwrap();
+        assert_eq!(cl5.tps, Some(30.0));
+        assert_eq!(cl5.last_output_tokens, Some(60));
+        assert_eq!(cl5.last_duration_ms, Some(2_000));
     }
 }
