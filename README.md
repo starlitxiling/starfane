@@ -21,6 +21,15 @@
   <img src="https://img.shields.io/badge/privacy-Zero%20Telemetry%20%C2%B7%20Local--First-237A4B" alt="Privacy: Zero Telemetry · Local-First" />
 </p>
 
+<p align="center">
+  <a href="#one-prompt-interactive-agent-setup-recommended">🤖 Interactive AI Setup (Top)</a> ·
+  <a href="#manual-installation">🛠 Manual Install</a> ·
+  <a href="#why-starfane">✨ Why starfane</a> ·
+  <a href="#privacy--zero-telemetry-guarantee">🔒 Privacy</a> ·
+  <a href="#configuration">⚙️ Config</a> ·
+  <a href="#roadmap">🗺 Roadmap</a>
+</p>
+
 ---
 
 ## Live Web Console
@@ -28,6 +37,99 @@
 <p align="center">
   <img src="assets/preview.png" width="100%" alt="starfane embedded Web console showing Claude Code, Codex CLI, AGY, and shell sessions inside tmux" />
 </p>
+
+---
+
+## One-Prompt Interactive Agent Setup (Recommended)
+
+Skip reading the whole page first—copy this **interactive wizard prompt** to Claude Code, Codex CLI, or Antigravity (`agy`). Your agent will inspect your local environment **read-only**, present structured choices (including single platforms, multi-channel combinations, or custom setups), give **direct clickable authorization links** whenever a notification app/token is needed, and ask for your confirmation before installing tools or writing configs.
+
+```text
+Help me deploy and configure starfane (https://github.com/starlitxiling/starfane) on this machine via an interactive setup wizard.
+Follow this strict workflow: inspect read-only first -> present clear options and wait for my choices -> give direct portal links if manual authorization is needed -> show a preview/diff before writing configs. Do not install packages, edit hooks, or enable outbound notifiers without my confirmation.
+
+### Step 1: Read-Only Environment Audit
+Inspect and summarize (without modifying any files):
+- OS / architecture, brew / git / rustc & cargo (>= 1.82) availability
+- Terminal multiplexers: tmux and zellij (>= 0.44) versions + any running sessions
+- Installed coding agent CLIs: claude / codex / agy
+- Optional integrations & private mesh: lark-cli auth status; detected EasyTier (10.144.144.x) or Tailscale (100.64.x / fd7a:) interfaces
+
+### Step 2: Interactive Choices (Wait for My Reply; Support Combinations & "Custom")
+Present these 6 choice groups cleanly (marking recommended defaults) and wait for me to reply with my selections or custom requirements:
+
+1. **Install Method**
+   - [A] Homebrew (Recommended for macOS & Linux: brew install starlitxiling/tap/starfane)
+   - [B] Prebuilt GitHub Release binary (zero compilation: https://github.com/starlitxiling/starfane/releases/latest)
+   - [C] Build from source (clone to ~/starfane, build, symlink ~/.local/bin/starfane; ask permission before installing Rust 1.82+ if missing)
+   - [Custom] Custom install prefix or `release-fast` local build
+
+2. **Agent Scope & Session Persistence** (multi-select; default = all detected CLIs)
+   - [A] Hook & register official stdio MCP for detected claude / codex / agy CLIs
+   - [B] Also surface plain shell / monitor / script panes ([discovery] include_shell_panes = true)
+   - [C] Enable periodic tmux layout backup & auto-restore on restart ([tmux.backup] enabled + auto_restore_on_start)
+   - [Custom] Selected agents only or repo-scoped install (`--scope project`)
+
+3. **Web Console Access, Port & UI Language**
+   - [A] Loopback only (Safest default: 127.0.0.1:27418 + per-boot token auth, zero network exposure)
+   - [B] Private mesh access (bind 0.0.0.0 with detected EasyTier / Tailscale presets & optional custom port)
+   - [Custom] Custom port / allowed_cidrs / reverse-proxy allowed_hosts / read-only scoped_tokens
+   - UI Language: `lang = "zh"` (Simplified Chinese default) or `lang = "en"` (English)
+
+4. **Notification & Mobile Interaction Channels** (single, multi-select combination like `1+2` / `1+7`, skip, or custom)
+   - [0] None (zero outbound connections, completely silent default)
+   - [1] Feishu / Lark (Flagship two-way console: private Topic-Per-Pane group with live `patch` anchor cards, `@bot` / card-form replies, and P2P fallback assistant)
+   - [2] Slack (Incoming Webhook or Bot Web API Block Kit)
+   - [3] Discord (Rich Embed Webhook, optional Forum `thread_id`)
+   - [4] Telegram (Bot API, optional Forum Topic `thread_id` & custom API base)
+   - [5] WeCom / Enterprise WeChat (Group Robot Webhook)
+   - [6] QQ (OneBot v11: NapCat / Lagrange / LLOneBot group/private)
+   - [7] macOS Native Notification and/or Custom Webhook
+   - [Custom] Multi-channel per-project/per-host routing (`[[notify_routes]]`), multi-profile Feishu, or custom mute/digest timers
+
+5. **Oversized Output Strategy** (only if notifications are enabled; choose based on private-mesh access)
+   - [A] web (Recommended with EasyTier/Tailscale/LAN: short inline, medium collapsed, oversized in-card pagination + Web Console `open_url` button)
+   - [B] doc (Recommended without LAN/mesh: auto-creates Feishu Cloud Doc + falls back cleanly to `.md` attachment on error)
+   - [C] attachment (Uploads full `.md` file directly in-thread)
+   - [D] cards (Sequential multi-card continuation)
+   - (If Feishu is chosen: ask whether I want you to run `lark-cli` to create a private Topic Group `"Starfane 控制台"` and enable the P2P fallback assistant.)
+
+6. **Multi-Host Federation** (optional)
+   - [A] Local host only (Default)
+   - [B] Zero-install SSH remote hosts (`kind = "ssh"` reusing ~/.ssh/config ControlMaster)
+   - [C] Peer `starfaned` hosts (`kind = "peer"` with Split Ownership local credential isolation)
+   - [Custom] Mixed SSH + Peer fleet and custom host display names
+
+### Step 3: Manual Authorization Links & Secret Hygiene
+Whenever a chosen integration requires manual portal setup, bot permissions, or webhook/token creation, pause and give me the direct official link plus the minimal required scopes before proceeding. Never echo raw secrets or write them into any git repo (use env vars `*_env` or `chmod 600 ~/.config/starfane/config.toml`):
+- Feishu / Lark Open Platform (enable Bot + `im:message`, `im:chat:create`, `cardkit:card:write`, optional `docx:document` for `doc` overflow, plus `lark-cli` login): https://open.feishu.cn/app (Global Lark: https://open.larksuite.com/app )
+- Slack Apps (Incoming Webhook or Bot Token `chat:write`): https://api.slack.com/apps
+- Discord Developer Portal / Channel Integrations -> Webhooks: https://discord.com/developers/applications
+- Telegram BotFather (`/newbot`): https://t.me/BotFather
+- WeCom Admin Console (or Group -> Add Robot): https://work.weixin.qq.com/wework_admin/frame
+- QQ OneBot v11 (NapCatQQ): https://github.com/NapNeko/NapCatQQ
+- Private Mesh (optional remote Web console): EasyTier https://easytier.cn/ | Tailscale https://tailscale.com/download
+
+### Step 4: Preview, Apply & Verify
+1. Show `starfane doctor`, `starfane install --all --dry-run`, and the proposed `~/.config/starfane/config.toml` changes for confirmation.
+2. Back up any existing `config.toml` to `config.toml.bak`, apply approved edits, and run `starfane daemon --detach --restart`.
+3. Verify `http://127.0.0.1:<port>/api/health`, run a test notification if enabled (`POST /api/feishu/test` or `/api/notifiers/<id>/test`), and print `starfane web --print-url --no-open`.
+```
+
+<details>
+<summary>🔗 Direct Authorization & Setup Links (Feishu/Lark, Slack, Discord, Telegram, WeCom, QQ, Mesh)</summary>
+
+| Platform | Direct Official Link | Required Setup Notes |
+| :--- | :--- | :--- |
+| **Feishu / Lark** | [open.feishu.cn/app](https://open.feishu.cn/app) · [Lark](https://open.larksuite.com/app) | Enable Bot capability; minimal scopes `im:message`, `im:chat:create`, `cardkit:card:write` (plus user `docx:document` if using `overflow_mode = "doc"`); pair with `lark-cli` |
+| **Slack** | [api.slack.com/apps](https://api.slack.com/apps) | Enable Incoming Webhooks or Bot Token (`STARFANE_SLACK_WEBHOOK` / `STARFANE_SLACK_BOT_TOKEN`) |
+| **Discord** | [discord.com/developers/applications](https://discord.com/developers/applications) | Channel Settings → Integrations → Webhooks (`STARFANE_DISCORD_WEBHOOK`); supports forum `thread_id` |
+| **Telegram** | [t.me/BotFather](https://t.me/BotFather) | Create bot via `/newbot` (`STARFANE_TG_TOKEN`); supports forum `thread_id` |
+| **WeCom** | [work.weixin.qq.com](https://work.weixin.qq.com/wework_admin/frame) | Add Group Robot in chat and copy Webhook URL (`STARFANE_WECOM_WEBHOOK`) |
+| **QQ (OneBot v11)** | [github.com/NapNeko/NapCatQQ](https://github.com/NapNeko/NapCatQQ) | Expose local/LAN OneBot v11 HTTP API (e.g. `http://127.0.0.1:3000`) with `group_id` / `user_id` |
+| **Private Mesh** | [easytier.cn](https://easytier.cn/) · [tailscale.com/download](https://tailscale.com/download) | Enable `presets = ["easytier"]` or `["tailscale"]` for private mobile Web console & card deep-links |
+
+</details>
 
 ---
 
@@ -72,23 +174,7 @@ Most coding-agent orchestrators wrap providers in one-shot headless `exec` / `-p
 
 ---
 
-## Quickstart
-
-### Option A: One-Prompt Agent Setup (Recommended)
-
-Send this prompt to Claude Code, Codex CLI, or Antigravity (`agy`). Your agent will inspect prerequisites, **ask for your confirmation before installing missing toolchains or writing hooks**, build `starfane`, and launch the local Web console on `http://127.0.0.1:27418/`:
-
-```text
-Please set up and start starfane (https://github.com/starlitxiling/starfane) on this machine and bring up its local Web console:
-
-1. Inspect my environment first (OS, git, rustc/cargo >= 1.82, tmux and/or zellij >= 0.44, and installed agent CLIs: claude / codex / agy).
-2. If Rust/Cargo or tmux/zellij is missing, or before modifying any agent hooks/MCP configs, show the exact commands or diff summary and ask for my explicit approval before installing or editing.
-3. Clone https://github.com/starlitxiling/starfane.git into ~/starfane (or pull if present), build `cargo build --release --bin starfane`, and symlink `~/.local/bin/starfane` (ensure `~/.local/bin` is on `PATH`).
-4. Run `starfane doctor` and `starfane install --all --dry-run`, show me the preview, then run `starfane install --all` once approved.
-5. Keep the default loopback config (`127.0.0.1:27418` with token auth enabled; only set `[web] port` in `~/.config/starfane/config.toml` if port 27418 is busy or I request another port, and set `[web] lang = "en"` or pass `--lang en` if I want the English Web UI instead of the default Chinese `"zh"`), start `starfane daemon --detach`, verify `http://127.0.0.1:<port>/api/health` is healthy, and run `starfane web --print-url --no-open` to give me the ready-to-open local URL.
-```
-
-### Option B: Manual Setup
+## Manual Installation
 
 #### Prerequisites
 
@@ -195,13 +281,22 @@ paste_settle_ms = 250
 ack_timeout_ms = 4000
 max_pointer_len = 300
 
-# Legacy two-way Feishu card channel (synthesizes logical notifier "feishu-default")
+# Feishu Topic-Per-Pane Console & Two-Way Cards (synthesizes logical notifier "feishu-default")
 [feishu]
 enabled = false
 lark_cli = "lark-cli"
-chat_id = ""
+chat_id = ""                    # Dedicated private Topic Group ID (`chat_mode = "topic"`, 1 pane = 1 topic)
 allow_open_ids = []
-allow_chat_ids = []
+allow_chat_ids = []             # Include both topic group and P2P chat IDs
+topic_mode = true               # Update per-pane topic root anchor cards in place via `im messages patch`
+thread_scope = "pane"           # Grouping scope: "pane" (default) | "window" | "session"
+overflow_mode = "web"           # Oversized output: "web" | "doc" | "attachment" | "cards"
+web_base_url = ""               # Optional reachable Web console URL (e.g. "http://10.144.144.2:27418")
+doc_parent_token = ""           # Optional destination folder/wiki token for `overflow_mode = "doc"`
+p2p_fallback_enabled = true     # Route free-text P2P messages to a dedicated local agent and reply in P2P
+p2p_fallback_agent = "agy"      # Fallback agent: "agy" | "claude" | "codex"
+p2p_fallback_cwd = ""           # Defaults to $HOME when empty
+p2p_fallback_tmux_session = "starfane-p2p"
 
 # Opt-in pluggable notifiers (`feishu`, `telegram`, `discord`, `slack`, `wecom`, `qq`, `webhook`, `macos`)
 # [[notifiers]]
@@ -395,25 +490,22 @@ cargo test -p starfane-tmux -- --include-ignored
 
 ## Roadmap
 
-### v0.1 — Core Control Plane & Embedded Console *(Shipped)*
-- [x] BYO-`tmux` live pane discovery, 7-point safety injection gate, and official `claude` / `codex` / `agy` hooks + stdio MCP (`starfane emit` `<10ms`)
-- [x] Zero-build ESM Web console with full cursor-paginated transcript, full terminal scrollback chunking, Prompt TOC, inline paste/image anchoring, and collapsible intermediate outputs
-- [x] Native `[tmux.backup]` periodic layout snapshots, reboot auto-restore, and `claude --resume` / `codex resume` session recovery
+See [docs/roadmap.md](docs/roadmap.md) for the full milestone breakdown. The current primary track focuses on the **Feishu Topic-Per-Pane flagship experience and unified multi-platform threaded notifications**.
 
-### v0.2 — Multiplexer Abstraction, Federation & Guardrails *(Shipped)*
-- [x] **Zellij (0.44+) Support** — Unified `TerminalMux` trait + `ZellijMux` session/pane discovery, capture, safe injection, focus, and spawning
-- [x] **Multi-Host Federation (`[[nodes]]`)** — Mixed zero-install SSH `ControlMaster` nodes and multi-endpoint Peer `starfaned` nodes with runtime host renaming
-- [x] **Pluggable Notification Routing & Split Ownership** — Opt-in `[[notifiers]]` (Feishu multi-profile, Telegram with forum topics, Discord rich embeds, Slack Incoming Webhook & Bot API Block Kit, WeCom Group Robot, QQ OneBot v11 / webhook, Webhook, macOS), `[[notify_routes]]`, and secret-free `.starfane/team.toml` routing
-- [x] **Network-Agnostic `AccessGate` & Privacy Guarantee** — Precompiled IPv4/IPv6 `allowed_cidrs`, wildcard `allowed_hosts`, `read_only` / admin `scoped_tokens`, strict CSP, and zero telemetry
+### v0.1 – v0.3 Phase 1 — Control Plane, Federation & Feishu Topic Console *(Shipped)*
+- [x] BYO-`tmux` & `Zellij (0.44+)` pane discovery, 7-point safety injection gate, and official `claude` / `codex` / `agy` hooks + stdio MCP (`starfane emit` `<10ms`)
+- [x] Multi-host federation (`[[nodes]]`): zero-install SSH `ControlMaster` with byte-offset incremental log mirroring, multi-endpoint Peer `starfaned`, runtime host renaming, and circuit-breaker pause/probe
+- [x] Web console enhancements: full transcript/terminal chunking, Prompt TOC, suspend/wake (`--resume`), multi-choice & Write-in interactive prompts, daily/session token & cache-hit analytics, on-demand AGY account quota (`claude` / `codex` stubs ready), and Light/Dark/System theme switching
+- [x] **Feishu Topic-Per-Pane Console (`1 pane = 1 topic`)**: in-place `patch` anchor status card (reused across `/clear` or restarts), 3-tier progressive output (short inline / medium collapsed / oversized configurable `web` pagination + console deep-link, `doc` cloud document, `.md` attachment, or `cards`), plus dedicated P2P fallback assistant & topic `@bot`/card-form replies
 
-### v0.3 — Cross-Host Persistence & Mobile Onboarding *(Planned)*
-- [ ] **Zellij Backup & Remote SSH Zellij** — Extend layout snapshot/restore and zero-install SSH discovery to cover remote Zellij sessions alongside `tmux`
-- [ ] **Interactive Pairing & Native Chat Adapters** — One-time QR / short-code onboarding for remote Web browsers, plus native Slack and Discord interactive cards
-- [ ] **Cross-Host Search & Usage Rollups** — Persistent conversation search and historical token/throughput analytics across federated nodes
+### v0.3 Phase 2 — Interactive Mobile Approvals & 6-Platform Thread Parity *(Current Main Track)*
+- [ ] **Interactive Feishu Approvals, Controls & Rich Media** — Permission/multi-choice/Write-in cards, thread controls (`/quota`, interrupt, suspend/wake, spawn), screenshot/file roundtrip, and channel observability
+- [ ] **Unified Thread & Overflow Model Across 6 Platforms** — Bring the same anchor + 3-tier + pagination/attachment model to **QQ (OneBot quote/forward-msg/file)**, **WeCom**, **Telegram (Forum Topics)**, **Discord (Forum/Text Threads)**, and **Slack (Channel Threads)**
 
-### Exploring
-- [ ] Pre-built release binaries (GitHub Releases / Homebrew tap) for source-free installation
-- [ ] Extensible adapter interface for community coding CLIs beyond `claude`, `codex`, and `agy`
+### v0.4 – v0.5+ — Cross-Host Migration, Multi-Agent Quotas & Ecosystem *(Planned)*
+- [ ] **Cross-Host Session Migration** — Clean Handoff resume plus lossless Protobuf wire-format path re-encoding for native session transfer across machines
+- [ ] **Claude & Codex On-Demand Quota Providers** — Wire account quota fetchers into the existing `QuotaProvider` interface
+- [ ] **Web Git Diff Review, `@file` Autocomplete, Cross-Host Search**, QR pairing, remote SSH `Zellij`, and pre-built binaries (see [docs/roadmap.md](docs/roadmap.md))
 
 ---
 

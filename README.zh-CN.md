@@ -21,6 +21,15 @@
   <img src="https://img.shields.io/badge/privacy-Zero%20Telemetry%20%C2%B7%20Local--First-237A4B" alt="Privacy: Zero Telemetry · Local-First" />
 </p>
 
+<p align="center">
+  <a href="#一键-ai-交互式部署与配置推荐">🤖 一键 AI 交互搭建（最前）</a> ·
+  <a href="#手动安装">🛠 手动安装</a> ·
+  <a href="#核心特性">✨ 核心特性</a> ·
+  <a href="#隐私与零遥测承诺">🔒 隐私承诺</a> ·
+  <a href="#配置参考configstarfaneconfigtoml">⚙️ 配置参考</a> ·
+  <a href="#路线图">🗺 路线图</a>
+</p>
+
 ---
 
 ## Web 控制台预览
@@ -28,6 +37,100 @@
 <p align="center">
   <img src="assets/preview.png" width="100%" alt="starfane Web console preview" />
 </p>
+
+---
+
+## 一键 AI 交互式部署与配置（推荐）
+
+不用先通读整篇文档——直接把下面这段 **交互式向导 Prompt** 发给你的 Claude Code、Codex CLI 或 Antigravity（`agy`）。
+Agent 会先**只读体检本机环境**，再像安装向导一样逐项**给出清晰选项**让你选定（安装方式、纳管 CLI、Web 权限与语言、单选/多选组合通知渠道或自定义、超长输出策略、多机联邦）；遇到需要人工授权的步骤（如飞书 / Slack / Discord / Telegram / 企微 / QQ / 私有组网），会**直接附上官方入口链接与最小权限清单**后再落盘启动。
+
+```text
+请帮我在当前机器上以「交互式向导」方式部署并按需配置 starfane（https://github.com/starlitxiling/starfane）：
+整个过程严格遵循「先只读检查 -> 给出选项让我确认 -> 写入前展示预览 -> 涉及外部平台主动给出授权链接」的原则，不要在未经确认前安装软件、改写配置文件或开启任何外部联网通道。
+
+### 第 1 步：只读环境体检
+先静默检查并汇总给我看（暂不修改任何文件）：
+- 操作系统 / 架构、是否已安装 brew / git / rustc & cargo (>= 1.82)
+- 终端复用器：tmux 与 zellij (>= 0.44) 版本及当前是否已有运行中的会话
+- 已安装的编码 Agent CLI：claude / codex / agy（以及是否已登录）
+- 可选工具与组网：lark-cli 是否已安装及授权状态；是否检测到 EasyTier (10.144.144.x) 或 Tailscale (100.64.x / fd7a:) 网卡
+
+### 第 2 步：向我提供清晰选项并等待我选择（支持单选、多选组合与「自定义」）
+把体检结果列给我之后，按下面 6 项逐一给出选项（推荐项标出），等我回复编号或补充「自定义」需求后再动手：
+
+1. **安装方式**
+   - [A] Homebrew 安装（macOS / Linux 推荐：brew install starlitxiling/tap/starfane）
+   - [B] 下载 GitHub Releases 预编译包（免编译，适合仅部署控制面：https://github.com/starlitxiling/starfane/releases/latest）
+   - [C] 从源码编译安装（克隆到 ~/starfane，编译并软链 ~/.local/bin/starfane；若无 Rust 1.82+ 先请求授权再装）
+   - [自定义] 例如自定义安装目录或使用 release-fast 本地构建
+
+2. **Agent 纳管与终端持久化**（可多选，默认开启已检测到的全部 CLI）
+   - [A] 仅纳管已检测到的 claude / codex / agy 官方 Hook 与 stdio MCP
+   - [B] 同时开启普通 Shell/监控/脚本窗格发现（[discovery] include_shell_panes = true）
+   - [C] 开启 tmux 定期布局备份与重启后自动恢复会话（[tmux.backup] enabled + auto_restore_on_start）
+   - [自定义] 指定仅安装某几个 Agent 或仅限某个项目目录（--scope project）
+
+3. **Web 控制台访问范围、端口与界面语言**
+   - [A] 仅本机回环安全模式（推荐默认：127.0.0.1:27418 + 每次启动强制 Token 鉴权，零外部暴露）
+   - [B] 私有组网远程访问（绑定 0.0.0.0，自动放行检测到的 EasyTier / Tailscale 预设与自定义端口）
+   - [自定义] 指定自定义端口 / allowed_cidrs / 反向代理域名 allowed_hosts / 只读访问令牌 scoped_tokens
+   - 同时确认 Web 界面语言：lang = "zh"（默认简体中文）或 lang = "en"（英文）
+
+4. **移动通知与交互渠道**（支持单选、多选组合如 `1+2` / `1+7`、或跳过）
+   - [0] 暂不开启（默认零外联请求，最隐私轻量）
+   - [1] 飞书 / Lark（旗舰双向控制面：私有话题群「1 窗格 = 1 话题」锚点卡原地更新 + @机器人/卡片输入回传 + 单聊独立兜底助手）
+   - [2] Slack（Incoming Webhook 或 Bot API Block Kit）
+   - [3] Discord（Webhook 富文本 Embed，支持绑定 Forum/子线程 thread_id）
+   - [4] Telegram（Bot API，支持绑定群组论坛话题 thread_id 与反代）
+   - [5] 企业微信 WeCom（群机器人 Markdown Webhook）
+   - [6] QQ（OneBot v11：NapCat / Lagrange / LLOneBot 群聊/私聊）
+   - [7] macOS 本机原生桌面通知 和/或 自定义通用 Webhook
+   - [自定义] 多渠道按项目/主机分流（[[notify_routes]] / 多套 Profile / 自定义唤醒静默窗口）
+
+5. **超长输出承载策略**（仅在开启通知时询问；推荐按是否已组私网选择）
+   - [A] web（默认推荐，适合已开 EasyTier / Tailscale / 本机直连）：短输出直接内联，中输出默认折叠，超长输出在卡片内原地「展开第 2/N 页」翻页并附 Web 控制台直达按钮
+   - [B] doc（无局域网用户推荐）：超长输出自动创建飞书云文档并在卡片附打开链接，失败自动降级为 .md 附件
+   - [C] attachment：随卡发送完整 Markdown (.md) 附件文件
+   - [D] cards：连续发送多张折叠续卡完整呈现
+   - （若选了飞书：一并确认是否由我调用 lark-cli 自动创建一个仅含你与机器人的私有话题群「Starfane 控制台」，以及是否在单聊启用独立兜底 Agent 会话）
+
+6. **多机联邦与跨设备协同**（可选）
+   - [A] 仅管理当前本机（默认）
+   - [B] 添加免安装 SSH 远端主机（kind = "ssh"，复用 ~/.ssh/config ControlMaster，无须在远端装服务）
+   - [C] 添加对等 Peer starfaned 节点（kind = "peer"，支持 Split Ownership 凭证本地隔离与对话代理）
+   - [自定义] SSH 与 Peer 混搭及自定义主机展示名
+
+### 第 3 步：需要手动授权或获取凭证时，直接给出官方链接与最小指引
+根据我在第 2 步的选择，如果某项需要我手动登录授权、创建机器人或生成 Webhook，请**立即暂停并列出直接可点击的官方链接与最小操作清单**等我完成，不要自己猜测凭证；所有密钥仅写入 `~/.config/starfane/config.toml`（权限 600）或环境变量（`*_env`），严禁写入仓库或回显明文：
+- 飞书开放平台（创建自建应用 / 开启机器人能力 / 开通 `im:message`、`im:chat:create`、`cardkit:card:write`、`docs` 按需权限，并引导安装与登录 `lark-cli`）：https://open.feishu.cn/app （国际版 Lark：https://open.larksuite.com/app ）
+- Slack Apps（创建 Incoming Webhook 或 Bot Token `chat:write`）：https://api.slack.com/apps
+- Discord 开发者与 Webhook（频道设置 -> 整合 -> Webhook，或管理 Bot）：https://discord.com/developers/applications
+- Telegram BotFather（发送 `/newbot` 获取 Bot Token）：https://t.me/BotFather
+- 企业微信管理后台（或在企微群右键 -> 添加群机器人 获取 Webhook Key）：https://work.weixin.qq.com/wework_admin/frame
+- QQ OneBot v11 协议端（如 NapCatQQ，启用 HTTP API 端口）：https://github.com/NapNeko/NapCatQQ
+- 私有组网（如需无公网 IP 远程直达 Web 控制台）：EasyTier https://easytier.cn/ ｜ Tailscale https://tailscale.com/download
+
+### 第 4 步：变更预览、安装落盘与端到端验收
+1. 执行 `starfane doctor` 与 `starfane install --all --dry-run`，把待写入的 Hook / MCP 与 `~/.config/starfane/config.toml` 配置预览发我确认。
+2. 确认后执行安装，生成或更新 `~/.config/starfane/config.toml`（现有配置先备份 `.bak`），执行 `starfane daemon --detach --restart`。
+3. 核验 `http://127.0.0.1:<port>/api/health` 返回正常；若配置了通知渠道，发送一次测试通知（如 `POST /api/feishu/test` 或 `POST /api/notifiers/<id>/test`）确认送达；最后运行 `starfane web --print-url --no-open` 把可点击的控制台地址与使用摘要发给我。
+```
+
+<details>
+<summary>🔗 常用外部授权 / 组网 / 机器人创建直达链接清单（随时点开查阅）</summary>
+
+| 用途 | 官方直达链接 | 说明 |
+| :--- | :--- | :--- |
+| **飞书开放平台 / Lark** | [open.feishu.cn/app](https://open.feishu.cn/app) · [Lark](https://open.larksuite.com/app) | 开启机器人能力；话题群/回复需 `im:message` / `im:chat:create` / `cardkit:card:write`；云文档模式（`overflow_mode = "doc"`）需用户侧 `docx:document`；配合 `lark-cli` 使用 |
+| **Slack Apps** | [api.slack.com/apps](https://api.slack.com/apps) | 开启 Incoming Webhooks 或获取 `Bot User OAuth Token`（`STARFANE_SLACK_WEBHOOK` / `STARFANE_SLACK_BOT_TOKEN`） |
+| **Discord** | [discord.com/developers/applications](https://discord.com/developers/applications) | 在目标频道「编辑频道 → 整合 → Webhook」复制 URL（`STARFANE_DISCORD_WEBHOOK`），支持论坛子线程 `thread_id` |
+| **Telegram** | [t.me/BotFather](https://t.me/BotFather) | `/newbot` 获取 Token（`STARFANE_TG_TOKEN`），支持群组论坛话题 `thread_id` |
+| **企业微信** | [work.weixin.qq.com](https://work.weixin.qq.com/wework_admin/frame) | 在企微群「添加群机器人」复制 Webhook 地址（`STARFANE_WECOM_WEBHOOK`） |
+| **QQ (OneBot v11)** | [github.com/NapNeko/NapCatQQ](https://github.com/NapNeko/NapCatQQ) | 启用 OneBot v11 HTTP API（如 `http://127.0.0.1:3000`）并填写 `group_id` / `user_id` |
+| **私有组网（可选）** | [easytier.cn](https://easytier.cn/) · [tailscale.com/download](https://tailscale.com/download) | 零配置开启 `presets = ["easytier"]` 或 `["tailscale"]` 后，手机与电脑即可通过内网地址直连 Web 控制台与超长输出页 |
+
+</details>
 
 ---
 
@@ -70,23 +173,7 @@
 
 ---
 
-## 快速开始
-
-### 方式一：把 Prompt 发给你的 Coding Agent 一键搭建（推荐）
-
-直接复制下面这段 Prompt 发给 Claude Code、Codex CLI 或 Antigravity（`agy`）。Agent 会先体检环境，在安装缺失工具链或写入 Hook 前**向你请求授权**，随后自动编译并在本地地址启动 Web 控制台（默认 `http://127.0.0.1:27418/`）：
-
-```text
-请在当前机器上帮我部署并启动 starfane（https://github.com/starlitxiling/starfane），运行出本地 Web 控制台：
-
-1. 先只读检查当前环境（操作系统、git、rustc/cargo >= 1.82、tmux 与/或 zellij >= 0.44，以及已安装的 Agent CLI：claude / codex / agy）。
-2. 如果缺少 Rust 工具链或 tmux / zellij，或者准备修改 Agent Hook / MCP 配置，请先列出将要执行的具体命令或配置预览，向我请求确认后再安装与写入。
-3. 将 https://github.com/starlitxiling/starfane.git 克隆到 ~/starfane（若已存在则拉取更新），执行 `cargo build --release --bin starfane`，并软链到 `~/.local/bin/starfane`（确认 `~/.local/bin` 已在 `PATH` 中）。
-4. 运行 `starfane doctor` 与 `starfane install --all --dry-run` 展示变更预览，经我确认后执行 `starfane install --all`。
-5. 保持本地回环默认安全配置（`127.0.0.1:27418` + Token 鉴权 + 默认中文界面 `lang = "zh"`；若 27418 已被占用或我另有指定，再修改 `~/.config/starfane/config.toml` 的 `[web] port` / `lang`），启动 `starfane daemon --detach`，确认 `http://127.0.0.1:<port>/api/health` 返回正常后，运行 `starfane web --print-url --no-open` 把可直接访问的本地网页地址输出给我。
-```
-
-### 方式二：手动安装
+## 手动安装
 
 #### 环境准备
 
@@ -191,13 +278,22 @@ paste_settle_ms = 250
 ack_timeout_ms = 4000
 max_pointer_len = 300
 
-# 传统飞书双向卡片通道（启用后自动合成逻辑 ID "feishu-default"）
+# 飞书话题控制面与双向卡片（启用后自动合成逻辑 ID "feishu-default"）
 [feishu]
 enabled = false
 lark_cli = "lark-cli"
-chat_id = ""
+chat_id = ""                    # 私有话题群 ID（推荐 chat_mode = "topic"，1 窗格 = 1 话题）
 allow_open_ids = []
-allow_chat_ids = []
+allow_chat_ids = []             # 支持同时放行话题群与私聊 chat_id
+topic_mode = true               # 开启话题群锚点状态卡原地 patch（/clear 或重启续用原话题）
+thread_scope = "pane"           # 话题粒度："pane"（默认按窗格）| "window" | "session"
+overflow_mode = "web"           # 超长输出："web"（翻页+直达）| "doc"（云文档）| "attachment"（.md）| "cards"
+web_base_url = ""               # 可选私有组网可达 Web 地址（如 "http://10.144.144.2:27418"）
+doc_parent_token = ""           # 可选：overflow_mode = "doc" 时指定云文档目标文件夹/知识库 Token
+p2p_fallback_enabled = true     # 私聊自由文本自动路由到本机独立兜底 Agent 并直接回投私聊
+p2p_fallback_agent = "agy"      # 兜底 Agent："agy" | "claude" | "codex"
+p2p_fallback_cwd = ""           # 留空默认使用 $HOME
+p2p_fallback_tmux_session = "starfane-p2p"
 
 # 按需启用的多渠道插件通知（feishu / telegram / discord / slack / wecom / qq / webhook / macos）
 # [[notifiers]]
@@ -390,25 +486,22 @@ cargo test -p starfane-tmux -- --include-ignored
 
 ## 路线图
 
-### v0.1 — 核心控制面与内嵌控制台 *(已发布)*
-- [x] BYO-`tmux` 实时窗格发现、7 重安全注入门禁，以及 `claude` / `codex` / `agy` 官方 Hook 与 stdio MCP 接入（`starfane emit` 亚 10ms 热路径）
-- [x] 零构建 ESM Web 控制台：支持游标分页全量对话记录、全量终端分块滚动、提问目录、粘贴/图片原位锚定与中间过程折叠卡片
-- [x] 原生 `[tmux.backup]` 定期布局快照、重启自动恢复，以及 `claude --resume` / `codex resume` 会话重建
+完整规划与优先级拆解见 [docs/roadmap.md](docs/roadmap.md)；当前阶段以**飞书话题群旗舰闭环与全平台统一话题模型演进**为开发主线。
 
-### v0.2 — 复用器抽象、多机联邦与安全隔离 *(已发布)*
-- [x] **Zellij（0.44+）原生适配** — 统一 `TerminalMux` 抽象与 `ZellijMux` 发现、全量抓屏、安全注入、焦点探测与创建窗格
-- [x] **多机联邦协同（`[[nodes]]`）** — 支持 SSH `ControlMaster` 免安装节点与多候选地址 Peer `starfaned` 联邦混搭及运行时主机重命名
-- [x] **按需多渠道通知路由与 Split Ownership** — 支持 `[[notifiers]]`（飞书多 Profile、Telegram 话题、Discord 富文本 Embed、Slack Incoming Webhook & Bot API Block Kit、企业微信群机器人、QQ OneBot v11 / Webhook、Webhook、macOS 原生）、`[[notify_routes]]` 与 `.starfane/team.toml` 无密钥路由
-- [x] **通用访问门禁（`AccessGate`）与隐私承诺** — IPv4/IPv6 `allowed_cidrs`、通配 `allowed_hosts`、`scoped_tokens`、严格 CSP 与彻底零遥测
+### v0.1 – v0.3 Phase 1 — 控制面基线、多机联邦与飞书话题控制台 *(已交付)*
+- [x] BYO-`tmux` / `Zellij (0.44+)` 实时窗格发现、7 重安全注入门禁，以及 `claude` / `codex` / `agy` 官方 Hook 与 stdio MCP（`starfane emit` 亚 10ms 热路径）
+- [x] 多机联邦（`[[nodes]]`）：免安装 SSH `ControlMaster`（增量日志镜像）与多候选 Peer `starfaned`、主机重命名与熔断保护
+- [x] Web 控制台核心体验：全量对话/终端滚动、提问目录、休眠/唤醒、多选/Write-in 交互直答、每日/会话 Token 与缓存命中率、按需 AGY 账号额度查询（预留 Claude/Codex 接口）、跟随系统/日间/夜间主题切换
+- [x] **飞书话题群「1 窗格 = 1 话题」控制面**：锚点状态卡原地 `patch` 更新（`/clear` 或重启续用原话题）、三档渐进式输出（短内联 / 中折叠 / 超长支持 `web` 翻页与直达 / `doc` 云文档 / `.md` 附件 / `cards` 分卡），以及单聊独立兜底助手与 `@机器人`/卡片输入回复
 
-### v0.3 — 跨节点持久化与便捷接入 *(计划中)*
-- [ ] **Zellij 布局备份与远程 SSH Zellij 纳管** — 将布局快照恢复与零安装 SSH 发现能力扩展至远程 Zellij 会话
-- [ ] **移动端短码配对与更多原生交互渠道** — 一次性扫码/短码配对接入 Web 控制台，并在通用 Webhook 之外提供 Slack / Discord 原生交互卡片适配器
-- [ ] **跨主机全局检索与历史用量汇总** — 支持跨联邦节点的历史对话检索与 Token / 吞吐趋势统计
+### v0.3 Phase 2 — 移动审批深度闭环与 6 平台统一话题演进 *(当前主线)*
+- [ ] **飞书交互审批、快捷控制与富媒体** — 权限确认/多选题/Write-in 卡片直答、线程快捷控盘（`/quota`/中断/休眠/唤醒/派发）、截图附件转发与 Web 通道可观测性
+- [ ] **全平台统一话题与超长策略对齐** — 将「锚点卡 + 三档输出 + 原地分页/附件」模型扩展到 **QQ（OneBot 引用/合并转发/群文件）**、**企业微信**、**Telegram（Forum Topics）**、**Discord（Threads）** 与 **Slack（Channel Threads）**
 
-### 长期探索
-- [ ] 提供 GitHub Releases 预编译二进制与 Homebrew Tap（免 Rust 编译一键安装）
-- [ ] 面向社区编码 CLI 的可扩展通用适配器 / Webhook 接口
+### v0.4 – v0.5+ — 跨机转移、额度补全与生态扩展 *(规划中)*
+- [ ] **跨主机对话转移（Session Migration）** — 支持结构化 Handoff 续聊与基于 Protobuf Wire Format 的路径无损重编码迁移
+- [ ] **Claude & Codex 额度查询接入** — 复用已预留的 `QuotaProvider` 后端接口与统一看板
+- [ ] **Web Diff 批注 / `@file` 补全 / 全局检索** 与移动端扫码配对、远程 SSH `Zellij` 及预编译包分发（详情见 [docs/roadmap.md](docs/roadmap.md)）
 
 ---
 
