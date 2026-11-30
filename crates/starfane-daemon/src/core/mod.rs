@@ -2136,6 +2136,12 @@ impl Core {
                 .unwrap_or_else(|| snap.host.display_name.clone());
             snap.host.display_name = display.clone();
 
+            let sync_started_ms = snap
+                .host
+                .last_seen_ms
+                .unwrap_or(now_ms)
+                .saturating_sub(snap.host.sync_ms.unwrap_or(0));
+
             let suspended_by_pane: HashMap<PaneId, SessionId> = st
                 .sessions
                 .values()
@@ -2164,6 +2170,14 @@ impl Core {
                         if s.state != SessionState::Suspended {
                             let prev_susp = st.sessions.get(&susp_sid).cloned();
                             if let Some(ps) = prev_susp {
+                                // Drop stale in-flight SSH snapshots started before suspend_session completed.
+                                if ps
+                                    .suspended_at_ms
+                                    .is_some_and(|susp| sync_started_ms <= susp)
+                                {
+                                    live_ids.insert(susp_sid);
+                                    continue;
+                                }
                                 if ps.agent == s.agent {
                                     if s.transcript_path.is_none() {
                                         s.transcript_path = ps.transcript_path.clone();
@@ -4723,6 +4737,123 @@ mod push_tests {
 
         core.request_shutdown();
         let _ = tokio::time::timeout(Duration::from_secs(1), sup).await;
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn ssh_all_suspended_session_windows_stay_visible_and_block_stale_sync() {
+        let root = std::env::temp_dir().join(format!("starfane-ssh-susp-keep-{}", id::new_id("T")));
+        std::fs::create_dir_all(&root).unwrap();
+        let cfg = crate::DaemonConfig {
+            socket: root.join("daemon.sock"),
+            state_dir: root.join("state"),
+            web_dir: None,
+            config: StarfaneConfig::default(),
+            foreground: true,
+        };
+        let core = Core::new(&cfg).unwrap();
+        let hid = HostId::new("mac-xiling");
+        let provider = MockPushProvider::new(hid.as_str(), HostKind::Ssh);
+        let susp_ts = 10_000u64;
+
+        // Simulate suspending ALL windows (%43 and %44) of remote tmux session `agent-session`.
+        let mut s43 = provider.mk_session("tmux-%43", "%43", SessionState::Suspended);
+        s43.suspended_at_ms = Some(susp_ts);
+        s43.resume_id = Some("uuid-43".into());
+        let mut s44 = provider.mk_session("tmux-%44", "%44", SessionState::Suspended);
+        s44.suspended_at_ms = Some(susp_ts);
+        s44.resume_id = Some("uuid-44".into());
+        {
+            let mut st = lock(&core.inner.state);
+            st.sessions.insert(s43.session_id.clone(), s43.clone());
+            st.sessions.insert(s44.session_id.clone(), s44.clone());
+        }
+
+        let mk_host = |last_seen_ms: u64, sync_ms: u64| HostRecord {
+            id: hid.clone(),
+            display_name: "mac-xiling".into(),
+            kind: HostKind::Ssh,
+            status: HostStatus::Online,
+            active_endpoint: Some("ssh://mock".into()),
+            last_seen_ms: Some(last_seen_ms),
+            error: None,
+            session_count: 0,
+            rtt_ms: Some(5),
+            sync_ms: Some(sync_ms),
+            next_retry_ms: None,
+            retry_paused: false,
+        };
+
+        // 1. Stale pre-suspend in-flight sync (sync_started = 10_020 - 100 = 9_920 <= 10_000):
+        //    even though it still saw Idle agents, it must NOT overwrite Suspended!
+        let stale_snap = NodeSnapshot {
+            host: mk_host(10_020, 100),
+            sessions: vec![
+                provider.mk_session("tmux-%43", "%43", SessionState::Idle),
+                provider.mk_session("tmux-%44", "%44", SessionState::Idle),
+            ],
+            live_pane_ids: [
+                starfane_tmux::qualify_host_pane(&hid, &PaneId::new("%43")),
+                starfane_tmux::qualify_host_pane(&hid, &PaneId::new("%44")),
+            ]
+            .into_iter()
+            .collect(),
+            events: Vec::new(),
+            output_deltas: Vec::new(),
+        };
+        core.apply_remote_snapshot(&hid, &provider, stale_snap, false, false)
+            .await;
+        {
+            let st = lock(&core.inner.state);
+            assert_eq!(st.sessions[&s43.session_id].state, SessionState::Suspended);
+            assert_eq!(st.sessions[&s44.session_id].state, SessionState::Suspended);
+        }
+
+        // 2. Normal post-suspend sync with include_shell_panes=false (sessions empty, panes still live
+        //    in live_pane_ids): BOTH suspended windows stay Suspended and session_count stays 2!
+        let post_suspend_snap = NodeSnapshot {
+            host: mk_host(12_000, 100),
+            sessions: Vec::new(),
+            live_pane_ids: [
+                starfane_tmux::qualify_host_pane(&hid, &PaneId::new("%43")),
+                starfane_tmux::qualify_host_pane(&hid, &PaneId::new("%44")),
+            ]
+            .into_iter()
+            .collect(),
+            events: Vec::new(),
+            output_deltas: Vec::new(),
+        };
+        core.apply_remote_snapshot(&hid, &provider, post_suspend_snap, false, false)
+            .await;
+        {
+            let st = lock(&core.inner.state);
+            assert_eq!(st.sessions[&s43.session_id].state, SessionState::Suspended);
+            assert_eq!(st.sessions[&s44.session_id].state, SessionState::Suspended);
+            assert_eq!(st.hosts[&hid].session_count, 2);
+        }
+
+        // 3. Genuine post-suspend wakeup (sync_started = 15_000 - 100 = 14_900 > 10_000) wakes %43.
+        let wake_snap = NodeSnapshot {
+            host: mk_host(15_000, 100),
+            sessions: vec![provider.mk_session("tmux-%43", "%43", SessionState::Idle)],
+            live_pane_ids: [
+                starfane_tmux::qualify_host_pane(&hid, &PaneId::new("%43")),
+                starfane_tmux::qualify_host_pane(&hid, &PaneId::new("%44")),
+            ]
+            .into_iter()
+            .collect(),
+            events: Vec::new(),
+            output_deltas: Vec::new(),
+        };
+        core.apply_remote_snapshot(&hid, &provider, wake_snap, false, false)
+            .await;
+        {
+            let st = lock(&core.inner.state);
+            assert_eq!(st.sessions[&s43.session_id].state, SessionState::Idle);
+            assert_eq!(st.sessions[&s43.session_id].suspended_at_ms, None);
+            assert_eq!(st.sessions[&s44.session_id].state, SessionState::Suspended);
+        }
+
         let _ = std::fs::remove_dir_all(&root);
     }
 }

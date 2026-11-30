@@ -965,7 +965,8 @@ fn pane_numeric_id(pane: &PaneId) -> u64 {
 }
 
 impl SshDiscoveryState {
-    fn evict_pane(&mut self, local_pane: &PaneId, now_hub_ms: u64) {
+    /// Evict per-pane discovery/tail caches without inserting a close tombstone (for live suspend/wake).
+    fn clear_pane_cache(&mut self, local_pane: &PaneId) {
         self.pane_agent_pid.remove(local_pane);
         self.pane_agent.remove(local_pane);
         self.pane_first_seen_remote_ms.remove(local_pane);
@@ -975,6 +976,7 @@ impl SshDiscoveryState {
         self.pane_watch.remove(local_pane);
         self.resolved_by_pane.remove(local_pane);
         self.last_emitted_tail_hash.remove(local_pane);
+        self.recently_closed_panes.remove(local_pane);
         let leg = legacy_session_id(local_pane);
         self.session_lookup.remove(&leg);
         let pane_suffix = format!(":{}", local_pane.as_str());
@@ -1003,6 +1005,10 @@ impl SshDiscoveryState {
         });
         self.last_sessions
             .retain(|s| !evicted_sids.contains(&s.session_id));
+    }
+
+    fn evict_pane(&mut self, local_pane: &PaneId, now_hub_ms: u64) {
+        self.clear_pane_cache(local_pane);
         self.recently_closed_panes
             .insert(local_pane.clone(), now_hub_ms);
     }
@@ -8231,11 +8237,10 @@ printf '%s\n' "$META"
                     ),
                 ));
             }
-            let now_hub = id::now_ms();
             self.discovery
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
-                .evict_pane(local_pane, now_hub);
+                .clear_pane_cache(local_pane);
             Ok(local_pane.clone())
         })
     }
@@ -8247,11 +8252,10 @@ printf '%s\n' "$META"
     ) -> BoxFuture<'a, Result<PaneId, ApiError>> {
         Box::pin(async move {
             self.send_key(remote_session, local_pane, "Enter").await?;
-            let now_hub = id::now_ms();
             self.discovery
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
-                .evict_pane(local_pane, now_hub);
+                .clear_pane_cache(local_pane);
             Ok(local_pane.clone())
         })
     }
@@ -12104,5 +12108,67 @@ EOF
             .contains("failed to create working directory on ssh-mk: /root/nope"));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ssh_clear_pane_cache_keeps_suspended_pane_in_live_pane_ids_without_tombstone() {
+        let hid = HostId::new("ssh-h");
+        let p43 = PaneId::new("%43");
+        let p44 = PaneId::new("%44");
+        let mut ds = SshDiscoveryState::default();
+        ds.pane_agent.insert(p43.clone(), AgentKind::Agy);
+        ds.pane_agent_pid.insert(p43.clone(), 42);
+        ds.recently_closed_panes.insert(p43.clone(), 900);
+
+        // Suspends clear per-pane discovery state WITHOUT leaving a close tombstone.
+        ds.clear_pane_cache(&p43);
+        ds.clear_pane_cache(&p44);
+        assert!(!ds.recently_closed_panes.contains_key(&p43));
+
+        // Even when include_shell_panes = false and ALL windows in `agent-session` run the `bash`
+        // suspend waiter (`sessions` is empty), both panes stay in `live_pane_ids`.
+        let parsed = ParsedSshDiscoveryV2 {
+            remote_now_ms: 2_000,
+            remote_home: "/Users/dev".into(),
+            panes: [(&p43, "agy-2", 1u32), (&p44, "agy-3", 0u32)]
+                .into_iter()
+                .map(|(pid, wname, widx)| PaneInfo {
+                    pane_id: pid.clone(),
+                    session_name: "agent-session".into(),
+                    window_id: format!("@{widx}"),
+                    window_index: widx,
+                    pane_index: 0,
+                    pane_pid: 100 + widx,
+                    current_command: "bash".into(),
+                    current_path: "/Users/dev".into(),
+                    pane_active: true,
+                    window_active: true,
+                    session_attached: 0,
+                    in_mode: false,
+                    dead: false,
+                    synchronized: false,
+                    alternate_on: false,
+                    cursor_x: 0,
+                    cursor_y: 0,
+                    window_name: wname.into(),
+                    session_group: String::new(),
+                    history_size: 0,
+                    pane_height: 24,
+                })
+                .collect(),
+            ..Default::default()
+        };
+        let res = reconcile_ssh_discovery_v2(
+            &mut ds,
+            &hid,
+            "ssh-h",
+            parsed,
+            false,
+            &HashSet::new(),
+            2_000,
+        );
+        assert!(res.sessions.is_empty());
+        assert!(res.live_pane_ids.contains(&qualify_host_pane(&hid, &p43)));
+        assert!(res.live_pane_ids.contains(&qualify_host_pane(&hid, &p44)));
     }
 }
