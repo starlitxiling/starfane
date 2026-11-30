@@ -78,6 +78,35 @@ pub(crate) struct PaneWatch {
     pub stable_ticks: u32,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct NotifierThreadEntry {
+    pub notifier_id: String,
+    pub thread_key: String,
+    pub chat_id: String,
+    pub root_message_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_thread_id: Option<String>,
+    pub active_session_id: SessionId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pane_id: Option<PaneId>,
+    #[serde(default)]
+    pub anchor_sig: String,
+    #[serde(default)]
+    pub created_ms: u64,
+    #[serde(default)]
+    pub updated_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct FeishuP2pFallbackBinding {
+    pub chat_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pane_id: Option<PaneId>,
+    pub session_id: SessionId,
+    #[serde(default)]
+    pub updated_ms: u64,
+}
+
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub(crate) struct State {
     #[serde(default)]
@@ -117,6 +146,14 @@ pub(crate) struct State {
     /// Insertion order for bounded pruning of `feishu_session_threads`.
     #[serde(default)]
     pub feishu_session_thread_order: Vec<SessionId>,
+    /// Unified per-workspace/pane thread registry keyed by `"{notifier_id}|{thread_key}"` (bounded to 512).
+    #[serde(default)]
+    pub notifier_threads: BTreeMap<String, NotifierThreadEntry>,
+    #[serde(default)]
+    pub notifier_thread_order: Vec<String>,
+    /// Dedicated local session bound to P2P Feishu fallback messages.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub feishu_p2p_fallback: Option<FeishuP2pFallbackBinding>,
     #[serde(default)]
     pub unconfirmed: Vec<AttentionItem>,
     /// Persisted mutable host display names (`HostId -> display_name`).
@@ -128,6 +165,9 @@ pub(crate) struct State {
     /// (session, kind) → last notice ms.
     #[serde(skip)]
     pub cooldown: HashMap<(SessionId, EventKind), u64>,
+    /// Sessions / panes awaiting an immediate Feishu round-trip reply (`"s:<sid>"` / `"p:<pane>"` -> deadline_ms).
+    #[serde(skip)]
+    pub feishu_reply_waiters: HashMap<String, u64>,
     /// Cross-session 30s notice content dedup: `(agent, norm_cwd, pane_or_empty, kind, norm_body_prefix_120) -> last_sent_ms`.
     #[serde(skip)]
     pub notice_fingerprints:
@@ -175,6 +215,9 @@ pub(crate) struct PersistentStateSnapshot {
     pub feishu_session_msg_order: Vec<String>,
     pub feishu_session_threads: BTreeMap<SessionId, String>,
     pub feishu_session_thread_order: Vec<SessionId>,
+    pub notifier_threads: BTreeMap<String, NotifierThreadEntry>,
+    pub notifier_thread_order: Vec<String>,
+    pub feishu_p2p_fallback: Option<FeishuP2pFallbackBinding>,
     pub unconfirmed: Vec<AttentionItem>,
     pub host_display_names: HashMap<HostId, String>,
 }
@@ -226,6 +269,9 @@ impl State {
             feishu_session_msg_order: self.feishu_session_msg_order.clone(),
             feishu_session_threads: self.feishu_session_threads.clone(),
             feishu_session_thread_order: self.feishu_session_thread_order.clone(),
+            notifier_threads: self.notifier_threads.clone(),
+            notifier_thread_order: self.notifier_thread_order.clone(),
+            feishu_p2p_fallback: self.feishu_p2p_fallback.clone(),
             unconfirmed: self.unconfirmed.clone(),
             host_display_names: self.host_display_names.clone(),
         }

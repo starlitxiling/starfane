@@ -125,12 +125,13 @@ fn sample_notice(kind: NoticeKind, title: &str, body_md: &str) -> Notice {
         review_id: Some(ReviewId::new("rev-7")),
         actions: Vec::new(),
         binding_form: Vec::new(),
-        reply_session: Some(SessionReplyTarget {
-            session_id: SessionId::new("tencent:sess-99"),
-            pane_id: Some(PaneId::new("tencent:%12")),
-            tmux_label: Some("work:0.2".into()),
-            agent: AgentKind::Claude,
-        }),
+        reply_session: Some(SessionReplyTarget::basic(
+            SessionId::new("tencent:sess-99"),
+            Some(PaneId::new("tencent:%12")),
+            Some("work:0.2".into()),
+            AgentKind::Claude,
+        )),
+        target_chat_override: None,
     }
 }
 

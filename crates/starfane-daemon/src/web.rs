@@ -162,6 +162,8 @@ pub fn router(core: Core) -> Router {
     let api = Router::new()
         .route("/api/state", get(state))
         .route("/api/usage", get(usage_summary))
+        .route("/api/quota", get(quota_snapshot))
+        .route("/api/quota/refresh", post(quota_refresh))
         .route("/api/models", get(models))
         .route("/api/slash-commands", get(slash_commands))
         .route("/api/events", get(events))
@@ -706,6 +708,64 @@ async fn slash_commands(
         };
         let cat = core.slash_commands(agent).await?;
         serde_json::to_value(cat).map_err(|e| ApiError::internal(e.to_string()))
+    };
+    respond(r.await)
+}
+
+fn parse_quota_agent(raw: &str) -> Result<AgentKind, ApiError> {
+    let trimmed = raw.trim();
+    match AgentKind::parse(trimmed) {
+        Some(a @ (AgentKind::Agy | AgentKind::Claude | AgentKind::Codex)) => Ok(a),
+        _ => Err(ApiError::bad_request(format!(
+            "unsupported quota agent {trimmed:?} (expected agy, claude, or codex)"
+        ))),
+    }
+}
+
+async fn quota_snapshot(
+    State(core): State<Core>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Response {
+    let r = async {
+        let host = q
+            .get("host")
+            .or_else(|| q.get("host_id"))
+            .map(String::as_str)
+            .unwrap_or("local");
+        let agent = match q.get("agent").map(|s| s.trim()).filter(|s| !s.is_empty()) {
+            Some(raw) => Some(parse_quota_agent(raw)?),
+            None => None,
+        };
+        let snap = core.quota_cached(host, agent)?;
+        serde_json::to_value(snap).map_err(|e| ApiError::internal(e.to_string()))
+    };
+    respond(r.await)
+}
+
+#[derive(Deserialize, Default)]
+struct QuotaRefreshBody {
+    #[serde(default)]
+    host_id: Option<String>,
+    #[serde(default)]
+    host: Option<String>,
+    #[serde(default)]
+    agent: Option<String>,
+}
+
+async fn quota_refresh(State(core): State<Core>, body: Bytes) -> Response {
+    let r = async {
+        let b: QuotaRefreshBody = parse_body(&body)?;
+        let host = b
+            .host_id
+            .as_deref()
+            .or(b.host.as_deref())
+            .unwrap_or("local");
+        let agent = match b.agent.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(raw) => Some(parse_quota_agent(raw)?),
+            None => None,
+        };
+        let snap = core.refresh_quota(host, agent).await?;
+        serde_json::to_value(snap).map_err(|e| ApiError::internal(e.to_string()))
     };
     respond(r.await)
 }
@@ -2278,6 +2338,137 @@ mod tests {
         assert_eq!(state_val["ui_hash"], embedded_ui_hash());
         assert!(state_val["uptime_ms"].as_u64().is_some());
 
+        let _ = tokio::fs::remove_dir_all(&root).await;
+    }
+
+    async fn send_test_http(
+        addr: std::net::SocketAddr,
+        host_hdr: &str,
+        method: &str,
+        path: &str,
+        body: Option<&str>,
+    ) -> (u16, serde_json::Value) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let payload = body.unwrap_or("");
+        let req = if body.is_some() {
+            format!(
+                "{method} {path} HTTP/1.1\r\nHost: {host_hdr}\r\nOrigin: http://{host_hdr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                payload.len()
+            )
+        } else {
+            format!("{method} {path} HTTP/1.1\r\nHost: {host_hdr}\r\nConnection: close\r\n\r\n")
+        };
+        stream.write_all(req.as_bytes()).await.unwrap();
+        let mut raw = Vec::new();
+        stream.read_to_end(&mut raw).await.unwrap();
+        let resp_str = String::from_utf8_lossy(&raw);
+        let (head, resp_body) = resp_str
+            .split_once("\r\n\r\n")
+            .expect("http response split");
+        let status = head
+            .lines()
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|s| s.parse::<u16>().ok())
+            .expect("http status code");
+        let parsed: serde_json::Value = serde_json::from_str(resp_body).unwrap();
+        (status, parsed)
+    }
+
+    #[tokio::test]
+    async fn quota_routes_are_lazy_and_validate_inputs() {
+        let root = std::env::temp_dir().join(format!("starfane-web-quota-{}", id::new_id("T")));
+        let mut cfg = crate::config::StarfaneConfig::default();
+        cfg.paths.tmux = "/usr/bin/false".into();
+        cfg.paths.agy = "/usr/bin/false".into();
+        cfg.zellij.enabled = false;
+        cfg.web.auth_enabled = false;
+        let core = Core::new(&crate::DaemonConfig {
+            state_dir: root.join("state"),
+            socket: root.join("state/starfaned.sock"),
+            config: cfg,
+            web_dir: None,
+            foreground: true,
+        })
+        .unwrap();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv_core = core.clone();
+        let server = tokio::spawn(async move { serve_with_listener(srv_core, listener).await });
+        let host_hdr = format!("127.0.0.1:{}", core.config().web.port);
+
+        // GET /api/quota must return cached/idle state without running agy subprocesses.
+        let (st, snap) = send_test_http(addr, &host_hdr, "GET", "/api/quota", None).await;
+        assert_eq!(st, 200);
+        assert_eq!(snap["ok"], true);
+        assert_eq!(snap["data"]["host_id"], "local");
+        assert!(snap["data"]["updated_ms"].is_null());
+        let agents = snap["data"]["agents"].as_array().unwrap();
+        assert_eq!(agents.len(), 3);
+        assert_eq!(agents[0]["agent"], "agy");
+        assert_eq!(agents[0]["status"], "idle");
+        assert_eq!(agents[0]["supported"], true);
+        assert_eq!(agents[1]["agent"], "claude");
+        assert_eq!(agents[1]["status"], "not_implemented");
+        assert_eq!(agents[1]["supported"], false);
+        assert_eq!(agents[2]["agent"], "codex");
+        assert_eq!(agents[2]["status"], "not_implemented");
+        assert_eq!(agents[2]["supported"], false);
+
+        // Input validation on GET
+        let (st_bad_ag, bad_ag) =
+            send_test_http(addr, &host_hdr, "GET", "/api/quota?agent=invalid", None).await;
+        assert_eq!(st_bad_ag, 400);
+        assert_eq!(bad_ag["ok"], false);
+
+        let (st_shell, _) =
+            send_test_http(addr, &host_hdr, "GET", "/api/quota?agent=shell", None).await;
+        assert_eq!(st_shell, 400);
+
+        let (st_bad_host, _) =
+            send_test_http(addr, &host_hdr, "GET", "/api/quota?host=no-such-host", None).await;
+        assert_eq!(st_bad_host, 404);
+
+        // Stub agent refresh returns not_implemented without running subprocesses
+        let (st_claude, claude_resp) = send_test_http(
+            addr,
+            &host_hdr,
+            "POST",
+            "/api/quota/refresh",
+            Some(r#"{"agent":"claude"}"#),
+        )
+        .await;
+        assert_eq!(st_claude, 200);
+        assert_eq!(claude_resp["ok"], true);
+        let c_agents = claude_resp["data"]["agents"].as_array().unwrap();
+        assert_eq!(c_agents.len(), 1);
+        assert_eq!(c_agents[0]["agent"], "claude");
+        assert_eq!(c_agents[0]["status"], "not_implemented");
+
+        // Input validation on POST
+        let (st_post_bad_ag, _) = send_test_http(
+            addr,
+            &host_hdr,
+            "POST",
+            "/api/quota/refresh",
+            Some(r#"{"agent":"bad-agent"}"#),
+        )
+        .await;
+        assert_eq!(st_post_bad_ag, 400);
+
+        let (st_post_bad_host, _) = send_test_http(
+            addr,
+            &host_hdr,
+            "POST",
+            "/api/quota/refresh",
+            Some(r#"{"host_id":"no-such-host","agent":"agy"}"#),
+        )
+        .await;
+        assert_eq!(st_post_bad_host, 404);
+
+        server.abort();
         let _ = tokio::fs::remove_dir_all(&root).await;
     }
 }

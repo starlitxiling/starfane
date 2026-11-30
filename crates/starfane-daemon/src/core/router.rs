@@ -8,7 +8,8 @@ use starfane_proto::*;
 use std::time::Duration;
 
 /// Soft character budget for the last assistant turn embedded in a Feishu session card.
-const MAX_FEISHU_OUTPUT_CHARS: usize = 24_000;
+/// Large enough to carry full long outputs into Feishu `doc` / `attachment` / paged overflow modes.
+const MAX_FEISHU_OUTPUT_CHARS: usize = 120_000;
 /// Maximum number of ready away `TurnComplete` sessions delivered as individual replyable cards
 /// per flush window before older overflow sessions collapse into a summary card.
 const MAX_AWAY_INDIVIDUAL_NOTICES: usize = 6;
@@ -97,15 +98,39 @@ impl Core {
         if notice_kind == NoticeKind::TurnComplete && stage.is_some() {
             return;
         }
-        if self.in_cooldown(&session.session_id, ev.kind) {
+        let bypass_throttle = self.is_p2p_fallback_session(session)
+            || (notice_kind == NoticeKind::TurnComplete && self.has_feishu_reply_waiter(session));
+        if !bypass_throttle && self.in_cooldown(&session.session_id, ev.kind) {
             return;
         }
         let last_output = self.resolve_last_output_for_notice(session, ev).await;
-        let notice = build_notice_with_output(notice_kind, session, ev, last_output.as_deref());
+        let mut notice = build_notice_with_output(notice_kind, session, ev, last_output.as_deref());
+        if let Some(ref mut rt) = notice.reply_session {
+            if let Some(hid) = rt.host_id.as_deref() {
+                rt.host_display_name = Some(self.host_display_name_for(hid));
+            }
+        }
+        if self.is_p2p_fallback_session(session) {
+            if let Some(binding) = self.feishu_p2p_fallback() {
+                notice.target_chat_override = Some(binding.chat_id);
+                self.mark_notified(&session.session_id, ev.kind);
+                if self.claim_notice_content_slot(session, &notice, id::now_ms()) {
+                    self.notify(notice);
+                }
+                return;
+            }
+        }
         match notice_kind {
             NoticeKind::TurnComplete => {
-                let delay = self.inner.cfg.notify.away_digest_after_secs;
-                self.enqueue_away_turn_complete(session.clone(), notice, delay);
+                if self.take_feishu_reply_waiter(session) {
+                    self.mark_notified(&session.session_id, ev.kind);
+                    if self.claim_notice_content_slot(session, &notice, id::now_ms()) {
+                        self.notify(notice);
+                    }
+                } else {
+                    let delay = self.inner.cfg.notify.away_digest_after_secs;
+                    self.enqueue_away_turn_complete(session.clone(), notice, delay);
+                }
             }
             _ => {
                 if self.user_watching(session).await {
@@ -626,7 +651,14 @@ pub(crate) fn build_notice_with_output(
             pane_id: s.pane.clone(),
             tmux_label: s.tmux_label.clone().or_else(|| s.tmux_target.clone()),
             agent: s.agent,
+            host_id: Some(s.effective_host_id().to_string()),
+            host_display_name: s.host_display_name.clone(),
+            cwd: s.git_root.clone().or_else(|| s.cwd.clone()),
+            model: s.model.clone(),
+            tmux_target: s.tmux_target.clone(),
+            state_label: Some(super::session_state_zh(s.state).to_string()),
         }),
+        target_chat_override: None,
     }
 }
 
@@ -679,6 +711,7 @@ pub(crate) fn build_away_digest_notice(items: &[(SessionRecord, Notice)], now_ms
         actions: Vec::new(),
         binding_form: Vec::new(),
         reply_session: None,
+        target_chat_override: None,
     }
 }
 
@@ -1084,5 +1117,68 @@ mod tests {
             check_feishu_rate_limit(&mut st, 62_000),
             FeishuRateDecision::Allow
         );
+    }
+
+    #[tokio::test]
+    async fn feishu_reply_waiter_bypasses_cooldown_and_away_digest_once() {
+        let dir = std::env::temp_dir().join(format!("starfane-router-waiter-{}", id::new_id("T")));
+        let mut cfg = StarfaneConfig::default();
+        cfg.feishu.enabled = true;
+        cfg.notify.away_digest_after_secs = 600;
+        cfg.notify.cooldown_secs = 120;
+        let core = Core::new(&DaemonConfig {
+            socket: dir.join("starfane.sock"),
+            state_dir: dir.join("state"),
+            web_dir: None,
+            config: cfg,
+            foreground: true,
+        })
+        .unwrap();
+        let mut rx = core.take_notice_rx().unwrap();
+
+        let s = mk_session("waiter-1", Some("%44"), Some("win-w"), "/tmp/proj-w");
+        super::super::lock(&core.inner.state)
+            .sessions
+            .insert(s.session_id.clone(), s.clone());
+
+        // Seed cooldown AND mark a pending Feishu reply waiter.
+        core.mark_notified(&s.session_id, EventKind::TurnComplete);
+        core.mark_feishu_reply_waiter(Some(&s.session_id), s.pane.as_ref());
+
+        let mk_ev = |id_suffix: &str, msg: &str| NormalizedEvent {
+            v: PROTO_VERSION,
+            id: EventId::new(format!("E-W-{id_suffix}")),
+            ts_ms: id::now_ms(),
+            agent: AgentKind::Agy,
+            kind: EventKind::TurnComplete,
+            confidence: Confidence::Exact,
+            session_id: s.session_id.clone(),
+            subagent_id: None,
+            pane: s.pane.clone(),
+            cwd: s.cwd.clone(),
+            model: None,
+            native_event: "AfterAgent".into(),
+            transcript_path: None,
+            bind_token: None,
+            detail: EventDetail {
+                last_message: Some(msg.to_string()),
+                ..EventDetail::default()
+            },
+        };
+
+        // 1st TurnComplete after Feishu reply delivers immediately (bypasses both 120s cooldown & 600s digest).
+        core.on_session_event(&s, &mk_ev("1", "飞书触发的首轮即时回复"), None, false)
+            .await;
+        let immediate = rx
+            .try_recv()
+            .expect("reply waiter should deliver TurnComplete immediately");
+        assert!(immediate.body_md.contains("飞书触发的首轮即时回复"));
+
+        // 2nd TurnComplete without a new Feishu reply respects cooldown again and is not emitted immediately.
+        core.on_session_event(&s, &mk_ev("2", "普通第二轮输出"), None, false)
+            .await;
+        assert!(rx.try_recv().is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

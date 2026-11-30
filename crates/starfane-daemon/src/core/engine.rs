@@ -345,6 +345,7 @@ impl Core {
                 actions: Vec::new(),
                 binding_form: Vec::new(),
                 reply_session: None,
+                target_chat_override: None,
             });
         }
         Ok(serde_json::json!({}))
@@ -769,6 +770,7 @@ impl Core {
                             actions: Vec::new(),
                             binding_form: Vec::new(),
                             reply_session: None,
+                            target_chat_override: None,
                         });
                         return Err(e);
                     }
@@ -1775,6 +1777,7 @@ impl Core {
                     ],
                     binding_form: Vec::new(),
                     reply_session: None,
+                    target_chat_override: None,
                 });
                 Ok("计划已提交，等待人工批准".into())
             }
@@ -1826,6 +1829,7 @@ impl Core {
                     ],
                     binding_form: Vec::new(),
                     reply_session: None,
+                    target_chat_override: None,
                 });
                 if auto {
                     match self.start_stage(&pid, StageKind::Deep).await {
@@ -1988,6 +1992,7 @@ fn binding_notice(p: &PipelineSpec) -> Notice {
         ],
         binding_form: form,
         reply_session: None,
+        target_chat_override: None,
     }
 }
 
@@ -2003,5 +2008,6 @@ fn final_notice(p: &PipelineSpec, title: &str, body: String) -> Notice {
         actions: Vec::new(),
         binding_form: Vec::new(),
         reply_session: None,
+        target_chat_override: None,
     }
 }

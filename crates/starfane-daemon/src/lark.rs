@@ -13,21 +13,24 @@
 //! event extraction) is a free function with unit tests; the async glue only
 //! shuttles data between `lark-cli` and [`Core`].
 
-use crate::config::{parse_duration_secs, FeishuConfig};
+use crate::config::{parse_duration_secs, FeishuConfig, OverflowMode};
+use crate::core::state::{FeishuP2pFallbackBinding, NotifierThreadEntry};
 use crate::notice::{ActionStyle, BoxFuture, FeishuSender, Notice, NoticeKind};
 use crate::Core;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use starfane_proto::{
-    ApiError, CreatePipelineReq, DaemonCommand, DispatchTarget, ErrorCode, FeedbackLabel,
-    FindingId, PaneId, PipelineAction, PipelineId, PipelineSource, PipelineSpec, PipelineStatus,
-    PlaybookKind, ReviewId, SessionId, StageBinding, StageKind, StageStatus, StateSnapshot, Via,
+    AgentKind, ApiError, CreatePipelineReq, DaemonCommand, DispatchTarget, ErrorCode,
+    FeedbackLabel, FindingId, HostId, PaneId, PipelineAction, PipelineId, PipelineSource,
+    PipelineSpec, PipelineStatus, PlaybookKind, ReviewId, SessionId, StageBinding, StageKind,
+    StageStatus, StateSnapshot, Via,
 };
-use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::path::Path;
 use std::process::Stdio;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::{mpsc, oneshot};
 
@@ -47,6 +50,15 @@ const MAX_MD_ELEMENT_BYTES: usize = 5_500;
 const MAX_CARD_BODY_BYTES: usize = 14 * 1024;
 /// Maximum number of in-thread continuation cards emitted for a single oversized output.
 const MAX_CONTINUATION_CARDS: usize = 5;
+/// Short session output threshold for direct inline rendering (no extra click to read).
+const SHORT_OUTPUT_INLINE_CHARS: usize = 1_200;
+const SHORT_OUTPUT_INLINE_LINES: usize = 18;
+/// Medium output threshold above which oversized strategies (`web`/`doc`/`attachment`/`cards`) engage.
+const MEDIUM_OUTPUT_FOLD_CHARS: usize = 10_000;
+/// Feishu `im messages patch` supports interactive cards sent within 14 days (use 13.5d margin).
+const MAX_ANCHOR_PATCH_AGE_MS: u64 = 13 * 86_400_000 + 12 * 3_600_000;
+/// Bounded LRU cache for interactive "展开第 X/N 页" pagination states.
+const MAX_PAGED_OUTPUTS: usize = 128;
 /// Max length of a Card 2.0 component `name` attribute (letters/digits/`_`).
 const MAX_CARD_COMPONENT_NAME: usize = 20;
 /// Reply markdown cap.
@@ -72,11 +84,13 @@ const FORM_CONFIRM_PREFIX: &str = "bc_";
 const FORM_REPLY_PREFIX: &str = "rs_";
 
 const HELP_TEXT: &str = "**starfane 飞书指令**（中英文等价）\n\
+- 话题内交互：在话题中 `@机器人`（或填写卡片输入框 / 引用卡片）直接回复该窗格 Agent\n\
+- 单聊兜底：直接在私聊发送自然语言即对话本机兜底 Agent；加 `/` 开头显式执行控制指令\n\
 - `帮助` / `help`\n\
 - `状态` / `ls` / `status [P-id]`\n\
 - `新功能 <项目> <目标>[；绑定话术]` / `feature …`\n\
 - `查错 <项目> <现象>[；绑定话术]` / `debug …`\n\
-- `回复 [<目标>] <文本>` / `reply …`（目标：`%12`、`s:<session>`、`P-…/<stage>`；在 pipeline 话题内可省略）\n\
+- `回复 [<目标>] <文本>` / `reply …`（目标：`%12`、`s:<session>`、`P-…/<stage>`；在话题内可省略）\n\
 - `确认 [P-id]` / `confirm`\n\
 - `拒绝 [P-id] [理由]` / `reject`\n\
 - `停止 <P-id>` / `stop`\n\
@@ -836,44 +850,46 @@ pub fn build_test_card(text: &str) -> Value {
         actions: Vec::new(),
         binding_form: Vec::new(),
         reply_session: None,
+        target_chat_override: None,
     };
     build_card(&n, &mut new_nonce)
 }
 
-/// Build one or more Card 2.0 interactive cards for a notice (`cards[0]` is primary;
-/// `cards[1..]` hold lossless continuation chunks when output exceeds single-card budget).
-pub fn build_notice_cards(notice: &Notice, nonce: &mut dyn FnMut() -> String) -> Vec<Value> {
-    let mut elements: Vec<Value> = Vec::new();
-    let (compact_body, split_detail) = split_card_body(&notice.body_md);
-    if !compact_body.trim().is_empty() {
-        elements.push(json!({ "tag": "markdown", "content": compact_body }));
-    }
-    let continuation_chunks: Vec<String>;
-    let total_parts: usize;
-    if let Some(detail) = split_detail {
-        total_parts = detail.chunks.len();
-        let panel_title = if total_parts == 1 {
-            format!("{}（{} 字）", detail.panel_label, detail.char_count)
-        } else if detail.was_capped {
-            format!(
-                "{}（第 1/{total_parts} 部分，已按上限分段）",
-                detail.panel_label
-            )
-        } else {
-            format!(
-                "{}（第 1/{total_parts} 部分，共 {} 字）",
-                detail.panel_label, detail.char_count
-            )
-        };
-        if let Some(first_chunk) = detail.chunks.first() {
-            elements.push(build_collapsible_panel(&panel_title, first_chunk));
-        }
-        continuation_chunks = detail.chunks.into_iter().skip(1).collect();
+/// Build a 3-tier Card 2.0 test card for `POST /api/feishu/test` (short inline / medium collapsed /
+/// oversized overflow summary) using the active Feishu `overflow_mode` & `web_base_url`.
+pub fn build_topic_test_card(text: &str, overflow_mode: OverflowMode, web_base_url: &str) -> Value {
+    let trimmed = text.trim();
+    let detail = if trimmed.is_empty() {
+        "Starfane 飞书话题控制面连通性测试成功。\n\n- 短消息直接内联阅读，无需多点一步\n- 真实窗格会在话题群自动创建独立锚点话题，群内 `@机器人` 即可直接回复对应窗格"
+            .to_string()
     } else {
-        total_parts = 1;
-        continuation_chunks = Vec::new();
-    }
+        trimmed.to_string()
+    };
+    let n = Notice {
+        key: format!("test-{}", starfane_proto::id::now_ms()),
+        kind: NoticeKind::TurnComplete,
+        title: "✅ starfane 飞书通知测试".into(),
+        body_md: format!(
+            "**用途**：连通性测试（未绑定具体窗格）\n**状态**：连接正常\n\n**最后一轮输出**：\n{detail}\n"
+        ),
+        pipeline_id: None,
+        session_id: None,
+        review_id: None,
+        actions: Vec::new(),
+        binding_form: Vec::new(),
+        reply_session: None,
+        target_chat_override: None,
+    };
+    build_topic_delivery_plan(&n, overflow_mode, web_base_url, None, &mut new_nonce).primary_card
+}
 
+fn append_notice_meta_and_controls(
+    elements: &mut Vec<Value>,
+    notice: &Notice,
+    extra_buttons: Vec<Value>,
+    reply_hint: &str,
+    nonce: &mut dyn FnMut() -> String,
+) {
     let mut meta = Vec::new();
     if let Some(p) = &notice.pipeline_id {
         meta.push(format!("`{p}`"));
@@ -950,11 +966,11 @@ pub fn build_notice_cards(notice: &Notice, nonce: &mut dyn FnMut() -> String) ->
         }));
         elements.push(json!({
             "tag": "markdown",
-            "content": "<font color='grey'>引用回复或下方输入发给 Agent</font>"
+            "content": format!("<font color='grey'>{}</font>", escape_feishu_font_text(reply_hint))
         }));
     }
 
-    let columns: Vec<Value> = notice
+    let mut columns: Vec<Value> = notice
         .actions
         .iter()
         .filter(|a| !(has_form && a.op == "confirm_pipeline"))
@@ -972,6 +988,13 @@ pub fn build_notice_cards(notice: &Notice, nonce: &mut dyn FnMut() -> String) ->
             })
         })
         .collect();
+    for btn in extra_buttons {
+        columns.push(json!({
+            "tag": "column",
+            "width": "auto",
+            "elements": [btn]
+        }));
+    }
     if !columns.is_empty() {
         elements.push(json!({
             "tag": "column_set",
@@ -980,21 +1003,14 @@ pub fn build_notice_cards(notice: &Notice, nonce: &mut dyn FnMut() -> String) ->
             "columns": columns
         }));
     }
+}
 
-    let primary = json!({
-        "schema": "2.0",
-        "config": { "update_multi": true },
-        "header": {
-            "title": plain(&notice.title),
-            "template": header_template(notice.kind)
-        },
-        "body": { "elements": elements }
-    });
-    let mut cards = vec![primary];
-    for (idx, chunk) in continuation_chunks.into_iter().enumerate() {
+fn build_continuation_cards(notice: &Notice, chunks: &[String], total_parts: usize) -> Vec<Value> {
+    let mut cards = Vec::with_capacity(chunks.len());
+    for (idx, chunk) in chunks.iter().enumerate() {
         let part = idx + 2;
         let mut cont_elements = Vec::new();
-        if let Some(preview) = first_line_preview(&chunk, COLLAPSIBLE_PREVIEW_CHARS) {
+        if let Some(preview) = first_line_preview(chunk, COLLAPSIBLE_PREVIEW_CHARS) {
             cont_elements.push(json!({
                 "tag": "markdown",
                 "content": format!("<font color='grey'>续文摘要：{}</font>", escape_feishu_font_text(&preview))
@@ -1002,12 +1018,12 @@ pub fn build_notice_cards(notice: &Notice, nonce: &mut dyn FnMut() -> String) ->
         }
         cont_elements.push(build_collapsible_panel(
             &format!("展开续文（第 {part}/{total_parts} 部分）"),
-            &chunk,
+            chunk,
         ));
         if notice.reply_session.is_some() {
             cont_elements.push(json!({
                 "tag": "markdown",
-                "content": "<font color='grey'>引用回复任意卡片均可发给 Agent</font>"
+                "content": "<font color='grey'>引用回复任意卡片或 @机器人 均可发给 Agent</font>"
             }));
         }
         cards.push(json!({
@@ -1023,12 +1039,613 @@ pub fn build_notice_cards(notice: &Notice, nonce: &mut dyn FnMut() -> String) ->
     cards
 }
 
+/// Build one or more Card 2.0 interactive cards for a notice (`cards[0]` is primary;
+/// `cards[1..]` hold lossless continuation chunks when output exceeds single-card budget).
+pub fn build_notice_cards(notice: &Notice, nonce: &mut dyn FnMut() -> String) -> Vec<Value> {
+    let mut elements: Vec<Value> = Vec::new();
+    let (compact_body, split_detail) = split_card_body(&notice.body_md);
+    if !compact_body.trim().is_empty() {
+        elements.push(json!({ "tag": "markdown", "content": compact_body }));
+    }
+    let continuation_chunks: Vec<String>;
+    let total_parts: usize;
+    if let Some(detail) = split_detail {
+        total_parts = detail.chunks.len();
+        let panel_title = if total_parts == 1 {
+            format!("{}（{} 字）", detail.panel_label, detail.char_count)
+        } else if detail.was_capped {
+            format!(
+                "{}（第 1/{total_parts} 部分，已按上限分段）",
+                detail.panel_label
+            )
+        } else {
+            format!(
+                "{}（第 1/{total_parts} 部分，共 {} 字）",
+                detail.panel_label, detail.char_count
+            )
+        };
+        if let Some(first_chunk) = detail.chunks.first() {
+            elements.push(build_collapsible_panel(&panel_title, first_chunk));
+        }
+        continuation_chunks = detail.chunks.into_iter().skip(1).collect();
+    } else {
+        total_parts = 1;
+        continuation_chunks = Vec::new();
+    }
+    append_notice_meta_and_controls(
+        &mut elements,
+        notice,
+        Vec::new(),
+        "引用回复或下方输入发给 Agent",
+        nonce,
+    );
+
+    let primary = json!({
+        "schema": "2.0",
+        "config": { "update_multi": true },
+        "header": {
+            "title": plain(&notice.title),
+            "template": header_template(notice.kind)
+        },
+        "body": { "elements": elements }
+    });
+    let mut cards = vec![primary];
+    cards.extend(build_continuation_cards(
+        notice,
+        &continuation_chunks,
+        total_parts,
+    ));
+    cards
+}
+
 /// Build the primary Card 2.0 interactive card for a notice.
 pub fn build_card(notice: &Notice, nonce: &mut dyn FnMut() -> String) -> Value {
     build_notice_cards(notice, nonce)
         .into_iter()
         .next()
         .expect("build_notice_cards always returns primary card")
+}
+
+fn percent_encode_segment(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(*b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+/// Construct a clickable Web console hash URL (`#/workspace/<sid>`) when configured.
+pub fn build_web_session_url(web_base_url: &str, session_id: Option<&SessionId>) -> Option<String> {
+    let base = web_base_url.trim().trim_end_matches('/');
+    if !(base.starts_with("http://") || base.starts_with("https://")) {
+        return None;
+    }
+    match session_id {
+        Some(sid) if !sid.as_str().trim().is_empty() => Some(format!(
+            "{base}/#/workspace/{}",
+            percent_encode_segment(sid.as_str().trim())
+        )),
+        _ => Some(format!("{base}/#/workspace")),
+    }
+}
+
+fn open_url_button(label: &str, url: &str) -> Value {
+    json!({
+        "tag": "button",
+        "text": plain(label),
+        "type": "default",
+        "behaviors": [{
+            "type": "open_url",
+            "default_url": url,
+            "pc_url": url,
+            "ios_url": url,
+            "android_url": url
+        }]
+    })
+}
+
+fn safe_md_filename(notice: &Notice) -> String {
+    let clean: String = notice
+        .key
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') {
+                c
+            } else {
+                '-'
+            }
+        })
+        .take(44)
+        .collect();
+    let stem = clean.trim_matches('-');
+    if stem.is_empty() {
+        format!("starfane-{}.md", starfane_proto::id::now_ms())
+    } else {
+        format!("{stem}.md")
+    }
+}
+
+fn format_full_markdown_doc(notice: &Notice, detail: &str) -> String {
+    let mut out = format!("# {}\n\n", notice.title.trim());
+    if let Some((head, _)) = notice.body_md.split_once(LAST_OUTPUT_MARKER) {
+        let h = head.trim();
+        if !h.is_empty() {
+            out.push_str(h);
+            out.push_str("\n\n---\n\n");
+        }
+    }
+    out.push_str(detail);
+    out.push('\n');
+    out
+}
+
+fn parsed_summary_hint(notice: &Notice) -> Option<String> {
+    if let Some((_, tail)) = notice.body_md.split_once(LAST_OUTPUT_MARKER) {
+        let raw = tail
+            .trim_end()
+            .strip_suffix("_来自子会话_")
+            .unwrap_or(tail)
+            .trim();
+        let cleaned = crate::core::transcript::strip_codex_internal_tags(raw);
+        if let Some(p) = first_line_preview(&cleaned, COLLAPSIBLE_PREVIEW_CHARS) {
+            return Some(p);
+        }
+    }
+    first_line_preview(&notice.body_md, COLLAPSIBLE_PREVIEW_CHARS).or_else(|| {
+        Some(truncate_chars(
+            notice.title.trim(),
+            COLLAPSIBLE_PREVIEW_CHARS,
+        ))
+    })
+}
+
+/// Build the per-pane topic root anchor Card 2.0 and its deduplication signature.
+/// Returns `(card_json, anchor_sig)` so identical state/summary updates skip unnecessary `patch`.
+pub fn build_pane_anchor_card(
+    target: &crate::notice::SessionReplyTarget,
+    kind: NoticeKind,
+    summary_hint: Option<&str>,
+    web_base_url: &str,
+) -> (Value, String) {
+    let host_label = target
+        .host_display_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("local"))
+        .or_else(|| {
+            target
+                .host_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("local"))
+        })
+        .unwrap_or("local");
+    let place = format_session_place(target);
+    let title = if host_label == "local" {
+        format!("🖥 {place}")
+    } else {
+        format!("🖥 {host_label} · {place}")
+    };
+    let state_text = target.state_label.as_deref().unwrap_or(match kind {
+        NoticeKind::Blocked => "等待处理",
+        NoticeKind::Error => "出错",
+        _ => "回合结束",
+    });
+    let pane_desc = target
+        .tmux_target
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| target.pane_id.as_ref().map(|p| p.as_str()))
+        .unwrap_or(target.session_id.as_str());
+    let model_suffix = target
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|m| format!(" (`{m}`)"))
+        .unwrap_or_default();
+    let template = match kind {
+        NoticeKind::Blocked | NoticeKind::Error => header_template(kind),
+        _ if state_text.contains("运行") => "blue",
+        _ => "turquoise",
+    };
+
+    let mut lines = vec![
+        format!("**主机**：{host_label} · **窗格**：`{pane_desc}`"),
+        format!(
+            "**状态**：{state_text} · **Agent**：{}{model_suffix}",
+            target.agent
+        ),
+    ];
+    if let Some(cwd) = target
+        .cwd
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        lines.push(format!("**目录**：`{cwd}`"));
+    }
+    let clean_hint = summary_hint.map(str::trim).filter(|s| !s.is_empty());
+    if let Some(h) = clean_hint {
+        lines.push(format!(
+            "**最新动态**：{}",
+            escape_feishu_font_text(&truncate_chars(h, COLLAPSIBLE_PREVIEW_CHARS))
+        ));
+    }
+
+    let mut elements = vec![
+        json!({ "tag": "markdown", "content": lines.join("\n") }),
+        json!({
+            "tag": "markdown",
+            "content": "<font color='grey'>📌 本话题绑定此窗格：话题内 `@机器人` 或在卡片输入框回复直达 Agent；`/clear` 或重启后继续复用本话题</font>"
+        }),
+    ];
+    let web_url = build_web_session_url(web_base_url, Some(&target.session_id));
+    if let Some(ref u) = web_url {
+        elements.push(json!({
+            "tag": "column_set",
+            "flex_mode": "flow",
+            "horizontal_spacing": "8px",
+            "columns": [{
+                "tag": "column",
+                "width": "auto",
+                "elements": [open_url_button("🌐 Web 控制台", u)]
+            }]
+        }));
+    }
+
+    let card = json!({
+        "schema": "2.0",
+        "config": { "update_multi": true },
+        "header": { "title": plain(&title), "template": template },
+        "body": { "elements": elements }
+    });
+    let sig = format!(
+        "{title}|{template}|{state_text}|{model_suffix}|{}|{}|{}",
+        target.cwd.as_deref().unwrap_or(""),
+        clean_hint.unwrap_or(""),
+        web_url.as_deref().unwrap_or("")
+    );
+    (card, sig)
+}
+
+#[derive(Debug, Clone)]
+struct PagedOutputEntry {
+    title: String,
+    panel_label: &'static str,
+    char_count: usize,
+    chunks: Vec<String>,
+    web_url: Option<String>,
+    reply_session: Option<crate::notice::SessionReplyTarget>,
+    kind: NoticeKind,
+}
+
+#[derive(Debug)]
+struct TopicDeliveryPlan {
+    primary_card: Value,
+    continuation_cards: Vec<Value>,
+    paged_entry: Option<(String, PagedOutputEntry)>,
+    attachment_md: Option<(String, String)>,
+    doc_request: Option<(String, String)>,
+}
+
+fn build_expand_page_button(
+    notice: &Notice,
+    page_id: &str,
+    next_page: usize,
+    total_pages: usize,
+    nonce: &mut dyn FnMut() -> String,
+) -> Value {
+    let value = json!({
+        "starfane": 1,
+        "op": "expand_page",
+        "session_id": notice.reply_session.as_ref().map(|r| r.session_id.as_str()),
+        "pane_id": notice.reply_session.as_ref().and_then(|r| r.pane_id.as_ref()).map(|p| p.as_str()),
+        "page_id": page_id,
+        "page": next_page,
+        "nonce": nonce(),
+    });
+    json!({
+        "tag": "button",
+        "text": plain(&format!("📄 展开第 {next_page}/{total_pages} 页")),
+        "type": "primary_filled",
+        "behaviors": [{ "type": "callback", "value": value }]
+    })
+}
+
+fn build_topic_delivery_plan(
+    notice: &Notice,
+    overflow_mode: OverflowMode,
+    web_base_url: &str,
+    doc_url: Option<&str>,
+    nonce: &mut dyn FnMut() -> String,
+) -> TopicDeliveryPlan {
+    let mut elements: Vec<Value> = Vec::new();
+    let mut continuation_cards = Vec::new();
+    let mut paged_entry = None;
+    let mut attachment_md = None;
+    let mut doc_request = None;
+    let mut extra_buttons = Vec::new();
+
+    let (compact_head, has_last_output, detail_opt) =
+        if let Some((head, tail)) = notice.body_md.split_once(LAST_OUTPUT_MARKER) {
+            let (raw, is_sub) = match tail.trim_end().strip_suffix("_来自子会话_") {
+                Some(rest) => (rest.trim(), true),
+                None => (tail.trim(), false),
+            };
+            let cleaned = crate::core::transcript::strip_codex_internal_tags(raw);
+            let mut compact = head.trim().to_string();
+            if is_sub {
+                if !compact.is_empty() {
+                    compact.push('\n');
+                }
+                compact.push_str("_来自子会话_");
+            }
+            (
+                compact,
+                true,
+                (!cleaned.trim().is_empty()).then(|| cleaned.trim().to_string()),
+            )
+        } else {
+            let trimmed = notice.body_md.trim();
+            (
+                String::new(),
+                false,
+                (!trimmed.is_empty()).then(|| trimmed.to_string()),
+            )
+        };
+
+    if !compact_head.trim().is_empty() {
+        elements.push(json!({ "tag": "markdown", "content": compact_head }));
+    }
+
+    if let Some(detail) = detail_opt {
+        let char_count = detail.chars().count();
+        let line_count = detail.lines().count();
+        let panel_label = if has_last_output {
+            "展开最后一轮输出"
+        } else {
+            "展开详细内容"
+        };
+
+        // Tier 1: Short output renders inline directly inside the card (zero clicks to read).
+        if char_count <= SHORT_OUTPUT_INLINE_CHARS
+            && line_count <= SHORT_OUTPUT_INLINE_LINES
+            && detail.len() <= MAX_MD_ELEMENT_BYTES
+        {
+            let content = if has_last_output {
+                format!("**最后一轮输出**：\n{detail}")
+            } else {
+                detail
+            };
+            elements.push(json!({ "tag": "markdown", "content": content }));
+        } else {
+            let mut chunks = split_markdown_chunks(&detail, MAX_CARD_BODY_BYTES);
+            if chunks.is_empty() {
+                chunks.push(detail.clone());
+            }
+            let total_parts = chunks.len();
+            if let Some(preview) = first_line_preview(&detail, COLLAPSIBLE_PREVIEW_CHARS) {
+                elements.push(json!({
+                    "tag": "markdown",
+                    "content": format!("<font color='grey'>摘要：{}</font>", escape_feishu_font_text(&preview))
+                }));
+            }
+
+            let is_oversized = total_parts > 1 || char_count > MEDIUM_OUTPUT_FOLD_CHARS;
+            if !is_oversized {
+                // Tier 2: Medium output -> single collapsed panel.
+                elements.push(build_collapsible_panel(
+                    &format!("{panel_label}（{char_count} 字）"),
+                    &chunks[0],
+                ));
+            } else {
+                // Tier 3: Oversized -> configurable `OverflowMode`.
+                let sid_opt = notice
+                    .session_id
+                    .as_ref()
+                    .or_else(|| notice.reply_session.as_ref().map(|r| &r.session_id));
+                let web_url = build_web_session_url(web_base_url, sid_opt);
+                let panel_title = if total_parts > 1 {
+                    format!("{panel_label}（第 1/{total_parts} 页，共 {char_count} 字）")
+                } else {
+                    format!("{panel_label}（共 {char_count} 字）")
+                };
+
+                match overflow_mode {
+                    OverflowMode::Web => {
+                        elements.push(build_collapsible_panel(&panel_title, &chunks[0]));
+                        if total_parts > 1 {
+                            let page_id = nonce();
+                            extra_buttons.push(build_expand_page_button(
+                                notice,
+                                &page_id,
+                                2,
+                                total_parts,
+                                nonce,
+                            ));
+                            paged_entry = Some((
+                                page_id,
+                                PagedOutputEntry {
+                                    title: notice.title.clone(),
+                                    panel_label,
+                                    char_count,
+                                    chunks,
+                                    web_url: web_url.clone(),
+                                    reply_session: notice.reply_session.clone(),
+                                    kind: notice.kind,
+                                },
+                            ));
+                        }
+                        if let Some(u) = web_url {
+                            extra_buttons.push(open_url_button("🌐 Web 控制台查看全文", &u));
+                        }
+                    }
+                    OverflowMode::Doc => {
+                        elements.push(build_collapsible_panel(&panel_title, &chunks[0]));
+                        if let Some(url) = doc_url {
+                            elements.push(json!({
+                                "tag": "markdown",
+                                "content": format!("<font color='grey'>📝 已同步生成飞书云文档全文（共 {char_count} 字）</font>")
+                            }));
+                            extra_buttons.push(open_url_button("📝 打开飞书云文档全文", url));
+                            if let Some(u) = web_url {
+                                extra_buttons.push(open_url_button("🌐 Web 控制台", &u));
+                            }
+                        } else {
+                            doc_request = Some((
+                                truncate_chars(notice.title.trim(), 70),
+                                format_full_markdown_doc(notice, &detail),
+                            ));
+                            if let Some(u) = web_url {
+                                extra_buttons.push(open_url_button("🌐 Web 控制台", &u));
+                            }
+                        }
+                    }
+                    OverflowMode::Attachment => {
+                        elements.push(build_collapsible_panel(&panel_title, &chunks[0]));
+                        elements.push(json!({
+                            "tag": "markdown",
+                            "content": format!("<font color='grey'>📎 完整输出已作为 .md 附件发送至当前会话（共 {char_count} 字）</font>")
+                        }));
+                        if let Some(u) = web_url {
+                            extra_buttons.push(open_url_button("🌐 Web 控制台", &u));
+                        }
+                        attachment_md = Some((
+                            safe_md_filename(notice),
+                            format_full_markdown_doc(notice, &detail),
+                        ));
+                    }
+                    OverflowMode::Cards => {
+                        let split = build_split_detail(panel_label, &detail);
+                        let cap_total = split.chunks.len();
+                        let title = if cap_total == 1 {
+                            format!("{}（{} 字）", split.panel_label, split.char_count)
+                        } else if split.was_capped {
+                            format!(
+                                "{}（第 1/{cap_total} 部分，已按上限分段）",
+                                split.panel_label
+                            )
+                        } else {
+                            format!(
+                                "{}（第 1/{cap_total} 部分，共 {} 字）",
+                                split.panel_label, split.char_count
+                            )
+                        };
+                        if let Some(first) = split.chunks.first() {
+                            elements.push(build_collapsible_panel(&title, first));
+                        }
+                        let rest: Vec<String> = split.chunks.into_iter().skip(1).collect();
+                        continuation_cards = build_continuation_cards(notice, &rest, cap_total);
+                    }
+                }
+            }
+        }
+    }
+
+    append_notice_meta_and_controls(
+        &mut elements,
+        notice,
+        extra_buttons,
+        "话题内 @机器人、引用回复或下方输入发给 Agent",
+        nonce,
+    );
+    let primary_card = json!({
+        "schema": "2.0",
+        "config": { "update_multi": true },
+        "header": {
+            "title": plain(&notice.title),
+            "template": header_template(notice.kind)
+        },
+        "body": { "elements": elements }
+    });
+    TopicDeliveryPlan {
+        primary_card,
+        continuation_cards,
+        paged_entry,
+        attachment_md,
+        doc_request,
+    }
+}
+
+fn build_paged_output_card(
+    entry: &PagedOutputEntry,
+    page_id: &str,
+    page_num: usize,
+    nonce: &mut dyn FnMut() -> String,
+) -> Option<Value> {
+    let total = entry.chunks.len();
+    let idx = page_num.checked_sub(1)?;
+    let chunk = entry.chunks.get(idx)?;
+    let mut elements = Vec::new();
+    if let Some(preview) = first_line_preview(chunk, COLLAPSIBLE_PREVIEW_CHARS) {
+        elements.push(json!({
+            "tag": "markdown",
+            "content": format!("<font color='grey'>本页摘要：{}</font>", escape_feishu_font_text(&preview))
+        }));
+    }
+    let mut panel = build_collapsible_panel(
+        &format!(
+            "{}（第 {page_num}/{total} 页，共 {} 字）",
+            entry.panel_label, entry.char_count
+        ),
+        chunk,
+    );
+    panel["expanded"] = json!(true);
+    elements.push(panel);
+
+    let mut cols = Vec::new();
+    if page_num < total {
+        let next_page = page_num + 1;
+        let value = json!({
+            "starfane": 1,
+            "op": "expand_page",
+            "session_id": entry.reply_session.as_ref().map(|r| r.session_id.as_str()),
+            "pane_id": entry.reply_session.as_ref().and_then(|r| r.pane_id.as_ref()).map(|p| p.as_str()),
+            "page_id": page_id,
+            "page": next_page,
+            "nonce": nonce(),
+        });
+        cols.push(json!({
+            "tag": "column",
+            "width": "auto",
+            "elements": [{
+                "tag": "button",
+                "text": plain(&format!("📄 展开第 {next_page}/{total} 页")),
+                "type": "primary_filled",
+                "behaviors": [{ "type": "callback", "value": value }]
+            }]
+        }));
+    }
+    if let Some(ref u) = entry.web_url {
+        cols.push(json!({
+            "tag": "column",
+            "width": "auto",
+            "elements": [open_url_button("🌐 Web 控制台查看全文", u)]
+        }));
+    }
+    if !cols.is_empty() {
+        elements.push(json!({
+            "tag": "column_set",
+            "flex_mode": "flow",
+            "horizontal_spacing": "8px",
+            "columns": cols
+        }));
+    }
+    Some(json!({
+        "schema": "2.0",
+        "config": { "update_multi": true },
+        "header": {
+            "title": plain(&format!("{}（第 {page_num}/{total} 页）", entry.title)),
+            "template": header_template(entry.kind)
+        },
+        "body": { "elements": elements }
+    }))
 }
 
 // ---------------------------------------------------------------------------
@@ -1054,6 +1671,7 @@ pub struct InboundMessage {
     pub text: String,
     pub root_id: Option<String>,
     pub parent_id: Option<String>,
+    pub thread_id: Option<String>,
     /// `None` when the event carries no mention info.
     pub mentioned: Option<bool>,
 }
@@ -1211,6 +1829,7 @@ pub fn extract_message(v: &Value) -> Option<InboundMessage> {
         text,
         root_id: owned(str_at(msg, &["root_id"])),
         parent_id,
+        thread_id: owned(str_at(msg, &["thread_id"]).or_else(|| str_at(v, &["thread_id"]))),
         mentioned: mentions.map(|m| !m.is_empty()),
     })
 }
@@ -1229,6 +1848,10 @@ pub struct ActionValue {
     pub session_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pane_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page: Option<usize>,
     #[serde(default)]
     pub nonce: String,
 }
@@ -1329,6 +1952,8 @@ pub fn resolve_card_value(action: &CardAction) -> Option<ActionValue> {
             finding_id: None,
             session_id: None,
             pane_id: None,
+            page_id: None,
+            page: None,
             nonce: nonce.to_string(),
         });
     }
@@ -1342,6 +1967,8 @@ pub fn resolve_card_value(action: &CardAction) -> Option<ActionValue> {
             finding_id: None,
             session_id: (!sid.is_empty()).then(|| sid.to_string()),
             pane_id: None,
+            page_id: None,
+            page: None,
             nonce: nonce.to_string(),
         });
     }
@@ -1559,6 +2186,48 @@ pub fn extract_message_id(stdout: &str) -> Option<String> {
         .find_map(|v| find(&v))
 }
 
+/// Find the created Feishu doc URL (`data.document.url` / `document.url` / `url`) in `lark-cli docs +create` JSON stdout.
+pub fn extract_doc_url(stdout: &str) -> Option<String> {
+    fn check_ok(v: &Value) -> bool {
+        v.get("ok").and_then(Value::as_bool) != Some(false)
+    }
+    fn find_url(v: &Value) -> Option<String> {
+        if let Some(u) = v
+            .get("data")
+            .and_then(|d| d.get("document"))
+            .and_then(|doc| doc.get("url"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+        {
+            return Some(u.trim().to_string());
+        }
+        if let Some(u) = v
+            .get("document")
+            .and_then(|doc| doc.get("url"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+        {
+            return Some(u.trim().to_string());
+        }
+        v.get("url")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| s.trim().to_string())
+    }
+    if let Ok(v) = serde_json::from_str::<Value>(stdout.trim()) {
+        if !check_ok(&v) {
+            return None;
+        }
+        return find_url(&v);
+    }
+    stdout
+        .lines()
+        .rev()
+        .filter_map(|l| serde_json::from_str::<Value>(l.trim()).ok())
+        .filter(check_ok)
+        .find_map(|v| find_url(&v))
+}
+
 /// Stage a thread reply should go to: the active one, else the next pending.
 pub fn current_stage(spec: &PipelineSpec) -> Option<StageKind> {
     let active = [
@@ -1670,6 +2339,8 @@ fn binding_summary(bindings: &BTreeMap<StageKind, StageBinding>) -> String {
 pub struct LarkCli {
     bin: String,
     chat_id: String,
+    overflow_mode: OverflowMode,
+    web_base_url: String,
 }
 
 fn is_transient_cli_error(msg: &str) -> bool {
@@ -1702,25 +2373,64 @@ impl LarkCli {
                 bin.to_string()
             },
             chat_id: cfg.chat_id.trim().to_string(),
+            overflow_mode: cfg.overflow_mode,
+            web_base_url: cfg.web_base_url.trim().to_string(),
         }
     }
 
-    async fn exec_once(&self, args: &[String]) -> Result<String, String> {
+    async fn exec_once_with(
+        &self,
+        args: &[String],
+        stdin_bytes: Option<&[u8]>,
+        cwd: Option<&Path>,
+    ) -> Result<String, String> {
         let verb = args.get(1).map_or("", String::as_str);
         let mut cmd = Command::new(&self.bin);
         cmd.args(args)
-            .stdin(Stdio::null())
+            .stdin(if stdin_bytes.is_some() {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
-        let output = match tokio::time::timeout(LARK_CMD_TIMEOUT, cmd.output()).await {
-            Ok(Ok(o)) => o,
-            Ok(Err(e)) => return Err(format!("failed to run {} {verb}: {e}", self.bin)),
-            Err(_) => {
-                return Err(format!(
-                    "{} {verb} timed out after {LARK_CMD_TIMEOUT:?}",
-                    self.bin
-                ))
+        if let Some(dir) = cwd {
+            cmd.current_dir(dir);
+        }
+        let output = if let Some(bytes) = stdin_bytes {
+            let mut child = cmd
+                .spawn()
+                .map_err(|e| format!("failed to run {} {verb}: {e}", self.bin))?;
+            if let Some(mut stdin) = child.stdin.take() {
+                if let Err(e) = stdin.write_all(bytes).await {
+                    return Err(format!(
+                        "failed to write stdin for {} {verb}: {e}",
+                        self.bin
+                    ));
+                }
+                let _ = stdin.shutdown().await;
+            }
+            match tokio::time::timeout(LARK_CMD_TIMEOUT, child.wait_with_output()).await {
+                Ok(Ok(o)) => o,
+                Ok(Err(e)) => return Err(format!("failed to run {} {verb}: {e}", self.bin)),
+                Err(_) => {
+                    return Err(format!(
+                        "{} {verb} timed out after {LARK_CMD_TIMEOUT:?}",
+                        self.bin
+                    ))
+                }
+            }
+        } else {
+            match tokio::time::timeout(LARK_CMD_TIMEOUT, cmd.output()).await {
+                Ok(Ok(o)) => o,
+                Ok(Err(e)) => return Err(format!("failed to run {} {verb}: {e}", self.bin)),
+                Err(_) => {
+                    return Err(format!(
+                        "{} {verb} timed out after {LARK_CMD_TIMEOUT:?}",
+                        self.bin
+                    ))
+                }
             }
         };
         let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
@@ -1745,16 +2455,25 @@ impl LarkCli {
         Ok(stdout)
     }
 
-    /// Run `lark-cli <args>` and return stdout; retries once after 300ms on transient transport errors.
-    async fn exec(&self, args: &[String]) -> Result<String, String> {
-        match self.exec_once(args).await {
+    async fn exec_with(
+        &self,
+        args: &[String],
+        stdin_bytes: Option<&[u8]>,
+        cwd: Option<&Path>,
+    ) -> Result<String, String> {
+        match self.exec_once_with(args, stdin_bytes, cwd).await {
             Ok(out) => Ok(out),
             Err(first) if is_transient_cli_error(&first) => {
                 tokio::time::sleep(Duration::from_millis(300)).await;
-                self.exec_once(args).await
+                self.exec_once_with(args, stdin_bytes, cwd).await
             }
             Err(e) => Err(e),
         }
+    }
+
+    /// Run `lark-cli <args>` and return stdout; retries once after 300ms on transient transport errors.
+    async fn exec(&self, args: &[String]) -> Result<String, String> {
+        self.exec_with(args, None, None).await
     }
 
     async fn exec_for_id(&self, args: Vec<String>) -> Result<String, String> {
@@ -1792,11 +2511,22 @@ impl LarkCli {
     }
 
     pub async fn reply_card(&self, root: &str, card: &Value, key: &str) -> Result<String, String> {
+        self.reply_card_in(root, card, key, true).await
+    }
+
+    pub async fn reply_card_in(
+        &self,
+        root: &str,
+        card: &Value,
+        key: &str,
+        in_thread: bool,
+    ) -> Result<String, String> {
         let mut a = Self::base("+messages-reply");
+        a.extend(["--message-id".into(), root.to_string()]);
+        if in_thread {
+            a.push("--reply-in-thread".into());
+        }
         a.extend([
-            "--message-id".into(),
-            root.to_string(),
-            "--reply-in-thread".into(),
             "--msg-type".into(),
             "interactive".into(),
             "--content".into(),
@@ -1805,6 +2535,125 @@ impl LarkCli {
             idempotency_key(key),
         ]);
         self.exec_for_id(a).await
+    }
+
+    pub async fn patch_card(&self, message_id: &str, card: &Value) -> Result<(), String> {
+        let data = json!({ "content": card.to_string() }).to_string();
+        let a = vec![
+            "im".into(),
+            "messages".into(),
+            "patch".into(),
+            "--as".into(),
+            "bot".into(),
+            "--message-id".into(),
+            message_id.to_string(),
+            "--data".into(),
+            data,
+        ];
+        let stdout = self.exec(&a).await?;
+        if let Ok(v) = serde_json::from_str::<Value>(stdout.trim()) {
+            if let Some(code) = v.get("code").and_then(Value::as_i64) {
+                if code != 0 {
+                    let msg = v
+                        .get("msg")
+                        .and_then(Value::as_str)
+                        .unwrap_or("patch error");
+                    return Err(format!("patch code {code}: {msg}"));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub async fn reply_file(
+        &self,
+        root: &str,
+        filename: &str,
+        bytes: &[u8],
+        in_thread: bool,
+        key: &str,
+    ) -> Result<String, String> {
+        let safe_name: String = Path::new(filename)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("output.md")
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
+                    c
+                } else {
+                    '-'
+                }
+            })
+            .collect();
+        let safe_name = if safe_name.trim_matches('.').is_empty() {
+            "output.md".to_string()
+        } else {
+            safe_name
+        };
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "starfane-lark-att-{}-{}",
+            std::process::id(),
+            new_nonce()
+        ));
+        std::fs::create_dir_all(&tmp_dir)
+            .map_err(|e| format!("failed to create attachment staging dir: {e}"))?;
+        let file_path = tmp_dir.join(&safe_name);
+        if let Err(e) = std::fs::write(&file_path, bytes) {
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+            return Err(format!("failed to stage attachment {safe_name}: {e}"));
+        }
+
+        let mut a = Self::base("+messages-reply");
+        a.extend(["--message-id".into(), root.to_string()]);
+        if in_thread {
+            a.push("--reply-in-thread".into());
+        }
+        a.extend([
+            "--file".into(),
+            safe_name,
+            "--idempotency-key".into(),
+            idempotency_key(key),
+        ]);
+        let res = self.exec_with(&a, None, Some(&tmp_dir)).await;
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        let stdout = res?;
+        extract_message_id(&stdout).ok_or_else(|| {
+            format!(
+                "no message_id in lark-cli file reply: {}",
+                truncate_bytes(stdout.trim(), 200)
+            )
+        })
+    }
+
+    pub async fn create_doc(
+        &self,
+        title: &str,
+        markdown: &str,
+        parent_token: Option<&str>,
+    ) -> Result<String, String> {
+        let clean_title = flag_safe(&truncate_chars(title.trim(), 80));
+        let mut a = vec![
+            "docs".into(),
+            "+create".into(),
+            "--as".into(),
+            "user".into(),
+            "--doc-format".into(),
+            "markdown".into(),
+            "--title".into(),
+            clean_title,
+        ];
+        if let Some(pt) = parent_token.map(str::trim).filter(|s| !s.is_empty()) {
+            a.extend(["--parent-token".into(), pt.to_string()]);
+        }
+        a.extend(["--content".into(), "-".into()]);
+        let stdout = self.exec_with(&a, Some(markdown.as_bytes()), None).await?;
+        extract_doc_url(&stdout).ok_or_else(|| {
+            format!(
+                "no document URL in lark-cli docs +create output: {}",
+                truncate_bytes(stdout.trim(), 200)
+            )
+        })
     }
 
     pub async fn reply_markdown(
@@ -1854,7 +2703,7 @@ impl FeishuSender for LarkCli {
             if self.chat_id.is_empty() {
                 return Err(ApiError::bad_request("feishu.chat_id is not configured"));
             }
-            let card = build_test_card(text);
+            let card = build_topic_test_card(text, self.overflow_mode, &self.web_base_url);
             let key = format!("test-{}", starfane_proto::id::now_ms());
             self.send_card(&self.chat_id, &card, &key)
                 .await
@@ -2021,11 +2870,75 @@ async fn consume_forever(bin: String, key: &'static str, tx: mpsc::UnboundedSend
 // Adapter
 // ===========================================================================
 
+#[derive(Debug, Default)]
+struct PagedOutputs {
+    entries: HashMap<String, PagedOutputEntry>,
+    order: VecDeque<String>,
+}
+
+impl PagedOutputs {
+    fn insert(&mut self, id: String, entry: PagedOutputEntry) {
+        if !self.entries.contains_key(&id) {
+            self.order.push_back(id.clone());
+        }
+        self.entries.insert(id, entry);
+        while self.order.len() > MAX_PAGED_OUTPUTS {
+            if let Some(old) = self.order.pop_front() {
+                self.entries.remove(&old);
+            }
+        }
+    }
+
+    fn get(&self, id: &str) -> Option<&PagedOutputEntry> {
+        self.entries.get(id)
+    }
+}
+
+struct TopicAnchorSpec<'a> {
+    chat: &'a str,
+    thread_key: &'a str,
+    target: &'a crate::notice::SessionReplyTarget,
+    card: &'a Value,
+    sig: &'a str,
+    now: u64,
+}
+
 struct Adapter {
     core: Core,
     lark: Arc<LarkCli>,
     cfg: FeishuConfig,
     seen: Dedupe,
+    paged_outputs: PagedOutputs,
+}
+
+fn parse_fallback_agent(raw: &str) -> AgentKind {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "claude" => AgentKind::Claude,
+        "codex" => AgentKind::Codex,
+        _ => AgentKind::Agy,
+    }
+}
+
+fn session_reply_target_from_snapshot(
+    s: &starfane_proto::SessionRecord,
+) -> crate::notice::SessionReplyTarget {
+    let mut target = crate::notice::SessionReplyTarget::basic(
+        s.session_id.clone(),
+        s.pane.clone(),
+        s.tmux_label.clone().or_else(|| s.tmux_target.clone()),
+        s.agent,
+    );
+    target.host_id = s
+        .host_id
+        .as_ref()
+        .map(|h| h.as_str().to_string())
+        .or_else(|| Some("local".to_string()));
+    target.host_display_name = s.host_display_name.clone();
+    target.cwd = s.cwd.clone();
+    target.model = s.model.clone();
+    target.tmux_target = s.tmux_target.clone();
+    target.state_label = Some(crate::core::session_state_zh(s.state).to_string());
+    target
 }
 
 fn api_msg(e: ApiError) -> String {
@@ -2093,17 +3006,398 @@ fn format_unconfirmed_confirmation(
 }
 
 impl Adapter {
+    async fn resolve_delivery_plan(&mut self, notice: &Notice) -> TopicDeliveryPlan {
+        let mut plan = build_topic_delivery_plan(
+            notice,
+            self.cfg.overflow_mode,
+            &self.cfg.web_base_url,
+            None,
+            &mut new_nonce,
+        );
+        if let Some((doc_title, doc_md)) = plan.doc_request.take() {
+            let parent = self.cfg.doc_parent_token.trim();
+            let parent_opt = (!parent.is_empty()).then_some(parent);
+            match self.lark.create_doc(&doc_title, &doc_md, parent_opt).await {
+                Ok(doc_url) => {
+                    plan = build_topic_delivery_plan(
+                        notice,
+                        OverflowMode::Doc,
+                        &self.cfg.web_base_url,
+                        Some(&doc_url),
+                        &mut new_nonce,
+                    );
+                }
+                Err(e) => {
+                    log::warn!(
+                        "feishu: docs +create failed for {} (falling back to .md attachment): {e}",
+                        notice.key
+                    );
+                    plan = build_topic_delivery_plan(
+                        notice,
+                        OverflowMode::Attachment,
+                        &self.cfg.web_base_url,
+                        None,
+                        &mut new_nonce,
+                    );
+                }
+            }
+        }
+        if let Some((pid, entry)) = plan.paged_entry.take() {
+            self.paged_outputs.insert(pid, entry);
+        }
+        plan
+    }
+
+    async fn send_continuation_cards(
+        &self,
+        root_mid: &str,
+        in_thread: bool,
+        fallback_chat: &str,
+        notice: &Notice,
+        continuation_cards: &[Value],
+    ) {
+        for (idx, cont_card) in continuation_cards.iter().enumerate() {
+            let cont_key = continuation_idempotency_key(&notice.key, idx + 2);
+            let res = if in_thread {
+                match self.lark.reply_card(root_mid, cont_card, &cont_key).await {
+                    Err(e) if is_missing_root_error(&e) && !fallback_chat.is_empty() => {
+                        self.lark
+                            .send_card(fallback_chat, cont_card, &cont_key)
+                            .await
+                    }
+                    other => other,
+                }
+            } else if !fallback_chat.is_empty() {
+                self.lark
+                    .send_card(fallback_chat, cont_card, &cont_key)
+                    .await
+            } else {
+                self.lark
+                    .reply_card_in(root_mid, cont_card, &cont_key, false)
+                    .await
+            };
+            match res {
+                Ok(mid) => {
+                    if let (Some(pid), false) =
+                        (notice.pipeline_id.as_ref(), fallback_chat.is_empty())
+                    {
+                        self.core
+                            .record_feishu_message(Some(pid), fallback_chat, &mid);
+                    }
+                    if let Some(target) = notice.reply_session.as_ref() {
+                        self.core
+                            .record_feishu_session_message(&mid, target.clone());
+                    }
+                }
+                Err(e) => log::warn!(
+                    "feishu: failed to send continuation part {} for {}: {e}",
+                    idx + 2,
+                    notice.key
+                ),
+            }
+        }
+    }
+
+    async fn send_plan_overflow(
+        &self,
+        root_mid: &str,
+        in_thread: bool,
+        fallback_chat: &str,
+        notice: &Notice,
+        plan: TopicDeliveryPlan,
+    ) {
+        let mut continuation_cards = plan.continuation_cards;
+        if let Some((fname, md)) = plan.attachment_md {
+            let att_key = continuation_idempotency_key(&notice.key, 99);
+            match self
+                .lark
+                .reply_file(root_mid, &fname, md.as_bytes(), in_thread, &att_key)
+                .await
+            {
+                Ok(mid) => {
+                    if let Some(target) = notice.reply_session.as_ref() {
+                        self.core
+                            .record_feishu_session_message(&mid, target.clone());
+                    }
+                }
+                Err(e) => {
+                    log::warn!(
+                        "feishu: reply_file {fname} failed for {} (falling back to cards): {e}",
+                        notice.key
+                    );
+                    if continuation_cards.is_empty() {
+                        let fallback_plan = build_topic_delivery_plan(
+                            notice,
+                            OverflowMode::Cards,
+                            &self.cfg.web_base_url,
+                            None,
+                            &mut new_nonce,
+                        );
+                        continuation_cards = fallback_plan.continuation_cards;
+                    }
+                }
+            }
+        }
+        if !continuation_cards.is_empty() {
+            self.send_continuation_cards(
+                root_mid,
+                in_thread,
+                fallback_chat,
+                notice,
+                &continuation_cards,
+            )
+            .await;
+        }
+    }
+
+    async fn create_topic_anchor(
+        &self,
+        spec: &TopicAnchorSpec<'_>,
+        notice_key: &str,
+    ) -> Result<String, String> {
+        let anchor_key = idempotency_key(&format!("anc-{notice_key}"));
+        let mid = self
+            .lark
+            .send_card(spec.chat, spec.card, &anchor_key)
+            .await?;
+        self.core.upsert_notifier_thread(NotifierThreadEntry {
+            notifier_id: "feishu".into(),
+            thread_key: spec.thread_key.to_string(),
+            chat_id: spec.chat.to_string(),
+            root_message_id: mid.clone(),
+            external_thread_id: None,
+            active_session_id: spec.target.session_id.clone(),
+            pane_id: spec.target.pane_id.clone(),
+            anchor_sig: spec.sig.to_string(),
+            created_ms: spec.now,
+            updated_ms: spec.now,
+        });
+        self.core
+            .record_feishu_session_message(&mid, spec.target.clone());
+        self.core
+            .record_feishu_session_thread(&spec.target.session_id, &mid);
+        Ok(mid)
+    }
+
+    async fn ensure_topic_anchor(
+        &self,
+        spec: &TopicAnchorSpec<'_>,
+        notice_key: &str,
+    ) -> Result<String, String> {
+        if let Some(mut entry) = self
+            .core
+            .notifier_thread("feishu", spec.thread_key)
+            .filter(|e| e.chat_id == spec.chat)
+        {
+            let needs_patch =
+                entry.anchor_sig != spec.sig || entry.active_session_id != spec.target.session_id;
+            if needs_patch && spec.now.saturating_sub(entry.created_ms) < MAX_ANCHOR_PATCH_AGE_MS {
+                match self
+                    .lark
+                    .patch_card(&entry.root_message_id, spec.card)
+                    .await
+                {
+                    Ok(()) => {
+                        entry.anchor_sig = spec.sig.to_string();
+                        entry.active_session_id = spec.target.session_id.clone();
+                        entry.pane_id = spec.target.pane_id.clone();
+                        entry.updated_ms = spec.now;
+                        let root_mid = entry.root_message_id.clone();
+                        self.core.upsert_notifier_thread(entry);
+                        self.core
+                            .record_feishu_session_message(&root_mid, spec.target.clone());
+                        self.core
+                            .record_feishu_session_thread(&spec.target.session_id, &root_mid);
+                        return Ok(root_mid);
+                    }
+                    Err(e) if is_missing_root_error(&e) => {
+                        log::warn!(
+                            "feishu: topic anchor {} missing for {}, recreating: {e}",
+                            entry.root_message_id,
+                            spec.thread_key
+                        );
+                        self.core.remove_notifier_thread("feishu", spec.thread_key);
+                    }
+                    Err(e) => {
+                        log::warn!(
+                            "feishu: topic anchor patch {} failed for {}: {e}",
+                            entry.root_message_id,
+                            spec.thread_key
+                        );
+                        return Ok(entry.root_message_id);
+                    }
+                }
+            } else {
+                if entry.active_session_id != spec.target.session_id {
+                    entry.active_session_id = spec.target.session_id.clone();
+                    entry.pane_id = spec.target.pane_id.clone();
+                    entry.updated_ms = spec.now;
+                    self.core.upsert_notifier_thread(entry.clone());
+                }
+                self.core
+                    .record_feishu_session_message(&entry.root_message_id, spec.target.clone());
+                self.core
+                    .record_feishu_session_thread(&spec.target.session_id, &entry.root_message_id);
+                return Ok(entry.root_message_id);
+            }
+        }
+        self.create_topic_anchor(spec, notice_key).await
+    }
+
     async fn on_notice(&mut self, notice: Notice) {
         let now = starfane_proto::id::now_ms();
         if is_muted(self.core.feishu_muted_until(), now) {
             log::debug!("feishu: muted, skipping notice {}", notice.key);
             return;
         }
+        let key = idempotency_key(&notice.key);
+
+        // Branch A: Explicit P2P override chat (e.g., P2P fallback Agent replies route back to P2P).
+        if let Some(override_chat) = notice
+            .target_chat_override
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let override_chat = override_chat.to_string();
+            let plan = self.resolve_delivery_plan(&notice).await;
+            match self
+                .lark
+                .send_card(&override_chat, &plan.primary_card, &key)
+                .await
+            {
+                Ok(mid) => {
+                    if let Some(target) = notice.reply_session.as_ref() {
+                        self.core
+                            .record_feishu_session_message(&mid, target.clone());
+                    }
+                    self.send_plan_overflow(&mid, false, &override_chat, &notice, plan)
+                        .await;
+                }
+                Err(e) => log::warn!(
+                    "feishu: failed to send p2p notice {} to {}: {e}",
+                    notice.key,
+                    override_chat
+                ),
+            }
+            return;
+        }
+
+        // Branch B: Topic-Per-Pane mode (`1 pane = 1 topic`) with live anchor card `patch`.
+        if self.cfg.topic_mode && notice.pipeline_id.is_none() {
+            if let Some(target) = notice.reply_session.as_ref() {
+                let chat = self.cfg.chat_id.trim().to_string();
+                if chat.is_empty() {
+                    log::warn!(
+                        "feishu: chat_id not configured; dropping notice {}",
+                        notice.key
+                    );
+                    return;
+                }
+                let thread_key = crate::core::compute_thread_key(
+                    self.cfg.thread_scope,
+                    target.host_id.as_deref().unwrap_or("local"),
+                    target.pane_id.as_ref(),
+                    target.tmux_target.as_deref(),
+                    &target.session_id,
+                );
+                let hint = parsed_summary_hint(&notice);
+                let (anchor_card, anchor_sig) = build_pane_anchor_card(
+                    target,
+                    notice.kind,
+                    hint.as_deref(),
+                    &self.cfg.web_base_url,
+                );
+                let spec = TopicAnchorSpec {
+                    chat: &chat,
+                    thread_key: &thread_key,
+                    target,
+                    card: &anchor_card,
+                    sig: &anchor_sig,
+                    now,
+                };
+                let anchor_mid = match self.ensure_topic_anchor(&spec, &notice.key).await {
+                    Ok(mid) => mid,
+                    Err(e) => {
+                        log::warn!(
+                            "feishu: failed to create topic anchor for {}: {e}",
+                            notice.key
+                        );
+                        return;
+                    }
+                };
+                let plan = self.resolve_delivery_plan(&notice).await;
+                let effective_anchor = match self
+                    .lark
+                    .reply_card(&anchor_mid, &plan.primary_card, &key)
+                    .await
+                {
+                    Ok(mid) => {
+                        self.core
+                            .record_feishu_session_message(&mid, target.clone());
+                        self.core
+                            .record_feishu_session_message(&anchor_mid, target.clone());
+                        self.core
+                            .record_feishu_session_thread(&target.session_id, &anchor_mid);
+                        anchor_mid
+                    }
+                    Err(e) if is_missing_root_error(&e) => {
+                        log::warn!(
+                            "feishu: topic anchor {anchor_mid} deleted during reply for {}, recreating: {e}",
+                            notice.key
+                        );
+                        self.core.remove_notifier_thread("feishu", &thread_key);
+                        let fresh_anchor = match self
+                            .create_topic_anchor(&spec, &format!("{}-re", notice.key))
+                            .await
+                        {
+                            Ok(m) => m,
+                            Err(ce) => {
+                                log::warn!(
+                                    "feishu: failed recreating anchor for {}: {ce}",
+                                    notice.key
+                                );
+                                return;
+                            }
+                        };
+                        match self
+                            .lark
+                            .reply_card(&fresh_anchor, &plan.primary_card, &key)
+                            .await
+                        {
+                            Ok(mid) => {
+                                self.core
+                                    .record_feishu_session_message(&mid, target.clone());
+                                fresh_anchor
+                            }
+                            Err(re) => {
+                                log::warn!(
+                                    "feishu: reply under recreated anchor {fresh_anchor} failed for {}: {re}",
+                                    notice.key
+                                );
+                                return;
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        log::warn!(
+                            "feishu: topic reply for {} under anchor {anchor_mid} failed: {e}",
+                            notice.key
+                        );
+                        return;
+                    }
+                };
+                self.send_plan_overflow(&effective_anchor, true, &chat, &notice, plan)
+                    .await;
+                return;
+            }
+        }
+
+        // Branch C: Legacy pipeline threads or `topic_mode = false`.
         let cards = build_notice_cards(&notice, &mut new_nonce);
         let Some((primary_card, continuation_cards)) = cards.split_first() else {
             return;
         };
-        let key = idempotency_key(&notice.key);
         let thread = notice
             .pipeline_id
             .as_ref()
@@ -2207,40 +3501,11 @@ impl Adapter {
         }
 
         if let Some(root_mid) = thread_root {
-            for (idx, cont_card) in continuation_cards.iter().enumerate() {
-                let cont_key = continuation_idempotency_key(&notice.key, idx + 2);
-                let res = match self.lark.reply_card(&root_mid, cont_card, &cont_key).await {
-                    Err(e) if is_missing_root_error(&e) => {
-                        let chat = thread_chat
-                            .as_deref()
-                            .unwrap_or_else(|| self.cfg.chat_id.trim());
-                        if chat.is_empty() {
-                            Err(e)
-                        } else {
-                            self.lark.send_card(chat, cont_card, &cont_key).await
-                        }
-                    }
-                    other => other,
-                };
-                match res {
-                    Ok(mid) => {
-                        if let (Some(pid), Some(chat)) =
-                            (notice.pipeline_id.as_ref(), thread_chat.as_deref())
-                        {
-                            self.core.record_feishu_message(Some(pid), chat, &mid);
-                        }
-                        if let Some(target) = notice.reply_session.as_ref() {
-                            self.core
-                                .record_feishu_session_message(&mid, target.clone());
-                        }
-                    }
-                    Err(e) => log::warn!(
-                        "feishu: failed to send continuation part {} for {}: {e}",
-                        idx + 2,
-                        notice.key
-                    ),
-                }
-            }
+            let chat = thread_chat
+                .as_deref()
+                .unwrap_or_else(|| self.cfg.chat_id.trim());
+            self.send_continuation_cards(&root_mid, true, chat, &notice, continuation_cards)
+                .await;
         }
     }
 
@@ -2285,10 +3550,14 @@ impl Adapter {
             self.reject("message", &reason, detail);
             return;
         }
-        let ctx_session = [msg.parent_id.as_deref(), msg.root_id.as_deref()]
-            .into_iter()
-            .flatten()
-            .find_map(|id| self.core.session_for_feishu_message(id));
+        let ctx_session = [
+            msg.parent_id.as_deref(),
+            msg.root_id.as_deref(),
+            msg.thread_id.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        .find_map(|id| self.core.session_for_feishu_message(id));
         if !msg.p2p && msg.mentioned == Some(false) && ctx_session.is_none() {
             log::debug!("feishu: group message without @bot ignored");
             return;
@@ -2302,22 +3571,27 @@ impl Adapter {
             AUDIT_SOURCE,
             json!({ "event": "message", "text": text, "detail": detail }),
         );
-        let ctx_pipeline = [msg.root_id.as_deref(), msg.parent_id.as_deref()]
-            .into_iter()
-            .flatten()
-            .find_map(|id| self.core.pipeline_for_message(id));
-        let is_quote_reply = msg.root_id.is_some() || msg.parent_id.is_some();
+        let ctx_pipeline = [
+            msg.root_id.as_deref(),
+            msg.parent_id.as_deref(),
+            msg.thread_id.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        .find_map(|id| self.core.pipeline_for_message(id));
+        let is_quote_reply =
+            msg.root_id.is_some() || msg.parent_id.is_some() || msg.thread_id.is_some();
         let explicit_slash = text.trim_start().starts_with('/');
         let parsed = parse_text_command(&text);
         let starts_thread = matches!(parsed, Ok(TextCommand::Start { .. }));
-        let session_ctx_for_record = ctx_session.clone();
+        let mut session_ctx_for_record = ctx_session.clone();
         if let Some(target) = &session_ctx_for_record {
             self.core
                 .record_feishu_session_message(&msg.message_id, target.clone());
         }
         let reply = match (parsed, ctx_session) {
-            // In quote-replies to a session card (outside a pipeline card), forward natural text
-            // unless prefixed with `/`.
+            // In quote-replies or topic replies to a session card (outside a pipeline card),
+            // forward natural text unless prefixed with `/`.
             (Ok(cmd), Some(target))
                 if is_quote_reply && !explicit_slash && ctx_pipeline.is_none() =>
             {
@@ -2331,6 +3605,27 @@ impl Adapter {
             (Err(_), Some(target)) if !text.is_empty() => {
                 self.forward_quote_reply(&target, text).await
             }
+            (Err(_), None)
+                if msg.p2p
+                    && self.cfg.p2p_fallback_enabled
+                    && !explicit_slash
+                    && !text.is_empty() =>
+            {
+                match self.dispatch_p2p_fallback(&msg, text).await {
+                    Ok((ack, target)) => {
+                        session_ctx_for_record = Some(target);
+                        Ok(ack)
+                    }
+                    Err(e) => Err(e),
+                }
+            }
+            (Err(_), None) if !msg.p2p && is_quote_reply && !explicit_slash => Ok(
+                "ℹ️ 当前话题尚未绑定具体 Agent 窗格（测试卡片或手动新建的话题不会关联终端）。\n\
+                - 回复编码窗格：请在该窗格自动创建的话题内 `@机器人` 或用卡片输入框回复，或发 `回复 %pane 内容`\n\
+                - 对话兜底助手：请前往与机器人的 **1v1 单聊** 直接发送消息\n\
+                - 查看在线窗格与指令：发送 `状态` 或 `帮助`"
+                    .to_string(),
+            ),
             (Err(e), _) => Err(e),
         };
         let body = match reply {
@@ -2410,12 +3705,130 @@ impl Adapter {
                 }
             }
         }?;
+        self.core
+            .mark_feishu_reply_waiter(Some(&target.session_id), target.pane_id.as_ref());
         Ok(match outcome {
             DispatchOutcome::Delivered => format_forward_confirmation(target),
             DispatchOutcome::Unconfirmed(detail) => {
                 format_unconfirmed_confirmation(target, detail.as_deref())
             }
         })
+    }
+
+    async fn dispatch_p2p_fallback(
+        &self,
+        msg: &InboundMessage,
+        text: String,
+    ) -> Result<(String, crate::notice::SessionReplyTarget), String> {
+        let now = starfane_proto::id::now_ms();
+        if let Some(binding) = self.core.feishu_p2p_fallback() {
+            if let Ok(v) = self.run_cmd(DaemonCommand::GetState).await {
+                if let Ok(snap) = serde_json::from_value::<StateSnapshot>(v) {
+                    if let Some(live) = snap.sessions.iter().find(|s| {
+                        s.state != starfane_proto::SessionState::Ended
+                            && (s.session_id == binding.session_id
+                                || (binding.pane_id.is_some() && binding.pane_id == s.pane))
+                    }) {
+                        if live.state == starfane_proto::SessionState::Suspended {
+                            if let Err(e) = self.core.resume_session(&live.session_id).await {
+                                log::warn!(
+                                    "feishu: failed to wake suspended p2p fallback session {}: {}",
+                                    live.session_id,
+                                    e.message
+                                );
+                            }
+                        }
+                        self.core.set_feishu_p2p_fallback(FeishuP2pFallbackBinding {
+                            chat_id: msg.chat_id.clone(),
+                            pane_id: live.pane.clone(),
+                            session_id: live.session_id.clone(),
+                            updated_ms: now,
+                        });
+                        let target = session_reply_target_from_snapshot(live);
+                        self.core
+                            .record_feishu_session_message(&msg.message_id, target.clone());
+                        let ack = self.forward_quote_reply(&target, text).await?;
+                        return Ok((ack, target));
+                    }
+                }
+            }
+        }
+
+        let agent = parse_fallback_agent(&self.cfg.p2p_fallback_agent);
+        let cwd = {
+            let trimmed = self.cfg.p2p_fallback_cwd.trim();
+            if !trimmed.is_empty() {
+                trimmed.to_string()
+            } else {
+                std::env::var("HOME")
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| "/tmp".to_string())
+            }
+        };
+        let tmux_session = {
+            let trimmed = self.cfg.p2p_fallback_tmux_session.trim();
+            if trimmed.is_empty() {
+                "starfane-p2p".to_string()
+            } else {
+                trimmed.to_string()
+            }
+        };
+        let spawned = self
+            .run_cmd(DaemonCommand::SpawnSession {
+                agent,
+                host_id: Some(HostId::new("local")),
+                model: None,
+                effort: None,
+                project_root: Some(cwd.clone()),
+                tmux_session: Some(tmux_session),
+                name: Some("feishu-p2p".into()),
+                prompt: Some(text),
+                from_session: None,
+            })
+            .await?;
+        let sid_str = spawned
+            .get("session_id")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| "启动单聊兜底助手失败：未返回 session_id".to_string())?;
+        let sid = SessionId::new(sid_str);
+        let pane = spawned
+            .get("pane_id")
+            .or_else(|| spawned.get("pane"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .map(PaneId::new);
+        let tmux_target = spawned
+            .get("tmux_target")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        let tmux_label = spawned
+            .get("tmux_label")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .or_else(|| tmux_target.clone());
+        let mut target =
+            crate::notice::SessionReplyTarget::basic(sid.clone(), pane.clone(), tmux_label, agent);
+        target.host_id = Some("local".to_string());
+        target.cwd = Some(cwd);
+        target.tmux_target = tmux_target;
+
+        self.core.set_feishu_p2p_fallback(FeishuP2pFallbackBinding {
+            chat_id: msg.chat_id.clone(),
+            pane_id: pane,
+            session_id: sid,
+            updated_ms: now,
+        });
+        self.core
+            .record_feishu_session_message(&msg.message_id, target.clone());
+        Ok((
+            format!(
+                "🚀 已启动单聊兜底助手（{}），正在处理并将在完成后直接回复到本单聊",
+                format_session_place(&target)
+            ),
+            target,
+        ))
     }
 
     async fn resolve_card_session_target(
@@ -2453,25 +3866,20 @@ impl Adapter {
                         })
                     });
                 if let Some(s) = matched {
-                    return Ok(crate::notice::SessionReplyTarget {
-                        session_id: s.session_id.clone(),
-                        pane_id: s.pane.clone(),
-                        tmux_label: s.tmux_label.clone().or_else(|| s.tmux_target.clone()),
-                        agent: s.agent,
-                    });
+                    return Ok(session_reply_target_from_snapshot(s));
                 }
             }
         }
-        Ok(crate::notice::SessionReplyTarget {
-            session_id: SessionId::new(
+        Ok(crate::notice::SessionReplyTarget::basic(
+            SessionId::new(
                 sid_opt
                     .map(str::to_string)
                     .unwrap_or_else(|| format!("tmux-{}", pane_opt.unwrap_or(""))),
             ),
-            pane_id: pane_opt.map(PaneId::new),
-            tmux_label: None,
-            agent: starfane_proto::AgentKind::Agy,
-        })
+            pane_opt.map(PaneId::new),
+            None,
+            starfane_proto::AgentKind::Agy,
+        ))
     }
 
     async fn exec_text(
@@ -2524,6 +3932,11 @@ impl Adapter {
                         }
                     }
                 };
+                let (waiter_sid, waiter_pane) = match &target {
+                    DispatchTarget::Session { id } => (Some(id.clone()), None),
+                    DispatchTarget::Pane { id } => (None, Some(id.clone())),
+                    DispatchTarget::Stage { .. } => (None, None),
+                };
                 let report = self
                     .run_cmd(DaemonCommand::Dispatch {
                         target,
@@ -2533,6 +3946,10 @@ impl Adapter {
                         interactive: false,
                     })
                     .await?;
+                if report.get("status").and_then(Value::as_str) != Some("failed") {
+                    self.core
+                        .mark_feishu_reply_waiter(waiter_sid.as_ref(), waiter_pane.as_ref());
+                }
                 Ok(format!(
                     "📨 已投递：{} · {}",
                     report["level"].as_str().unwrap_or("?"),
@@ -2735,11 +4152,16 @@ impl Adapter {
             "open_id": action.operator_open_id, "chat_id": action.chat_id,
             "message_id": action.message_id, "op": value.op, "nonce": value.nonce
         });
+        let is_p2p_chat = action.chat_id.as_deref().is_some_and(|c| {
+            self.core
+                .feishu_p2p_fallback()
+                .is_some_and(|b| b.chat_id == c)
+        });
         if let Err(reason) = authorize(
             &self.cfg,
             &action.operator_open_id,
             action.chat_id.as_deref(),
-            false,
+            is_p2p_chat,
         ) {
             self.reject("card_action", &reason, detail);
             return;
@@ -2771,6 +4193,10 @@ impl Adapter {
             AUDIT_SOURCE,
             json!({ "event": "card_action", "detail": detail }),
         );
+        if value.op == "expand_page" {
+            self.handle_expand_page(&action, &value, is_p2p_chat).await;
+            return;
+        }
         let pipeline_id = value
             .pipeline_id
             .as_deref()
@@ -2852,6 +4278,81 @@ impl Adapter {
         }
     }
 
+    async fn handle_expand_page(
+        &self,
+        action: &CardAction,
+        value: &ActionValue,
+        is_p2p_chat: bool,
+    ) {
+        let Some(page_id) = value
+            .page_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            self.reply_for_card(action, None, None, "❌ 缺少分页标识 `page_id`")
+                .await;
+            return;
+        };
+        let page_num = value.page.unwrap_or(2);
+        let Some(entry) = self.paged_outputs.get(page_id) else {
+            self.reply_for_card(
+                action,
+                None,
+                None,
+                "⚠️ 该长输出分页缓存已过期（服务可能已重启），请前往 Web 控制台或终端查看全文",
+            )
+            .await;
+            return;
+        };
+        let Some(page_card) = build_paged_output_card(entry, page_id, page_num, &mut new_nonce)
+        else {
+            self.reply_for_card(
+                action,
+                None,
+                None,
+                &format!(
+                    "⚠️ 请求的页码第 {page_num} 页超出范围（共 {} 页）",
+                    entry.chunks.len()
+                ),
+            )
+            .await;
+            return;
+        };
+        let page_key = idempotency_key(&format!("pg-{page_id}-{page_num}"));
+        let send_res = if let Some(mid) = action.message_id.as_deref() {
+            self.lark
+                .reply_card_in(mid, &page_card, &page_key, !is_p2p_chat)
+                .await
+        } else if let Some(chat) = action.chat_id.as_deref().filter(|s| !s.is_empty()) {
+            self.lark.send_card(chat, &page_card, &page_key).await
+        } else if !self.cfg.chat_id.trim().is_empty() {
+            self.lark
+                .send_card(self.cfg.chat_id.trim(), &page_card, &page_key)
+                .await
+        } else {
+            Err("no target to send expanded page".to_string())
+        };
+        match send_res {
+            Ok(reply_mid) => {
+                if let Some(target) = &entry.reply_session {
+                    self.core
+                        .record_feishu_session_message(&reply_mid, target.clone());
+                }
+            }
+            Err(e) => {
+                log::warn!("feishu: expand_page {page_id} p{page_num} failed: {e}");
+                self.reply_for_card(
+                    action,
+                    None,
+                    entry.reply_session.as_ref(),
+                    &format!("❌ 发送第 {page_num} 页卡片失败：{e}"),
+                )
+                .await;
+            }
+        }
+    }
+
     async fn reply_for_card(
         &self,
         action: &CardAction,
@@ -2915,6 +4416,7 @@ pub async fn run(core: Core) {
         lark,
         cfg,
         seen: Dedupe::new(DEDUPE_CAPACITY),
+        paged_outputs: PagedOutputs::default(),
     };
     let mut events_open = true;
     loop {
@@ -2956,6 +4458,7 @@ mod tests {
             actions: vec![],
             binding_form: vec![],
             reply_session: None,
+            target_chat_override: None,
         }
     }
 
@@ -2983,6 +4486,7 @@ mod tests {
             chat_id: "oc_main".into(),
             allow_open_ids: vec!["ou_me".into()],
             allow_chat_ids: vec!["oc_team".into()],
+            ..FeishuConfig::default()
         }
     }
 
@@ -3349,6 +4853,8 @@ mod tests {
             finding_id: Some("F-1".into()),
             session_id: None,
             pane_id: None,
+            page_id: None,
+            page: None,
             nonce: "n".into(),
         };
         let pid = Some(PipelineId::new("P-1"));
@@ -3712,12 +5218,12 @@ mod tests {
             other => panic!("unexpected cmd: {other:?}"),
         }
 
-        let target = crate::notice::SessionReplyTarget {
-            session_id: SessionId::new("agy-42"),
-            pane_id: Some(PaneId::new("%42")),
-            tmux_label: Some("learning-cloud-server".into()),
-            agent: starfane_proto::AgentKind::Agy,
-        };
+        let target = crate::notice::SessionReplyTarget::basic(
+            SessionId::new("agy-42"),
+            Some(PaneId::new("%42")),
+            Some("learning-cloud-server".into()),
+            starfane_proto::AgentKind::Agy,
+        );
         assert_eq!(
             format_forward_confirmation(&target),
             "✅ 已转发给 agy · learning-cloud-server (%42)"
@@ -3890,6 +5396,10 @@ echo "{{\"data\":{{\"message_id\":\"om_msg_${{n}}\"}}}}"
                 chat_id: "oc_main".into(),
                 allow_open_ids: vec!["ou_me".into()],
                 allow_chat_ids: vec![],
+                topic_mode: false,
+                overflow_mode: OverflowMode::Cards,
+                p2p_fallback_enabled: false,
+                ..FeishuConfig::default()
             },
             ..Default::default()
         };
@@ -3907,14 +5417,15 @@ echo "{{\"data\":{{\"message_id\":\"om_msg_${{n}}\"}}}}"
             lark,
             cfg: cfg.feishu.clone(),
             seen: Dedupe::new(64),
+            paged_outputs: PagedOutputs::default(),
         };
 
-        let target = crate::notice::SessionReplyTarget {
-            session_id: SessionId::new("sess-thread-1"),
-            pane_id: Some(PaneId::new("%11")),
-            tmux_label: Some("main-dev".into()),
-            agent: starfane_proto::AgentKind::Claude,
-        };
+        let target = crate::notice::SessionReplyTarget::basic(
+            SessionId::new("sess-thread-1"),
+            Some(PaneId::new("%11")),
+            Some("main-dev".into()),
+            starfane_proto::AgentKind::Claude,
+        );
         let mk_notice = |key: &str| Notice {
             key: key.into(),
             kind: NoticeKind::TurnComplete,
@@ -3926,6 +5437,7 @@ echo "{{\"data\":{{\"message_id\":\"om_msg_${{n}}\"}}}}"
             actions: vec![],
             binding_form: vec![],
             reply_session: Some(target.clone()),
+            target_chat_override: None,
         };
 
         // 1st notice: no existing thread → sends top-level card (om_msg_1) and records thread root.
@@ -4007,12 +5519,12 @@ echo "{{\"data\":{{\"message_id\":\"om_msg_${{n}}\"}}}}"
 
     #[test]
     fn build_notice_cards_keeps_5000_chars_in_one_card_and_splits_30000_chars_losslessly() {
-        let target = crate::notice::SessionReplyTarget {
-            session_id: SessionId::new("7d7da2f3-b998-4a47-a6ce-c34175f0dba7"),
-            pane_id: Some(PaneId::new("mac-xiling:%41")),
-            tmux_label: Some("opensource-nikon-apk".into()),
-            agent: starfane_proto::AgentKind::Agy,
-        };
+        let target = crate::notice::SessionReplyTarget::basic(
+            SessionId::new("7d7da2f3-b998-4a47-a6ce-c34175f0dba7"),
+            Some(PaneId::new("mac-xiling:%41")),
+            Some("opensource-nikon-apk".into()),
+            starfane_proto::AgentKind::Agy,
+        );
 
         // 1. 5000+ chars (~8KB) -> single concise card with full text inside panel.
         let msg_5k = format!("总结第一行\n{}", "排查记录条目 ABCDEFGH。\n".repeat(320));
@@ -4030,6 +5542,7 @@ echo "{{\"data\":{{\"message_id\":\"om_msg_${{n}}\"}}}}"
             actions: vec![],
             binding_form: vec![],
             reply_session: Some(target.clone()),
+            target_chat_override: None,
         };
         let cards_5k = build_notice_cards(&n_5k, &mut counter());
         assert_eq!(cards_5k.len(), 1);
@@ -4063,6 +5576,7 @@ echo "{{\"data\":{{\"message_id\":\"om_msg_${{n}}\"}}}}"
             actions: vec![],
             binding_form: vec![],
             reply_session: Some(target),
+            target_chat_override: None,
         };
         let cards_30k = build_notice_cards(&n_30k, &mut counter());
         assert!(cards_30k.len() >= 3, "cards={}", cards_30k.len());
@@ -4197,6 +5711,10 @@ echo "{{\"data\":{{\"message_id\":\"om_c_${{n}}\"}}}}"
                 chat_id: "oc_main".into(),
                 allow_open_ids: vec!["ou_me".into()],
                 allow_chat_ids: vec![],
+                topic_mode: false,
+                overflow_mode: OverflowMode::Cards,
+                p2p_fallback_enabled: false,
+                ..FeishuConfig::default()
             },
             ..Default::default()
         };
@@ -4214,14 +5732,15 @@ echo "{{\"data\":{{\"message_id\":\"om_c_${{n}}\"}}}}"
             lark,
             cfg: cfg.feishu.clone(),
             seen: Dedupe::new(64),
+            paged_outputs: PagedOutputs::default(),
         };
 
-        let target = crate::notice::SessionReplyTarget {
-            session_id: SessionId::new("7d7da2f3-b998-4a47-a6ce-c34175f0dba7"),
-            pane_id: Some(PaneId::new("%99991")),
-            tmux_label: Some("opensource-nikon-apk".into()),
-            agent: starfane_proto::AgentKind::Agy,
-        };
+        let target = crate::notice::SessionReplyTarget::basic(
+            SessionId::new("7d7da2f3-b998-4a47-a6ce-c34175f0dba7"),
+            Some(PaneId::new("%99991")),
+            Some("opensource-nikon-apk".into()),
+            starfane_proto::AgentKind::Agy,
+        );
         let long_body = format!(
             "**窗口**：opensource-nikon-apk\n**状态**：回合结束\n\n**最后一轮输出**：\n{}",
             "详细输出记录正文行 1234567890。\n".repeat(600)
@@ -4238,6 +5757,7 @@ echo "{{\"data\":{{\"message_id\":\"om_c_${{n}}\"}}}}"
             actions: vec![],
             binding_form: vec![],
             reply_session: Some(target.clone()),
+            target_chat_override: None,
         };
         adapter.on_notice(notice).await;
 
@@ -4288,6 +5808,491 @@ echo "{{\"data\":{{\"message_id\":\"om_c_${{n}}\"}}}}"
             Some(target.session_id)
         );
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn setup_mock_topic_adapter(
+        tag: &str,
+        mut feishu_cfg_override: impl FnMut(&mut FeishuConfig),
+    ) -> (
+        std::path::PathBuf,
+        std::path::PathBuf,
+        std::path::PathBuf,
+        Core,
+        Adapter,
+    ) {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("starfane-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let log_file = dir.join("calls.log");
+        let count_file = dir.join("count");
+        let fail_doc_flag = dir.join("fail_doc");
+        let script = dir.join("fake-lark-cli");
+        std::fs::write(
+            &script,
+            format!(
+                r#"#!/bin/bash
+set -e
+LOG="{log}"
+CNT="{cnt}"
+FAIL_DOC="{fail_doc}"
+n=0
+if [ -f "$CNT" ]; then n=$(cat "$CNT"); fi
+n=$((n + 1))
+echo "$n" > "$CNT"
+if [ "$1" = "docs" ] && [ "$2" = "+create" ]; then
+  cat >/dev/null || true
+  echo "CALL#$n|$*" >> "$LOG"
+  if [ -f "$FAIL_DOC" ]; then
+    echo "docs quota denied" >&2
+    exit 1
+  fi
+  echo '{{"ok":true,"data":{{"document":{{"document_id":"docx_mock","url":"https://feishu.cn/docx/docx_mock"}}}}}}'
+  exit 0
+fi
+if [ "$1" = "im" ] && [ "$2" = "messages" ] && [ "$3" = "patch" ]; then
+  echo "CALL#$n|$*" >> "$LOG"
+  echo '{{"code":0}}'
+  exit 0
+fi
+prev=""
+for arg in "$@"; do
+  if [ "$prev" = "--file" ]; then
+    test -f "$arg" || (echo "missing staged file: $arg" >&2; exit 2)
+  fi
+  prev="$arg"
+done
+echo "CALL#$n|$*" >> "$LOG"
+echo "{{\"data\":{{\"message_id\":\"om_t_${{n}}\"}}}}"
+"#,
+                log = log_file.display(),
+                cnt = count_file.display(),
+                fail_doc = fail_doc_flag.display(),
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut fcfg = FeishuConfig {
+            enabled: true,
+            lark_cli: script.to_string_lossy().into_owned(),
+            chat_id: "oc_topic_main".into(),
+            allow_open_ids: vec!["ou_me".into()],
+            allow_chat_ids: vec!["oc_topic_main".into()],
+            topic_mode: true,
+            thread_scope: crate::config::ThreadScope::Pane,
+            overflow_mode: OverflowMode::Web,
+            web_base_url: "http://10.144.144.2:7878".into(),
+            p2p_fallback_enabled: true,
+            ..FeishuConfig::default()
+        };
+        feishu_cfg_override(&mut fcfg);
+        let cfg = crate::config::StarfaneConfig {
+            feishu: fcfg.clone(),
+            ..Default::default()
+        };
+        let core = Core::new(&crate::DaemonConfig {
+            socket: dir.join("starfane.sock"),
+            state_dir: dir.join("state"),
+            web_dir: None,
+            config: cfg,
+            foreground: true,
+        })
+        .unwrap();
+        let lark = Arc::new(LarkCli::new(&fcfg));
+        let adapter = Adapter {
+            core: core.clone(),
+            lark,
+            cfg: fcfg,
+            seen: Dedupe::new(64),
+            paged_outputs: PagedOutputs::default(),
+        };
+        (dir, log_file, fail_doc_flag, core, adapter)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn topic_mode_pane_anchor_creates_patches_and_reuses_across_clear() {
+        let (dir, log_file, _, core, mut adapter) =
+            setup_mock_topic_adapter("topic-anchor", |_| {});
+        let mut target = crate::notice::SessionReplyTarget::basic(
+            SessionId::new("sess-a"),
+            Some(PaneId::new("%51")),
+            Some("main-dev".into()),
+            AgentKind::Agy,
+        );
+        target.host_id = Some("local".into());
+        target.cwd = Some("/tmp/repo".into());
+        target.tmux_target = Some("main:dev.0".into());
+        target.state_label = Some("空闲".into());
+
+        let mk = |key: &str, t: &crate::notice::SessionReplyTarget, body: &str| Notice {
+            key: key.into(),
+            kind: NoticeKind::TurnComplete,
+            title: "✅ agy · main-dev (%51) 本轮完成".into(),
+            body_md: format!(
+                "**窗口**：main-dev\n**状态**：回合结束\n\n**最后一轮输出**：\n{body}"
+            ),
+            pipeline_id: None,
+            session_id: Some(t.session_id.clone()),
+            review_id: None,
+            actions: vec![],
+            binding_form: vec![],
+            reply_session: Some(t.clone()),
+            target_chat_override: None,
+        };
+
+        // 1st notice -> creates anchor card (om_t_1) + in-thread reply (om_t_2).
+        adapter.on_notice(mk("k1", &target, "已完成检查")).await;
+        let thread_entry = core
+            .notifier_thread("feishu", "pane:local:%51")
+            .expect("anchor persisted");
+        assert_eq!(thread_entry.root_message_id, "om_t_1");
+        assert_eq!(thread_entry.active_session_id, SessionId::new("sess-a"));
+
+        // 2nd notice with identical summary/state -> skips redundant patch, replies under om_t_1.
+        adapter.on_notice(mk("k2", &target, "已完成检查")).await;
+
+        // 3rd notice after `/clear` (new session_id on same pane `%51`, new state/summary) ->
+        // patches om_t_1 in place and reuses the SAME topic root!
+        let mut target_after_clear = target.clone();
+        target_after_clear.session_id = SessionId::new("sess-b");
+        target_after_clear.state_label = Some("等待审批".into());
+        let mut n3 = mk("k3", &target_after_clear, "请确认继续修改");
+        n3.kind = NoticeKind::Blocked;
+        adapter.on_notice(n3).await;
+
+        let updated = core
+            .notifier_thread("feishu", "pane:local:%51")
+            .expect("anchor still tracked");
+        assert_eq!(updated.root_message_id, "om_t_1");
+        assert_eq!(updated.active_session_id, SessionId::new("sess-b"));
+        assert_eq!(
+            core.resolve_feishu_thread_target("om_t_2")
+                .map(|r| r.session_id),
+            Some(SessionId::new("sess-a"))
+        );
+
+        // Verify thread_id in InboundMessage extracts and resolves to this topic's session.
+        let inbound = extract_message(&json!({
+            "message_id": "om_in_9",
+            "chat_id": "oc_topic_main",
+            "chat_type": "group",
+            "thread_id": "om_t_1",
+            "message_type": "text",
+            "content": "{\"text\":\"继续\"}"
+        }))
+        .unwrap();
+        assert_eq!(inbound.thread_id.as_deref(), Some("om_t_1"));
+        assert_eq!(
+            core.resolve_feishu_thread_target("om_t_1")
+                .map(|r| r.session_id),
+            Some(SessionId::new("sess-b"))
+        );
+
+        let calls = std::fs::read_to_string(&log_file).unwrap();
+        let send_count = calls
+            .lines()
+            .filter(|l| l.contains("+messages-send"))
+            .count();
+        let patch_count = calls
+            .lines()
+            .filter(|l| l.contains("messages patch"))
+            .count();
+        assert_eq!(send_count, 1, "only 1 anchor send expected:\n{calls}");
+        assert_eq!(patch_count, 1, "only 1 patch on change expected:\n{calls}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn topic_delivery_plan_three_tiers_and_overflow_modes() {
+        let target = crate::notice::SessionReplyTarget::basic(
+            SessionId::new("sess:with/special"),
+            Some(PaneId::new("%1")),
+            Some("demo".into()),
+            AgentKind::Agy,
+        );
+        let mk = |body: &str| Notice {
+            key: "n-tier".into(),
+            kind: NoticeKind::TurnComplete,
+            title: "✅ 输出测试".into(),
+            body_md: format!("**窗口**：demo\n**状态**：回合结束\n\n**最后一轮输出**：\n{body}"),
+            pipeline_id: None,
+            session_id: Some(target.session_id.clone()),
+            review_id: None,
+            actions: vec![],
+            binding_form: vec![],
+            reply_session: Some(target.clone()),
+            target_chat_override: None,
+        };
+
+        // Tier 1 (Short) -> inline markdown directly without `collapsible_panel`.
+        let short_plan = build_topic_delivery_plan(
+            &mk("编译全部通过。\n共修改 2 个文件。"),
+            OverflowMode::Web,
+            "http://10.144.144.2:7878",
+            None,
+            &mut counter(),
+        );
+        let short_json = short_plan.primary_card.to_string();
+        assert!(short_json.contains("编译全部通过"));
+        assert!(!short_json.contains("collapsible_panel"));
+        assert!(short_plan.paged_entry.is_none());
+
+        // Tier 2 (Medium ~2k chars) -> 1 collapsed panel, no pagination buttons.
+        let med_text = "检查条目 OK。\n".repeat(180);
+        let med_plan = build_topic_delivery_plan(
+            &mk(&med_text),
+            OverflowMode::Web,
+            "http://10.144.144.2:7878",
+            None,
+            &mut counter(),
+        );
+        assert!(med_plan
+            .primary_card
+            .to_string()
+            .contains("collapsible_panel"));
+        assert!(!med_plan.primary_card.to_string().contains("expand_page"));
+        assert!(med_plan.paged_entry.is_none());
+
+        // Tier 3 (Oversized ~24k chars): Web mode -> Page 1 panel + expand_page + Web open_url.
+        let huge_text = "长输出诊断记录 Line 0123456789 ABCDEFGHIJKLMNOPQRSTUVWXYZ。\n".repeat(380);
+        assert!(huge_text.chars().count() > MEDIUM_OUTPUT_FOLD_CHARS);
+        let web_plan = build_topic_delivery_plan(
+            &mk(&huge_text),
+            OverflowMode::Web,
+            "http://10.144.144.2:7878",
+            None,
+            &mut counter(),
+        );
+        let web_json = web_plan.primary_card.to_string();
+        assert!(web_json.contains("expand_page"), "{web_json}");
+        assert!(web_json.contains("展开第 2/"), "{web_json}");
+        assert!(web_json.contains("http://10.144.144.2:7878/#/workspace/sess%3Awith%2Fspecial"));
+        let (pid, entry) = web_plan.paged_entry.expect("paged entry recorded");
+        let page2 = build_paged_output_card(&entry, &pid, 2, &mut counter()).unwrap();
+        assert!(page2.to_string().contains("\"expanded\":true"));
+
+        // Attachment mode -> .md attachment payload produced cleanly.
+        let att_plan = build_topic_delivery_plan(
+            &mk(&huge_text),
+            OverflowMode::Attachment,
+            "",
+            None,
+            &mut counter(),
+        );
+        let (fname, md) = att_plan.attachment_md.expect("attachment planned");
+        assert!(fname.ends_with(".md"));
+        assert!(md.contains("长输出诊断记录"));
+
+        // Doc mode -> requests doc creation first, then embeds `open_url` when URL exists.
+        let doc_req_plan =
+            build_topic_delivery_plan(&mk(&huge_text), OverflowMode::Doc, "", None, &mut counter());
+        assert!(doc_req_plan.doc_request.is_some());
+        let doc_done_plan = build_topic_delivery_plan(
+            &mk(&huge_text),
+            OverflowMode::Doc,
+            "",
+            Some("https://feishu.cn/docx/xyz"),
+            &mut counter(),
+        );
+        assert!(doc_done_plan
+            .primary_card
+            .to_string()
+            .contains("https://feishu.cn/docx/xyz"));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn adapter_overflow_doc_fallback_and_expand_page_callback() {
+        // 1. Doc mode with failing `docs +create` falls back cleanly to `.md` attachment upload.
+        let (dir, log_file, fail_doc_flag, _core, mut adapter) =
+            setup_mock_topic_adapter("doc-fallback", |c| {
+                c.overflow_mode = OverflowMode::Doc;
+            });
+        std::fs::write(&fail_doc_flag, "1").unwrap();
+        let mut target = crate::notice::SessionReplyTarget::basic(
+            SessionId::new("sess-doc"),
+            Some(PaneId::new("%77")),
+            Some("docs".into()),
+            AgentKind::Claude,
+        );
+        target.host_id = Some("local".into());
+        let huge = "文档降级验证内容 XYZ1234567890。\n".repeat(420);
+        let n_doc = Notice {
+            key: "doc-fall-1".into(),
+            kind: NoticeKind::TurnComplete,
+            title: "✅ 文档降级测试".into(),
+            body_md: format!("**窗口**：docs\n**状态**：回合结束\n\n**最后一轮输出**：\n{huge}"),
+            pipeline_id: None,
+            session_id: Some(target.session_id.clone()),
+            review_id: None,
+            actions: vec![],
+            binding_form: vec![],
+            reply_session: Some(target.clone()),
+            target_chat_override: None,
+        };
+        adapter.on_notice(n_doc).await;
+        let doc_calls = std::fs::read_to_string(&log_file).unwrap();
+        assert!(doc_calls.contains("docs +create"), "{doc_calls}");
+        assert!(
+            doc_calls.contains("--file doc-fall-1.md"),
+            "must fall back to staged .md file attachment:\n{doc_calls}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // 2. Web mode + `expand_page` callback sends Page 2 card in-thread.
+        let (dir2, log2, _, _core2, mut adapter2) = setup_mock_topic_adapter("expand-page", |c| {
+            c.overflow_mode = OverflowMode::Web;
+        });
+        let n_web = Notice {
+            key: "web-page-1".into(),
+            kind: NoticeKind::TurnComplete,
+            title: "✅ 分页回调测试".into(),
+            body_md: format!("**窗口**：docs\n**状态**：回合结束\n\n**最后一轮输出**：\n{huge}"),
+            pipeline_id: None,
+            session_id: Some(target.session_id.clone()),
+            review_id: None,
+            actions: vec![],
+            binding_form: vec![],
+            reply_session: Some(target),
+            target_chat_override: None,
+        };
+        adapter2.on_notice(n_web).await;
+        let page_id = adapter2
+            .paged_outputs
+            .order
+            .front()
+            .expect("page entry stored")
+            .clone();
+        adapter2
+            .on_card(&json!({
+                "event_id": "ev_pg_2",
+                "operator_id": "ou_me",
+                "chat_id": "oc_topic_main",
+                "message_id": "om_t_2",
+                "action_tag": "button",
+                "action_value": {
+                    "starfane": 1,
+                    "op": "expand_page",
+                    "page_id": page_id,
+                    "page": 2,
+                    "nonce": "pgnonce2"
+                }
+            }))
+            .await;
+        let web_calls = std::fs::read_to_string(&log2).unwrap();
+        assert!(
+            web_calls.contains("第 2/") && web_calls.contains("+messages-reply"),
+            "expected Page 2 card reply:\n{web_calls}"
+        );
+        let _ = std::fs::remove_dir_all(&dir2);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn p2p_override_and_fallback_routing_stay_out_of_topic_group() {
+        let (dir, log_file, _, core, mut adapter) = setup_mock_topic_adapter("p2p-route", |_| {});
+        let mut p2p_target = crate::notice::SessionReplyTarget::basic(
+            SessionId::new("sess-p2p-1"),
+            Some(PaneId::new("%88")),
+            Some("starfane-p2p".into()),
+            AgentKind::Agy,
+        );
+        p2p_target.host_id = Some("local".into());
+        core.set_feishu_p2p_fallback(FeishuP2pFallbackBinding {
+            chat_id: "oc_p2p_chat".into(),
+            pane_id: p2p_target.pane_id.clone(),
+            session_id: p2p_target.session_id.clone(),
+            updated_ms: 1000,
+        });
+
+        let n_p2p = Notice {
+            key: "p2p-turn-1".into(),
+            kind: NoticeKind::TurnComplete,
+            title: "✅ agy · starfane-p2p (%88) 本轮完成".into(),
+            body_md:
+                "**窗口**：starfane-p2p\n**状态**：回合结束\n\n**最后一轮输出**：\n单聊助手已就绪"
+                    .into(),
+            pipeline_id: None,
+            session_id: Some(p2p_target.session_id.clone()),
+            review_id: None,
+            actions: vec![],
+            binding_form: vec![],
+            reply_session: Some(p2p_target.clone()),
+            target_chat_override: Some("oc_p2p_chat".into()),
+        };
+        adapter.on_notice(n_p2p).await;
+
+        assert!(
+            core.notifier_thread("feishu", "pane:local:%88").is_none(),
+            "P2P notice must NOT create a Topic Group anchor"
+        );
+        assert_eq!(
+            core.session_for_feishu_message("om_t_1")
+                .map(|t| t.session_id),
+            Some(p2p_target.session_id)
+        );
+        let calls = std::fs::read_to_string(&log_file).unwrap();
+        assert!(calls.contains("--chat-id oc_p2p_chat"), "{calls}");
+        assert!(!calls.contains("oc_topic_main"), "{calls}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn topic_test_card_uses_three_tier_layout() {
+        let short =
+            build_topic_test_card("短测试消息", OverflowMode::Web, "http://10.144.144.3:7878");
+        let short_s = short.to_string();
+        assert!(short_s.contains("短测试消息"), "{short_s}");
+        assert!(
+            !short_s.contains("collapsible_panel"),
+            "short test card should render inline without collapsing:\n{short_s}"
+        );
+
+        let med = build_topic_test_card(
+            &"中等测试输出内容一行。\n".repeat(120),
+            OverflowMode::Web,
+            "http://10.144.144.3:7878",
+        );
+        let med_s = med.to_string();
+        assert!(med_s.contains("collapsible_panel"), "{med_s}");
+        assert!(!med_s.contains("open_url"));
+
+        let huge = build_topic_test_card(
+            &"超长测试文本行 ABCDEFGH。\n".repeat(600),
+            OverflowMode::Web,
+            "http://10.144.144.3:7878",
+        );
+        let huge_s = huge.to_string();
+        assert!(huge_s.contains("open_url"), "{huge_s}");
+        assert!(huge_s.contains("http://10.144.144.3:7878/#/workspace"));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn unbound_group_topic_reply_returns_friendly_guidance() {
+        let (dir, log_file, _, _core, mut adapter) =
+            setup_mock_topic_adapter("unbound-topic", |_| {});
+        let payload = json!({
+            "message_id": "om_unbound_q1",
+            "chat_id": "oc_topic_main",
+            "chat_type": "group",
+            "sender_id": "ou_me",
+            "sender_type": "user",
+            "message_type": "text",
+            "root_id": "om_test_card_unmapped",
+            "reply_to": "om_test_card_unmapped",
+            "mentions": [{"key": "@_user_1", "name": "bot"}],
+            "content": "{\"text\":\"@_user_1 你输出一个长文本试试呢\"}"
+        });
+        adapter.on_message(&payload).await;
+        let calls = std::fs::read_to_string(&log_file).unwrap();
+        assert!(
+            calls.contains("当前话题尚未绑定具体 Agent 窗格"),
+            "expected friendly guidance instead of syntax error:\n{calls}"
+        );
+        assert!(
+            !calls.contains("无法识别的指令"),
+            "must not emit raw syntax error on unbound topic reply:\n{calls}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

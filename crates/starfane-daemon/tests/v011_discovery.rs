@@ -669,12 +669,12 @@ async fn auth_free_tailscale_mode_exposes_health_state_models_and_subagent_trans
     // Also verify Feishu quote-reply session mapping persistence helper.
     core.record_feishu_session_message(
         "om_test_card_99",
-        starfane_daemon::notice::SessionReplyTarget {
-            session_id: SessionId::new("sub-worker-1"),
-            pane_id: Some(PaneId::new("%41")),
-            tmux_label: Some("learning-workflow".into()),
-            agent: AgentKind::Agy,
-        },
+        starfane_daemon::notice::SessionReplyTarget::basic(
+            SessionId::new("sub-worker-1"),
+            Some(PaneId::new("%41")),
+            Some("learning-workflow".into()),
+            AgentKind::Agy,
+        ),
     );
     let mapped = core
         .session_for_feishu_message("om_test_card_99")
@@ -875,12 +875,12 @@ exit 0
         .record_feishu_session_thread(&legacy_sid, "om_legacy_root_12");
     env.core.record_feishu_session_message(
         "om_legacy_root_12",
-        starfane_daemon::notice::SessionReplyTarget {
-            session_id: legacy_sid.clone(),
-            pane_id: Some(PaneId::new("%12")),
-            tmux_label: Some("main-dev".into()),
-            agent: AgentKind::Claude,
-        },
+        starfane_daemon::notice::SessionReplyTarget::basic(
+            legacy_sid.clone(),
+            Some(PaneId::new("%12")),
+            Some("main-dev".into()),
+            AgentKind::Claude,
+        ),
     );
     env.core
         .ingest(emit(

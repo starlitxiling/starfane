@@ -16,6 +16,40 @@ pub struct SessionReplyTarget {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tmux_label: Option<String>,
     pub agent: AgentKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_display_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tmux_target: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state_label: Option<String>,
+}
+
+impl SessionReplyTarget {
+    pub fn basic(
+        session_id: SessionId,
+        pane_id: Option<PaneId>,
+        tmux_label: Option<String>,
+        agent: AgentKind,
+    ) -> Self {
+        Self {
+            session_id,
+            pane_id,
+            tmux_label,
+            agent,
+            host_id: None,
+            host_display_name: None,
+            cwd: None,
+            model: None,
+            tmux_target: None,
+            state_label: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -76,6 +110,9 @@ pub struct Notice {
     /// `message_id` for direct zero-prefix quote-reply forwarding to this session.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reply_session: Option<SessionReplyTarget>,
+    /// Optional explicit chat target override (used by P2P fallback assistant replies).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_chat_override: Option<String>,
 }
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;

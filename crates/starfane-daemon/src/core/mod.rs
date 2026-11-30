@@ -7,6 +7,7 @@ mod engine;
 mod ingest;
 pub(crate) mod metrics;
 pub(crate) mod models;
+pub(crate) mod quota;
 mod review;
 pub(crate) mod router;
 pub(crate) mod slash;
@@ -136,6 +137,7 @@ pub(crate) struct Inner {
     pub transcript_index: Arc<Mutex<transcript::TranscriptIndexCache>>,
     pub discovery_cache: Mutex<discover::DiscoveryScanCache>,
     pub(crate) usage_ledger: Mutex<usage::UsageLedger>,
+    pub(crate) quota: Arc<quota::QuotaManager>,
 }
 
 /// Level-triggered shutdown waiter whose future is unconditionally `Send`
@@ -145,6 +147,93 @@ pub(crate) async fn wait_shutdown(rx: &mut watch::Receiver<bool>) {
         if rx.changed().await.is_err() {
             return;
         }
+    }
+}
+
+pub(crate) fn session_state_zh(state: SessionState) -> &'static str {
+    match state {
+        SessionState::Unknown => "未知",
+        SessionState::Starting => "启动中",
+        SessionState::Working => "运行中",
+        SessionState::Idle => "空闲",
+        SessionState::NeedsPermission => "等待审批",
+        SessionState::NeedsInput => "等待输入",
+        SessionState::Error => "出错",
+        SessionState::Suspended => "已休眠",
+        SessionState::Ended => "已结束",
+    }
+}
+
+pub(crate) fn compute_thread_key(
+    scope: crate::config::ThreadScope,
+    host_id: &str,
+    pane: Option<&PaneId>,
+    tmux_target: Option<&str>,
+    session_id: &SessionId,
+) -> String {
+    let clean_host = {
+        let h = host_id.trim();
+        if h.is_empty() {
+            LOCAL_HOST_ID
+        } else {
+            h
+        }
+    };
+    let strip_prefix =
+        |s: &str| -> String { starfane_tmux::split_host_prefix(s.trim()).1.to_string() };
+    match scope {
+        crate::config::ThreadScope::Pane => {
+            if let Some(p) = pane
+                .map(|x| strip_prefix(x.as_str()))
+                .filter(|s| !s.is_empty())
+            {
+                format!("pane:{clean_host}:{p}")
+            } else {
+                format!("sess:{session_id}")
+            }
+        }
+        crate::config::ThreadScope::Window => {
+            if let Some(t) = tmux_target.map(strip_prefix).filter(|s| !s.is_empty()) {
+                let win = t.rsplit_once('.').map(|(w, _)| w).unwrap_or(&t);
+                format!("win:{clean_host}:{win}")
+            } else if let Some(p) = pane
+                .map(|x| strip_prefix(x.as_str()))
+                .filter(|s| !s.is_empty())
+            {
+                format!("pane:{clean_host}:{p}")
+            } else {
+                format!("sess:{session_id}")
+            }
+        }
+        crate::config::ThreadScope::Session => format!("sess:{session_id}"),
+    }
+}
+
+fn session_reply_target_from_state(
+    st: &state::State,
+    s: &SessionRecord,
+) -> crate::notice::SessionReplyTarget {
+    let host_id = s.effective_host_id().to_string();
+    let hid = HostId::new(&host_id);
+    let host_display = st
+        .host_display_names
+        .get(&hid)
+        .cloned()
+        .or_else(|| st.hosts.get(&hid).map(|h| h.display_name.clone()))
+        .or_else(|| s.host_display_name.clone())
+        .filter(|n| !n.trim().is_empty() && !n.trim().eq_ignore_ascii_case("local"))
+        .unwrap_or_else(|| host_id.clone());
+    crate::notice::SessionReplyTarget {
+        session_id: s.session_id.clone(),
+        pane_id: s.pane.clone(),
+        tmux_label: s.tmux_label.clone().or_else(|| s.tmux_target.clone()),
+        agent: s.agent,
+        host_id: Some(host_id),
+        host_display_name: Some(host_display),
+        cwd: s.git_root.clone().or_else(|| s.cwd.clone()),
+        model: s.model.clone(),
+        tmux_target: s.tmux_target.clone(),
+        state_label: Some(session_state_zh(s.state).to_string()),
     }
 }
 
@@ -378,6 +467,7 @@ impl Core {
                 transcript_index,
                 discovery_cache: Mutex::new(discover::DiscoveryScanCache::default()),
                 usage_ledger,
+                quota: Arc::new(quota::QuotaManager::new()),
             }),
         })
     }
@@ -528,28 +618,70 @@ impl Core {
         self.mark_dirty();
     }
 
-    pub fn session_for_feishu_message(
+    pub fn resolve_feishu_thread_target(
         &self,
         message_id: &str,
     ) -> Option<crate::notice::SessionReplyTarget> {
         let st = lock(&self.inner.state);
-        if let Some(hit) = st.feishu_session_msgs.get(message_id) {
-            return Some(hit.clone());
+        let candidate = if let Some(hit) = st.feishu_session_msgs.get(message_id) {
+            Some(hit.clone())
+        } else if let Some(entry) = st.notifier_threads.values().find(|e| {
+            e.root_message_id == message_id || e.external_thread_id.as_deref() == Some(message_id)
+        }) {
+            st.sessions
+                .get(&entry.active_session_id)
+                .map(|s| session_reply_target_from_state(&st, s))
+                .or_else(|| {
+                    Some(crate::notice::SessionReplyTarget::basic(
+                        entry.active_session_id.clone(),
+                        entry.pane_id.clone(),
+                        None,
+                        AgentKind::Agy,
+                    ))
+                })
+        } else {
+            let sid = st
+                .feishu_session_threads
+                .iter()
+                .find(|(_, root)| root.as_str() == message_id)
+                .map(|(sid, _)| sid.clone())?;
+            st.sessions
+                .get(&sid)
+                .map(|s| session_reply_target_from_state(&st, s))
+        }?;
+
+        if let Some(pane) = candidate.pane_id.as_ref() {
+            let stored_live = st
+                .sessions
+                .get(&candidate.session_id)
+                .is_some_and(|s| s.state != SessionState::Ended);
+            if !stored_live {
+                if let Some(live_owner) = st
+                    .sessions
+                    .values()
+                    .filter(|s| {
+                        !s.is_subagent
+                            && s.state != SessionState::Ended
+                            && s.pane.as_ref() == Some(pane)
+                    })
+                    .max_by_key(|s| (!s.discovered_only, s.last_event_ms))
+                {
+                    return Some(session_reply_target_from_state(&st, live_owner));
+                }
+            } else if let Some(live) = st.sessions.get(&candidate.session_id) {
+                return Some(session_reply_target_from_state(&st, live));
+            }
+        } else if let Some(live) = st.sessions.get(&candidate.session_id) {
+            return Some(session_reply_target_from_state(&st, live));
         }
-        // Fallback: if `message_id` is a persisted session-thread root whose msg entry was evicted,
-        // reconstruct the reply target from live session state so thread replies keep working.
-        let sid = st
-            .feishu_session_threads
-            .iter()
-            .find(|(_, root)| root.as_str() == message_id)
-            .map(|(sid, _)| sid.clone())?;
-        let s = st.sessions.get(&sid)?;
-        Some(crate::notice::SessionReplyTarget {
-            session_id: sid,
-            pane_id: s.pane.clone(),
-            tmux_label: s.tmux_label.clone(),
-            agent: s.agent,
-        })
+        Some(candidate)
+    }
+
+    pub fn session_for_feishu_message(
+        &self,
+        message_id: &str,
+    ) -> Option<crate::notice::SessionReplyTarget> {
+        self.resolve_feishu_thread_target(message_id)
     }
 
     /// Return the root Feishu `message_id` for a session's continuous thread, if one exists.
@@ -581,6 +713,134 @@ impl Core {
         self.mark_dirty();
     }
 
+    pub(crate) fn notifier_thread(
+        &self,
+        notifier_id: &str,
+        thread_key: &str,
+    ) -> Option<state::NotifierThreadEntry> {
+        let key = format!("{notifier_id}|{thread_key}");
+        lock(&self.inner.state).notifier_threads.get(&key).cloned()
+    }
+
+    pub(crate) fn upsert_notifier_thread(&self, entry: state::NotifierThreadEntry) {
+        const MAX_NOTIFIER_THREADS: usize = 512;
+        let map_key = format!("{}|{}", entry.notifier_id, entry.thread_key);
+        {
+            let mut st = lock(&self.inner.state);
+            if !st.notifier_threads.contains_key(&map_key) {
+                st.notifier_thread_order.push(map_key.clone());
+            }
+            st.notifier_threads.insert(map_key, entry);
+            while st.notifier_thread_order.len() > MAX_NOTIFIER_THREADS {
+                let oldest = st.notifier_thread_order.remove(0);
+                st.notifier_threads.remove(&oldest);
+            }
+        }
+        self.mark_dirty();
+    }
+
+    pub(crate) fn remove_notifier_thread(&self, notifier_id: &str, thread_key: &str) {
+        let map_key = format!("{notifier_id}|{thread_key}");
+        let removed = {
+            let mut st = lock(&self.inner.state);
+            st.notifier_thread_order.retain(|k| k != &map_key);
+            st.notifier_threads.remove(&map_key).is_some()
+        };
+        if removed {
+            self.mark_dirty();
+        }
+    }
+
+    pub(crate) fn feishu_p2p_fallback(&self) -> Option<state::FeishuP2pFallbackBinding> {
+        lock(&self.inner.state).feishu_p2p_fallback.clone()
+    }
+
+    pub(crate) fn set_feishu_p2p_fallback(&self, binding: state::FeishuP2pFallbackBinding) {
+        lock(&self.inner.state).feishu_p2p_fallback = Some(binding);
+        self.mark_dirty();
+    }
+
+    pub(crate) fn is_p2p_fallback_session(&self, s: &SessionRecord) -> bool {
+        let st = lock(&self.inner.state);
+        let Some(ref b) = st.feishu_p2p_fallback else {
+            return false;
+        };
+        b.session_id == s.session_id || (b.pane_id.is_some() && b.pane_id == s.pane)
+    }
+
+    /// Mark a session/pane as awaiting a Feishu round-trip reply so its next `TurnComplete`
+    /// bypasses `cooldown_secs` and `away_digest_after_secs` and delivers immediately.
+    pub fn mark_feishu_reply_waiter(
+        &self,
+        session_id: Option<&SessionId>,
+        pane_id: Option<&PaneId>,
+    ) {
+        const FEISHU_REPLY_WAITER_TTL_MS: u64 = 30 * 60 * 1000;
+        let now = id::now_ms();
+        let deadline = now + FEISHU_REPLY_WAITER_TTL_MS;
+        let mut st = lock(&self.inner.state);
+        if st.feishu_reply_waiters.len() > 128 {
+            st.feishu_reply_waiters.retain(|_, exp| *exp > now);
+        }
+        if let Some(sid) = session_id {
+            if !sid.as_str().trim().is_empty() {
+                st.feishu_reply_waiters
+                    .insert(format!("s:{}", sid.as_str().trim()), deadline);
+            }
+        }
+        if let Some(pane) = pane_id {
+            if !pane.as_str().trim().is_empty() {
+                st.feishu_reply_waiters
+                    .insert(format!("p:{}", pane.as_str().trim()), deadline);
+            }
+        }
+    }
+
+    pub(crate) fn has_feishu_reply_waiter(&self, s: &SessionRecord) -> bool {
+        let now = id::now_ms();
+        let st = lock(&self.inner.state);
+        let s_key = format!("s:{}", s.session_id.as_str());
+        if st
+            .feishu_reply_waiters
+            .get(&s_key)
+            .is_some_and(|&d| d > now)
+        {
+            return true;
+        }
+        s.pane.as_ref().is_some_and(|p| {
+            let p_key = format!("p:{}", p.as_str());
+            st.feishu_reply_waiters
+                .get(&p_key)
+                .is_some_and(|&d| d > now)
+        })
+    }
+
+    pub(crate) fn take_feishu_reply_waiter(&self, s: &SessionRecord) -> bool {
+        let now = id::now_ms();
+        let mut st = lock(&self.inner.state);
+        st.feishu_reply_waiters.retain(|_, exp| *exp > now);
+        let s_key = format!("s:{}", s.session_id.as_str());
+        let mut hit = st.feishu_reply_waiters.remove(&s_key).is_some();
+        if let Some(pane) = &s.pane {
+            let p_key = format!("p:{}", pane.as_str());
+            if st.feishu_reply_waiters.remove(&p_key).is_some() {
+                hit = true;
+            }
+        }
+        hit
+    }
+
+    pub(crate) fn host_display_name_for(&self, host_id: &str) -> String {
+        let hid = HostId::new(host_id);
+        let st = lock(&self.inner.state);
+        st.host_display_names
+            .get(&hid)
+            .cloned()
+            .or_else(|| st.hosts.get(&hid).map(|h| h.display_name.clone()))
+            .filter(|n| !n.trim().is_empty() && !n.trim().eq_ignore_ascii_case("local"))
+            .unwrap_or_else(|| host_id.to_string())
+    }
+
     /// Return curated native `/` commands + 60s-cached local skills + Starfane shortcuts.
     pub async fn slash_commands(
         &self,
@@ -609,6 +869,115 @@ impl Core {
             .map_err(|e| ApiError::internal(e.to_string()))?;
         *lock(&self.inner.model_catalog) = Some(cat.clone());
         Ok(cat)
+    }
+
+    fn resolve_quota_host(&self, raw_host: &str) -> Result<String, ApiError> {
+        let trimmed = raw_host.trim();
+        let host = if trimmed.is_empty() {
+            LOCAL_HOST_ID
+        } else {
+            trimmed
+        };
+        if host == LOCAL_HOST_ID {
+            return Ok(host.to_string());
+        }
+        let hid = HostId::new(host);
+        if self.inner.remote_nodes.contains_key(&hid) {
+            return Ok(host.to_string());
+        }
+        let known_in_state = lock(&self.inner.state).hosts.contains_key(&hid);
+        if known_in_state {
+            return Ok(host.to_string());
+        }
+        Err(ApiError::not_found(format!("unknown host {host}")))
+    }
+
+    /// Pure read-only lookup of cached on-demand quota reports (zero subprocesses or I/O).
+    pub fn quota_cached(
+        &self,
+        host_id: &str,
+        filter_agent: Option<AgentKind>,
+    ) -> Result<quota::QuotaSnapshotResponse, ApiError> {
+        let host = self.resolve_quota_host(host_id)?;
+        Ok(self.inner.quota.cached_snapshot(&host, filter_agent))
+    }
+
+    /// Explicitly query live account quota on `host_id` for `agent` (or all supported agents).
+    /// Triggered only on direct user request — never called from background loops or `GET /api/quota`.
+    pub async fn refresh_quota(
+        &self,
+        host_id: &str,
+        agent: Option<AgentKind>,
+    ) -> Result<quota::QuotaSnapshotResponse, ApiError> {
+        let host = self.resolve_quota_host(host_id)?;
+        let remote_provider = if host == LOCAL_HOST_ID {
+            None
+        } else {
+            let hid = HostId::new(&host);
+            let p = self.inner.remote_nodes.get(&hid).cloned().ok_or_else(|| {
+                ApiError::new(
+                    ErrorCode::Unavailable,
+                    format!("host {host} has no active remote provider"),
+                )
+            })?;
+            Some(p)
+        };
+
+        let target_agents: Vec<AgentKind> = match agent {
+            Some(a) => vec![a],
+            None => quota::QUOTA_AGENTS.to_vec(),
+        };
+
+        let mut agents = Vec::with_capacity(target_agents.len());
+        let mut updated_ms: Option<u64> = None;
+
+        for ag in target_agents {
+            let report = if let Some(ref node) = remote_provider {
+                let host_owned = host.clone();
+                let node_cloned = node.clone();
+                self.inner
+                    .quota
+                    .refresh_agent_with(&host, ag, move || async move {
+                        match node_cloned.fetch_quota(ag).await {
+                            Ok(mut rep) => {
+                                rep.host_id = host_owned;
+                                rep
+                            }
+                            Err(err) => {
+                                quota::error_report(ag, &host_owned, "remote", err.message, None)
+                            }
+                        }
+                    })
+                    .await
+            } else {
+                let ctx = quota::QuotaQueryContext {
+                    host_id: host.clone(),
+                    agy_bin: self.inner.cfg.agent_bin(AgentKind::Agy),
+                };
+                if let Some(provider) = self.inner.quota.provider(ag).cloned() {
+                    self.inner
+                        .quota
+                        .refresh_agent_with(
+                            &host,
+                            ag,
+                            move || async move { provider.fetch(&ctx).await },
+                        )
+                        .await
+                } else {
+                    quota::not_implemented_report(ag, &host)
+                }
+            };
+            if let Some(ts) = report.fetched_at_ms {
+                updated_ms = Some(updated_ms.map_or(ts, |prev| prev.max(ts)));
+            }
+            agents.push(report);
+        }
+
+        Ok(quota::QuotaSnapshotResponse {
+            host_id: host,
+            agents,
+            updated_ms,
+        })
     }
 
     /// Snapshot active global & per-channel notification mutes (pruning expired deadlines).
@@ -2510,6 +2879,7 @@ impl Core {
                     actions: Vec::new(),
                     binding_form: Vec::new(),
                     reply_session: None,
+                    target_chat_override: None,
                 }
             }
             FeishuRateDecision::Drop => {
@@ -3496,6 +3866,7 @@ mod push_tests {
                 transcript_index: Arc::new(Mutex::new(transcript::TranscriptIndexCache::default())),
                 discovery_cache: Mutex::new(discover::DiscoveryScanCache::default()),
                 usage_ledger: Mutex::new(usage::UsageLedger::load(&base.inner.state_dir)),
+                quota: Arc::new(quota::QuotaManager::new()),
             }),
         };
         (core, hid, wake)
@@ -3968,6 +4339,7 @@ mod push_tests {
                 transcript_index: Arc::new(Mutex::new(transcript::TranscriptIndexCache::default())),
                 discovery_cache: Mutex::new(discover::DiscoveryScanCache::default()),
                 usage_ledger: Mutex::new(usage::UsageLedger::load(&base.inner.state_dir)),
+                quota: Arc::new(quota::QuotaManager::new()),
             }),
         };
 
@@ -4286,6 +4658,7 @@ mod push_tests {
                 transcript_index: Arc::new(Mutex::new(transcript::TranscriptIndexCache::default())),
                 discovery_cache: Mutex::new(discover::DiscoveryScanCache::default()),
                 usage_ledger: Mutex::new(usage::UsageLedger::load(&base.inner.state_dir)),
+                quota: Arc::new(quota::QuotaManager::new()),
             }),
         };
 

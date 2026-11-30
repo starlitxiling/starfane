@@ -761,6 +761,14 @@ pub trait NodeProvider: Send + Sync {
             Ok(())
         })
     }
+
+    fn fetch_quota<'a>(
+        &'a self,
+        agent: AgentKind,
+    ) -> BoxFuture<'a, Result<crate::core::quota::AgentQuotaReport, ApiError>> {
+        let hid = self.host_id().to_string();
+        Box::pin(async move { Ok(crate::core::quota::not_implemented_report(agent, &hid)) })
+    }
 }
 
 pub fn build_remote_providers(
@@ -8486,6 +8494,267 @@ printf 'STATUS:OK\n'
             }
         })
     }
+
+    fn fetch_quota<'a>(
+        &'a self,
+        agent: AgentKind,
+    ) -> BoxFuture<'a, Result<crate::core::quota::AgentQuotaReport, ApiError>> {
+        Box::pin(async move {
+            use crate::core::quota::{
+                error_report, extract_delimited_section, finalize_agy_usage_output,
+                not_configured_report, not_implemented_report, AGY_PRINT_TIMEOUT_ARG,
+            };
+
+            let host = self.host_id.as_str();
+            if agent != AgentKind::Agy {
+                return Ok(not_implemented_report(agent, host));
+            }
+            {
+                let cb = self.circuit.lock().unwrap_or_else(|p| p.into_inner());
+                if let Err(err) = cb.fast_fail_if_offline(&self.host_id, id::now_ms()) {
+                    return Ok(error_report(agent, host, "ssh_agy_cli", err.message, None));
+                }
+            }
+
+            let started = Instant::now();
+            let _permit = self
+                .io_sem
+                .clone()
+                .acquire_owned()
+                .await
+                .map_err(|_| ApiError::internal("ssh semaphore closed"))?;
+
+            let raw_bin = self.agent_bin(AgentKind::Agy).trim();
+            let bin = if raw_bin.is_empty() { "agy" } else { raw_bin };
+            let bin_q = shell_single_quote(bin);
+            let timeout_q = shell_single_quote(AGY_PRINT_TIMEOUT_ARG);
+            let script = format!(
+                concat!(
+                    "_sfq=$(mktemp -d \"${{TMPDIR:-/tmp}}/sfq.XXXXXX\") || exit 1\n",
+                    "trap 'rm -rf \"$_sfq\"' EXIT INT TERM\n",
+                    "cat <<'__SFQ_EOF__' > \"$_sfq/run.sh\"\n",
+                    "set +e\n",
+                    "{bootstrap}",
+                    "_bin=\"${{_SFQ_BIN:-agy}}\"\n",
+                    "if [ ! -x \"$_bin\" ] && ! command -v \"$_bin\" >/dev/null 2>&1; then\n",
+                    "  printf '__SF_QUOTA_NOT_FOUND__\\n%s\\n' \"$_bin\"\n",
+                    "  exit 0\n",
+                    "fi\n",
+                    "timeout_arg={timeout_q}\n",
+                    "rm -f \"$_SFQ_DIR/u.rc\" \"$_SFQ_DIR/c.rc\"\n",
+                    "\"$_bin\" --output-format json --print-timeout \"$timeout_arg\" -p /usage </dev/null >\"$_SFQ_DIR/u.out\" 2>\"$_SFQ_DIR/u.err\" &\n",
+                    "p_u=$!\n",
+                    "\"$_bin\" --output-format json --print-timeout \"$timeout_arg\" -p /credits </dev/null >\"$_SFQ_DIR/c.out\" 2>\"$_SFQ_DIR/c.err\" &\n",
+                    "p_c=$!\n",
+                    "u_done=0\n",
+                    "c_done=0\n",
+                    "i=0\n",
+                    "while [ \"$i\" -lt 38 ]; do\n",
+                    "  if grep -qiE 'authentication required|waiting for authentication|please visit the url to log in' \"$_SFQ_DIR/u.out\" \"$_SFQ_DIR/u.err\" \"$_SFQ_DIR/c.out\" \"$_SFQ_DIR/c.err\" 2>/dev/null; then\n",
+                    "    kill \"$p_u\" \"$p_c\" 2>/dev/null || true\n",
+                    "    wait \"$p_u\" 2>/dev/null || true\n",
+                    "    wait \"$p_c\" 2>/dev/null || true\n",
+                    "    printf '__SF_QUOTA_AUTH_REQUIRED__\\n'\n",
+                    "    exit 0\n",
+                    "  fi\n",
+                    "  if [ \"$u_done\" -eq 0 ] && ! kill -0 \"$p_u\" 2>/dev/null; then\n",
+                    "    wait \"$p_u\" 2>/dev/null\n",
+                    "    printf '%s' \"$?\" >\"$_SFQ_DIR/u.rc\"\n",
+                    "    u_done=1\n",
+                    "  fi\n",
+                    "  if [ \"$c_done\" -eq 0 ] && ! kill -0 \"$p_c\" 2>/dev/null; then\n",
+                    "    wait \"$p_c\" 2>/dev/null\n",
+                    "    printf '%s' \"$?\" >\"$_SFQ_DIR/c.rc\"\n",
+                    "    c_done=1\n",
+                    "  fi\n",
+                    "  if [ \"$u_done\" -eq 1 ] && [ \"$c_done\" -eq 1 ]; then\n",
+                    "    if grep -qiE 'authentication required|waiting for authentication|please visit the url to log in' \"$_SFQ_DIR/u.out\" \"$_SFQ_DIR/u.err\" 2>/dev/null; then\n",
+                    "      printf '__SF_QUOTA_AUTH_REQUIRED__\\n'\n",
+                    "      exit 0\n",
+                    "    fi\n",
+                    "    break\n",
+                    "  fi\n",
+                    "  sleep 0.5 2>/dev/null || sleep 1\n",
+                    "  i=$((i + 1))\n",
+                    "done\n",
+                    "if [ \"$u_done\" -eq 0 ] || [ \"$c_done\" -eq 0 ]; then\n",
+                    "  kill \"$p_u\" \"$p_c\" 2>/dev/null || true\n",
+                    "  wait \"$p_u\" 2>/dev/null || true\n",
+                    "  wait \"$p_c\" 2>/dev/null || true\n",
+                    "  if grep -qiE 'authentication required|waiting for authentication|please visit the url to log in' \"$_SFQ_DIR/u.out\" \"$_SFQ_DIR/u.err\" \"$_SFQ_DIR/c.out\" \"$_SFQ_DIR/c.err\" 2>/dev/null; then\n",
+                    "    printf '__SF_QUOTA_AUTH_REQUIRED__\\n'\n",
+                    "    exit 0\n",
+                    "  fi\n",
+                    "  if [ \"$u_done\" -eq 0 ]; then\n",
+                    "    printf '__SF_QUOTA_TIMEOUT__\\n'\n",
+                    "    exit 0\n",
+                    "  fi\n",
+                    "fi\n",
+                    "printf '__SF_QUOTA_EXIT_BEGIN__\\n'\n",
+                    "cat \"$_SFQ_DIR/u.rc\" 2>/dev/null || true\n",
+                    "printf '\\n__SF_QUOTA_EXIT_END__\\n__SF_QUOTA_USAGE_BEGIN__\\n'\n",
+                    "cat \"$_SFQ_DIR/u.out\" 2>/dev/null || true\n",
+                    "printf '\\n__SF_QUOTA_USAGE_END__\\n__SF_QUOTA_STDERR_BEGIN__\\n'\n",
+                    "cat \"$_SFQ_DIR/u.err\" 2>/dev/null || true\n",
+                    "printf '\\n__SF_QUOTA_STDERR_END__\\n__SF_QUOTA_CREDITS_EXIT_BEGIN__\\n'\n",
+                    "cat \"$_SFQ_DIR/c.rc\" 2>/dev/null || true\n",
+                    "printf '\\n__SF_QUOTA_CREDITS_EXIT_END__\\n__SF_QUOTA_CREDITS_BEGIN__\\n'\n",
+                    "cat \"$_SFQ_DIR/c.out\" 2>/dev/null || true\n",
+                    "printf '\\n__SF_QUOTA_CREDITS_END__\\n'\n",
+                    "__SFQ_EOF__\n",
+                    "export _SFQ_DIR=\"$_sfq\"\n",
+                    "export _SFQ_BIN={bin_q}\n",
+                    "if command -v zsh >/dev/null 2>&1; then\n",
+                    "  zsh -lic 'sh \"$_SFQ_DIR/run.sh\"' </dev/null 2>/dev/null\n",
+                    "elif command -v bash >/dev/null 2>&1; then\n",
+                    "  bash -lc 'sh \"$_SFQ_DIR/run.sh\"' </dev/null 2>/dev/null\n",
+                    "else\n",
+                    "  sh \"$_sfq/run.sh\" </dev/null\n",
+                    "fi\n",
+                ),
+                bootstrap = REMOTE_PATH_BOOTSTRAP,
+                timeout_q = timeout_q,
+                bin_q = bin_q,
+            );
+
+            let transport = self.transport.clone();
+            let raw_res = tokio::task::spawn_blocking(move || {
+                transport.run_shell_bytes(&script, None, Duration::from_secs(28))
+            })
+            .await
+            .map_err(|e| ApiError::internal(format!("ssh quota join: {e}")))?;
+
+            let elapsed_ms = started.elapsed().as_millis() as u64;
+            let out = match raw_res {
+                Ok(o) => o.into_utf8_lossy(),
+                Err(e) => {
+                    let msg = format!("ssh {host} 额度查询失败：{e}");
+                    self.circuit
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .record_failure(id::now_ms(), msg.clone());
+                    return Ok(error_report(
+                        agent,
+                        host,
+                        "ssh_agy_cli",
+                        msg,
+                        Some(elapsed_ms),
+                    ));
+                }
+            };
+
+            if out.code == Some(255) {
+                let msg = format!(
+                    "ssh {host} 额度查询连接中断（exit 255）：{}",
+                    out.stderr.trim()
+                );
+                self.circuit
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .record_failure(id::now_ms(), msg.clone());
+                return Ok(error_report(
+                    agent,
+                    host,
+                    "ssh_agy_cli",
+                    msg,
+                    Some(elapsed_ms),
+                ));
+            }
+            self.circuit
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .record_success();
+
+            if out.stdout.contains("__SF_QUOTA_NOT_FOUND__") {
+                return Ok(not_configured_report(
+                    agent,
+                    host,
+                    "ssh_agy_cli",
+                    format!("远程主机 {host} 未找到 agy 可执行文件（{bin}）"),
+                    Some(elapsed_ms),
+                ));
+            }
+            if out.stdout.contains("__SF_QUOTA_AUTH_REQUIRED__") {
+                return Ok(not_configured_report(
+                    agent,
+                    host,
+                    "ssh_agy_cli",
+                    format!("远程主机 {host} 上的 agy 尚未登录 Google 账号（或登录已过期），请在该主机终端执行 agy 完成登录后重试"),
+                    Some(elapsed_ms),
+                ));
+            }
+            if out.stdout.contains("__SF_QUOTA_TIMEOUT__") {
+                return Ok(error_report(
+                    agent,
+                    host,
+                    "ssh_agy_cli",
+                    format!("远程主机 {host} 查询 `agy -p /usage` 超时（>19s）"),
+                    Some(elapsed_ms),
+                ));
+            }
+
+            let Some(usage_stdout) = extract_delimited_section(
+                &out.stdout,
+                "__SF_QUOTA_USAGE_BEGIN__",
+                "__SF_QUOTA_USAGE_END__",
+            ) else {
+                let err_preview = if out.stderr.trim().is_empty() {
+                    out.stdout.trim()
+                } else {
+                    out.stderr.trim()
+                };
+                return Ok(error_report(
+                    agent,
+                    host,
+                    "ssh_agy_cli",
+                    format!(
+                        "远程主机 {host} 查询 agy 额度输出异常（exit={:?}）：{}",
+                        out.code, err_preview
+                    ),
+                    Some(elapsed_ms),
+                ));
+            };
+
+            let usage_exit = extract_delimited_section(
+                &out.stdout,
+                "__SF_QUOTA_EXIT_BEGIN__",
+                "__SF_QUOTA_EXIT_END__",
+            )
+            .and_then(|s| s.trim().parse::<i32>().ok());
+            let usage_stderr = extract_delimited_section(
+                &out.stdout,
+                "__SF_QUOTA_STDERR_BEGIN__",
+                "__SF_QUOTA_STDERR_END__",
+            )
+            .unwrap_or("");
+            let credits_exit = extract_delimited_section(
+                &out.stdout,
+                "__SF_QUOTA_CREDITS_EXIT_BEGIN__",
+                "__SF_QUOTA_CREDITS_EXIT_END__",
+            )
+            .and_then(|s| s.trim().parse::<i32>().ok());
+            let credits_stdout = if credits_exit == Some(0) {
+                extract_delimited_section(
+                    &out.stdout,
+                    "__SF_QUOTA_CREDITS_BEGIN__",
+                    "__SF_QUOTA_CREDITS_END__",
+                )
+            } else {
+                None
+            };
+
+            let mut rep = finalize_agy_usage_output(
+                usage_stdout,
+                credits_stdout,
+                usage_stderr,
+                usage_exit,
+                host,
+                elapsed_ms,
+            );
+            rep.source = "ssh_agy_cli".to_string();
+            Ok(rep)
+        })
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -9571,6 +9840,92 @@ impl NodeProvider for PeerDaemonNodeProvider {
                 .and_then(Value::as_str)
                 .map(|s| starfane_tmux::split_host_prefix(s).1.to_string());
             Ok(pane_str.map(PaneId::new).unwrap_or(fallback_pane))
+        })
+    }
+
+    fn fetch_quota<'a>(
+        &'a self,
+        agent: AgentKind,
+    ) -> BoxFuture<'a, Result<crate::core::quota::AgentQuotaReport, ApiError>> {
+        Box::pin(async move {
+            use crate::core::quota::{
+                error_report, not_configured_report, not_implemented_report, QuotaSnapshotResponse,
+            };
+
+            let host = self.host_id.as_str();
+            if agent != AgentKind::Agy {
+                return Ok(not_implemented_report(agent, host));
+            }
+            {
+                let cb = self.circuit.lock().unwrap_or_else(|p| p.into_inner());
+                if let Err(err) = cb.fast_fail_if_offline(&self.host_id, id::now_ms()) {
+                    return Ok(error_report(agent, host, "peer_daemon", err.message, None));
+                }
+            }
+
+            let started = Instant::now();
+            let body = serde_json::json!({
+                "host_id": LOCAL_HOST_ID,
+                "agent": agent,
+            });
+            match self
+                .request_json("POST", "/api/quota/refresh", Some(&body))
+                .await
+            {
+                Ok((_, env)) => {
+                    let elapsed_ms = started.elapsed().as_millis() as u64;
+                    let data = env.get("data").cloned().unwrap_or(env);
+                    match serde_json::from_value::<QuotaSnapshotResponse>(data) {
+                        Ok(snap) => {
+                            if let Some(mut rep) =
+                                snap.agents.into_iter().find(|r| r.agent == agent)
+                            {
+                                rep.host_id = host.to_string();
+                                rep.source = "peer_daemon".to_string();
+                                rep.cached = false;
+                                Ok(rep)
+                            } else {
+                                Ok(error_report(
+                                    agent,
+                                    host,
+                                    "peer_daemon",
+                                    "对端返回额度响应缺少目标 Agent 记录",
+                                    Some(elapsed_ms),
+                                ))
+                            }
+                        }
+                        Err(e) => Ok(error_report(
+                            agent,
+                            host,
+                            "peer_daemon",
+                            format!("解析对端额度响应失败：{e}"),
+                            Some(elapsed_ms),
+                        )),
+                    }
+                }
+                Err(PeerHttpError::Http {
+                    status: 404 | 405, ..
+                }) => {
+                    let elapsed_ms = started.elapsed().as_millis() as u64;
+                    Ok(not_configured_report(
+                        agent,
+                        host,
+                        "peer_daemon",
+                        "对端 starfane 版本暂不支持 /api/quota/refresh，请升级对端后重试",
+                        Some(elapsed_ms),
+                    ))
+                }
+                Err(e) => {
+                    let elapsed_ms = started.elapsed().as_millis() as u64;
+                    Ok(error_report(
+                        agent,
+                        host,
+                        "peer_daemon",
+                        format!("请求对端额度接口失败：{e}"),
+                        Some(elapsed_ms),
+                    ))
+                }
+            }
         })
     }
 }

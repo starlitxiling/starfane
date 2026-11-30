@@ -234,6 +234,27 @@ impl Default for GateSection {
     }
 }
 
+/// Granularity at which chat/topic threads map to terminal workspaces.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ThreadScope {
+    #[default]
+    Pane,
+    Window,
+    Session,
+}
+
+/// Strategy for rendering oversized (>10k char / >card budget) notifications.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OverflowMode {
+    #[default]
+    Web,
+    Doc,
+    Attachment,
+    Cards,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct FeishuConfig {
@@ -242,6 +263,24 @@ pub struct FeishuConfig {
     pub chat_id: String,
     pub allow_open_ids: Vec<String>,
     pub allow_chat_ids: Vec<String>,
+    /// Enable topic-group anchor cards (`1 pane = 1 topic`) with live card `patch` updates.
+    pub topic_mode: bool,
+    /// Thread grouping granularity (`pane`, `window`, or `session`).
+    pub thread_scope: ThreadScope,
+    /// Oversized output overflow strategy (`web`, `doc`, `attachment`, or `cards`).
+    pub overflow_mode: OverflowMode,
+    /// Optional reachable Web console base URL (e.g. EasyTier IP `http://10.144.144.2:7878`).
+    pub web_base_url: String,
+    /// Optional parent folder or wiki node token when `overflow_mode = "doc"`.
+    pub doc_parent_token: String,
+    /// Route unrecognised free-text P2P messages to a dedicated local fallback Agent session.
+    pub p2p_fallback_enabled: bool,
+    /// Agent kind for the P2P fallback session (`"agy"`, `"claude"`, or `"codex"`).
+    pub p2p_fallback_agent: String,
+    /// Working directory for the P2P fallback session (defaults to `$HOME` when empty).
+    pub p2p_fallback_cwd: String,
+    /// Dedicated tmux session name for the P2P fallback session.
+    pub p2p_fallback_tmux_session: String,
 }
 impl Default for FeishuConfig {
     fn default() -> Self {
@@ -251,6 +290,15 @@ impl Default for FeishuConfig {
             chat_id: String::new(),
             allow_open_ids: Vec::new(),
             allow_chat_ids: Vec::new(),
+            topic_mode: true,
+            thread_scope: ThreadScope::Pane,
+            overflow_mode: OverflowMode::Web,
+            web_base_url: String::new(),
+            doc_parent_token: String::new(),
+            p2p_fallback_enabled: true,
+            p2p_fallback_agent: "agy".into(),
+            p2p_fallback_cwd: String::new(),
+            p2p_fallback_tmux_session: "starfane-p2p".into(),
         }
     }
 }
@@ -414,6 +462,12 @@ pub struct NotifierConfig {
     pub headers: BTreeMap<String, String>,
     /// Optional macOS notification sound name (e.g. `"Glass"`).
     pub sound: String,
+    /// Thread grouping granularity (`pane`, `window`, or `session`).
+    pub thread_scope: ThreadScope,
+    /// Oversized output overflow strategy (`web`, `doc`, `attachment`, or `cards`).
+    pub overflow_mode: OverflowMode,
+    /// Optional reachable Web console base URL for deep links on oversized notices.
+    pub web_base_url: String,
 }
 
 impl Default for NotifierConfig {
@@ -444,6 +498,9 @@ impl Default for NotifierConfig {
             secret_env: String::new(),
             headers: BTreeMap::new(),
             sound: String::new(),
+            thread_scope: ThreadScope::Pane,
+            overflow_mode: OverflowMode::Web,
+            web_base_url: String::new(),
         }
     }
 }
@@ -1503,9 +1560,37 @@ mod tests {
         assert_eq!(c.web.easytier_cidrs, vec![DEFAULT_EASYTIER_CIDR]);
         assert!(!c.web.allow_tailscale);
         assert!(c.feishu.enabled);
+        assert!(c.feishu.topic_mode);
+        assert_eq!(c.feishu.thread_scope, ThreadScope::Pane);
+        assert_eq!(c.feishu.overflow_mode, OverflowMode::Web);
+        assert!(c.feishu.p2p_fallback_enabled);
+        assert_eq!(c.feishu.p2p_fallback_agent, "agy");
         assert_eq!(c.gate.paste_settle_ms, 250);
         assert_eq!(c.tmux_socket(), None);
         assert_eq!(c.agent_bin(starfane_proto::AgentKind::Agy), "agy");
+
+        let custom_feishu: StarfaneConfig = toml::from_str(
+            r#"
+[feishu]
+enabled = true
+topic_mode = false
+thread_scope = "window"
+overflow_mode = "doc"
+web_base_url = "http://10.144.144.2:7878"
+p2p_fallback_enabled = false
+p2p_fallback_agent = "claude"
+"#,
+        )
+        .unwrap();
+        assert!(!custom_feishu.feishu.topic_mode);
+        assert_eq!(custom_feishu.feishu.thread_scope, ThreadScope::Window);
+        assert_eq!(custom_feishu.feishu.overflow_mode, OverflowMode::Doc);
+        assert_eq!(
+            custom_feishu.feishu.web_base_url,
+            "http://10.144.144.2:7878"
+        );
+        assert!(!custom_feishu.feishu.p2p_fallback_enabled);
+        assert_eq!(custom_feishu.feishu.p2p_fallback_agent, "claude");
     }
 
     #[test]
