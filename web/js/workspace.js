@@ -112,9 +112,12 @@ import {
   saveCollapsedHosts,
   sessionLabel,
   shortPaneId,
+  sidebarSubMeta,
+  sidebarWindowTitle,
   stateText,
   subagentDisplayName,
   subagentsOf,
+  syncsForSession,
   tmuxGroupOf,
   updateOptimisticTurnStatus,
   upsertSession,
@@ -135,19 +138,32 @@ const TIMELINE_CHUNK_SIZE = 20;
 const HOVER_PREFETCH_MS = 120;
 const SIDEBAR_WIDTH_KEY = 'starfane_sidebar_width';
 const SIDEBAR_DEFAULT_W = 300;
+const SIDEBAR_TABLET_DEFAULT_W = 256;
+const SIDEBAR_TABLET_MAX_W = 340;
 const SIDEBAR_MIN_W = 220;
 const SIDEBAR_MAX_W = 560;
 const composerDeliveryIssues = new Map();
 const SVG_NS = 'http://www.w3.org/2000/svg';
 
-export function sidebarMaxWidth() {
-  const vw = (typeof window !== 'undefined' && window.innerWidth) || 1440;
+function currentViewportWidth() {
+  return (typeof window !== 'undefined' && window.innerWidth) || 1440;
+}
+
+export function sidebarDefaultWidth(vw = currentViewportWidth()) {
+  return vw > 960 && vw <= 1180 ? SIDEBAR_TABLET_DEFAULT_W : SIDEBAR_DEFAULT_W;
+}
+
+export function sidebarMaxWidth(vw = currentViewportWidth()) {
+  if (vw > 960 && vw <= 1180) {
+    return Math.max(SIDEBAR_TABLET_DEFAULT_W, Math.min(SIDEBAR_TABLET_MAX_W, Math.floor(vw * 0.36)));
+  }
   return Math.max(SIDEBAR_DEFAULT_W, Math.min(SIDEBAR_MAX_W, Math.floor(vw * 0.48)));
 }
 
-export function clampSidebarWidth(w) {
-  const maxW = sidebarMaxWidth();
-  return Math.round(Math.min(maxW, Math.max(SIDEBAR_MIN_W, Number.isFinite(w) ? w : SIDEBAR_DEFAULT_W)));
+export function clampSidebarWidth(w, vw = currentViewportWidth()) {
+  const defW = sidebarDefaultWidth(vw);
+  const maxW = sidebarMaxWidth(vw);
+  return Math.round(Math.min(maxW, Math.max(SIDEBAR_MIN_W, Number.isFinite(w) ? w : defW)));
 }
 
 let hoverPrefetchTimer = 0;
@@ -2017,7 +2033,7 @@ function createSidebarItemEntry(W, s) {
   return entry;
 }
 
-function reconcileSidebarItem(W, s, splitWindowKeys, curId, lang, seenItemIds, seenSubIds) {
+function reconcileSidebarItem(W, s, group, splitWindowKeys, curId, lang, seenItemIds, seenSubIds) {
   seenItemIds.add(s.session_id);
   let entry = W.sideItemMap.get(s.session_id);
   if (!entry) {
@@ -2039,11 +2055,13 @@ function reconcileSidebarItem(W, s, splitWindowKeys, curId, lang, seenItemIds, s
   const closable = canCloseSessionWindow(s);
   const isSplit = Boolean(closable && splitWindowKeys && splitWindowKeys.has(windowGroupKeyOf(s)));
 
-  const cardSig = `${lang}|${s.state}|${sel ? 1 : 0}|${s.agent}|${s.tmux_label || ''}|${s.tmux_target || ''}|${s.git_root || ''}|${s.cwd || ''}|${s.pane || ''}|${s.model || ''}|${s.effort || ''}|${mux}|${s.discovered_only ? 1 : 0}|${subCount}|${subs.length}|${subsOpen ? 1 : 0}|${closable ? 1 : 0}|${isSplit ? 1 : 0}|${pctVal ?? ''}|${tpsVal ?? ''}|${ttftVal ?? ''}|${s.metrics?.avg_ttft_ms ?? ''}|${hashStr(s.last_message || '')}`;
+  const cardSig = `${lang}|${group || ''}|${s.state}|${sel ? 1 : 0}|${s.agent}|${s.tmux_label || ''}|${s.tmux_target || ''}|${s.git_root || ''}|${s.cwd || ''}|${s.pane || ''}|${s.model || ''}|${s.effort || ''}|${mux}|${s.discovered_only ? 1 : 0}|${subCount}|${subs.length}|${subsOpen ? 1 : 0}|${closable ? 1 : 0}|${isSplit ? 1 : 0}|${pctVal ?? ''}|${tpsVal ?? ''}|${ttftVal ?? ''}|${s.metrics?.avg_ttft_ms ?? ''}|${hashStr(s.last_message || '')}`;
   if (entry.cardSig !== cardSig) {
     entry.cardSig = cardSig;
-    const primaryTitle = s.tmux_label || s.tmux_target || base(s.git_root || s.cwd);
-    const subMeta = s.tmux_label && s.tmux_target ? s.tmux_target : base(s.git_root || s.cwd);
+    const fullTitle = s.tmux_label || s.tmux_target || base(s.git_root || s.cwd);
+    const primaryTitle = sidebarWindowTitle(s, group);
+    const fullSubMeta = s.tmux_label && s.tmux_target ? s.tmux_target : base(s.git_root || s.cwd);
+    const subMeta = sidebarSubMeta(s, group);
     const meLabel = modelEffortLabel(s.model, s.effort);
     const paneBadge = paneDisplayId(s);
     const cardPaneBadge = shortPaneId(s);
@@ -2064,7 +2082,7 @@ function reconcileSidebarItem(W, s, splitWindowKeys, curId, lang, seenItemIds, s
     if (entry.agentEl.className !== wantAgCls) entry.agentEl.className = wantAgCls;
     if (entry.agentEl.textContent !== wantAgTxt) entry.agentEl.textContent = wantAgTxt;
 
-    if (entry.targetEl.title !== primaryTitle) entry.targetEl.title = primaryTitle;
+    if (entry.targetEl.title !== fullTitle) entry.targetEl.title = fullTitle;
     if (entry.targetEl.textContent !== primaryTitle) entry.targetEl.textContent = primaryTitle;
 
     if (cardPaneBadge) {
@@ -2076,6 +2094,7 @@ function reconcileSidebarItem(W, s, splitWindowKeys, curId, lang, seenItemIds, s
       entry.paneEl.classList.add('ws-hidden');
     }
 
+    if (entry.subMetaEl.title !== fullSubMeta) entry.subMetaEl.title = fullSubMeta;
     if (entry.subMetaEl.textContent !== subMeta) entry.subMetaEl.textContent = subMeta;
     entry.suspTagEl.classList.toggle('ws-hidden', s.state !== 'suspended');
     const suspTxt = L('已休眠', 'Suspended');
@@ -2238,7 +2257,7 @@ function reconcileSidebarGroup(W, hbId, g, list, isCollapsed, activeRootId, curI
   }
 
   if (!isCollapsed) {
-    const itemEls = list.map((s) => reconcileSidebarItem(W, s, splitWindowKeys, curId, lang, seenItemIds, seenSubIds));
+    const itemEls = list.map((s) => reconcileSidebarItem(W, s, g, splitWindowKeys, curId, lang, seenItemIds, seenSubIds));
     reconcileKeyed(entry.bodyEl, itemEls);
   }
   return entry.groupEl;
@@ -3077,7 +3096,7 @@ export function createWorkspaceShell() {
   });
   const grid = h('div', { class: 'ws-grid' }, sideBackdrop, sidebar, sideResizer, main);
 
-  let savedW = SIDEBAR_DEFAULT_W;
+  let savedW = null;
   try {
     const raw = localStorage.getItem(SIDEBAR_WIDTH_KEY);
     if (raw != null && raw.trim() !== '') {
@@ -3087,6 +3106,7 @@ export function createWorkspaceShell() {
   } catch { /* ignore */ }
   let currentW = clampSidebarWidth(savedW);
   const applySidebarWidth = (w, { persist = false } = {}) => {
+    const defW = sidebarDefaultWidth();
     const maxW = sidebarMaxWidth();
     const clamped = clampSidebarWidth(w);
     currentW = clamped;
@@ -3095,11 +3115,13 @@ export function createWorkspaceShell() {
     sideResizer.setAttribute('aria-valuemax', String(maxW));
     sideResizer.setAttribute('aria-valuenow', String(clamped));
     if (persist) {
-      savedW = clamped;
-      try {
-        if (clamped === SIDEBAR_DEFAULT_W) localStorage.removeItem(SIDEBAR_WIDTH_KEY);
-        else localStorage.setItem(SIDEBAR_WIDTH_KEY, String(clamped));
-      } catch { /* ignore */ }
+      if (w == null || clamped === defW) {
+        savedW = null;
+        try { localStorage.removeItem(SIDEBAR_WIDTH_KEY); } catch { /* ignore */ }
+      } else {
+        savedW = clamped;
+        try { localStorage.setItem(SIDEBAR_WIDTH_KEY, String(clamped)); } catch { /* ignore */ }
+      }
     }
     return clamped;
   };
@@ -3107,7 +3129,7 @@ export function createWorkspaceShell() {
 
   let dragCleanup = null;
   sideResizer.addEventListener('pointerdown', (e) => {
-    if (e.button !== 0 || ((typeof window !== 'undefined' && window.innerWidth) || 1440) <= 960) return;
+    if (e.button !== 0 || currentViewportWidth() <= 960) return;
     if (dragCleanup) dragCleanup(false);
     e.preventDefault();
     const startX = e.clientX;
@@ -3142,12 +3164,12 @@ export function createWorkspaceShell() {
     window.addEventListener('pointercancel', onEnd);
   });
   sideResizer.addEventListener('dblclick', (e) => {
-    if (((typeof window !== 'undefined' && window.innerWidth) || 1440) <= 960) return;
+    if (currentViewportWidth() <= 960) return;
     e.preventDefault();
-    applySidebarWidth(SIDEBAR_DEFAULT_W, { persist: true });
+    applySidebarWidth(null, { persist: true });
   });
   sideResizer.addEventListener('keydown', (e) => {
-    if (((typeof window !== 'undefined' && window.innerWidth) || 1440) <= 960) return;
+    if (currentViewportWidth() <= 960) return;
     const step = e.shiftKey ? 40 : 16;
     if (e.key === 'ArrowLeft') {
       e.preventDefault();
@@ -3157,7 +3179,7 @@ export function createWorkspaceShell() {
       applySidebarWidth(currentW + step, { persist: true });
     } else if (e.key === 'Home' || e.key === 'Enter') {
       e.preventDefault();
-      applySidebarWidth(SIDEBAR_DEFAULT_W, { persist: true });
+      applySidebarWidth(null, { persist: true });
     }
   });
   if (typeof window !== 'undefined' && window.addEventListener) {
@@ -3417,7 +3439,12 @@ export function patchWorkspace(W) {
   const canWake = canResumeSession(s);
   const suspBusy = UI.busy.has(`suspend:${s.session_id}`);
   const wakeBusy = UI.busy.has(`resume:${s.session_id}`);
-  const headBaseSig = `${s.session_id}|${displayTitle}|${paneBadge}|${s.agent}|${muxKindOf(s)}|${meLabel}|${s.state}|${effectiveMode}|${headHostLabel}|${titleTip}|${canSusp ? 1 : 0}|${canWake ? 1 : 0}|${suspBusy ? 1 : 0}|${wakeBusy ? 1 : 0}|${lang}`;
+  const sessionSyncs = S.sync?.available === true ? syncsForSession(s.session_id) : [];
+  const primarySync = sessionSyncs[0] || null;
+  const syncHeadSig = primarySync
+    ? `${primarySync.id}:${primarySync.status}:${primarySync.paused ? 1 : 0}:${primarySync.paused_by_suspend ? 1 : 0}:${primarySync.conflicts_count || 0}:${primarySync.last_error || ''}:${sessionSyncs.length}`
+    : '';
+  const headBaseSig = `${s.session_id}|${displayTitle}|${paneBadge}|${s.agent}|${muxKindOf(s)}|${meLabel}|${s.state}|${effectiveMode}|${headHostLabel}|${titleTip}|${canSusp ? 1 : 0}|${canWake ? 1 : 0}|${suspBusy ? 1 : 0}|${wakeBusy ? 1 : 0}|${syncHeadSig}|${lang}`;
   const nextTelSig = telemetrySigOf(s);
   if (W.headSig !== headBaseSig) {
     W.headSig = headBaseSig;
@@ -3511,6 +3538,44 @@ export function patchWorkspace(W) {
     const deskModel = meLabel ? span('tag mono ws-model-pill ws-head-desk-item', meLabel) : null;
     const deskStatus = statusInd(s.state, stateText(s.state));
     deskStatus.classList.add('ws-head-desk-item');
+    const deskSyncPill = (() => {
+      if (S.sync?.available !== true || !primarySync) return null;
+      let cls = 'is-synced';
+      let dotCls = 'dot-online';
+      let label = L('已同步', 'Synced');
+      if (primarySync.paused_by_suspend) {
+        cls = 'is-paused';
+        dotCls = 'dot-suspended';
+        label = L('同步暂停', 'Sync paused');
+      } else if (primarySync.paused || primarySync.status === 'paused') {
+        cls = 'is-paused';
+        dotCls = 'dot-degraded';
+        label = L('同步暂停', 'Sync paused');
+      } else if (primarySync.status === 'conflict' || (primarySync.conflicts_count || 0) > 0) {
+        cls = 'is-conflict';
+        dotCls = 'dot-error';
+        label = primarySync.conflicts_count > 0
+          ? L(`冲突 ${primarySync.conflicts_count}`, `Conflict ${primarySync.conflicts_count}`)
+          : L('同步冲突', 'Conflict');
+      } else if (primarySync.status === 'error' || primarySync.status === 'disconnected') {
+        cls = 'is-err';
+        dotCls = 'dot-error';
+        label = L('同步异常', 'Sync err');
+      } else if (['connecting', 'scanning', 'staging'].includes(primarySync.status)) {
+        cls = 'is-active';
+        dotCls = 'dot-working';
+        label = L('同步中', 'Syncing');
+      }
+      const syncTip = sessionSyncs
+        .map((x) => `${x.local_path} <-> ${x.ssh_target}:${x.remote_path}${x.last_error ? ` (${x.last_error})` : ''}`)
+        .join('\n');
+      return h('button', {
+        type: 'button',
+        class: `tag sync-pill ws-head-desk-item ${cls}`,
+        title: `${syncTip}\n${L('点击管理双向同步', 'Click to manage Mutagen sync')}`,
+        onclick: () => APP.openDrawer('session', { sessionId: s.session_id }),
+      }, h('i', { class: `dot ${dotCls}` }), span(null, label));
+    })();
     W.headEl.replaceChildren(
       h('div', { class: 'ws-head-left', title: titleTip },
         mobMenuBtn,
@@ -3520,7 +3585,8 @@ export function patchWorkspace(W) {
         deskAgent,
         deskMux,
         deskModel,
-        deskStatus),
+        deskStatus,
+        deskSyncPill),
       h('div', { class: 'ws-head-right' },
         buildTelemetryStrip(s),
         mobOutlineBtn,

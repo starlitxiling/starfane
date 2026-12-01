@@ -294,6 +294,8 @@ p2p_fallback_enabled = true     # 私聊自由文本自动路由到本机独立�
 p2p_fallback_agent = "agy"      # 兜底 Agent："agy" | "claude" | "codex"
 p2p_fallback_cwd = ""           # 留空默认使用 $HOME
 p2p_fallback_tmux_session = "starfane-p2p"
+mention_in_topic_replies = true # 在话题卡片/文本回复前自动附带 <at user_id="..."> 触发飞书强提醒推送
+mention_open_ids = []           # 显式指定 @提醒 的 open_id 列表（留空自动取话题触发者或 allow_open_ids）
 
 # 按需启用的多渠道插件通知（feishu / telegram / discord / slack / wecom / qq / webhook / macos）
 # [[notifiers]]
@@ -430,6 +432,7 @@ display_name = "Local"          # 运行期可通过 Web 弹窗或 POST /api/hos
 | `starfane tmux backup [--force]` | 手动备份一次 tmux 布局与 Agent 会话 ID（守护进程离线亦可用） |
 | `starfane tmux restore [--file P] [--no-agents] [--dry-run]` | 从最近或指定快照恢复缺失的 tmux 会话/窗口/分屏，并可恢复 claude/codex |
 | `starfane tmux backups` | 查看已保存的 tmux 快照清单 |
+| `starfane migrate <session> --to <host> [--dir P] [--mode native\|handoff] [--sync rsync\|none] [--no-suspend] [--dry-run]` | 将活跃或休眠中的会话跨主机转移（支持 Native 原生无损续聊或 Handoff 交接 + `rsync` 代码同步） |
 | `starfane handoff --from A --to B` | 在两个会话之间投递结构化上下文交接包 |
 | `starfane pipeline new "<说明>"` | 解析自然语言阶段/模型绑定并拉起 Feature 工作流 |
 | `starfane debug "<现象; 绑定>"` | 启动两速查错流程（支持 `continue <id>` / `stop <id>`） |
@@ -446,7 +449,7 @@ display_name = "Local"          # 运行期可通过 Web 弹窗或 POST /api/hos
 - **`submit_review` / `submit_falsifier_verdict` / `submit_triage` / `report_milestone`** — 提交带证据核验的评审、证伪、快筛、计划、根因分析与终报
 - **`start_pipeline`** — 解析自然语言绑定并发起需人工确认的 Feature / Debug 工作流
 
-新增核心 Web / 联邦接口：`GET /api/hosts`、`POST /api/hosts/{id}/rename`、`GET /api/notifiers`、`POST /api/notifiers/mute`、`POST /api/notifiers/{id}/test`、游标分页 `GET /api/sessions/{id}/transcript?limit=&before=&all=1`，以及全量滚动抓取 `GET /api/panes/{pane_id}/preview?lines=&before_line=&all=1`。
+新增核心 Web / 联邦接口：`GET /api/hosts`、`POST /api/hosts/{id}/rename`、`GET /api/notifiers`、`POST /api/notifiers/mute`、`POST /api/notifiers/{id}/test`、跨主机转移（`POST /api/sessions/{id}/migrate/preflight`、`POST /api/sessions/{id}/migrate`、`GET /api/migrations`）、游标分页 `GET /api/sessions/{id}/transcript?limit=&before=&all=1`，以及全量滚动抓取 `GET /api/panes/{pane_id}/preview?lines=&before_line=&all=1`。Web 控制台同时提供「会话详情 -> 转移主机」向导，并通过单 Leader 多标签页 `BroadcastChannel` 共享 SSE 连接，彻底避免浏览器同源 6 连接挂死问题。
 
 ---
 
@@ -498,8 +501,8 @@ cargo test -p starfane-tmux -- --include-ignored
 - [ ] **飞书交互审批、快捷控制与富媒体** — 权限确认/多选题/Write-in 卡片直答、线程快捷控盘（`/quota`/中断/休眠/唤醒/派发）、截图附件转发与 Web 通道可观测性
 - [ ] **全平台统一话题与超长策略对齐** — 将「锚点卡 + 三档输出 + 原地分页/附件」模型扩展到 **QQ（OneBot 引用/合并转发/群文件）**、**企业微信**、**Telegram（Forum Topics）**、**Discord（Threads）** 与 **Slack（Channel Threads）**
 
-### v0.4 – v0.5+ — 跨机转移、额度补全与生态扩展 *(规划中)*
-- [ ] **跨主机对话转移（Session Migration）** — 支持结构化 Handoff 续聊与基于 Protobuf Wire Format 的路径无损重编码迁移
+### v0.4 – v0.5+ — 跨机转移、额度补全与生态扩展 *(部分已交付 / 规划中)*
+- [x] **跨主机对话转移（Session Migration）** — 支持结构化 Handoff 续聊与基于 Protobuf Wire Format 的路径无损重编码迁移（支持 `starfane migrate` CLI 与 Web「会话详情 -> 转移主机」向导）
 - [ ] **Claude & Codex 额度查询接入** — 复用已预留的 `QuotaProvider` 后端接口与统一看板
 - [ ] **Web Diff 批注 / `@file` 补全 / 全局检索** 与移动端扫码配对、远程 SSH `Zellij` 及预编译包分发（详情见 [docs/roadmap.md](docs/roadmap.md)）
 

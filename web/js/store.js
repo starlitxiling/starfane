@@ -140,6 +140,9 @@ export const S = {
   channelMutes: {},
   notifiers: [],
   notifiersLoaded: false,
+  agentPolicies: {},
+  sync: { available: false, version: null, syncs: [] },
+  migrations: new Map(),
 };
 
 const THEME_MEDIA = typeof window.matchMedia === 'function'
@@ -175,6 +178,11 @@ export const UI = {
   suspendFreshSessionId: null,
   spawnMissingDir: null,
   spawnErr: '',
+  migrateSessionId: null,
+  migratePreflight: null,
+  migratePreflightLoading: false,
+  migrateJobId: null,
+  migrateErr: '',
   selSession: null,
   composerMode: 'direct',
   mobileComposerToolsOpen: false,
@@ -273,6 +281,7 @@ export const APP = {
   closeDrawer: () => {},
   openSpawnModal: () => {},
   openRenameHostModal: () => {},
+  openMigrateSessionModal: () => {},
   closeModal: () => {},
   notifyOutputUpdated: () => {},
   updateOutputClock: () => {},
@@ -767,6 +776,41 @@ export function sessionLabel(s) {
   return `${s.agent} ${s.pane || base(s.git_root || s.cwd)}`.trim();
 }
 
+export function sidebarWindowTitle(s, group = '') {
+  const raw = String(s?.tmux_label || s?.tmux_target || base(s?.git_root || s?.cwd) || '').trim();
+  if (!raw) return '—';
+  const g = typeof group === 'string' ? group.trim() : '';
+  if (!g || g === NON_TMUX_GROUP) return raw;
+  const candidate = raw.startsWith(`zj:${g}/`) || raw.startsWith(`zj:${g}:`) || raw.startsWith(`zj:${g}-`)
+    ? raw.slice(3)
+    : raw;
+  for (const sep of ['-', '/', ':']) {
+    const pfx = `${g}${sep}`;
+    if (candidate.startsWith(pfx)) {
+      const stripped = candidate.slice(pfx.length).trim();
+      return stripped || raw;
+    }
+  }
+  return raw;
+}
+
+export function sidebarSubMeta(s, group = '') {
+  const hasLabelAndTarget = Boolean(s?.tmux_label && s?.tmux_target);
+  const raw = hasLabelAndTarget ? String(s.tmux_target).trim() : base(s?.git_root || s?.cwd);
+  if (!hasLabelAndTarget || !raw) return raw;
+  const g = typeof group === 'string' ? group.trim() : '';
+  if (!g || g === NON_TMUX_GROUP) return raw;
+  const target = raw.startsWith('zj:') ? raw.slice(3) : raw;
+  for (const sep of [':', '/']) {
+    const pfx = `${g}${sep}`;
+    if (target.startsWith(pfx)) {
+      const stripped = target.slice(pfx.length).replace(/^[:/]+/, '').trim();
+      return stripped || raw;
+    }
+  }
+  return raw;
+}
+
 export function subagentDisplayName(c) {
   if (c.tmux_label) return c.tmux_label;
   const id = String(c.session_id || '');
@@ -1185,4 +1229,46 @@ export function hydrateSpawnAgent(ag, prefs = loadSpawnPrefs()) {
   const wantEff = saved.effort || mInfo.default_effort;
   const eff = effs.includes(wantEff) ? wantEff : (effs.includes(mInfo.default_effort) ? mInfo.default_effort : (effs[0] || ''));
   UI.drafts.set(`sp:effort:${ag}`, eff);
+}
+
+export function syncsForSession(sessionId) {
+  const sid = String(sessionId || '').trim();
+  if (!sid || !Array.isArray(S.sync?.syncs)) return [];
+  return S.sync.syncs.filter((item) => item && item.session_id === sid);
+}
+
+export function syncOverviewSig(syncObj = S.sync) {
+  const av = syncObj?.available ? 1 : 0;
+  const ver = syncObj?.version || '';
+  const list = Array.isArray(syncObj?.syncs) ? syncObj.syncs : [];
+  const items = list
+    .map((x) => `${x.id}|${x.session_id || ''}|${x.host_id || ''}|${x.ssh_target || ''}|${x.local_path || ''}|${x.remote_path || ''}|${x.status || ''}|${x.paused ? 1 : 0}|${x.paused_by_suspend ? 1 : 0}|${x.conflicts_count || 0}|${x.last_error || ''}`)
+    .sort()
+    .join(';');
+  return `${av}|${ver}|${items}`;
+}
+
+export function agentPoliciesDiffSig(policies = S.agentPolicies) {
+  if (!policies || typeof policies !== 'object') return '';
+  return ['claude', 'codex', 'agy']
+    .map((ag) => {
+      const p = policies[ag];
+      if (!p) return `${ag}:`;
+      const def = String(p.default_host || '').trim();
+      const allow = Array.isArray(p.allowed_hosts)
+        ? p.allowed_hosts.map((h) => String(h || '').trim()).filter(Boolean).join(',')
+        : '';
+      return `${ag}:${def}:${allow}`;
+    })
+    .join('|');
+}
+
+export function canMigrateSession(s) {
+  return Boolean(
+    s
+    && !s.is_subagent
+    && s.agent !== 'shell'
+    && s.state !== 'ended'
+    && S.hosts.size > 1,
+  );
 }

@@ -634,7 +634,10 @@ export function renderTop() {
       'aria-haspopup': 'menu',
       'aria-expanded': 'false',
       onclick: (e) => {
-        if (e.shiftKey) {
+        e?.stopPropagation?.();
+        if (UI.slash?.open) APP.closeSlashMenu();
+        if (UI.mobileComposerToolsOpen) UI.mobileComposerToolsOpen = false;
+        if (e?.shiftKey) {
           UI.themeMenu = false;
           const next = toggleTheme();
           toast(
@@ -657,7 +660,10 @@ export function renderTop() {
       class: 'btn sm pill',
       'aria-haspopup': 'dialog',
       'aria-expanded': 'false',
-      onclick: () => {
+      onclick: (e) => {
+        e?.stopPropagation?.();
+        if (UI.slash?.open) APP.closeSlashMenu();
+        if (UI.mobileComposerToolsOpen) UI.mobileComposerToolsOpen = false;
         UI.muteMenu = !UI.muteMenu;
         if (UI.muteMenu) {
           UI.themeMenu = false;
@@ -676,7 +682,7 @@ export function renderTop() {
       h('div', { class: 'top-tools' }, connPill, updateBtn, usageBtn, quotaBtn, themeWrap, muteWrap),
     );
     const mobileNav = $('#mobile-nav');
-    TOP = { bar, nav, mobileNav, connPill, updateBtn, usageBtn, quotaBtn, themeBtn, themePopSlot, themePopKey: '', muteBtn, mutePopSlot, popKey: '' };
+    TOP = { bar, nav, mobileNav, connPill, updateBtn, usageBtn, quotaBtn, themeBtn, themeBtnKey: '', themePopSlot, themePopKey: '', muteBtn, muteBtnKey: '', mutePopSlot, popKey: '' };
     UI.topShell = TOP;
   }
   TOP.nav.replaceChildren(...VIEWS.map((v, i) => h('a', {
@@ -757,14 +763,26 @@ export function renderTop() {
     : isDark
       ? L('夜间模式', 'Dark mode')
       : L('日间模式', 'Light mode');
-  TOP.themeBtn.className = `btn sm pill top-theme-btn${pref === 'auto' ? ' is-auto' : ''}${isDark ? ' is-dark' : ''}`;
-  TOP.themeBtn.setAttribute('aria-expanded', UI.themeMenu ? 'true' : 'false');
-  TOP.themeBtn.setAttribute('aria-label', L(`外观主题：${modeLabel}`, `Theme: ${modeLabel}`));
-  TOP.themeBtn.title = L(
+  const nextThemeBtnCls = `btn sm pill top-theme-btn${pref === 'auto' ? ' is-auto' : ''}${isDark ? ' is-dark' : ''}`;
+  const nextThemeExpanded = UI.themeMenu ? 'true' : 'false';
+  const nextThemeAria = L(`外观主题：${modeLabel}`, `Theme: ${modeLabel}`);
+  const nextThemeTitle = L(
     `当前主题：${modeLabel} · 点击选择「跟随系统 / 日间 / 夜间」（Shift+点击直接切换）`,
     `Theme: ${modeLabel} · Click to choose System / Light / Dark (Shift+click to toggle)`,
   );
-  TOP.themeBtn.replaceChildren(themeModeIcon(pref));
+  if (TOP.themeBtn.className !== nextThemeBtnCls) TOP.themeBtn.className = nextThemeBtnCls;
+  if (TOP.themeBtn.getAttribute('aria-expanded') !== nextThemeExpanded) {
+    TOP.themeBtn.setAttribute('aria-expanded', nextThemeExpanded);
+  }
+  if (TOP.themeBtn.getAttribute('aria-label') !== nextThemeAria) {
+    TOP.themeBtn.setAttribute('aria-label', nextThemeAria);
+  }
+  if (TOP.themeBtn.title !== nextThemeTitle) TOP.themeBtn.title = nextThemeTitle;
+  const nextThemeBtnKey = `${getLang()}|${pref}|${isDark ? 1 : 0}`;
+  if (TOP.themeBtnKey !== nextThemeBtnKey) {
+    TOP.themeBtnKey = nextThemeBtnKey;
+    TOP.themeBtn.replaceChildren(themeModeIcon(pref));
+  }
 
   const themePopKey = UI.themeMenu
     ? `open:${getLang()}:${pref}:${systemTheme()}`
@@ -787,10 +805,18 @@ export function renderTop() {
 
   const now = Date.now();
   const pill = buildTopbarPillState(now);
-  TOP.muteBtn.title = pill.title;
-  TOP.muteBtn.className = pill.cls;
-  TOP.muteBtn.setAttribute('aria-expanded', UI.muteMenu ? 'true' : 'false');
-  TOP.muteBtn.replaceChildren(...pill.kids);
+  if (TOP.muteBtn.title !== pill.title) TOP.muteBtn.title = pill.title;
+  if (TOP.muteBtn.className !== pill.cls) TOP.muteBtn.className = pill.cls;
+  const nextMuteExpanded = UI.muteMenu ? 'true' : 'false';
+  if (TOP.muteBtn.getAttribute('aria-expanded') !== nextMuteExpanded) {
+    TOP.muteBtn.setAttribute('aria-expanded', nextMuteExpanded);
+  }
+  const kidsSig = pill.kids.map((k) => k?.textContent || '').join('|');
+  const nextMuteBtnKey = `${getLang()}|${pill.cls}|${pill.title}|${pill.kids.length}|${kidsSig}`;
+  if (TOP.muteBtnKey !== nextMuteBtnKey) {
+    TOP.muteBtnKey = nextMuteBtnKey;
+    TOP.muteBtn.replaceChildren(...pill.kids);
+  }
   TOP.bar.classList.toggle('has-mute-open', Boolean(UI.muteMenu || UI.themeMenu));
 
   const busySig = [...UI.busy]

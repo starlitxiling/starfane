@@ -297,6 +297,8 @@ p2p_fallback_enabled = true     # Route free-text P2P messages to a dedicated lo
 p2p_fallback_agent = "agy"      # Fallback agent: "agy" | "claude" | "codex"
 p2p_fallback_cwd = ""           # Defaults to $HOME when empty
 p2p_fallback_tmux_session = "starfane-p2p"
+mention_in_topic_replies = true # Prepend <at user_id="...">...</at> in topic replies for mobile push notifications
+mention_open_ids = []           # Explicit recipient open_ids (empty auto-uses topic/operator or allow_open_ids)
 
 # Opt-in pluggable notifiers (`feishu`, `telegram`, `discord`, `slack`, `wecom`, `qq`, `webhook`, `macos`)
 # [[notifiers]]
@@ -414,6 +416,44 @@ display_name = "Local"          # Mutable at runtime via POST /api/hosts/{id}/re
 # notify_ownership = "node_local" # Default for Peer nodes (Split Ownership: peer notifies locally)
 ```
 
+### Single Overseas VPS for Claude Code (`[agents.claude]` + Auto-Suspend + Mutagen Sync)
+
+To pin Claude Code sessions to a single overseas VPS while keeping `codex`/`agy` local, automatically reclaim VPS RAM when sessions sit idle, and optionally mirror project directories over SSH:
+
+```toml
+# Route Claude Code to your VPS by default (optionally lock down allowed hosts)
+[agents.claude]
+default_host = "us-vps"
+allowed_hosts = ["us-vps"]        # Optional allowlist; omit or [] to allow fallback to local
+
+# Option A: Zero-install SSH ControlMaster node
+[[nodes]]
+id = "us-vps"
+display_name = "US VPS"
+kind = "ssh"
+ssh_target = "ubuntu@us-vps"      # user@host or ~/.ssh/config alias
+auto_suspend_idle_mins = 60       # Opt-in: suspend idle sessions after 60m (when no human is watching)
+
+# Option B: Peer starfaned node with optional `ssh_target` for Mutagen file sync
+# [[nodes]]
+# id = "us-vps"
+# display_name = "US VPS"
+# kind = "peer"
+# endpoints = ["http://10.144.144.9:27418"]
+# token_env = "STARFANE_US_VPS_TOKEN"
+# ssh_target = "ubuntu@us-vps"    # Enables outbound Mutagen sync from local starfaned
+# auto_suspend_idle_mins = 60
+
+# Optional local Mutagen bidirectional file sync (requires local `mutagen` CLI; hidden when absent)
+[sync]
+mutagen_bin = "mutagen"           # Or set `[paths].mutagen`; empty falls back to "mutagen" in $PATH
+sync_mode = "two-way-resolved"
+default_ignores = [".git", "node_modules", "target", ".venv", "__pycache__", "dist", ".DS_Store"]
+timeout_secs = 20
+```
+
+> **Zero Intrusion on Claude Code**: Mutagen runs **outbound from your local `starfane` daemon** over SSH to `nodes[].ssh_target`—Claude Code itself is never patched or wrapped, and if `mutagen` is not installed locally the Web console hides all sync controls automatically. Suspending or closing a session pauses/terminates its managed Mutagen sync only when no other live session shares the same directory.
+
 > **Project-Scoped Notification Routing (`.starfane/team.toml`)**: Repositories can declare `[notify] notifiers = ["feishu-work"]` (or `[[notify.routes]]`) referencing **logical notifier IDs only**; credential/URL/secret keys in `.starfane/team.toml` are rejected at parse time.
 
 > **Security Note**: `starfaned` compiles `AccessGate` once at startup and enforces `peer_ip_gate` (loopback `127.0.0.0/8` / `::1`, configured `allowed_cidrs`, and enabled presets), `Host` / same-origin `Origin` checks, and constant-time primary / scoped token authorization on every request. Untrusted LAN (`192.168.x.x`, `10.17.x.x`, `172.16.x.x`) and public IP requests are rejected with `403 Forbidden`.
@@ -433,6 +473,7 @@ display_name = "Local"          # Mutable at runtime via POST /api/hosts/{id}/re
 | `starfane tmux backup [--force]` | Capture a tmux layout snapshot (`latest.json` + rolling archive, online or offline) |
 | `starfane tmux restore [--file P] [--no-agents] [--dry-run]` | Recreate missing tmux sessions/windows/splits and resume saved agent sessions |
 | `starfane tmux backups` | List saved tmux layout snapshots |
+| `starfane migrate <session> --to <host> [--dir P] [--mode native\|handoff] [--sync rsync\|none] [--no-suspend] [--dry-run]` | Migrate a live or suspended session across hosts (Native state rewrite or Handoff + optional `rsync`) |
 | `starfane handoff --from A --to B` | Hand off a compact structured context packet between sessions |
 | `starfane pipeline new "<utterance>"` | Parse natural-language stage/model bindings and launch a `feature` pipeline |
 | `starfane debug "<symptom; bindings>"` | Launch a Two-Speed Debug pipeline (`continue <id>` / `stop <id>`) |
@@ -450,7 +491,7 @@ Registered agents (`claude`, `codex`, `agy`) receive 10 first-class stdio MCP to
 - **`submit_review` / `submit_falsifier_verdict` / `submit_triage` / `report_milestone`** — evidence-gated review, falsifier, triage, plan, RCA, and final-report submissions
 - **`start_pipeline`** — parse natural-language bindings and start a human-confirmed Feature or Debug pipeline
 
-Key new Web/Federation REST endpoints include `GET /api/hosts`, `POST /api/hosts/{id}/rename`, `GET /api/notifiers`, `POST /api/notifiers/mute`, `POST /api/notifiers/{id}/test`, cursor-paginated `GET /api/sessions/{id}/transcript?limit=&before=&all=1`, and full-history `GET /api/panes/{pane_id}/preview?lines=&before_line=&all=1`.
+Key new Web/Federation REST endpoints include `GET /api/hosts`, `POST /api/hosts/{id}/rename`, `GET /api/notifiers`, `POST /api/notifiers/mute`, `POST /api/notifiers/{id}/test`, cross-host session migration (`POST /api/sessions/{id}/migrate/preflight`, `POST /api/sessions/{id}/migrate`, `GET /api/migrations`), cursor-paginated `GET /api/sessions/{id}/transcript?limit=&before=&all=1`, and full-history `GET /api/panes/{pane_id}/preview?lines=&before_line=&all=1`. The Web console also provides the **Session Details -> Migrate** wizard and uses single-leader multi-tab `BroadcastChannel` SSE sharing to avoid HTTP/1.1 per-origin connection limits.
 
 ---
 
@@ -502,8 +543,8 @@ See [docs/roadmap.md](docs/roadmap.md) for the full milestone breakdown. The cur
 - [ ] **Interactive Feishu Approvals, Controls & Rich Media** — Permission/multi-choice/Write-in cards, thread controls (`/quota`, interrupt, suspend/wake, spawn), screenshot/file roundtrip, and channel observability
 - [ ] **Unified Thread & Overflow Model Across 6 Platforms** — Bring the same anchor + 3-tier + pagination/attachment model to **QQ (OneBot quote/forward-msg/file)**, **WeCom**, **Telegram (Forum Topics)**, **Discord (Forum/Text Threads)**, and **Slack (Channel Threads)**
 
-### v0.4 – v0.5+ — Cross-Host Migration, Multi-Agent Quotas & Ecosystem *(Planned)*
-- [ ] **Cross-Host Session Migration** — Clean Handoff resume plus lossless Protobuf wire-format path re-encoding for native session transfer across machines
+### v0.4 – v0.5+ — Cross-Host Migration, Multi-Agent Quotas & Ecosystem *(In Progress / Planned)*
+- [x] **Cross-Host Session Migration** — Clean Handoff resume plus lossless Protobuf wire-format path re-encoding for native session transfer across machines (`starfane migrate` + Web UI Session Details -> Migrate wizard)
 - [ ] **Claude & Codex On-Demand Quota Providers** — Wire account quota fetchers into the existing `QuotaProvider` interface
 - [ ] **Web Git Diff Review, `@file` Autocomplete, Cross-Host Search**, QR pairing, remote SSH `Zellij`, and pre-built binaries (see [docs/roadmap.md](docs/roadmap.md))
 

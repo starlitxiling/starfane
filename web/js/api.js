@@ -21,6 +21,7 @@ import {
   COMPACT_TRANSCRIPT_THRESHOLD,
   S,
   UI,
+  agentPoliciesDiffSig,
   applyNotifiersSnapshot,
   currentSession,
   enc,
@@ -41,6 +42,7 @@ import {
   setPreviewEntry,
   setTranscriptEntry,
   stateText,
+  syncOverviewSig,
   trLimitOf,
   trReqSeq,
   upsertHosts,
@@ -134,7 +136,7 @@ export function sessionsDiffSig(map) {
 
 function hostsDiffSig(list) {
   return (list || [])
-    .map((h) => `${h.id}|${h.display_name}|${h.status}|${h.session_count || 0}|${h.rtt_ms ?? ''}|${h.sync_ms ?? ''}|${h.next_retry_ms ?? ''}|${h.retry_paused ? 1 : 0}|${h.error || ''}`)
+    .map((h) => `${h.id}|${h.display_name}|${h.status}|${h.session_count || 0}|${h.rtt_ms ?? ''}|${h.sync_ms ?? ''}|${h.next_retry_ms ?? ''}|${h.retry_paused ? 1 : 0}|${h.has_ssh_target ? 1 : 0}|${h.auto_suspend_idle_mins ?? ''}|${h.error || ''}`)
     .sort()
     .join('\n');
 }
@@ -164,6 +166,7 @@ export async function syncStateSilent({ refreshActive = false } = {}) {
     if (typeof st?.uptime_ms === 'number') S.uptimeMs = st.uptime_ms;
     const prevSig = sessionsDiffSig(S.sessions);
     const prevHostsSig = hostsDiffSig([...S.hosts.values()]);
+    const prevPolSig = agentPoliciesDiffSig(S.agentPolicies);
     const prevAttn = S.attention.length;
     const prevPipe = [...S.pipelines.values()].map((p) => `${p.id}:${p.status}:${p.updated_ms || 0}`).sort().join(',');
     const nextSessions = new Map();
@@ -186,6 +189,8 @@ export async function syncStateSilent({ refreshActive = false } = {}) {
     }
     const nextSig = sessionsDiffSig(nextSessions);
     const nextHostsSig = hostsDiffSig(st.hosts || []);
+    const nextPolicies = st.agent_policies && typeof st.agent_policies === 'object' ? st.agent_policies : {};
+    const nextPolSig = agentPoliciesDiffSig(nextPolicies);
     const nextPipelines = new Map();
     for (const p of st.pipelines || []) if (p && p.id) nextPipelines.set(p.id, p);
     const nextPipe = [...nextPipelines.values()].map((p) => `${p.id}:${p.status}:${p.updated_ms || 0}`).sort().join(',');
@@ -194,7 +199,7 @@ export async function syncStateSilent({ refreshActive = false } = {}) {
     const prevTodayTok = S.todayUsage?.total_tokens ?? null;
     S.todayUsage = st.today_usage || null;
     const nextTodayTok = S.todayUsage?.total_tokens ?? null;
-    const changed = prevSig !== nextSig || prevHostsSig !== nextHostsSig || prevPipe !== nextPipe || prevAttn !== nextAttn.length || notifyChanged || prevTodayTok !== nextTodayTok;
+    const changed = prevSig !== nextSig || prevHostsSig !== nextHostsSig || prevPolSig !== nextPolSig || prevPipe !== nextPipe || prevAttn !== nextAttn.length || notifyChanged || prevTodayTok !== nextTodayTok;
     S.lastSeq = Math.max(S.lastSeq, st.event_seq || 0);
     if (st.terminal_font || st.has_user_term_font) applyTerminalFontConfig(st.terminal_font || '', !!st.has_user_term_font);
     if (changed) {
@@ -206,6 +211,7 @@ export async function syncStateSilent({ refreshActive = false } = {}) {
       S.sessions = nextSessions;
       S.pipelines = nextPipelines;
       S.attention = nextAttn;
+      S.agentPolicies = nextPolicies;
       if (Array.isArray(st.hosts)) upsertHosts(st.hosts);
       pickDefaultSession();
       APP.schedulePassive();
@@ -249,6 +255,7 @@ export async function loadAll() {
     S.sessions = new Map();
     S.pipelines = new Map();
     if (Array.isArray(st.hosts)) upsertHosts(st.hosts);
+    S.agentPolicies = st.agent_policies && typeof st.agent_policies === 'object' ? st.agent_policies : {};
     applyTerminalFontConfig(st.terminal_font || '', !!st.has_user_term_font);
     (st.sessions || []).forEach(upsertSession);
     (st.pipelines || []).forEach(upsertPipeline);
@@ -268,6 +275,7 @@ export async function loadAll() {
     if (!Array.isArray(st.notifiers) && !Array.isArray(st.details)) {
       loadNotifiers({ silent: true });
     }
+    loadSyncOverview({ silent: true });
   } catch (e) {
     S.loadError = errText(e);
   }
@@ -291,6 +299,453 @@ let healthInFlight = false;
 let recoveryTimer = 0;
 let recoveryAttempt = 0;
 let restartingSince = 0;
+
+// ---------------------------------------------------------------------------
+// Multi-tab single-leader SSE multiplexing (works on plain HTTP without
+// Secure Context / navigator.locks; falls back cleanly when BroadcastChannel
+// is unavailable).
+// ---------------------------------------------------------------------------
+const SSE_CHAN_NAME = 'starfane_sse_v1';
+const SSE_LEASE_KEY = 'starfane_sse_leader';
+const SSE_HB_MS = 2000;
+const SSE_LEASE_TTL_MS = 6000;
+const SSE_VISIBLE_CONTEND_MS = 60;
+const SSE_HIDDEN_CONTEND_DELAY_MS = 600;
+const SSE_RECONNECT_ACK_MS = 1000;
+const SSE_NO_BC_HIDDEN_CLOSE_MS = 10000;
+
+function makeTabId() {
+  const prefix = String(Date.now()).padStart(13, '0');
+  try {
+    if (typeof crypto !== 'undefined' && typeof crypto.getRandomValues === 'function') {
+      const buf = new Uint32Array(2);
+      crypto.getRandomValues(buf);
+      return `${prefix}-${buf[0].toString(36)}-${buf[1].toString(36)}`;
+    }
+  } catch { /* fallback below */ }
+  return `${prefix}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
+const TAB_ID = makeTabId();
+const HAS_BC = typeof BroadcastChannel === 'function';
+let sseChannel = null;
+let sseIsLeader = !HAS_BC;
+let sseHbTimer = 0;
+let sseContendTimer = 0;
+let sseReconnectWaitTimer = 0;
+let sseHiddenCloseTimer = 0;
+let sseLastLeaderHbAt = 0;
+let sseLeaderKnown = false;
+let sseLifecycleBound = false;
+let pendingFullReloadOnVisible = false;
+let contendingStartedAt = 0;
+let sseBestContender = null;
+
+export function isSseLeader() {
+  if (!HAS_BC) return true;
+  return sseIsLeader;
+}
+
+function readSseLease() {
+  try {
+    const raw = localStorage.getItem(SSE_LEASE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    if (parsed && typeof parsed.id === 'string' && typeof parsed.ts === 'number') {
+      return parsed;
+    }
+  } catch { /* ignore unreadable/corrupt storage */ }
+  return null;
+}
+
+function writeSseLease(ts = Date.now()) {
+  try {
+    localStorage.setItem(SSE_LEASE_KEY, JSON.stringify({ id: TAB_ID, ts }));
+  } catch { /* ignore quota / private mode restrictions */ }
+}
+
+function clearOwnSseLease() {
+  try {
+    const cur = readSseLease();
+    if (cur && cur.id === TAB_ID) {
+      localStorage.removeItem(SSE_LEASE_KEY);
+    }
+  } catch { /* ignore */ }
+}
+
+function isLeaseValid(lease, now = Date.now()) {
+  return Boolean(
+    lease
+    && typeof lease.id === 'string'
+    && typeof lease.ts === 'number'
+    && (now - lease.ts) <= SSE_LEASE_TTL_MS,
+  );
+}
+
+function postSseMux(msg) {
+  if (!sseChannel) return;
+  try {
+    sseChannel.postMessage(msg);
+  } catch { /* channel closed */ }
+}
+
+function broadcastLeaderState() {
+  if (!HAS_BC || !sseIsLeader) return;
+  const ts = Date.now();
+  writeSseLease(ts);
+  postSseMux({
+    kind: 'leader_hb',
+    id: TAB_ID,
+    ts,
+    visible: !document.hidden,
+    conn: S.conn,
+    lastSseAt: S.lastSseAt,
+    restarting: S.restarting,
+  });
+}
+
+function broadcastConnState() {
+  if (!HAS_BC || !sseIsLeader) return;
+  postSseMux({
+    kind: 'conn',
+    id: TAB_ID,
+    conn: S.conn,
+    lastSseAt: S.lastSseAt,
+    restarting: S.restarting,
+  });
+}
+
+function stepDownAsLeader({ clearLease = true } = {}) {
+  const wasLeader = sseIsLeader;
+  sseIsLeader = false;
+  clearTimeout(sseContendTimer);
+  sseContendTimer = 0;
+  clearTimeout(S.reconnectTimer);
+  S.reconnectTimer = 0;
+  if (S.es) {
+    S.es.close();
+    S.es = null;
+  }
+  if (clearLease) clearOwnSseLease();
+  return wasLeader;
+}
+
+function shouldYieldToPeer(peerId, peerVisible) {
+  if (!peerId || peerId === TAB_ID) return false;
+  const selfVisible = !document.hidden;
+  if (Boolean(peerVisible) && !selfVisible) return true;
+  if (!peerVisible && selfVisible) return false;
+  return peerId < TAB_ID;
+}
+
+function becomeLeaderAndConnect() {
+  if (!HAS_BC) {
+    openLeaderEventSource();
+    return;
+  }
+  clearTimeout(sseContendTimer);
+  sseContendTimer = 0;
+  clearTimeout(sseReconnectWaitTimer);
+  sseReconnectWaitTimer = 0;
+  sseIsLeader = true;
+  sseLeaderKnown = true;
+  sseLastLeaderHbAt = Date.now();
+  writeSseLease(sseLastLeaderHbAt);
+  broadcastLeaderState();
+  openLeaderEventSource();
+}
+
+function applyPeerConnState(msg) {
+  const prevConn = S.conn;
+  const prevRest = S.restarting;
+  if (msg.conn) S.conn = msg.conn;
+  if (typeof msg.lastSseAt === 'number' && msg.lastSseAt > 0) S.lastSseAt = msg.lastSseAt;
+  if (typeof msg.restarting === 'boolean') S.restarting = msg.restarting;
+  if (S.conn === 'live' && !S.restarting) {
+    S.healthFails = 0;
+    S.retry = 0;
+    stopFastRecovery();
+  }
+  if (prevConn !== S.conn || prevRest !== S.restarting) APP.schedulePassive();
+}
+
+function contendForLeadership({ immediate = false } = {}) {
+  if (!HAS_BC) {
+    openLeaderEventSource();
+    return;
+  }
+  if (sseIsLeader) {
+    broadcastLeaderState();
+    return;
+  }
+  const now = Date.now();
+  const lease = readSseLease();
+  if (isLeaseValid(lease, now) && lease.id !== TAB_ID) {
+    // Active lease belongs to another tab; stay follower and ask leader for state.
+    sseLeaderKnown = true;
+    sseLastLeaderHbAt = Math.max(sseLastLeaderHbAt, lease.ts);
+    postSseMux({ kind: 'hello', id: TAB_ID });
+    return;
+  }
+  if (!immediate) {
+    if (sseContendTimer) return;
+    if (sseBestContender && (now - sseBestContender.ts) < 400 && shouldYieldToPeer(sseBestContender.id, sseBestContender.visible)) {
+      return;
+    }
+  }
+  clearTimeout(sseContendTimer);
+  contendingStartedAt = now;
+  postSseMux({
+    kind: 'claim',
+    id: TAB_ID,
+    ts: now,
+    visible: !document.hidden,
+  });
+  const delay = immediate
+    ? (document.hidden ? SSE_HIDDEN_CONTEND_DELAY_MS : 0)
+    : (document.hidden ? SSE_HIDDEN_CONTEND_DELAY_MS : SSE_VISIBLE_CONTEND_MS);
+  if (delay === 0) {
+    becomeLeaderAndConnect();
+  } else {
+    sseContendTimer = setTimeout(() => {
+      sseContendTimer = 0;
+      const tNow = Date.now();
+      const latestLease = readSseLease();
+      if (isLeaseValid(latestLease, tNow) && latestLease.id !== TAB_ID) {
+        sseLeaderKnown = true;
+        return;
+      }
+      if (sseBestContender && (tNow - sseBestContender.ts) < 400 && shouldYieldToPeer(sseBestContender.id, sseBestContender.visible)) {
+        return;
+      }
+      becomeLeaderAndConnect();
+    }, delay);
+  }
+}
+
+function handleSseMuxMessage(ev) {
+  const msg = ev?.data;
+  if (!msg || typeof msg !== 'object') return;
+  if (msg.id && msg.id === TAB_ID && msg.kind !== 'sse') return;
+  const now = Date.now();
+
+  switch (msg.kind) {
+    case 'sse': {
+      if (sseIsLeader) return;
+      S.lastSseAt = now;
+      sseLastLeaderHbAt = now;
+      sseLeaderKnown = true;
+      sseBestContender = null;
+      if (S.conn !== 'live') {
+        S.conn = 'live';
+        S.restarting = false;
+        S.healthFails = 0;
+        stopFastRecovery();
+        APP.schedulePassive();
+      }
+      handleEvent(msg.type, msg.data);
+      return;
+    }
+    case 'conn': {
+      if (sseIsLeader) return;
+      sseLeaderKnown = true;
+      sseLastLeaderHbAt = now;
+      sseBestContender = null;
+      clearTimeout(sseReconnectWaitTimer);
+      sseReconnectWaitTimer = 0;
+      applyPeerConnState(msg);
+      return;
+    }
+    case 'leader_hb': {
+      if (sseIsLeader) {
+        if (shouldYieldToPeer(msg.id, msg.visible)) {
+          stepDownAsLeader({ clearLease: false });
+          sseLeaderKnown = true;
+          sseLastLeaderHbAt = now;
+          sseBestContender = null;
+          applyPeerConnState(msg);
+        } else {
+          broadcastLeaderState();
+        }
+        return;
+      }
+      sseLeaderKnown = true;
+      sseLastLeaderHbAt = now;
+      sseBestContender = null;
+      clearTimeout(sseContendTimer);
+      sseContendTimer = 0;
+      clearTimeout(sseReconnectWaitTimer);
+      sseReconnectWaitTimer = 0;
+      applyPeerConnState(msg);
+      return;
+    }
+    case 'claim': {
+      if (sseIsLeader) {
+        if (shouldYieldToPeer(msg.id, msg.visible)) {
+          stepDownAsLeader({ clearLease: false });
+          sseLeaderKnown = true;
+          sseLastLeaderHbAt = now;
+          sseBestContender = { id: msg.id, visible: Boolean(msg.visible), ts: now };
+          APP.schedulePassive();
+        } else {
+          // Assert active leadership to contender.
+          broadcastLeaderState();
+        }
+        return;
+      }
+      if (shouldYieldToPeer(msg.id, msg.visible)) {
+        if (!sseBestContender || (now - sseBestContender.ts) >= 400 || shouldYieldToPeer(msg.id, msg.visible)) {
+          sseBestContender = { id: msg.id, visible: Boolean(msg.visible), ts: now };
+        }
+        clearTimeout(sseContendTimer);
+        sseContendTimer = 0;
+        sseLeaderKnown = true;
+        sseLastLeaderHbAt = now;
+      }
+      return;
+    }
+    case 'surrender': {
+      if (sseIsLeader) return;
+      sseLeaderKnown = false;
+      sseLastLeaderHbAt = 0;
+      sseBestContender = null;
+      contendForLeadership();
+      return;
+    }
+    case 'hello': {
+      if (sseIsLeader) {
+        broadcastLeaderState();
+      }
+      return;
+    }
+    case 'reconnect': {
+      if (!sseIsLeader) return;
+      broadcastLeaderState();
+      if (
+        msg.force
+        || S.conn !== 'live'
+        || !S.es
+        || S.es.readyState !== EventSource.OPEN
+        || (S.lastSseAt > 0 && (now - S.lastSseAt) > 15000)
+      ) {
+        openLeaderEventSource();
+      }
+      return;
+    }
+    default:
+      return;
+  }
+}
+
+function ensureSseMuxInitialized() {
+  if (!sseLifecycleBound) {
+    sseLifecycleBound = true;
+    if (HAS_BC) {
+      const onUnload = () => {
+        if (sseIsLeader) {
+          stepDownAsLeader({ clearLease: true });
+          postSseMux({ kind: 'surrender', id: TAB_ID });
+        }
+      };
+      window.addEventListener('pagehide', onUnload);
+      window.addEventListener('beforeunload', onUnload);
+      window.addEventListener('pageshow', (ev) => {
+        if (ev?.persisted) checkSseLeadership();
+      });
+      window.addEventListener('storage', (ev) => {
+        if (ev?.key !== SSE_LEASE_KEY) return;
+        if (!ev.newValue && !sseIsLeader) {
+          if (sseContendTimer) return;
+          const now = Date.now();
+          if (sseBestContender && (now - sseBestContender.ts) < 400) return;
+          sseLeaderKnown = false;
+          contendForLeadership();
+        }
+      });
+    } else {
+      document.addEventListener('visibilitychange', () => {
+        if (document.hidden) {
+          clearTimeout(sseHiddenCloseTimer);
+          sseHiddenCloseTimer = setTimeout(() => {
+            sseHiddenCloseTimer = 0;
+            if (!document.hidden || HAS_BC) return;
+            clearTimeout(S.reconnectTimer);
+            S.reconnectTimer = 0;
+            if (S.es) {
+              S.es.close();
+              S.es = null;
+            }
+            if (S.conn !== 'down') {
+              S.conn = 'down';
+              APP.schedulePassive();
+            }
+          }, SSE_NO_BC_HIDDEN_CLOSE_MS);
+        } else {
+          clearTimeout(sseHiddenCloseTimer);
+          sseHiddenCloseTimer = 0;
+          if (!S.es || S.conn !== 'live') {
+            openLeaderEventSource();
+          }
+        }
+      });
+    }
+  }
+
+  if (HAS_BC && !sseChannel) {
+    sseChannel = new BroadcastChannel(SSE_CHAN_NAME);
+    sseChannel.onmessage = handleSseMuxMessage;
+    sseHbTimer = setInterval(() => {
+      const now = Date.now();
+      if (sseIsLeader) {
+        broadcastLeaderState();
+        return;
+      }
+      if (sseContendTimer && (now - contendingStartedAt) > SSE_LEASE_TTL_MS) {
+        clearTimeout(sseContendTimer);
+        sseContendTimer = 0;
+      }
+      const lease = readSseLease();
+      const leaseAlive = isLeaseValid(lease, now);
+      const hbAlive = sseLeaderKnown && (now - sseLastLeaderHbAt) <= SSE_LEASE_TTL_MS;
+      if (!leaseAlive && !hbAlive) {
+        sseLeaderKnown = false;
+        contendForLeadership();
+      }
+    }, SSE_HB_MS);
+  }
+}
+
+export function checkSseLeadership() {
+  ensureSseMuxInitialized();
+  if (pendingFullReloadOnVisible && !document.hidden) {
+    pendingFullReloadOnVisible = false;
+    loadAll();
+  }
+  if (!HAS_BC) {
+    clearTimeout(sseHiddenCloseTimer);
+    sseHiddenCloseTimer = 0;
+    if (!document.hidden && (!S.es || S.conn !== 'live')) {
+      openLeaderEventSource();
+    }
+    return;
+  }
+  const now = Date.now();
+  if (sseIsLeader) {
+    broadcastLeaderState();
+    if (!S.es || S.es.readyState === EventSource.CLOSED) {
+      openLeaderEventSource();
+    }
+    return;
+  }
+  const lease = readSseLease();
+  const leaseAlive = isLeaseValid(lease, now);
+  const hbAlive = sseLeaderKnown && (now - sseLastLeaderHbAt) <= SSE_LEASE_TTL_MS;
+  if (!leaseAlive && !hbAlive) {
+    contendForLeadership();
+  } else {
+    postSseMux({ kind: 'hello', id: TAB_ID });
+  }
+}
 
 export function reloadForUpdate() {
   if (uiReloading) return;
@@ -347,7 +802,7 @@ function stopFastRecovery() {
 
 async function fastRecoveryTick() {
   recoveryTimer = 0;
-  if (document.hidden && S.loaded) return;
+  if (document.hidden && (!isSseLeader() || S.loaded)) return;
   if (S.conn === 'live' && !S.restarting && S.healthFails === 0) {
     stopFastRecovery();
     return;
@@ -1165,6 +1620,7 @@ export async function suspendSessionApi(sessionId, { allowFresh = false } = {}) 
   try {
     const r = await api('POST', `/api/sessions/${enc(sid)}/suspend`, { allow_fresh: Boolean(allowFresh) });
     if (r?.session) upsertSession(r.session);
+    if (S.sync?.available) loadSyncOverview({ silent: true });
     if (UI.modal === 'suspend-fresh' && UI.suspendFreshSessionId === sid) {
       APP.closeModal();
     }
@@ -1207,6 +1663,7 @@ export async function resumeSessionApi(sessionId) {
       upsertSession(r.session);
       loadSessionOutput(r.session, { silent: true, force: true });
     }
+    if (S.sync?.available) loadSyncOverview({ silent: true });
     toast(L('已唤醒原会话，正在恢复对话上下文…', 'Session woken — restoring original conversation…'), 'ok');
     return r;
   } catch (e) {
@@ -1346,6 +1803,10 @@ export async function closeSessionApi(sessionId, { isSplitPane = false } = {}) {
     }
     if (S.attention.length) {
       S.attention = S.attention.filter((a) => a.session_id !== sessionId);
+    }
+    if (S.sync?.available) {
+      S.sync = { ...S.sync, syncs: (S.sync.syncs || []).filter((x) => x.session_id !== sessionId) };
+      loadSyncOverview({ silent: true });
     }
     if (UI.drawer?.kind === 'session' && UI.drawer.sessionId === sessionId) {
       APP.closeDrawer();
@@ -1553,7 +2014,7 @@ function handleOutputEvent(d) {
     APP.notifyOutputUpdated(sid);
   }
 
-  if (isActive && s && s.state !== 'ended') {
+  if (isActive && s && s.state !== 'ended' && !document.hidden) {
     const isRawMode = s.agent === 'shell' || UI.outputMode === 'raw';
     if (isRawMode) {
       if ((d.dirty || hasLiveTail) && s.pane) {
@@ -1594,7 +2055,9 @@ function handleEvent(type, d) {
         if (typeof d.uptime_ms === 'number') S.uptimeMs = d.uptime_ms;
         if (checkUiHash(d.ui_hash)) return;
         const restarted = prevUptimeMs != null && typeof d.uptime_ms === 'number' && d.uptime_ms < prevUptimeMs;
-        if (restarted || !S.loaded || (Date.now() - S.lastLoad > 1500)) {
+        if (document.hidden) {
+          if (restarted || !S.loaded) pendingFullReloadOnVisible = true;
+        } else if (restarted || !S.loaded || (Date.now() - S.lastLoad > 1500)) {
           loadAll();
         }
       }
@@ -1605,11 +2068,14 @@ function handleEvent(type, d) {
       S.healthFails = 0;
       S.retry = 0;
       clearTimeout(S.reconnectTimer);
-      if (S.es) {
-        S.es.close();
-        S.es = null;
+      if (isSseLeader()) {
+        if (S.es) {
+          S.es.close();
+          S.es = null;
+        }
+        broadcastConnState();
+        startFastRecovery({ restarting: true });
       }
-      startFastRecovery({ restarting: true });
       APP.schedule();
       return;
     }
@@ -1634,7 +2100,7 @@ function handleEvent(type, d) {
       upsertSession(ns);
       pickDefaultSession();
       const activeSid = currentSession()?.session_id;
-      if (sid && sid === activeSid && ns.state !== 'ended') {
+      if (sid && sid === activeSid && ns.state !== 'ended' && !document.hidden) {
         if (
           !prev
           || prev.state !== ns.state
@@ -1648,7 +2114,7 @@ function handleEvent(type, d) {
           const timerId = setTimeout(() => {
             postIdleTimers.delete(sid);
             const latest = S.sessions.get(sid);
-            if (!latest || latest.state === 'ended') return;
+            if (!latest || latest.state === 'ended' || document.hidden) return;
             if (currentSession()?.session_id !== sid) return;
             if (isHostOffline(hostOf(latest))) return;
             loadSessionOutput(latest, { silent: true });
@@ -1662,7 +2128,7 @@ function handleEvent(type, d) {
       if (d.host && d.host.id) {
         const prevHost = S.hosts.get(d.host.id);
         S.hosts.set(d.host.id, d.host);
-        if (prevHost && prevHost.status !== 'online' && d.host.status === 'online') {
+        if (!document.hidden && prevHost && prevHost.status !== 'online' && d.host.status === 'online') {
           const cur = currentSession();
           if (cur && hostOf(cur) === d.host.id && cur.state !== 'ended') {
             loadSessionOutput(cur, { silent: true });
@@ -1673,9 +2139,24 @@ function handleEvent(type, d) {
     case 'pipeline': upsertPipeline(d.pipeline); break;
     case 'attention': S.attention = d.items || []; break;
     case 'notifiers': applyNotifiersSnapshot(d); break;
-    case 'resync': syncStateSilent({ refreshActive: true }); return;
-    case 'review': refreshReview(d.review_id); break;
-    case 'artifact': if (d.kind === 'review' && S.reviewsState === 'ok') loadReviews(); break;
+    case 'migration': {
+      const job = d?.job;
+      if (job && job.job_id) {
+        const prevStatus = S.migrations.get(job.job_id)?.status;
+        S.migrations.set(job.job_id, job);
+        if (prevStatus !== 'done' && job.status === 'done') {
+          if (document.hidden) pendingFullReloadOnVisible = true;
+          else loadAll();
+        }
+      }
+      break;
+    }
+    case 'resync':
+      if (document.hidden) pendingFullReloadOnVisible = true;
+      else syncStateSilent({ refreshActive: true });
+      return;
+    case 'review': if (!document.hidden) refreshReview(d.review_id); break;
+    case 'artifact': if (!document.hidden && d.kind === 'review' && S.reviewsState === 'ok') loadReviews(); break;
     case 'delivery': {
       const r = d.report || {};
       if (r.status === 'unconfirmed' || r.status === 'failed') toast(L(`投递${stateText(r.status)}：${deliveryText(r)}`, `Delivery ${stateText(r.status)}: ${deliveryText(r)}`), 'warn');
@@ -1693,42 +2174,96 @@ function handleEvent(type, d) {
   APP.schedulePassive();
 }
 
-export function connectSSE() {
+function openLeaderEventSource() {
   clearTimeout(S.reconnectTimer);
-  if (S.es) S.es.close();
+  S.reconnectTimer = 0;
+  if (S.es) {
+    S.es.close();
+    S.es = null;
+  }
   lastSseConnectAt = Date.now();
   S.conn = 'connecting';
+  broadcastConnState();
   const es = new EventSource('/api/events');
   S.es = es;
   es.onopen = () => {
-    if (S.es !== es) return;
+    if (S.es !== es || !isSseLeader()) {
+      if (S.es === es) {
+        es.close();
+        S.es = null;
+      }
+      return;
+    }
     stopFastRecovery();
     S.conn = 'live';
     S.restarting = false;
     S.retry = 0;
     S.healthFails = 0;
     S.lastSseAt = Date.now();
-    if (!uiReloading && (Date.now() - S.lastLoad > 1500)) loadAll();
+    broadcastConnState();
+    broadcastLeaderState();
+    if (!uiReloading && !document.hidden && (Date.now() - S.lastLoad > 1500)) loadAll();
     APP.schedule();
   };
   es.onerror = () => {
-    if (S.es !== es || S.restarting) return;
+    if (S.es !== es || S.restarting || !isSseLeader()) return;
     if (es.readyState === EventSource.CLOSED) {
       S.conn = 'down';
       const wait = RECONNECT_STEPS_MS[Math.min(S.retry++, RECONNECT_STEPS_MS.length - 1)] || MAX_BACKOFF_MS;
-      S.reconnectTimer = setTimeout(connectSSE, wait);
-    } else S.conn = 'connecting';
+      S.reconnectTimer = setTimeout(() => {
+        if (isSseLeader()) openLeaderEventSource();
+      }, wait);
+    } else {
+      S.conn = 'connecting';
+    }
+    broadcastConnState();
     startFastRecovery({ restarting: false });
     APP.schedule();
   };
   for (const t of SSE_TYPES) {
     es.addEventListener(t, (ev) => {
+      if (!isSseLeader()) return;
       S.lastSseAt = Date.now();
       let d;
       try { d = JSON.parse(ev.data); } catch { return; }
+      postSseMux({ kind: 'sse', type: t, data: d });
       handleEvent(t, d);
     });
   }
+}
+
+export function connectSSE({ force = false } = {}) {
+  ensureSseMuxInitialized();
+  if (!HAS_BC) {
+    clearTimeout(sseHiddenCloseTimer);
+    sseHiddenCloseTimer = 0;
+    openLeaderEventSource();
+    return;
+  }
+  if (sseIsLeader) {
+    if (!force && S.es && S.es.readyState === EventSource.OPEN && S.conn === 'live') {
+      broadcastLeaderState();
+      return;
+    }
+    openLeaderEventSource();
+    return;
+  }
+  const now = Date.now();
+  const lease = readSseLease();
+  const hasActiveLeader = sseLeaderKnown || isLeaseValid(lease, now);
+  if (!hasActiveLeader && !force) {
+    contendForLeadership();
+    return;
+  }
+  lastSseConnectAt = now;
+  postSseMux({ kind: 'reconnect', id: TAB_ID, force: Boolean(force) });
+  clearTimeout(sseReconnectWaitTimer);
+  sseReconnectWaitTimer = setTimeout(() => {
+    sseReconnectWaitTimer = 0;
+    if (!sseIsLeader) {
+      becomeLeaderAndConnect();
+    }
+  }, SSE_RECONNECT_ACK_MS);
 }
 
 export async function loadModels() {
@@ -1839,6 +2374,102 @@ export async function testNotifierApi(id, text) {
   }
 }
 
+export async function loadSyncOverview({ silent = true } = {}) {
+  try {
+    const res = await api('GET', '/api/sync');
+    const next = {
+      available: Boolean(res?.available),
+      version: typeof res?.version === 'string' && res.version ? res.version : null,
+      syncs: Array.isArray(res?.syncs) ? res.syncs : [],
+    };
+    const changed = syncOverviewSig(S.sync) !== syncOverviewSig(next);
+    S.sync = next;
+    if (changed || !silent) {
+      if (silent) APP.schedulePassive();
+      else APP.schedule();
+    }
+    return next;
+  } catch (e) {
+    if (!silent) throw e;
+    console.warn('GET /api/sync failed', e);
+    return null;
+  }
+}
+
+function upsertLocalSyncSnapshot(snap) {
+  if (!snap || !snap.id) return;
+  const rest = (S.sync?.syncs || []).filter((x) => x && x.id !== snap.id);
+  S.sync = {
+    available: S.sync?.available ?? true,
+    version: S.sync?.version ?? null,
+    syncs: [...rest, snap],
+  };
+}
+
+export async function createSyncApi({ session_id, local_path, remote_path = undefined, extra_ignores = undefined }) {
+  const sid = String(session_id || '').trim();
+  const localDir = String(local_path || '').trim();
+  if (!sid || !localDir) return undefined;
+  return act(`sync-create:${sid}`, async () => {
+    const body = { session_id: sid, local_path: localDir };
+    const rem = remote_path ? String(remote_path).trim() : '';
+    if (rem) body.remote_path = rem;
+    if (Array.isArray(extra_ignores) && extra_ignores.length) body.extra_ignores = extra_ignores;
+    const snap = await api('POST', '/api/sync', body);
+    upsertLocalSyncSnapshot(snap);
+    if (S.sync?.available) await loadSyncOverview({ silent: true });
+    return snap;
+  }, L('已绑定 Mutagen 双向同步', 'Mutagen two-way sync attached'));
+}
+
+export async function pauseSyncApi(syncId) {
+  const id = String(syncId || '').trim();
+  if (!id) return undefined;
+  return act(`sync-pause:${id}`, async () => {
+    const snap = await api('POST', `/api/sync/${enc(id)}/pause`, {});
+    upsertLocalSyncSnapshot(snap);
+    if (S.sync?.available) await loadSyncOverview({ silent: true });
+    return snap;
+  }, L('已暂停双向同步', 'Paused Mutagen sync'));
+}
+
+export async function resumeSyncApi(syncId) {
+  const id = String(syncId || '').trim();
+  if (!id) return undefined;
+  return act(`sync-resume:${id}`, async () => {
+    const snap = await api('POST', `/api/sync/${enc(id)}/resume`, {});
+    upsertLocalSyncSnapshot(snap);
+    if (S.sync?.available) await loadSyncOverview({ silent: true });
+    return snap;
+  }, L('已恢复双向同步', 'Resumed Mutagen sync'));
+}
+
+export async function flushSyncApi(syncId) {
+  const id = String(syncId || '').trim();
+  if (!id) return undefined;
+  return act(`sync-flush:${id}`, async () => {
+    const snap = await api('POST', `/api/sync/${enc(id)}/flush`, {});
+    upsertLocalSyncSnapshot(snap);
+    if (S.sync?.available) await loadSyncOverview({ silent: true });
+    return snap;
+  }, L('已触发双向同步刷新', 'Flushed Mutagen sync'));
+}
+
+export async function deleteSyncApi(syncId) {
+  const id = String(syncId || '').trim();
+  if (!id) return undefined;
+  return act(`sync-del:${id}`, async () => {
+    const res = await api('DELETE', `/api/sync/${enc(id)}`);
+    S.sync = {
+      available: S.sync?.available ?? false,
+      version: S.sync?.version ?? null,
+      syncs: (S.sync?.syncs || []).filter((x) => x && x.id !== id),
+    };
+    if (S.sync?.available) await loadSyncOverview({ silent: true });
+    return res;
+  }, L('已解绑双向同步', 'Detached Mutagen sync'));
+}
+
 export async function loadSlashCommands(agent) {
   if (agent === 'shell') return;
   const ag = AGENTS.includes(agent) ? agent : 'claude';
@@ -1860,6 +2491,7 @@ export async function loadSlashCommands(agent) {
 }
 
 export async function pollHealth({ fromRecovery = false } = {}) {
+  if (document.hidden && !isSseLeader()) return;
   if (document.hidden && S.loaded) return;
   if (healthInFlight) return;
   healthInFlight = true;
@@ -1888,13 +2520,15 @@ export async function pollHealth({ fromRecovery = false } = {}) {
     const sseSilent = S.conn === 'live' && S.lastSseAt > 0 && (Date.now() - S.lastSseAt) > 45000;
     const sseNotLive = S.conn !== 'live';
     const recentlyConnecting = S.conn === 'connecting'
-      && S.es
-      && S.es.readyState === EventSource.CONNECTING
-      && (Date.now() - lastSseConnectAt) < 1200;
+      && (
+        !isSseLeader()
+          ? (sseLeaderKnown && (Date.now() - lastSseConnectAt) < 1200)
+          : (S.es && S.es.readyState === EventSource.CONNECTING && (Date.now() - lastSseConnectAt) < 1200)
+      );
     if (restarted) {
       console.warn('daemon restarted, reconnecting SSE and reloading state');
       stopFastRecovery();
-      connectSSE();
+      connectSSE({ force: true });
       loadAll();
     } else {
       if ((sseNotLive && !recentlyConnecting) || sseSilent) {
@@ -1917,10 +2551,13 @@ export async function pollHealth({ fromRecovery = false } = {}) {
 }
 
 export function refreshActiveOnResume() {
+  checkSseLeadership();
   const recentlyConnecting = S.conn === 'connecting'
-    && S.es
-    && S.es.readyState === EventSource.CONNECTING
-    && (Date.now() - lastSseConnectAt) < 2000;
+    && (
+      !isSseLeader()
+        ? (sseLeaderKnown && (Date.now() - lastSseConnectAt) < 2000)
+        : (S.es && S.es.readyState === EventSource.CONNECTING && (Date.now() - lastSseConnectAt) < 2000)
+    );
   if (!recentlyConnecting && (S.conn !== 'live' || (S.lastSseAt > 0 && (Date.now() - S.lastSseAt) > 45000))) {
     connectSSE();
   }
@@ -1988,4 +2625,30 @@ export function pollActivePreview() {
   if (intervalMs > 0 && lastActivity && (now - lastActivity) < Math.max(0, intervalMs - POLL_JITTER_SLOP_MS)) return;
   sessionPollAt.set(s.session_id, now);
   loadSessionOutput(s, { silent: true });
+}
+
+export async function migratePreflightApi(sessionId, body) {
+  return api('POST', `/api/sessions/${enc(sessionId)}/migrate/preflight`, body);
+}
+
+export async function startMigrateSessionApi(sessionId, body) {
+  const job = await api('POST', `/api/sessions/${enc(sessionId)}/migrate`, body);
+  if (job && job.job_id) {
+    S.migrations.set(job.job_id, job);
+    APP.schedulePassive();
+  }
+  return job;
+}
+
+export async function getMigrationJobApi(jobId) {
+  const job = await api('GET', `/api/migrations/${enc(jobId)}`);
+  if (job && job.job_id) {
+    const prevStatus = S.migrations.get(job.job_id)?.status;
+    S.migrations.set(job.job_id, job);
+    if (prevStatus !== 'done' && job.status === 'done') {
+      loadAll();
+    }
+    APP.schedulePassive();
+  }
+  return job;
 }

@@ -3,7 +3,9 @@ import { HEALTH_POLL_MS, PREVIEW_POLL_MS, TICK_MS, TOKEN_KEY, VIEWS } from './js
 import { L, getLang } from './js/i18n.js';
 import { $, emptyState, errorBanner, h, skeleton } from './js/dom.js';
 import {
+  checkSseLeadership,
   connectSSE,
+  isSseLeader,
   loadAll,
   loadAllTranscript,
   loadEarlierPreview,
@@ -29,6 +31,7 @@ import {
   closeDrawer,
   closeModal,
   openDrawer,
+  openMigrateSessionModal,
   openRenameHostModal,
   openSpawnModal,
   renderDrawer,
@@ -53,6 +56,7 @@ import {
   pvModeOf,
   resolvedTheme,
   rootSessions,
+  sessionLabel,
   systemTheme,
 } from './js/store.js';
 import { renderTop, syncConnTitle } from './js/topbar.js';
@@ -180,6 +184,23 @@ function renderView() {
   el.replaceChildren(...nodes);
 }
 
+function computeDocumentTitle(alerts) {
+  let baseTitle = L('starfane · 控制面', 'starfane · Control Plane');
+  if (UI.view === 'workspace') {
+    const cur = currentSession();
+    if (cur) {
+      baseTitle = `starfane · ${sessionLabel(cur) || cur.tmux_target || cur.pane || L('控制面', 'Control Plane')}`;
+    }
+  } else if (UI.view === 'inbox') {
+    baseTitle = `starfane · ${L('待处理', 'Inbox')}`;
+  } else if (UI.view === 'pipelines') {
+    baseTitle = `starfane · ${L('流水线', 'Pipelines')}`;
+  } else if (UI.view === 'reviews') {
+    baseTitle = `starfane · ${L('代码评审', 'Reviews')}`;
+  }
+  return `${alerts ? `(${alerts}) ` : ''}${baseTitle}`;
+}
+
 function rerender() {
   if (composing) { dirtyWhileComposing = true; return; }
   dirtyWhileHidden = false;
@@ -230,7 +251,7 @@ function rerender() {
     const nextModalScroll = modalEl.querySelector('.modal-body') || modalEl;
     if (nextModalScroll !== modalScrollEl) nextModalScroll.scrollTop = modalTop;
   }
-  const nextTitle = `${alerts ? `(${alerts}) ` : ''}${L('starfane · 控制面', 'starfane · Control Plane')}`;
+  const nextTitle = computeDocumentTitle(alerts);
   if (document.title !== nextTitle) document.title = nextTitle;
   if (!persistentWsMounted) {
     const nextTerm = $('.term-viewport');
@@ -314,6 +335,7 @@ Object.assign(APP, {
   closeDrawer,
   openSpawnModal,
   openRenameHostModal,
+  openMigrateSessionModal,
   closeModal,
   notifyOutputUpdated,
   updateOutputClock,
@@ -366,11 +388,15 @@ document.addEventListener('toggle', (e) => {
     } else UI.open.delete(d.dataset.k);
   }
 }, true);
+const clickedInside = (e, sel) => (
+  typeof e.composedPath === 'function'
+  && e.composedPath().some((n) => n instanceof Element && n.matches?.(sel))
+) || Boolean(e.target?.closest?.(sel));
 document.addEventListener('click', (e) => {
-  if (UI.themeMenu && !e.target.closest('.theme-wrap')) { UI.themeMenu = false; schedule(); }
-  if (UI.muteMenu && !e.target.closest('.mute-wrap')) { UI.muteMenu = false; schedule(); }
-  if (UI.slash.open && !e.target.closest('.composer-card')) closeSlashMenu();
-  if (UI.mobileComposerToolsOpen && !e.target.closest('.composer-card')) { UI.mobileComposerToolsOpen = false; schedule(); }
+  if (UI.themeMenu && !clickedInside(e, '.theme-wrap')) { UI.themeMenu = false; schedule(); }
+  if (UI.muteMenu && !clickedInside(e, '.mute-wrap')) { UI.muteMenu = false; schedule(); }
+  if (UI.slash.open && !clickedInside(e, '.composer-card')) closeSlashMenu();
+  if (UI.mobileComposerToolsOpen && !clickedInside(e, '.composer-card')) { UI.mobileComposerToolsOpen = false; schedule(); }
 });
 window.addEventListener('hashchange', route);
 document.addEventListener('keydown', (e) => {
@@ -500,7 +526,10 @@ async function boot() {
   connectSSE();
   await healthP;
   loadModels();
-  setInterval(pollHealth, HEALTH_POLL_MS);
+  setInterval(() => {
+    if (document.hidden && !isSseLeader()) return;
+    pollHealth();
+  }, HEALTH_POLL_MS);
   setInterval(pollActivePreview, PREVIEW_POLL_MS);
   setInterval(() => {
     if (document.hidden) return;
@@ -515,6 +544,7 @@ async function boot() {
     if (!document.hidden) {
       if (dirtyWhileHidden) rerender();
       lastFocusRefreshAt = Date.now();
+      checkSseLeadership();
       pollHealth();
       syncStateSilent({ refreshActive: true });
       refreshActiveOnResume();
