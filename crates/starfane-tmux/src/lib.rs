@@ -43,7 +43,8 @@ pub use gate::{
     detect_folder_trust_prompt, detect_interactive_permission_prompt,
     detect_interactive_question_prompt, is_bare_slash_command,
     is_heuristic_interactive_prompt_reason, is_paste_stuck_in_prompt, is_user_watching,
-    validate_interactive_text, validate_pointer_text, GateConfig,
+    parse_interactive_prompt, validate_interactive_text, validate_pointer_text, GateConfig,
+    InteractivePromptKind, InteractivePromptOption, ParsedInteractivePrompt, WriteInTrigger,
 };
 pub use model::{
     parse_client_line, parse_clients, parse_pane_line, parse_panes, parse_window_line,

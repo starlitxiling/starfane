@@ -124,6 +124,48 @@
  .mute-row .mute-time{width:auto;flex:1 1 0;min-width:0}
  .mute-row .btn{flex-shrink:0}
  .mute-sep{height:1px;background:var(--border)}
+ .feishu-diag{display:flex;flex-direction:column;gap:7px;padding:9px 10px;border-radius:var(--r-md);background:var(--bg-subtle);border:1px solid var(--border)}
+ .feishu-diag-head{display:flex;align-items:center;justify-content:space-between;gap:8px}
+ .btn.feishu-diag-refresh{padding:3px 8px;font-size:11.5px;min-height:24px;color:var(--ink-2)}
+ .feishu-diag-summary-row{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}
+ .feishu-diag-pill{display:inline-flex;align-items:center;gap:5px;padding:2px 8px;border-radius:var(--r-pill);font-size:11.5px;font-weight:550;line-height:1.4;border:1px solid transparent;max-width:100%}
+ .feishu-diag-pill.is-ok{background:var(--green-soft);border-color:rgba(35,122,75,0.22);color:var(--green)}
+ .feishu-diag-pill.is-warn{background:var(--amber-soft);border-color:rgba(186,120,20,0.26);color:var(--amber)}
+ .feishu-diag-pill.is-err{background:var(--red-soft);border-color:rgba(180,56,56,0.26);color:var(--red)}
+ .feishu-diag-updated{font-size:11px;color:var(--dim);flex-shrink:0}
+ .feishu-diag-cons{display:flex;flex-direction:column;gap:4px}
+ .feishu-diag-cons-item{display:flex;flex-direction:column;gap:2px;padding:5px 8px;border-radius:var(--r-sm);background:var(--surface);border:1px solid var(--border)}
+ .feishu-diag-cons-item.is-err{border-color:rgba(180,56,56,0.26)}
+ .feishu-diag-cons-row{display:flex;align-items:center;justify-content:space-between;gap:8px;min-width:0}
+ .feishu-diag-cons-left{display:inline-flex;align-items:center;gap:6px;min-width:0}
+ .feishu-diag-cons-name{font-size:12px;font-weight:600;color:var(--ink);white-space:nowrap}
+ .feishu-diag-cons-status{font-size:11.5px;font-weight:500;white-space:nowrap}
+ .feishu-diag-cons-status.is-ok{color:var(--green)}
+ .feishu-diag-cons-status.is-warn{color:var(--amber)}
+ .feishu-diag-cons-status.is-err{color:var(--red)}
+ .feishu-diag-cons-status.is-muted{color:var(--muted)}
+ .feishu-diag-cons-meta{display:inline-flex;align-items:center;gap:5px;flex-shrink:0;min-width:0}
+ .feishu-diag-cons-time{font-size:11px;color:var(--muted);white-space:nowrap}
+ .tag.feishu-diag-evcnt{font-size:10.5px;line-height:15px;padding:0 5px;background:var(--bg-recessed);color:var(--ink-2)}
+ .tag.feishu-diag-restarts{font-size:10.5px;line-height:15px;padding:0 5px;background:var(--amber-soft);color:var(--amber)}
+ .feishu-diag-cons-err{font-size:11px;line-height:1.35;color:var(--red);padding-left:12px}
+ .feishu-diag-cons-empty{font-size:11.5px;color:var(--muted);padding:2px 0}
+ .feishu-diag-details{border-top:1px solid var(--border);padding-top:6px}
+ .feishu-diag-summary{display:flex;align-items:center;gap:6px;font-size:11.5px;font-weight:600;color:var(--ink-2);cursor:pointer;user-select:none;list-style:none}
+ .feishu-diag-summary::-webkit-details-marker{display:none}
+ .feishu-diag-summary::before{content:"▸";font-size:11px;line-height:1;color:var(--muted);display:inline-flex;align-items:center;justify-content:center;width:11px;flex-shrink:0}
+ .feishu-diag-details[open] > .feishu-diag-summary::before{content:"▾";color:var(--ink-2)}
+ .feishu-diag-summary:hover{color:var(--ink)}
+ .feishu-diag-ev-list{display:flex;flex-direction:column;gap:4px;margin-top:6px;max-height:152px;overflow-y:auto;padding-right:2px}
+ .feishu-diag-ev{display:flex;flex-direction:column;gap:1px;padding:4px 7px;border-radius:var(--r-sm);background:var(--surface);border:1px solid var(--border)}
+ .feishu-diag-ev.is-err{border-color:rgba(180,56,56,0.24);background:var(--red-soft)}
+ .feishu-diag-ev-top{display:flex;align-items:center;gap:6px;min-width:0;font-size:11.5px}
+ .feishu-diag-ev-kind{font:600 11px/1.3 var(--mono);color:var(--ink);min-width:0;flex:1}
+ .feishu-diag-ev-lat{font-size:11px;color:var(--ink-2);flex-shrink:0}
+ .feishu-diag-ev-time{font-size:11px;color:var(--dim);flex-shrink:0}
+ .feishu-diag-ev-msg{font-size:11px;line-height:1.3;color:var(--muted);padding-left:12px}
+ .feishu-diag-ev-msg.is-err{color:var(--red)}
+ .feishu-diag-ev-empty{margin-top:6px;font-size:11.5px;color:var(--muted);padding:4px 2px}
  .btn{display:inline-flex;align-items:center;justify-content:center;gap:6px;font:500 13.5px/1 var(--font);padding:9px 16px;border-radius:var(--r-md);border:1px solid var(--border-strong);background:var(--surface);color:var(--ink);cursor:pointer;white-space:nowrap;transition:background var(--ease),border-color var(--ease),color var(--ease),transform 120ms ease,box-shadow var(--ease)}
  .btn:hover:not(:disabled){background:var(--bg-subtle);border-color:rgba(24,24,27,0.22)}
  .btn:active:not(:disabled){transform:translateY(0.5px);background:var(--bg-recessed)}
@@ -1062,6 +1104,8 @@
   .mute-row .mute-num{width:84px;flex:0 0 84px}
   .mute-row .mute-unit{width:84px;min-width:84px;flex:0 0 84px}
   .btn.mute-ch-unmute,.btn.mute-ch-test{min-height:36px;padding:6px 10px;font-size:12.5px}
+  .btn.feishu-diag-refresh{min-height:30px;padding:4px 10px;font-size:12px}
+  .feishu-diag-summary{min-height:28px}
   .ws-new-desk{display:none}
   .ws-new-mob{display:inline}
   .ws-side-head{padding:10px 12px 8px;gap:6px}
@@ -1268,6 +1312,13 @@
  :root[data-theme="dark"] .tag.mute-kind-qq{background:rgba(66,196,230,0.16);color:#6FD6F0}
  :root[data-theme="dark"] .btn.mute-ch-unmute{color:#8CB8EA}
  :root[data-theme="dark"] .btn.mute-ch-unmute:hover:not(:disabled){background:rgba(123,162,255,0.14);color:#B8D4F5}
+ :root[data-theme="dark"] .feishu-diag-pill.is-ok{border-color:rgba(74,222,128,0.28);color:#6EE79E}
+ :root[data-theme="dark"] .feishu-diag-pill.is-warn{border-color:rgba(245,176,65,0.28);color:#F7C266}
+ :root[data-theme="dark"] .feishu-diag-pill.is-err{border-color:rgba(248,113,113,0.30);color:#FCA5A5}
+ :root[data-theme="dark"] .feishu-diag-cons-item.is-err,:root[data-theme="dark"] .feishu-diag-ev.is-err{border-color:rgba(248,113,113,0.30)}
+ :root[data-theme="dark"] .feishu-diag-cons-status.is-ok{color:#6EE79E}
+ :root[data-theme="dark"] .feishu-diag-cons-status.is-warn{color:#F7C266}
+ :root[data-theme="dark"] .feishu-diag-cons-status.is-err,:root[data-theme="dark"] .feishu-diag-cons-err,:root[data-theme="dark"] .feishu-diag-ev-msg.is-err{color:#FCA5A5}
  :root[data-theme="dark"] .ws-sidebar,:root[data-theme="dark"] .outline-rail{background:#171614}
  :root[data-theme="dark"] .ws-side-resizer::after{background:rgba(255,252,245,0.20)}
  :root[data-theme="dark"] .ws-side-resizer:hover::before,:root[data-theme="dark"] .ws-side-resizer:focus-visible::before{background:rgba(123,162,255,0.48)}

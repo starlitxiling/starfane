@@ -105,6 +105,32 @@ impl Core {
         }
         let last_output = self.resolve_last_output_for_notice(session, ev).await;
         let mut notice = build_notice_with_output(notice_kind, session, ev, last_output.as_deref());
+        if notice_kind == NoticeKind::Blocked {
+            if let Some(pane) = session.pane.as_ref() {
+                match self
+                    .capture_pane(
+                        pane,
+                        starfane_tmux::CaptureRequest {
+                            lines: 45,
+                            before_line: None,
+                            all: false,
+                        },
+                    )
+                    .await
+                {
+                    Ok(preview) => {
+                        notice.interactive_prompt =
+                            starfane_tmux::parse_interactive_prompt(session.agent, &preview.text);
+                    }
+                    Err(err) => {
+                        log::debug!(
+                            "feishu: capture_pane for blocked notice {} ({pane}) failed: {err}",
+                            session.session_id
+                        );
+                    }
+                }
+            }
+        }
         if let Some(ref mut rt) = notice.reply_session {
             if let Some(hid) = rt.host_id.as_deref() {
                 rt.host_display_name = Some(self.host_display_name_for(hid));
@@ -659,6 +685,7 @@ pub(crate) fn build_notice_with_output(
             state_label: Some(super::session_state_zh(s.state).to_string()),
         }),
         target_chat_override: None,
+        interactive_prompt: None,
     }
 }
 
@@ -712,6 +739,7 @@ pub(crate) fn build_away_digest_notice(items: &[(SessionRecord, Notice)], now_ms
         binding_form: Vec::new(),
         reply_session: None,
         target_chat_override: None,
+        interactive_prompt: None,
     }
 }
 
@@ -1178,6 +1206,151 @@ mod tests {
         core.on_session_event(&s, &mk_ev("2", "普通第二轮输出"), None, false)
             .await;
         assert!(rx.try_recv().is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn blocked_notice_attaches_parsed_interactive_prompt_and_tolerates_capture_failure() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "starfane-router-blocked-prompt-{}",
+            id::new_id("T")
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let fail_flag = dir.join("fail_capture");
+        let tmux_script = dir.join("fake-tmux");
+        std::fs::write(
+            &tmux_script,
+            format!(
+                r#"#!/bin/bash
+set -e
+FAIL="{fail}"
+case "$*" in
+  *"list-panes"*|*"list-clients"*)
+    exit 0
+    ;;
+  *"display-message"*)
+    if [ -f "$FAIL" ]; then
+      echo "can't find pane" >&2
+      exit 1
+    fi
+    printf '0\t45\t0\t0\n'
+    ;;
+  *"capture-pane"*)
+    if [ -f "$FAIL" ]; then
+      echo "can't find pane" >&2
+      exit 1
+    fi
+    cat <<'EOF'
+Bash command
+
+  rm -rf ./dist
+
+Do you want to proceed?
+❯ 1. Yes
+  2. Yes, and don't ask again for rm commands
+  3. No
+
+Esc to cancel · Tab to amend
+EOF
+    ;;
+esac
+"#,
+                fail = fail_flag.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&tmux_script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut cfg = StarfaneConfig::default();
+        cfg.paths.tmux = tmux_script.to_string_lossy().into_owned();
+        cfg.zellij.enabled = false;
+        cfg.feishu.enabled = true;
+        let core = Core::new(&DaemonConfig {
+            socket: dir.join("starfane.sock"),
+            state_dir: dir.join("state"),
+            web_dir: None,
+            config: cfg,
+            foreground: true,
+        })
+        .unwrap();
+        let mut rx = core.take_notice_rx().unwrap();
+
+        let mut s1 = mk_session("blocked-perm-1", Some("%45"), Some("win-perm"), "/tmp/perm");
+        s1.agent = AgentKind::Claude;
+        s1.state = SessionState::NeedsPermission;
+        let ev1 = NormalizedEvent {
+            v: PROTO_VERSION,
+            id: EventId::new("E-PERM-1"),
+            ts_ms: id::now_ms(),
+            agent: AgentKind::Claude,
+            kind: EventKind::NeedsPermission,
+            confidence: Confidence::Exact,
+            session_id: s1.session_id.clone(),
+            subagent_id: None,
+            pane: s1.pane.clone(),
+            cwd: s1.cwd.clone(),
+            model: None,
+            native_event: "Notification".into(),
+            transcript_path: None,
+            bind_token: None,
+            detail: EventDetail::default(),
+        };
+        core.on_session_event(&s1, &ev1, None, false).await;
+        let n1 = rx.try_recv().expect("expected blocked notice");
+        assert_eq!(n1.kind, NoticeKind::Blocked);
+        let prompt = n1
+            .interactive_prompt
+            .expect("expected parsed interactive_prompt on Blocked notice");
+        assert_eq!(
+            prompt.kind,
+            starfane_tmux::InteractivePromptKind::Permission
+        );
+        assert_eq!(prompt.options.len(), 3);
+        assert!(prompt.has_amend);
+        assert_eq!(prompt.command_preview.as_deref(), Some("rm -rf ./dist"));
+
+        // Capture error must be non-fatal: Notice still emits with `interactive_prompt: None`.
+        std::fs::write(&fail_flag, "1").unwrap();
+        let mut s2 = mk_session("blocked-fail-2", Some("%46"), Some("win-fail"), "/tmp/fail");
+        s2.agent = AgentKind::Claude;
+        s2.state = SessionState::NeedsInput;
+        let ev2 = NormalizedEvent {
+            id: EventId::new("E-PERM-2"),
+            session_id: s2.session_id.clone(),
+            pane: s2.pane.clone(),
+            cwd: s2.cwd.clone(),
+            kind: EventKind::NeedsInput,
+            ..ev1.clone()
+        };
+        core.on_session_event(&s2, &ev2, None, false).await;
+        let n2 = rx
+            .try_recv()
+            .expect("blocked notice must still emit when capture_pane fails");
+        assert_eq!(n2.kind, NoticeKind::Blocked);
+        assert!(n2.interactive_prompt.is_none());
+
+        // TurnComplete must NOT attach interactive_prompt even if pane is set.
+        std::fs::remove_file(&fail_flag).unwrap();
+        let mut s3 = mk_session("turn-done-3", Some("%45"), Some("win-done"), "/tmp/done");
+        s3.agent = AgentKind::Claude;
+        s3.state = SessionState::Idle;
+        core.mark_feishu_reply_waiter(Some(&s3.session_id), s3.pane.as_ref());
+        let ev3 = NormalizedEvent {
+            id: EventId::new("E-DONE-3"),
+            session_id: s3.session_id.clone(),
+            pane: s3.pane.clone(),
+            cwd: s3.cwd.clone(),
+            kind: EventKind::TurnComplete,
+            native_event: "Stop".into(),
+            ..ev1
+        };
+        core.on_session_event(&s3, &ev3, None, false).await;
+        let n3 = rx.try_recv().expect("expected TurnComplete notice");
+        assert_eq!(n3.kind, NoticeKind::TurnComplete);
+        assert!(n3.interactive_prompt.is_none());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -113,6 +113,10 @@ pub struct Notice {
     /// Optional explicit chat target override (used by P2P fallback assistant replies).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_chat_override: Option<String>,
+    /// Structured interactive permission or question prompt parsed from the live pane capture
+    /// when `kind == NoticeKind::Blocked`, allowing Feishu Card 2.0 to render native options.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interactive_prompt: Option<starfane_tmux::ParsedInteractivePrompt>,
 }
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;

@@ -3,6 +3,7 @@ import { VIEWS, notifierKindLabel, viewLabel } from './constants.js';
 import { L, getLang } from './i18n.js';
 import {
   $,
+  ago,
   btn,
   defaultMuteTimeStr,
   dur,
@@ -261,6 +262,170 @@ function buildChannelRow(ch, { isGlobal, now }) {
     h('div', { class: 'mute-ch-acts' }, unmuteBtn, testBtn));
 }
 
+const FEISHU_CONSUMER_ORDER = new Map([
+  ['im.message.receive_v1', 0],
+  ['card.action.trigger', 1],
+]);
+
+function feishuConsumerLabel(key) {
+  if (key === 'im.message.receive_v1') return L('消息监听', 'Messages');
+  if (key === 'card.action.trigger') return L('卡片回调', 'Callbacks');
+  return String(key || L('未知通道', 'Unknown'));
+}
+
+function feishuConsumerStatusMeta(status) {
+  switch (status) {
+    case 'connected':
+      return { dot: 'dot-live', cls: 'is-ok', label: L('在线', 'Connected') };
+    case 'reconnecting':
+      return { dot: 'dot-needs_permission', cls: 'is-warn', label: L('重连中', 'Reconnecting') };
+    case 'starting':
+      return { dot: 'dot-needs_permission', cls: 'is-warn', label: L('启动中', 'Starting') };
+    case 'stopped':
+      return { dot: 'dot-error', cls: 'is-err', label: L('已停止', 'Stopped') };
+    default:
+      return { dot: 'dot-idle', cls: 'is-muted', label: String(status || L('未知', 'Unknown')) };
+  }
+}
+
+function feishuEventKindDesc(kind) {
+  return {
+    send_card: L('发送卡片', 'Send card'),
+    reply_card: L('回复卡片', 'Reply card'),
+    patch_card: L('原地更新卡片', 'Patch card'),
+    callback: L('卡片回调处理', 'Card callback'),
+    download_resource: L('下载媒体附件', 'Download media'),
+    upload_file: L('上传文件', 'Upload file'),
+    create_doc: L('创建云文档', 'Create cloud doc'),
+  }[kind] || String(kind || 'event');
+}
+
+function refreshFeishuDiagnostics(e) {
+  e?.stopPropagation?.();
+  if (UI.busy.has('feishu-diag')) return;
+  UI.busy.add('feishu-diag');
+  APP.rerender();
+  const started = Date.now();
+  loadNotifiers({ silent: true }).finally(() => {
+    const finish = () => {
+      UI.busy.delete('feishu-diag');
+      APP.schedule();
+    };
+    const elapsed = Date.now() - started;
+    if (elapsed < 180) setTimeout(finish, 180 - elapsed);
+    else finish();
+  });
+}
+
+function buildFeishuDiagSection(diag) {
+  if (!diag || !diag.enabled) return null;
+
+  const consumers = [...(Array.isArray(diag.consumers) ? diag.consumers : [])].sort((a, b) => {
+    const ka = String(a?.key || '');
+    const kb = String(b?.key || '');
+    const oa = FEISHU_CONSUMER_ORDER.has(ka) ? FEISHU_CONSUMER_ORDER.get(ka) : 99;
+    const ob = FEISHU_CONSUMER_ORDER.has(kb) ? FEISHU_CONSUMER_ORDER.get(kb) : 99;
+    return oa - ob || ka.localeCompare(kb);
+  });
+  const events = Array.isArray(diag.recent_events) ? diag.recent_events : [];
+  const latestEvents = [...events].reverse().slice(0, 6);
+  const totalSent = Number(diag.total_sent || 0);
+  const totalErrors = Number(diag.total_errors || 0);
+  const avgMs = isFin(diag.avg_latency_ms) ? Math.round(diag.avg_latency_ms) : null;
+  const hasConsumerErr = consumers.some((c) => c?.status === 'stopped' || Boolean(c?.last_error));
+  const hasConsumerWarn = consumers.some((c) => c?.status && c.status !== 'connected');
+  const pillTone = (hasConsumerErr || (totalErrors > 0 && totalSent === 0))
+    ? 'is-err'
+    : (totalErrors > 0 || hasConsumerWarn ? 'is-warn' : 'is-ok');
+  const pillDot = pillTone === 'is-err' ? 'dot-error' : pillTone === 'is-warn' ? 'dot-needs_permission' : 'dot-live';
+  const avgTxt = avgMs != null ? `${avgMs}ms` : '—';
+  const summaryText = L(
+    `总投递 ${totalSent} · 异常 ${totalErrors} · 均耗 ${avgTxt}`,
+    `Sent ${totalSent} · Err ${totalErrors} · Avg ${avgTxt}`,
+  );
+
+  const consumerRows = consumers.length > 0
+    ? h('div', { class: 'feishu-diag-cons' }, consumers.map((c) => {
+      const key = String(c?.key || '');
+      const st = feishuConsumerStatusMeta(c?.status);
+      const pulseMs = c?.last_heartbeat_ms || c?.last_event_ms || c?.ready_ms || c?.started_ms || 0;
+      const pulseTxt = pulseMs ? ago(pulseMs) : '—';
+      const evCnt = Number(c?.event_count || 0);
+      const restarts = Number(c?.restart_count || 0);
+      const lastErr = String(c?.last_error || '').trim();
+      const tipParts = [key];
+      if (c?.pid) tipParts.push(`PID ${c.pid}`);
+      if (c?.last_heartbeat_ms) tipParts.push(L(`心跳 ${ago(c.last_heartbeat_ms)}`, `HB ${ago(c.last_heartbeat_ms)}`));
+      if (c?.last_event_ms) tipParts.push(L(`最近事件 ${ago(c.last_event_ms)}`, `Last event ${ago(c.last_event_ms)}`));
+      if (restarts > 0) tipParts.push(L(`重启 ${restarts} 次`, `${restarts} restart(s)`));
+      if (lastErr) tipParts.push(lastErr);
+
+      return h('div', {
+        class: `feishu-diag-cons-item${lastErr || c?.status === 'stopped' ? ' is-err' : ''}`,
+        title: tipParts.join(' · '),
+      },
+      h('div', { class: 'feishu-diag-cons-row' },
+        h('div', { class: 'feishu-diag-cons-left' },
+          h('i', { class: `dot ${st.dot}` }),
+          span('feishu-diag-cons-name', feishuConsumerLabel(key)),
+          span(`feishu-diag-cons-status ${st.cls}`, st.label)),
+        h('div', { class: 'feishu-diag-cons-meta tabular' },
+          span('feishu-diag-cons-time', pulseTxt),
+          span('tag tabular feishu-diag-evcnt', `#${evCnt}`),
+          restarts > 0 ? span('tag tabular feishu-diag-restarts', `↺${restarts}`) : null)),
+      lastErr ? h('div', { class: 'feishu-diag-cons-err trunc', title: lastErr }, lastErr) : null);
+    }))
+    : h('div', { class: 'feishu-diag-cons-empty' }, L('监听进程初始化中…', 'Consumers initializing…'));
+
+  const detailsEl = h('details', {
+    class: 'feishu-diag-details',
+    open: Boolean(UI.feishuDiagOpen),
+    onclick: (e) => e.stopPropagation(),
+    ontoggle: (e) => {
+      e.stopPropagation();
+      UI.feishuDiagOpen = Boolean(e.currentTarget?.open);
+    },
+  },
+  h('summary', {
+    class: 'feishu-diag-summary',
+    onclick: (e) => e.stopPropagation(),
+  }, L(`近期投递与回调 (${events.length})`, `Recent events (${events.length})`)),
+  latestEvents.length > 0
+    ? h('div', { class: 'feishu-diag-ev-list' }, latestEvents.map((ev) => {
+      const ok = ev?.ok !== false;
+      const kind = String(ev?.kind || 'event');
+      const msgText = String(ev?.error || ev?.detail || '').trim();
+      const latTxt = isFin(ev?.latency_ms) ? `${Math.round(ev.latency_ms)}ms` : '—';
+      const timeTxt = ev?.ts_ms ? ago(ev.ts_ms) : '—';
+      const evTip = [feishuEventKindDesc(kind), latTxt, timeTxt, msgText].filter(Boolean).join(' · ');
+      return h('div', { class: `feishu-diag-ev${ok ? '' : ' is-err'}`, title: evTip },
+        h('div', { class: 'feishu-diag-ev-top' },
+          h('i', { class: `dot ${ok ? 'dot-live' : 'dot-error'}` }),
+          span('feishu-diag-ev-kind trunc', kind),
+          span('feishu-diag-ev-lat tabular', latTxt),
+          span('feishu-diag-ev-time tabular', timeTxt)),
+        msgText ? h('div', { class: `feishu-diag-ev-msg trunc${ev?.error ? ' is-err' : ''}`, title: msgText }, msgText) : null);
+    }))
+    : h('div', { class: 'feishu-diag-ev-empty' }, L('暂无近期投递或回调记录', 'No recent delivery or callback samples yet')));
+
+  return h('div', { class: 'feishu-diag' },
+    h('div', { class: 'feishu-diag-head' },
+      span('mute-lbl', L('飞书控制面状态', 'Feishu Control Plane')),
+      btn(L('刷新', 'Refresh'), {
+        cls: 'xs ghost feishu-diag-refresh',
+        busyKey: 'feishu-diag',
+        title: L('刷新飞书连接与投递诊断', 'Refresh Feishu health & delivery diagnostics'),
+        onclick: refreshFeishuDiagnostics,
+      })),
+    h('div', { class: 'feishu-diag-summary-row' },
+      h('span', { class: `feishu-diag-pill tabular ${pillTone}` },
+        h('i', { class: `dot ${pillDot}` }),
+        summaryText),
+      diag.updated_ms ? span('feishu-diag-updated tabular', ago(diag.updated_ms)) : null),
+    consumerRows,
+    detailsEl);
+}
+
 export function buildMutePopover() {
   const now = Date.now();
   const isGlobal = globalMuted(now);
@@ -425,6 +590,7 @@ export function buildMutePopover() {
   header,
   statusBanner,
   channelsSection,
+  buildFeishuDiagSection(S.feishuDiagnostics),
   h('div', { class: 'mute-sep' }),
   targetSec,
   h('div', { class: 'mute-sec' },
@@ -820,7 +986,7 @@ export function renderTop() {
   TOP.bar.classList.toggle('has-mute-open', Boolean(UI.muteMenu || UI.themeMenu));
 
   const busySig = [...UI.busy]
-    .filter((k) => k === 'mute' || k.startsWith('mute:') || k.startsWith('notify-test:'))
+    .filter((k) => k === 'mute' || k === 'feishu-diag' || k.startsWith('mute:') || k.startsWith('notify-test:'))
     .sort()
     .join(',');
   const activeMask = `${globalMuted(now) ? 1 : 0}:${activeChannelMuteIds(now).join(',')}`;

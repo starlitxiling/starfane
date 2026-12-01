@@ -132,6 +132,7 @@ fn sample_notice(kind: NoticeKind, title: &str, body_md: &str) -> Notice {
             AgentKind::Claude,
         )),
         target_chat_override: None,
+        interactive_prompt: None,
     }
 }
 

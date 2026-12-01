@@ -140,6 +140,7 @@ export const S = {
   channelMutes: {},
   notifiers: [],
   notifiersLoaded: false,
+  feishuDiagnostics: null,
   agentPolicies: {},
   sync: { available: false, version: null, syncs: [] },
   migrations: new Map(),
@@ -222,6 +223,7 @@ export const UI = {
   muteCustomVal: '45',
   muteCustomUnit: 'm',
   muteTimeVal: '',
+  feishuDiagOpen: false,
   wsShell: null,
   topShell: null,
 };
@@ -857,6 +859,17 @@ function normalizeNotifierItem(item, globalUntil, channelMutes) {
   };
 }
 
+function feishuDiagDiffSig(diag) {
+  if (!diag || typeof diag !== 'object') return 'none';
+  const consumers = [...(Array.isArray(diag.consumers) ? diag.consumers : [])]
+    .sort((a, b) => String(a?.key || '').localeCompare(String(b?.key || '')))
+    .map((c) => `${c?.key || ''}|${c?.status || ''}|${c?.event_count || 0}|${c?.restart_count || 0}|${c?.last_heartbeat_ms || 0}|${c?.last_event_ms || 0}|${c?.last_error || ''}`)
+    .join(',');
+  const events = Array.isArray(diag.recent_events) ? diag.recent_events : [];
+  const newestTs = events.reduce((mx, ev) => Math.max(mx, Number(ev?.ts_ms || 0)), 0);
+  return `${diag.enabled ? 1 : 0}|${diag.total_sent || 0}|${diag.total_errors || 0}|${diag.avg_latency_ms ?? ''}|${events.length}|${newestTs}|${consumers}`;
+}
+
 export function notifiersDiffSig() {
   const chMutes = Object.entries(S.channelMutes || {})
     .filter(([, v]) => cleanMuteMs(v) > 0)
@@ -866,12 +879,18 @@ export function notifiersDiffSig() {
   const list = (S.notifiers || [])
     .map((n) => `${n.id}|${n.kind}|${n.ownership}|${n.channel_muted_until_ms || 0}|${n.muted_until_ms || 0}`)
     .join(';');
-  return `${S.notifiersLoaded ? 1 : 0}|${S.muteUntil || 0}|${chMutes}|${list}`;
+  return `${S.notifiersLoaded ? 1 : 0}|${S.muteUntil || 0}|${chMutes}|${list}|${feishuDiagDiffSig(S.feishuDiagnostics)}`;
 }
 
 export function applyNotifiersSnapshot(payload) {
   if (!payload || typeof payload !== 'object') return false;
   const beforeSig = notifiersDiffSig();
+
+  if (Object.prototype.hasOwnProperty.call(payload, 'feishu_diagnostics')) {
+    S.feishuDiagnostics = payload.feishu_diagnostics && typeof payload.feishu_diagnostics === 'object'
+      ? payload.feishu_diagnostics
+      : null;
+  }
 
   const hasGlobal = Object.prototype.hasOwnProperty.call(payload, 'global_mute_until_ms');
   const hasChannelMutes = payload.channel_mutes && typeof payload.channel_mutes === 'object' && !Array.isArray(payload.channel_mutes);
@@ -981,7 +1000,7 @@ export function notifyTopSig() {
     .map((id) => `${id}:${minBucket(channelMuteUntil(id, now))}`)
     .join(',');
   const busyKeys = [...UI.busy]
-    .filter((k) => k === 'mute' || k.startsWith('mute:') || k.startsWith('notify-test:'))
+    .filter((k) => k === 'mute' || k === 'feishu-diag' || k.startsWith('mute:') || k.startsWith('notify-test:'))
     .sort()
     .join(',');
   return `${notifiersDiffSig()}|${gBucket}|${chBuckets}|${UI.muteMenu ? 1 : 0}|${UI.muteTarget}|${busyKeys}`;

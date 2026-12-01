@@ -2,6 +2,7 @@
 
 use crate::error::TmuxError;
 use crate::model::{ClientInfo, PaneInfo};
+use serde::{Deserialize, Serialize};
 use starfane_proto::{AgentKind, GateCheck, GateReport, SessionState};
 use std::collections::BTreeMap;
 
@@ -454,10 +455,62 @@ fn is_footer_status_continuation(line: &str) -> bool {
         || fl.contains(" · low")
 }
 
+/// Kind of active interactive TUI prompt detected on a pane screen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InteractivePromptKind {
+    Permission,
+    Question,
+}
+
+/// Keystroke sequence needed to enter write-in input mode for a write-in option.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WriteInTrigger {
+    Direct,
+    Enter,
+    Tab,
+}
+
+/// One numbered option row extracted from an interactive TUI chooser or permission prompt.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InteractivePromptOption {
+    pub index: usize,
+    pub number: u8,
+    pub label: String,
+    pub description: Option<String>,
+    pub active: bool,
+    pub checked: bool,
+    pub recommended: bool,
+    pub is_write_in: bool,
+    pub write_in_trigger: WriteInTrigger,
+}
+
+/// Structured representation of an active interactive permission or question prompt parsed
+/// from a terminal capture.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ParsedInteractivePrompt {
+    pub kind: InteractivePromptKind,
+    pub header: Option<String>,
+    pub title: String,
+    pub reason: Option<String>,
+    pub command_preview: Option<String>,
+    pub multi_select: bool,
+    pub in_write_in_mode: bool,
+    pub active_index: usize,
+    pub step_current: Option<usize>,
+    pub step_total: Option<usize>,
+    pub has_prev: bool,
+    pub has_next: bool,
+    pub has_amend: bool,
+    pub has_expand: bool,
+    pub options: Vec<InteractivePromptOption>,
+}
+
 /// Locate the active TUI menu footer near the bottom of `window`, supporting both single-line
-/// footers and 2-line wrapped/split footers (such as AGY's `↑/↓ Navigate · tab Amend · ...`
-/// above `esc to cancel · ...`). Returns `(footer_start_idx_in_window, lowercased_footer_text)`.
-fn find_interactive_menu_footer(window: &[&str]) -> Option<(usize, String)> {
+/// footers and multi-line wrapped/split footers (such as AGY's `↑/↓ Navigate · tab Amend · ...`
+/// above `esc to cancel · ...`). Returns `(footer_start_idx_in_window, footer_text, lowercased_footer_text)`.
+fn find_interactive_menu_footer(window: &[&str]) -> Option<(usize, String, String)> {
     let bottom_start = window.len().saturating_sub(6);
     let bottom = &window[bottom_start..];
     for i in (0..bottom.len()).rev() {
@@ -475,20 +528,33 @@ fn find_interactive_menu_footer(window: &[&str]) -> Option<(usize, String)> {
             continue;
         }
         if is_interactive_question_footer(bottom[i]) {
-            let mut combined = bottom[i].to_ascii_lowercase();
+            let mut combined = bottom[i].to_string();
             if i + 1 < bottom.len() && is_footer_status_continuation(bottom[i + 1]) {
                 combined.push(' ');
-                combined.push_str(&bottom[i + 1].to_ascii_lowercase());
+                combined.push_str(bottom[i + 1]);
             }
-            return Some((bottom_start + i, combined));
+            if i + 2 < bottom.len()
+                && is_footer_status_continuation(bottom[i + 1])
+                && is_footer_status_continuation(bottom[i + 2])
+            {
+                combined.push(' ');
+                combined.push_str(bottom[i + 2]);
+            }
+            let lower = combined.to_ascii_lowercase();
+            return Some((bottom_start + i, combined, lower));
         }
         if i + 1 < bottom.len()
             && parse_question_option_line(bottom[i + 1]).is_none()
             && is_footer_status_continuation(bottom[i + 1])
         {
-            let joined = format!("{} {}", bottom[i], bottom[i + 1]);
-            if is_interactive_question_footer(&joined) {
-                return Some((bottom_start + i, joined.to_ascii_lowercase()));
+            let mut combined = format!("{} {}", bottom[i], bottom[i + 1]);
+            if i + 2 < bottom.len() && is_footer_status_continuation(bottom[i + 2]) {
+                combined.push(' ');
+                combined.push_str(bottom[i + 2]);
+            }
+            if is_interactive_question_footer(&combined) {
+                let lower = combined.to_ascii_lowercase();
+                return Some((bottom_start + i, combined, lower));
             }
         }
     }
@@ -497,14 +563,54 @@ fn find_interactive_menu_footer(window: &[&str]) -> Option<(usize, String)> {
 
 struct ParsedInteractiveDialog<'a> {
     body: &'a [&'a str],
+    body_start_in_clean: usize,
+    box_header: Option<String>,
+    footer_text: String,
     footer_lower: String,
     option_count: usize,
     has_cursor_or_checkbox: bool,
     option_texts_lower: Vec<String>,
 }
 
-fn strip_option_prefix_and_checkbox(line: &str) -> Option<(u8, bool, bool, String)> {
-    let mut s = line.trim_start();
+fn unbox_line(raw: &str) -> &str {
+    let trimmed_start = raw.trim_start();
+    if let Some(after_left) = trimmed_start.strip_prefix('│') {
+        let trimmed_end = after_left.trim_end();
+        if let Some(inner) = trimmed_end.strip_suffix('│') {
+            let inner = inner.strip_prefix(' ').unwrap_or(inner);
+            return inner.strip_suffix(' ').unwrap_or(inner);
+        }
+    }
+    raw
+}
+
+fn leading_indent(raw: &str) -> usize {
+    raw.chars().take_while(|c| c.is_whitespace()).count()
+}
+
+fn is_permission_box_header(line: &str) -> bool {
+    matches!(
+        line.trim().to_ascii_lowercase().as_str(),
+        "command" | "bash command" | "permission" | "tool permission"
+    )
+}
+
+struct OptionRowParts<'a> {
+    indent: usize,
+    number: u8,
+    has_cursor: bool,
+    has_checkbox: bool,
+    checked: bool,
+    text: &'a str,
+}
+
+fn parse_option_row(raw_line: &str) -> Option<OptionRowParts<'_>> {
+    let indent = leading_indent(raw_line);
+    let mut s = raw_line[raw_line
+        .char_indices()
+        .nth(indent)
+        .map_or(raw_line.len(), |(idx, _)| idx)..]
+        .trim_end();
     let mut has_cursor = false;
     if let Some(first) = s.chars().next() {
         if matches!(first, '>' | '❯' | '›' | '▸' | '▶') {
@@ -521,20 +627,50 @@ fn strip_option_prefix_and_checkbox(line: &str) -> Option<(u8, bool, bool, Strin
     if !after_dot.starts_with(char::is_whitespace) {
         return None;
     }
-    let rest = after_dot.trim_start();
-    let has_checkbox = rest.starts_with("[ ]")
-        || rest.starts_with("[x]")
-        || rest.starts_with("[X]")
-        || rest.starts_with("[✓]")
-        || rest.starts_with("[✔]")
-        || rest.starts_with('☐')
-        || rest.starts_with('☑');
-    Some((
-        digit as u8 - b'0',
+    let mut rest = after_dot.trim_start();
+    let mut has_checkbox = false;
+    let mut checked = false;
+    for (prefix, is_checked) in [
+        ("[ ]", false),
+        ("[x]", true),
+        ("[X]", true),
+        ("[✓]", true),
+        ("[✔]", true),
+        ("☐", false),
+        ("☑", true),
+    ] {
+        if let Some(after_cb) = rest.strip_prefix(prefix) {
+            has_checkbox = true;
+            checked = is_checked;
+            rest = after_cb.trim_start();
+            break;
+        }
+    }
+    Some(OptionRowParts {
+        indent,
+        number: digit as u8 - b'0',
         has_cursor,
         has_checkbox,
-        rest.to_ascii_lowercase(),
-    ))
+        checked,
+        text: rest,
+    })
+}
+
+fn strip_option_prefix_and_checkbox(line: &str) -> Option<(u8, bool, bool, String)> {
+    let row = parse_option_row(line)?;
+    let lower_with_cb = if row.has_checkbox {
+        let mut s = line.trim_start();
+        if let Some(first) = s.chars().next() {
+            if matches!(first, '>' | '❯' | '›' | '▸' | '▶') {
+                s = s[first.len_utf8()..].trim_start();
+            }
+        }
+        let rest = s.get(2..).unwrap_or("").trim_start();
+        rest.to_ascii_lowercase()
+    } else {
+        row.text.to_ascii_lowercase()
+    };
+    Some((row.number, row.has_cursor, row.has_checkbox, lower_with_cb))
 }
 
 /// Parse a numbered TUI chooser row (`[>❯›▸▶]? [1-9]. [checkbox]? <text>`), returning
@@ -544,6 +680,69 @@ fn parse_question_option_line(line: &str) -> Option<(u8, bool, bool)> {
     Some((num, has_cursor, has_checkbox))
 }
 
+fn is_question_tabs_line(line: &str) -> bool {
+    let t = line.trim();
+    (t.contains('☐') || t.contains('☑'))
+        && (t.contains('✔') || t.contains('✓') || t.matches('☐').count() >= 2)
+}
+
+/// Parse a `Question X/Y` / `Question X of Y` / `问题 X/Y` header, returning
+/// `(step_current, step_total, optional_inline_title)`.
+fn parse_question_step_line(line: &str) -> Option<(usize, usize, Option<String>)> {
+    let t = line.trim();
+    let lower = t.to_ascii_lowercase();
+    let rest = if lower.starts_with("question") {
+        &t["question".len()..]
+    } else {
+        t.strip_prefix("问题")?
+    };
+    let rest = rest.trim_start();
+    if rest.is_empty() || !rest.chars().next().is_some_and(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    let cur_digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    let step_current: usize = cur_digits.parse().ok()?;
+    let after_cur = rest[cur_digits.len()..].trim_start();
+    let after_sep = if let Some(s) = after_cur.strip_prefix('/') {
+        s
+    } else if after_cur.len() >= 2
+        && after_cur[..2].eq_ignore_ascii_case("of")
+        && after_cur[2..]
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_whitespace() || c.is_ascii_digit())
+    {
+        &after_cur[2..]
+    } else {
+        return None;
+    };
+    let after_sep = after_sep.trim_start();
+    let total_digits: String = after_sep
+        .chars()
+        .take_while(|c| c.is_ascii_digit())
+        .collect();
+    if total_digits.is_empty() {
+        return None;
+    }
+    let step_total: usize = total_digits.parse().ok()?;
+    let mut tail = after_sep[total_digits.len()..].trim_start();
+    if let Some(after_paren) = tail.strip_prefix('(') {
+        let close = after_paren.find(')')?;
+        tail = after_paren[close + 1..].trim_start();
+    }
+    if tail.is_empty() {
+        return Some((step_current, step_total, None));
+    }
+    let inline = {
+        let s = tail
+            .strip_prefix(':')
+            .or_else(|| tail.strip_prefix('：'))?
+            .trim();
+        (!s.is_empty()).then(|| s.to_string())
+    };
+    Some((step_current, step_total, inline))
+}
+
 fn line_is_question_header_or_tabs(line: &str) -> bool {
     let t = line.trim();
     let tl = t.to_ascii_lowercase();
@@ -551,32 +750,39 @@ fn line_is_question_header_or_tabs(line: &str) -> bool {
         || tl.starts_with("question:")
         || tl.starts_with("question ")
         || (t.starts_with("问题") && (t.contains('/') || t.contains('：') || t.contains(':')));
-    let is_tabs = (t.contains('☐') || t.contains('☑'))
-        && (t.contains('✔') || t.contains('✓') || t.matches('☐').count() >= 2);
-    is_q || is_tabs
+    is_q || is_question_tabs_line(t) || parse_question_step_line(t).is_some()
 }
 
 fn parse_interactive_dialog<'a>(clean_lines: &'a [&'a str]) -> Option<ParsedInteractiveDialog<'a>> {
     if clean_lines.len() < 3 {
         return None;
     }
-    let window = &clean_lines[clean_lines.len().saturating_sub(36)..];
+    let window_start = clean_lines.len().saturating_sub(36);
+    let window = &clean_lines[window_start..];
     let bottom4 = &window[window.len().saturating_sub(4)..];
     if has_bottom_chat_composer_chrome(bottom4) {
         return None;
     }
-    let (footer_idx, footer_lower) = find_interactive_menu_footer(window)?;
+    let (footer_idx, footer_text, footer_lower) = find_interactive_menu_footer(window)?;
     let raw_body = &window[..footer_idx];
     if raw_body.is_empty() {
         return None;
     }
 
     let mut dialog_start = 0usize;
+    let mut box_header: Option<String> = None;
     let mut seen_opt_one = false;
     for i in (0..raw_body.len()).rev() {
         let l = raw_body[i];
         if is_tui_divider_line(l) {
             dialog_start = i + 1;
+            let mut k = i;
+            while k > 0 && is_tui_divider_line(raw_body[k - 1]) {
+                k -= 1;
+            }
+            if k > 0 && is_permission_box_header(raw_body[k - 1]) {
+                box_header = Some(raw_body[k - 1].trim().to_string());
+            }
             break;
         }
         if let Some((num, _, _)) = parse_question_option_line(l) {
@@ -593,7 +799,10 @@ fn parse_interactive_dialog<'a>(clean_lines: &'a [&'a str]) -> Option<ParsedInte
             dialog_start = i + 1;
             break;
         }
-        if line_is_question_header_or_tabs(l) && !l.eq_ignore_ascii_case("question") {
+        if line_is_question_header_or_tabs(l)
+            && !l.eq_ignore_ascii_case("question")
+            && l.trim() != "问题"
+        {
             dialog_start = i;
             break;
         }
@@ -618,6 +827,9 @@ fn parse_interactive_dialog<'a>(clean_lines: &'a [&'a str]) -> Option<ParsedInte
 
     Some(ParsedInteractiveDialog {
         body,
+        body_start_in_clean: window_start + dialog_start,
+        box_header,
+        footer_text,
         footer_lower,
         option_count,
         has_cursor_or_checkbox,
@@ -687,6 +899,32 @@ fn is_permission_dialog(dialog: &ParsedInteractiveDialog<'_>) -> bool {
     has_approve_option && has_reject_option
 }
 
+fn dialog_has_active_question_writein(dialog: &ParsedInteractiveDialog<'_>) -> bool {
+    let fl = &dialog.footer_lower;
+    let has_header = dialog
+        .body
+        .iter()
+        .any(|l| line_is_question_header_or_tabs(l));
+    let footer_allows_writein =
+        (fl.contains("submit") || fl.contains("confirm") || fl.contains("select"))
+            && (fl.contains("esc")
+                || fl.contains("back")
+                || fl.contains("cancel")
+                || fl.contains("notes"));
+    let has_writein_cue = dialog.body.iter().any(|l| {
+        let lt = l.trim_start();
+        let ll = lt.to_ascii_lowercase();
+        lt.starts_with('>')
+            || lt.starts_with('❯')
+            || lt.starts_with('›')
+            || ll.contains("write-in")
+            || ll.contains("type something")
+            || ll.starts_with("notes:")
+            || ll.starts_with("your answer")
+    });
+    has_header && footer_allows_writein && has_writein_cue
+}
+
 /// Detect whether terminal screen text displays an interactive command/tool permission approval
 /// prompt (e.g. AGY `Command / Reason: / Requesting permission for: / Run this command?`,
 /// Claude `Do you want to proceed?`, or Codex command approval).
@@ -702,7 +940,7 @@ pub fn detect_interactive_permission_prompt(agent: AgentKind, text: &str) -> Opt
     let clean = strip_ansi_escapes(text);
     let non_empty: Vec<&str> = clean
         .lines()
-        .map(str::trim)
+        .map(|l| unbox_line(l).trim())
         .filter(|l| !l.is_empty())
         .collect();
     let dialog = parse_interactive_dialog(&non_empty)?;
@@ -735,7 +973,7 @@ pub fn detect_interactive_question_prompt(agent: AgentKind, text: &str) -> Optio
     let clean = strip_ansi_escapes(text);
     let non_empty: Vec<&str> = clean
         .lines()
-        .map(str::trim)
+        .map(|l| unbox_line(l).trim())
         .filter(|l| !l.is_empty())
         .collect();
     let dialog = parse_interactive_dialog(&non_empty)?;
@@ -743,30 +981,7 @@ pub fn detect_interactive_question_prompt(agent: AgentKind, text: &str) -> Optio
         return None;
     }
 
-    let fl = &dialog.footer_lower;
-    let has_header = dialog
-        .body
-        .iter()
-        .any(|l| line_is_question_header_or_tabs(l));
-    let footer_allows_writein =
-        (fl.contains("submit") || fl.contains("confirm") || fl.contains("select"))
-            && (fl.contains("esc")
-                || fl.contains("back")
-                || fl.contains("cancel")
-                || fl.contains("notes"));
-    let has_writein_cue = dialog.body.iter().any(|l| {
-        let lt = l.trim_start();
-        let ll = lt.to_ascii_lowercase();
-        lt.starts_with('>')
-            || lt.starts_with('❯')
-            || lt.starts_with('›')
-            || ll.contains("write-in")
-            || ll.contains("type something")
-            || ll.starts_with("notes:")
-            || ll.starts_with("your answer")
-    });
-    let active_writein = has_header && footer_allows_writein && has_writein_cue;
-
+    let active_writein = dialog_has_active_question_writein(&dialog);
     if (dialog.option_count >= 2 && dialog.has_cursor_or_checkbox) || active_writein {
         Some(match agent {
             AgentKind::Agy => "interactive question awaiting selection in AGY",
@@ -777,6 +992,528 @@ pub fn detect_interactive_question_prompt(agent: AgentKind, text: &str) -> Optio
     } else {
         None
     }
+}
+
+fn is_cjk_char(ch: char) -> bool {
+    ('\u{3000}'..='\u{9fff}').contains(&ch) || ('\u{ff00}'..='\u{ffef}').contains(&ch)
+}
+
+fn join_wrapped_text(prev: &str, next: &str) -> String {
+    if prev.is_empty() {
+        return next.to_string();
+    }
+    if next.is_empty() {
+        return prev.to_string();
+    }
+    let last = prev.chars().last();
+    let first = next.chars().next();
+    if matches!((last, first), (Some(l), Some(f)) if is_cjk_char(l) && is_cjk_char(f)) {
+        format!("{prev}{next}")
+    } else {
+        format!("{prev} {next}")
+    }
+}
+
+fn strip_recommended_tag(raw: &str) -> (String, bool) {
+    let mut recommended = false;
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while !rest.is_empty() {
+        let matched_len = if rest.starts_with('(') || rest.starts_with('（') {
+            let open_ch = rest.chars().next().unwrap_or('(');
+            let close_ch = if open_ch == '（' { '）' } else { ')' };
+            let after_open = &rest[open_ch.len_utf8()..];
+            after_open.find(close_ch).and_then(|end_rel| {
+                let inner = after_open[..end_rel].trim();
+                if inner.eq_ignore_ascii_case("recommended") || inner == "推荐" {
+                    Some(open_ch.len_utf8() + end_rel + close_ch.len_utf8())
+                } else {
+                    None
+                }
+            })
+        } else {
+            None
+        };
+        if let Some(len) = matched_len {
+            recommended = true;
+            rest = &rest[len..];
+            continue;
+        }
+        if let Some(ch) = rest.chars().next() {
+            out.push(ch);
+            rest = &rest[ch.len_utf8()..];
+        }
+    }
+    let collapsed = out.split_whitespace().collect::<Vec<_>>().join(" ");
+    (collapsed, recommended)
+}
+
+fn is_write_in_option_label(label: &str) -> bool {
+    let trimmed = label.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let base = lower
+        .trim_end_matches("...")
+        .trim_end_matches('…')
+        .trim_end_matches('.')
+        .trim();
+    matches!(
+        base,
+        "write-in" | "type something" | "other" | "something else" | "custom" | "none of the above"
+    ) || lower.starts_with("type your own answer")
+        || lower.ends_with("write-in")
+        || lower.ends_with("write-in...")
+        || lower.ends_with("write-in…")
+        || matches!(
+            trimmed,
+            "自定义" | "自定义输入" | "自定义回答" | "自定义选项" | "输入其他" | "其他"
+        )
+}
+
+fn resolve_write_in_trigger(
+    is_write_in: bool,
+    label: &str,
+    agent: AgentKind,
+    footer_lower: &str,
+) -> WriteInTrigger {
+    if !is_write_in {
+        return WriteInTrigger::Enter;
+    }
+    let clean = label.trim().trim_end_matches('.');
+    if clean.eq_ignore_ascii_case("none of the above") && footer_lower.contains("tab") {
+        WriteInTrigger::Tab
+    } else if clean.eq_ignore_ascii_case("type something")
+        && (agent == AgentKind::Claude || footer_lower.contains("enter to select"))
+    {
+        WriteInTrigger::Direct
+    } else {
+        WriteInTrigger::Enter
+    }
+}
+
+fn has_ascii_word(haystack_lower: &str, word: &str) -> bool {
+    let bytes = haystack_lower.as_bytes();
+    let wlen = word.len();
+    let mut idx = 0usize;
+    while let Some(rel) = haystack_lower[idx..].find(word) {
+        let start = idx + rel;
+        let end = start + wlen;
+        let before_ok = start == 0 || !bytes[start - 1].is_ascii_alphanumeric();
+        let after_ok = end == bytes.len() || !bytes[end].is_ascii_alphanumeric();
+        if before_ok && after_ok {
+            return true;
+        }
+        idx = start + 1;
+    }
+    false
+}
+
+fn is_permission_prompt_question(trimmed: &str) -> bool {
+    let lower = trimmed.trim().to_ascii_lowercase();
+    let no_q = lower.trim_end_matches('?').trim();
+    matches!(
+        no_q,
+        "run this command"
+            | "run command"
+            | "do you want to proceed"
+            | "do you want to run"
+            | "allow this command"
+            | "allow this tool"
+            | "execute this command"
+    ) || lower.starts_with("do you want to run ")
+        || lower.starts_with("would you like to run")
+        || lower.starts_with("approve ")
+}
+
+fn anchor_option_block_start(raw_body: &[&str], trimmed_body: &[&str]) -> usize {
+    let mut prev_num = u8::MAX;
+    let mut first_opt_idx: Option<usize> = None;
+    let mut opt_count = 0usize;
+    for i in (0..trimmed_body.len()).rev() {
+        let t = trimmed_body[i];
+        if is_tui_divider_line(t) {
+            if opt_count > 0 {
+                break;
+            }
+            continue;
+        }
+        if let Some((num, _, _)) = parse_question_option_line(t) {
+            if opt_count == 0 || num < prev_num {
+                opt_count += 1;
+                prev_num = num;
+                first_opt_idx = Some(i);
+                if num == 1 {
+                    break;
+                }
+                continue;
+            }
+            break;
+        }
+        if opt_count == 0 {
+            if t.starts_with('>')
+                || t.starts_with('❯')
+                || t.starts_with('›')
+                || t.ends_with(['?', '？', ':', '：'])
+                || line_is_question_header_or_tabs(t)
+            {
+                return trimmed_body.len();
+            }
+        } else if leading_indent(raw_body[i]) == 0
+            && (t.ends_with(['?', '？', ':', '：']) || line_is_question_header_or_tabs(t))
+        {
+            break;
+        }
+    }
+    if opt_count > 0 {
+        first_opt_idx.unwrap_or(trimmed_body.len())
+    } else {
+        trimmed_body.len()
+    }
+}
+
+struct PermissionPreFields {
+    header: Option<String>,
+    reason: Option<String>,
+    command_preview: Option<String>,
+    title: String,
+}
+
+fn strip_ci_label<'a>(line: &'a str, label: &str) -> Option<&'a str> {
+    if line.len() < label.len() || !line.is_char_boundary(label.len()) {
+        return None;
+    }
+    if !line[..label.len()].eq_ignore_ascii_case(label) {
+        return None;
+    }
+    let rest = line[label.len()..].trim_start();
+    rest.strip_prefix(':').map(str::trim_start)
+}
+
+fn extract_permission_pre_fields(
+    pre_raw: &[&str],
+    pre_trimmed: &[&str],
+    box_header: Option<String>,
+) -> PermissionPreFields {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Mode {
+        Top,
+        Reason,
+        Command,
+        Prompt,
+    }
+    let mut header = box_header;
+    let mut mode = Mode::Top;
+    let mut reason_lines: Vec<String> = Vec::new();
+    let mut cmd_lines: Vec<String> = Vec::new();
+    let mut prompt_lines: Vec<String> = Vec::new();
+    let mut loose_cmd_lines: Vec<String> = Vec::new();
+
+    for (raw, t) in pre_raw.iter().zip(pre_trimmed.iter()) {
+        if t.is_empty() || is_tui_divider_line(t) {
+            continue;
+        }
+        if mode == Mode::Top
+            && reason_lines.is_empty()
+            && cmd_lines.is_empty()
+            && loose_cmd_lines.is_empty()
+            && is_permission_box_header(t)
+        {
+            header = Some((*t).to_string());
+            continue;
+        }
+        if let Some(after) = strip_ci_label(t, "reason") {
+            mode = Mode::Reason;
+            if !after.is_empty() {
+                reason_lines.push(after.to_string());
+            }
+            continue;
+        }
+        if let Some(after) = strip_ci_label(t, "requesting permission for") {
+            mode = Mode::Command;
+            if !after.is_empty() {
+                cmd_lines.push(after.to_string());
+            }
+            continue;
+        }
+        if is_permission_prompt_question(t) {
+            mode = Mode::Prompt;
+            prompt_lines.push((*t).to_string());
+            continue;
+        }
+        match mode {
+            Mode::Reason => reason_lines.push((*t).to_string()),
+            Mode::Command => cmd_lines.push(raw.strip_prefix("  ").unwrap_or(raw).to_string()),
+            Mode::Prompt => prompt_lines.push((*t).to_string()),
+            Mode::Top => loose_cmd_lines.push(raw.strip_prefix("  ").unwrap_or(raw).to_string()),
+        }
+    }
+
+    let reason = reason_lines
+        .into_iter()
+        .fold(String::new(), |acc, s| join_wrapped_text(&acc, &s))
+        .trim()
+        .to_string();
+    let cmd_source = if cmd_lines.is_empty() {
+        loose_cmd_lines
+    } else {
+        cmd_lines
+    };
+    let command_preview = cmd_source.join("\n").trim().to_string();
+    let title = {
+        let joined = prompt_lines.join(" ");
+        let trimmed = joined.trim();
+        if trimmed.is_empty() {
+            "Allow this action?".to_string()
+        } else {
+            trimmed.to_string()
+        }
+    };
+    PermissionPreFields {
+        header: header.filter(|h| !h.trim().is_empty()),
+        reason: (!reason.is_empty()).then_some(reason),
+        command_preview: (!command_preview.is_empty()).then_some(command_preview),
+        title,
+    }
+}
+
+/// Parse an active interactive TUI permission or question prompt from terminal output into a
+/// structured [`ParsedInteractivePrompt`].
+///
+/// Reuses [`parse_interactive_dialog`] and [`is_permission_dialog`] so classification stays in
+/// lockstep with [`detect_interactive_permission_prompt`] and
+/// [`detect_interactive_question_prompt`]. Returns `None` for `AgentKind::Shell`, empty captures,
+/// folder-trust / Codex update startup modals, scrolled-up historical dialogs, or normal chat
+/// chrome.
+pub fn parse_interactive_prompt(agent: AgentKind, text: &str) -> Option<ParsedInteractivePrompt> {
+    if agent == AgentKind::Shell || text.trim().is_empty() {
+        return None;
+    }
+    if detect_folder_trust_prompt(agent, text).is_some()
+        || detect_codex_update_prompt(agent, text).is_some()
+    {
+        return None;
+    }
+
+    let clean = strip_ansi_escapes(text);
+    let mut raw_non_empty: Vec<&str> = Vec::new();
+    let mut trimmed_non_empty: Vec<&str> = Vec::new();
+    for line in clean.lines() {
+        let unboxed = unbox_line(line).trim_end();
+        let trimmed = unboxed.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        raw_non_empty.push(unboxed);
+        trimmed_non_empty.push(trimmed);
+    }
+
+    let dialog = parse_interactive_dialog(&trimmed_non_empty)?;
+    let is_perm = is_permission_dialog(&dialog);
+    let active_writein_guard = !is_perm && dialog_has_active_question_writein(&dialog);
+    if !is_perm
+        && !((dialog.option_count >= 2 && dialog.has_cursor_or_checkbox) || active_writein_guard)
+    {
+        return None;
+    }
+
+    let raw_body =
+        &raw_non_empty[dialog.body_start_in_clean..dialog.body_start_in_clean + dialog.body.len()];
+    let first_opt_idx = anchor_option_block_start(raw_body, dialog.body);
+    let pre_raw = &raw_body[..first_opt_idx];
+    let pre_trimmed = &dialog.body[..first_opt_idx];
+    let opt_raw = &raw_body[first_opt_idx..];
+    let opt_trimmed = &dialog.body[first_opt_idx..];
+
+    struct OptionAcc {
+        option: InteractivePromptOption,
+        indent: usize,
+        description: String,
+    }
+    let mut accs: Vec<OptionAcc> = Vec::new();
+    let mut has_any_checkbox = false;
+
+    for (raw, t) in opt_raw.iter().zip(opt_trimmed.iter()) {
+        if t.is_empty() || is_tui_divider_line(t) {
+            continue;
+        }
+        if let Some(row) = parse_option_row(raw) {
+            if row.has_checkbox {
+                has_any_checkbox = true;
+            }
+            let (label_clean, recommended) = strip_recommended_tag(row.text);
+            let final_label = if label_clean.is_empty() {
+                row.text.trim().to_string()
+            } else {
+                label_clean
+            };
+            let is_write_in = is_write_in_option_label(&final_label);
+            let write_in_trigger =
+                resolve_write_in_trigger(is_write_in, &final_label, agent, &dialog.footer_lower);
+            let idx = accs.len();
+            accs.push(OptionAcc {
+                option: InteractivePromptOption {
+                    index: idx,
+                    number: row.number,
+                    label: final_label,
+                    description: None,
+                    active: row.has_cursor,
+                    checked: row.checked,
+                    recommended,
+                    is_write_in,
+                    write_in_trigger,
+                },
+                indent: row.indent,
+                description: String::new(),
+            });
+            continue;
+        }
+        if let Some(prev) = accs.last_mut() {
+            let line_indent = leading_indent(raw);
+            let is_desc = (line_indent >= prev.indent + 3 && prev.indent <= 4)
+                || (line_indent >= prev.indent + 2 && !prev.description.is_empty())
+                || (line_indent >= prev.indent + 2
+                    && prev.description.is_empty()
+                    && !prev.option.is_write_in
+                    && prev.option.label.chars().count() < 28
+                    && !t.ends_with(['?', '？']));
+            if is_desc {
+                prev.description = join_wrapped_text(&prev.description, t);
+            } else {
+                prev.option.label = join_wrapped_text(&prev.option.label, t);
+            }
+        }
+    }
+
+    let options: Vec<InteractivePromptOption> = accs
+        .into_iter()
+        .map(|mut a| {
+            let desc = a.description.trim().to_string();
+            a.option.description = (!desc.is_empty()).then_some(desc);
+            a.option
+        })
+        .collect();
+
+    let active_index = options.iter().position(|o| o.active).unwrap_or(0);
+    let fl = &dialog.footer_lower;
+
+    if is_perm {
+        if options.len() < 2 {
+            return None;
+        }
+        let pre = extract_permission_pre_fields(pre_raw, pre_trimmed, dialog.box_header);
+        return Some(ParsedInteractivePrompt {
+            kind: InteractivePromptKind::Permission,
+            header: pre.header,
+            title: pre.title,
+            reason: pre.reason,
+            command_preview: pre.command_preview,
+            multi_select: false,
+            in_write_in_mode: false,
+            active_index,
+            step_current: None,
+            step_total: None,
+            has_prev: false,
+            has_next: false,
+            has_amend: fl.contains("tab amend")
+                || fl.contains("tab to amend")
+                || has_ascii_word(fl, "amend"),
+            has_expand: fl.contains("ctrl+g") || fl.contains("edit/expand"),
+            options,
+        });
+    }
+
+    let mut step_current: Option<usize> = None;
+    let mut step_total: Option<usize> = None;
+    let mut inline_title = String::new();
+    let mut has_question_banner = false;
+    let mut title_lines: Vec<&str> = Vec::new();
+    let mut in_write_in_cue = false;
+
+    for t in pre_trimmed {
+        if t.is_empty() || is_tui_divider_line(t) {
+            continue;
+        }
+        if is_question_tabs_line(t) {
+            has_question_banner = true;
+            continue;
+        }
+        if t.eq_ignore_ascii_case("question") || *t == "问题" {
+            has_question_banner = true;
+            continue;
+        }
+        if let Some((cur, total, inline)) = parse_question_step_line(t) {
+            step_current = Some(cur);
+            step_total = Some(total);
+            has_question_banner = true;
+            if let Some(rest) = inline {
+                inline_title = rest;
+            }
+            continue;
+        }
+        let ll = t.to_ascii_lowercase();
+        if t.starts_with('>')
+            || t.starts_with('❯')
+            || t.starts_with('›')
+            || ll.starts_with("write-in")
+            || ll.starts_with("type something")
+            || ll.starts_with("notes:")
+            || ll.starts_with("your answer")
+        {
+            in_write_in_cue = true;
+            continue;
+        }
+        title_lines.push(t);
+    }
+
+    let footer_has_toggle = fl.contains("space to toggle") || fl.contains("space toggle");
+    let footer_allows_writein =
+        (fl.contains("submit") || fl.contains("confirm") || fl.contains("select"))
+            && (fl.contains("esc")
+                || fl.contains("back")
+                || fl.contains("cancel")
+                || fl.contains("notes"));
+    let in_write_in_mode = options.is_empty()
+        && (has_question_banner || step_current.is_some())
+        && in_write_in_cue
+        && footer_allows_writein;
+    if !in_write_in_mode && options.len() < 2 {
+        return None;
+    }
+
+    let multi_select = has_any_checkbox || footer_has_toggle;
+    let title = if !inline_title.is_empty() {
+        inline_title
+    } else if !title_lines.is_empty() {
+        title_lines.join(" ")
+    } else {
+        "Choose an option".to_string()
+    };
+
+    Some(ParsedInteractivePrompt {
+        kind: InteractivePromptKind::Question,
+        header: None,
+        title,
+        reason: None,
+        command_preview: None,
+        multi_select,
+        in_write_in_mode,
+        active_index,
+        step_current,
+        step_total,
+        has_prev: dialog.footer_text.contains('←')
+            || has_ascii_word(fl, "prev")
+            || has_ascii_word(fl, "switch")
+            || fl.contains("←/→"),
+        has_next: dialog.footer_text.contains('→')
+            || has_ascii_word(fl, "next")
+            || has_ascii_word(fl, "switch")
+            || fl.contains("←/→"),
+        has_amend: false,
+        has_expand: false,
+        options,
+    })
 }
 
 /// True when `reason` matches any of the static heuristic interactive/startup prompt strings
@@ -891,6 +1628,11 @@ fn is_tui_divider_line(line: &str) -> bool {
                     | '╮'
                     | '╰'
                     | '╯'
+                    | '├'
+                    | '┤'
+                    | '┬'
+                    | '┴'
+                    | '┼'
             )
         })
 }
@@ -1335,5 +2077,249 @@ mod tests {
         assert!(validate_interactive_text("   \n  ").is_err());
         assert!(validate_interactive_text("bad\x1b[201~escape").is_err());
         assert!(validate_interactive_text(&"a".repeat(4001)).is_err());
+    }
+
+    #[test]
+    fn parses_claude_permission_prompt() {
+        let claude_perm = "\
+Bash command
+
+  git status --short
+  Do you want to proceed?
+
+❯ 1. Yes
+  2. Yes, and don't ask again for git status commands in ~/Work/workflow
+  3. No
+
+Esc to cancel · Tab to amend
+";
+        let parsed = parse_interactive_prompt(AgentKind::Claude, claude_perm).unwrap();
+        assert_eq!(parsed.kind, InteractivePromptKind::Permission);
+        assert_eq!(parsed.header.as_deref(), Some("Bash command"));
+        assert_eq!(parsed.title, "Do you want to proceed?");
+        assert_eq!(parsed.reason, None);
+        assert_eq!(
+            parsed.command_preview.as_deref(),
+            Some("git status --short")
+        );
+        assert!(!parsed.multi_select);
+        assert!(!parsed.in_write_in_mode);
+        assert_eq!(parsed.active_index, 0);
+        assert_eq!(parsed.step_current, None);
+        assert_eq!(parsed.step_total, None);
+        assert!(!parsed.has_prev);
+        assert!(!parsed.has_next);
+        assert!(parsed.has_amend);
+        assert!(!parsed.has_expand);
+        assert_eq!(parsed.options.len(), 3);
+        assert_eq!(parsed.options[0].number, 1);
+        assert_eq!(parsed.options[0].label, "Yes");
+        assert!(parsed.options[0].active);
+        assert_eq!(
+            parsed.options[1].label,
+            "Yes, and don't ask again for git status commands in ~/Work/workflow"
+        );
+        assert!(!parsed.options[1].active);
+        assert_eq!(parsed.options[2].label, "No");
+    }
+
+    #[test]
+    fn parses_agy_permission_prompt_with_reason_command_amend_and_expand() {
+        let agy_perm = "\
+Command
+────────────────────────────────────────────────────────────────────────────────
+
+  Reason: Check the starfane API health and sessions endpoint cleanly without
+  shell injection errors.
+
+  Requesting permission for:
+    curl -s http://127.0.0.1:7878/api/sessions | python3 -c \"import sys, json; print(len(json.load(sys.stdin)))\"
+
+Run this command?
+
+> 1. Yes, run command
+  2. Yes, and allow this command pattern in this workspace
+  3. Always allow commands from `starfane` workspace (or similar)
+  4. No, cancel
+
+  ↑/↓ Navigate · tab Amend · ctrl+g edit/expand command
+esc to cancel                         auto · Gemini 4 Neon · high
+";
+        let parsed = parse_interactive_prompt(AgentKind::Agy, agy_perm).unwrap();
+        assert_eq!(parsed.kind, InteractivePromptKind::Permission);
+        assert_eq!(parsed.header.as_deref(), Some("Command"));
+        assert_eq!(parsed.title, "Run this command?");
+        assert_eq!(
+            parsed.reason.as_deref(),
+            Some("Check the starfane API health and sessions endpoint cleanly without shell injection errors.")
+        );
+        assert_eq!(
+            parsed.command_preview.as_deref(),
+            Some("curl -s http://127.0.0.1:7878/api/sessions | python3 -c \"import sys, json; print(len(json.load(sys.stdin)))\"")
+        );
+        assert!(parsed.has_amend);
+        assert!(parsed.has_expand);
+        assert_eq!(parsed.active_index, 0);
+        assert_eq!(parsed.options.len(), 4);
+        assert_eq!(parsed.options[0].label, "Yes, run command");
+        assert!(parsed.options[0].active);
+        assert_eq!(parsed.options[3].label, "No, cancel");
+
+        // JSON serialization uses snake_case enum tags cleanly.
+        let json = serde_json::to_value(&parsed).unwrap();
+        assert_eq!(json["kind"], "permission");
+        let roundtrip: ParsedInteractivePrompt = serde_json::from_value(json).unwrap();
+        assert_eq!(roundtrip, parsed);
+    }
+
+    #[test]
+    fn parses_codex_single_choice_and_multi_select_prompts() {
+        let codex_single = "\
+Question 1/3
+Where should we run integration tests?
+
+› 1. Docker Compose (Recommended)
+     Spin up full stack in containers
+  2. Local native binaries
+  3. None of the above
+
+tab or esc to add notes · enter to submit
+gpt-5.4 high · 88% context left · ~/Work/workflow
+";
+        let single = parse_interactive_prompt(AgentKind::Codex, codex_single).unwrap();
+        assert_eq!(single.kind, InteractivePromptKind::Question);
+        assert_eq!(single.header, None);
+        assert_eq!(single.title, "Where should we run integration tests?");
+        assert!(!single.multi_select);
+        assert!(!single.in_write_in_mode);
+        assert_eq!(single.active_index, 0);
+        assert_eq!(single.step_current, Some(1));
+        assert_eq!(single.step_total, Some(3));
+        assert_eq!(single.options.len(), 3);
+        assert_eq!(single.options[0].label, "Docker Compose");
+        assert_eq!(
+            single.options[0].description.as_deref(),
+            Some("Spin up full stack in containers")
+        );
+        assert!(single.options[0].recommended);
+        assert!(single.options[0].active);
+        assert!(!single.options[0].checked);
+        assert!(!single.options[0].is_write_in);
+        assert_eq!(single.options[2].label, "None of the above");
+        assert!(single.options[2].is_write_in);
+        assert_eq!(single.options[2].write_in_trigger, WriteInTrigger::Tab);
+
+        let codex_multi = "\
+Select target platforms (推荐):
+  1. [x] macOS arm64 (推荐)
+› 2. [✓] Linux x86_64
+  3. [✔] Linux arm64
+  4. [X] FreeBSD
+  5. ☑ Windows
+  6. [ ] Something else
+
+Space to toggle · ↑/↓ to navigate · Enter to confirm · Esc to cancel
+";
+        let multi = parse_interactive_prompt(AgentKind::Codex, codex_multi).unwrap();
+        assert_eq!(multi.kind, InteractivePromptKind::Question);
+        assert!(multi.multi_select);
+        assert_eq!(multi.active_index, 1);
+        assert_eq!(multi.options.len(), 6);
+        assert!(multi.options[0].checked);
+        assert!(multi.options[0].recommended);
+        assert_eq!(multi.options[0].label, "macOS arm64");
+        assert!(multi.options[1].active);
+        assert!(multi.options[1].checked);
+        assert!(multi.options[2].checked);
+        assert!(multi.options[3].checked);
+        assert!(multi.options[4].checked);
+        assert!(!multi.options[5].checked);
+        assert!(multi.options[5].is_write_in);
+        assert_eq!(multi.options[5].write_in_trigger, WriteInTrigger::Enter);
+    }
+
+    #[test]
+    fn parses_multistep_question_and_writein_variants() {
+        let step_2_of_3 = "\
+Question
+────────────────────────────────────────────────────────────────────────────────
+
+Question 2/3: Which release profile should CI build?
+
+  1. Debug
+> 2. Release Fast (Recommended)
+     Parallel codegen without thin LTO
+  3. Custom
+
+  ↑/↓ Navigate · ← Prev · → Next · enter Submit · esc Skip
+";
+        let parsed = parse_interactive_prompt(AgentKind::Agy, step_2_of_3).unwrap();
+        assert_eq!(parsed.kind, InteractivePromptKind::Question);
+        assert_eq!(parsed.title, "Which release profile should CI build?");
+        assert_eq!(parsed.step_current, Some(2));
+        assert_eq!(parsed.step_total, Some(3));
+        assert_eq!(parsed.active_index, 1);
+        assert!(parsed.has_prev);
+        assert!(parsed.has_next);
+        assert!(!parsed.has_amend);
+        assert!(!parsed.has_expand);
+        assert_eq!(parsed.options[1].label, "Release Fast");
+        assert_eq!(
+            parsed.options[1].description.as_deref(),
+            Some("Parallel codegen without thin LTO")
+        );
+        assert!(parsed.options[1].recommended);
+        assert!(parsed.options[1].active);
+        assert!(parsed.options[2].is_write_in);
+        assert_eq!(parsed.options[2].write_in_trigger, WriteInTrigger::Enter);
+
+        let claude_writein_opt = "\
+\x1b[1mPick a framework\x1b[0m
+
+❯ 1. Axum (Recommended)
+     Ergonomic async web framework
+  2. Other
+  3. Type something.
+  4. 自定义
+  5. 输入其他
+
+Enter to select · ↑/↓ to navigate · Esc to cancel
+";
+        let cl = parse_interactive_prompt(AgentKind::Claude, claude_writein_opt).unwrap();
+        assert!(cl.options[1].is_write_in);
+        assert_eq!(cl.options[1].write_in_trigger, WriteInTrigger::Enter);
+        assert!(cl.options[2].is_write_in);
+        assert_eq!(cl.options[2].write_in_trigger, WriteInTrigger::Direct);
+        assert!(cl.options[3].is_write_in);
+        assert!(cl.options[4].is_write_in);
+
+        let agy_active_writein = "\
+Question 1/4: 希望支持哪些传输方式？
+
+Write-in:
+> 优先 Wi-Fi + USB 备份
+
+  enter Submit · esc Back
+";
+        let wi = parse_interactive_prompt(AgentKind::Agy, agy_active_writein).unwrap();
+        assert_eq!(wi.kind, InteractivePromptKind::Question);
+        assert!(wi.in_write_in_mode);
+        assert!(wi.options.is_empty());
+        assert_eq!(wi.step_current, Some(1));
+        assert_eq!(wi.step_total, Some(4));
+        assert_eq!(wi.title, "希望支持哪些传输方式？");
+
+        // Negative guards: Shell, trust modal, normal composer chrome.
+        assert_eq!(
+            parse_interactive_prompt(AgentKind::Shell, step_2_of_3),
+            None
+        );
+        assert_eq!(
+            parse_interactive_prompt(
+                AgentKind::Claude,
+                "Do you trust the files in this folder?\n❯ 1. Yes, proceed\n  2. No, exit\nEnter to confirm · Esc to cancel\n"
+            ),
+            None
+        );
     }
 }

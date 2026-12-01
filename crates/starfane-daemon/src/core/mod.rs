@@ -118,6 +118,7 @@ pub(crate) struct Inner {
     pub notice_tx: mpsc::UnboundedSender<Notice>,
     pub notice_rx: Mutex<Option<mpsc::UnboundedReceiver<Notice>>>,
     pub feishu: RwLock<Option<Arc<dyn FeishuSender>>>,
+    pub(crate) feishu_diag: Arc<crate::feishu_diag::FeishuDiagnosticsTracker>,
     pub tmux: starfane_tmux::Tmux,
     pub mux: LocalMuxPool,
     pub access_gate: AccessGate,
@@ -462,6 +463,8 @@ impl Core {
             );
         }
 
+        let feishu_diag = Arc::new(crate::feishu_diag::FeishuDiagnosticsTracker::new());
+        feishu_diag.set_enabled(cfg.config.feishu.enabled);
         let web_token = id::new_id("W").to_lowercase().replace('-', "");
         Ok(Core {
             inner: Arc::new(Inner {
@@ -477,6 +480,7 @@ impl Core {
                 notice_tx,
                 notice_rx: Mutex::new(Some(notice_rx)),
                 feishu: RwLock::new(None),
+                feishu_diag,
                 tmux,
                 mux,
                 access_gate,
@@ -528,6 +532,54 @@ impl Core {
     }
     pub fn state_dir(&self) -> &Path {
         &self.inner.state_dir
+    }
+
+    /// Local `<state_dir>/inputs` staging directory (shared with `core::uploads`).
+    pub fn inputs_dir(&self) -> PathBuf {
+        self.state_dir().join("inputs")
+    }
+
+    /// Thread-safe Feishu consumer health and delivery diagnostics tracker.
+    pub fn feishu_diagnostics(&self) -> Arc<crate::feishu_diag::FeishuDiagnosticsTracker> {
+        self.inner.feishu_diag.clone()
+    }
+
+    /// Stage inbound local files for `session_id`: returns direct UTF-8 paths for `local`
+    /// sessions, or delegates to the remote host's `NodeProvider::stage_input_files`.
+    pub async fn stage_input_files_for_session(
+        &self,
+        session_id: &SessionId,
+        files: &[(String, PathBuf)],
+    ) -> Result<HashMap<PathBuf, String>, ApiError> {
+        let host_id = {
+            let st = lock(&self.inner.state);
+            let s = st
+                .sessions
+                .get(session_id)
+                .ok_or_else(|| ApiError::not_found(format!("session {session_id}")))?;
+            s.effective_host_id().to_string()
+        };
+        if host_id == LOCAL_HOST_ID {
+            let mut mapped = HashMap::with_capacity(files.len());
+            for (_, local_path) in files {
+                let path_str = local_path.to_str().ok_or_else(|| {
+                    ApiError::bad_request(format!(
+                        "input file path is not valid UTF-8: {}",
+                        local_path.display()
+                    ))
+                })?;
+                mapped.insert(local_path.clone(), path_str.to_string());
+            }
+            return Ok(mapped);
+        }
+        let hid = HostId::new(host_id);
+        let provider = self
+            .inner
+            .remote_nodes
+            .get(&hid)
+            .cloned()
+            .ok_or_else(|| ApiError::not_found(format!("unknown remote host {hid}")))?;
+        provider.stage_input_files(files).await
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<DaemonEvent> {
@@ -1114,6 +1166,7 @@ impl Core {
             "global_mute_until_ms": mutes.global_mute_until_ms,
             "channel_mutes": mutes.channel_mutes,
             "any_muted": mutes.any_muted(now_ms),
+            "feishu_diagnostics": self.inner.feishu_diag.snapshot(),
         })
     }
 
@@ -3414,6 +3467,7 @@ impl Core {
                     binding_form: Vec::new(),
                     reply_session: None,
                     target_chat_override: None,
+                    interactive_prompt: None,
                 }
             }
             FeishuRateDecision::Drop => {
@@ -4407,9 +4461,13 @@ mod push_tests {
         }
         fn stage_input_files<'a>(
             &'a self,
-            _files: &'a [(String, PathBuf)],
+            files: &'a [(String, PathBuf)],
         ) -> BoxFuture<'a, Result<HashMap<PathBuf, String>, ApiError>> {
-            Box::pin(async { Ok(HashMap::new()) })
+            let mut out = HashMap::with_capacity(files.len());
+            for (name, lp) in files {
+                out.insert(lp.clone(), format!("/remote/{}/{name}", self.host_id));
+            }
+            Box::pin(async move { Ok(out) })
         }
         fn probe_now(&self) -> BoxFuture<'_, Result<HostProbeOutcome, ApiError>> {
             Box::pin(async { Err(ApiError::internal("unused")) })
@@ -4522,6 +4580,7 @@ mod push_tests {
                 notice_tx,
                 notice_rx: Mutex::new(Some(notice_rx)),
                 feishu: RwLock::new(None),
+                feishu_diag: Arc::new(crate::feishu_diag::FeishuDiagnosticsTracker::new()),
                 tmux: base.inner.tmux.clone(),
                 mux: base.inner.mux.clone(),
                 access_gate: base.inner.access_gate.clone(),
@@ -5003,6 +5062,7 @@ mod push_tests {
                 notice_tx,
                 notice_rx: Mutex::new(Some(notice_rx)),
                 feishu: RwLock::new(None),
+                feishu_diag: Arc::new(crate::feishu_diag::FeishuDiagnosticsTracker::new()),
                 tmux: base.inner.tmux.clone(),
                 mux: base.inner.mux.clone(),
                 access_gate: base.inner.access_gate.clone(),
@@ -5330,6 +5390,7 @@ mod push_tests {
                 notice_tx,
                 notice_rx: Mutex::new(Some(notice_rx)),
                 feishu: RwLock::new(None),
+                feishu_diag: Arc::new(crate::feishu_diag::FeishuDiagnosticsTracker::new()),
                 tmux: base.inner.tmux.clone(),
                 mux: base.inner.mux.clone(),
                 access_gate: base.inner.access_gate.clone(),
@@ -5537,6 +5598,110 @@ mod push_tests {
             assert_eq!(st.sessions[&s43.session_id].suspended_at_ms, None);
             assert_eq!(st.sessions[&s44.session_id].state, SessionState::Suspended);
         }
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn core_feishu_diag_and_stage_input_files_for_session() {
+        let root = std::env::temp_dir().join(format!("starfane-core-diag-{}", id::new_id("T")));
+        std::fs::create_dir_all(&root).unwrap();
+        let mut cfg = StarfaneConfig::default();
+        cfg.paths.tmux = "/usr/bin/false".into();
+        cfg.zellij.enabled = false;
+        cfg.feishu.enabled = true;
+        let enabled_core = Core::new(&DaemonConfig {
+            state_dir: root.join("enabled-state"),
+            socket: root.join("enabled-state/starfaned.sock"),
+            config: cfg.clone(),
+            web_dir: None,
+            foreground: true,
+        })
+        .unwrap();
+        assert!(enabled_core.feishu_diagnostics().snapshot().enabled);
+
+        let provider = Arc::new(MockPushProvider::new("gpu-stage", HostKind::Ssh));
+        let (core, hid, _wake) = build_core_with_mock_provider(&root, provider.clone());
+        assert!(!core.feishu_diagnostics().snapshot().enabled);
+        core.feishu_diagnostics().set_enabled(cfg.feishu.enabled);
+
+        assert_eq!(core.inputs_dir(), core.state_dir().join("inputs"));
+
+        core.feishu_diagnostics()
+            .consumer_starting("im.message.receive_v1", Some(4242));
+        core.feishu_diagnostics()
+            .consumer_ready("im.message.receive_v1", Some(4242));
+        core.feishu_diagnostics()
+            .record_delivery("send_card", true, 35, Some("ok".into()), None);
+
+        let status = core.notifiers_status_json();
+        assert!(status.get("notifiers").is_some());
+        assert!(status.get("details").is_some());
+        assert!(status.get("global_mute_until_ms").is_some());
+        assert!(status.get("channel_mutes").is_some());
+        assert!(status.get("any_muted").is_some());
+        let diag: crate::feishu_diag::FeishuDiagnosticsSnapshot =
+            serde_json::from_value(status["feishu_diagnostics"].clone()).unwrap();
+        assert!(diag.enabled);
+        assert_eq!(diag.consumers.len(), 1);
+        assert_eq!(diag.consumers[0].status, "connected");
+        assert_eq!(diag.total_sent, 1);
+        assert_eq!(diag.avg_latency_ms, Some(35));
+
+        // Missing session -> NotFound.
+        let missing_err = core
+            .stage_input_files_for_session(&SessionId::new("missing"), &[])
+            .await
+            .unwrap_err();
+        assert_eq!(missing_err.code, ErrorCode::NotFound);
+
+        // Local session -> direct UTF-8 paths.
+        let local_sid = SessionId::new("local-s1");
+        let mut local_rec = provider.mk_session("local-s1", "%1", SessionState::Idle);
+        local_rec.session_id = local_sid.clone();
+        local_rec.host_id = None;
+        local_rec.pane = Some(PaneId::new("%1"));
+
+        // Remote session -> delegated to remote provider.
+        let remote_rec = provider.mk_session("tmux-%2", "%2", SessionState::Idle);
+        let remote_sid = remote_rec.session_id.clone();
+
+        // Remote session with unknown host -> NotFound.
+        let mut orphan_remote = provider.mk_session("tmux-%3", "%3", SessionState::Idle);
+        orphan_remote.session_id = SessionId::new("dead-host:tmux-%3");
+        orphan_remote.host_id = Some(HostId::new("dead-host"));
+        let orphan_sid = orphan_remote.session_id.clone();
+
+        {
+            let mut st = lock(&core.inner.state);
+            st.sessions.insert(local_sid.clone(), local_rec);
+            st.sessions.insert(remote_sid.clone(), remote_rec);
+            st.sessions.insert(orphan_sid.clone(), orphan_remote);
+        }
+
+        let img = core.inputs_dir().join("photo.png");
+        let files = vec![("photo.png".to_string(), img.clone())];
+
+        let local_staged = core
+            .stage_input_files_for_session(&local_sid, &files)
+            .await
+            .unwrap();
+        assert_eq!(local_staged.get(&img).unwrap(), img.to_str().unwrap());
+
+        let remote_staged = core
+            .stage_input_files_for_session(&remote_sid, &files)
+            .await
+            .unwrap();
+        assert_eq!(
+            remote_staged.get(&img).map(String::as_str),
+            Some(format!("/remote/{}/photo.png", hid).as_str())
+        );
+
+        let orphan_err = core
+            .stage_input_files_for_session(&orphan_sid, &files)
+            .await
+            .unwrap_err();
+        assert_eq!(orphan_err.code, ErrorCode::NotFound);
 
         let _ = std::fs::remove_dir_all(&root);
     }

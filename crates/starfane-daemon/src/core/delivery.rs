@@ -1337,6 +1337,7 @@ impl Core {
             binding_form: Vec::new(),
             reply_session: None,
             target_chat_override: None,
+            interactive_prompt: None,
         });
     }
 

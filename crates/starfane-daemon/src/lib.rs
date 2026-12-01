@@ -7,6 +7,7 @@ pub mod access;
 pub mod client;
 pub mod config;
 pub mod core;
+pub mod feishu_diag;
 pub mod lark;
 pub mod mcp;
 pub mod migrate;

@@ -15,7 +15,8 @@
 
 use crate::config::{parse_duration_secs, FeishuConfig, OverflowMode};
 use crate::core::state::{FeishuP2pFallbackBinding, NotifierThreadEntry};
-use crate::notice::{ActionStyle, BoxFuture, FeishuSender, Notice, NoticeKind};
+use crate::feishu_diag::FeishuDiagnosticsTracker;
+use crate::notice::{ActionStyle, BoxFuture, FeishuSender, Notice, NoticeKind, SessionReplyTarget};
 use crate::Core;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
@@ -25,8 +26,9 @@ use starfane_proto::{
     PipelineSpec, PipelineStatus, PlaybookKind, ReviewId, SessionId, StageBinding, StageKind,
     StageStatus, StateSnapshot, Via,
 };
+use starfane_tmux::{InteractivePromptKind, ParsedInteractivePrompt, WriteInTrigger};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -82,18 +84,31 @@ const AUDIT_SOURCE: &str = "feishu";
 const FORM_CONFIRM_PREFIX: &str = "bc_";
 /// Prefix of the session-reply form submit button name: `rs_<nonce>_<session_id>`.
 const FORM_REPLY_PREFIX: &str = "rs_";
+/// Prefix of the interactive write-in form submit button name: `wi_<nonce>[_<opt>_<act>_<trig>]`.
+const FORM_WRITEIN_PREFIX: &str = "wi_";
+/// Hard byte cap for inbound Feishu image/file resource downloads (20 MiB).
+const MAX_INBOUND_RESOURCE_BYTES: usize = 20 * 1024 * 1024;
+/// Maximum number of attachments processed from a single inbound message.
+const MAX_INBOUND_ATTACHMENTS: usize = 6;
+const SNAP_DEFAULT_LINES: usize = 40;
+const SNAP_MIN_LINES: usize = 10;
+const SNAP_MAX_LINES: usize = 120;
+const POST_SEND_RECAPTURE_DELAY: Duration = Duration::from_millis(250);
+const CONSUMER_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(30);
 
 const HELP_TEXT: &str = "**starfane 飞书指令**（中英文等价）\n\
-- 话题内交互：在话题中 `@机器人`（或填写卡片输入框 / 引用卡片）直接回复该窗格 Agent\n\
-- 单聊兜底：直接在私聊发送自然语言即对话本机兜底 Agent；加 `/` 开头显式执行控制指令\n\
+- 话题内交互：在话题中 `@机器人`（或填写卡片输入框 / 引用卡片 / 发送图片文件）直达该窗格 Agent\n\
+- 单聊兜底：直接在私聊发送自然语言或图片/文件即对话本机兜底 Agent；加 `/` 开头显式执行控制指令\n\
 - `帮助` / `help`\n\
 - `状态` / `ls` / `status [P-id]`\n\
-- `新功能 <项目> <目标>[；绑定话术]` / `feature …`\n\
-- `查错 <项目> <现象>[；绑定话术]` / `debug …`\n\
-- `回复 [<目标>] <文本>` / `reply …`（目标：`%12`、`s:<session>`、`P-…/<stage>`；在话题内可省略）\n\
-- `确认 [P-id]` / `confirm`\n\
-- `拒绝 [P-id] [理由]` / `reject`\n\
-- `停止 <P-id>` / `stop`\n\
+- `/snap [行数]` / `快照 [行数]`（截取当前话题窗格最近 10–120 行输出）\n\
+- `/cancel` / `/stop` / `中断`（向当前会话发 Ctrl+C；`stop P-id` 取消流水线）\n\
+- `/suspend` / `休眠`；`/wake` / `唤醒`（休眠或唤醒当前会话）\n\
+- `/quota [主机] [refresh]` / `额度`（查询账号额度）\n\
+- `/spawn <claude|codex|agy> [主机] [目录]` / `新建`（直接拉起会话）\n\
+- `新功能 <项目> <目标>[；绑定话术]` / `feature …`；`查错 <项目> <现象>[；绑定话术]` / `debug …`\n\
+- `回复 [<目标>] <文本>` / `reply …`（目标：`%12`、`s:<session>`、`P-…/<stage>`）\n\
+- `确认 [P-id]` / `confirm`；`拒绝 [P-id] [理由]` / `reject`；`停止 <P-id>` / `stop <P-id>`\n\
 - `静音 <30m|2h|2d|23:30>` / `mute`；`取消静音` / `unmute`";
 
 // ===========================================================================
@@ -264,6 +279,21 @@ pub enum TextCommand {
         minute: u8,
     },
     Unmute,
+    Snap {
+        lines: Option<usize>,
+    },
+    Interrupt,
+    Suspend,
+    Wake,
+    Quota {
+        host: Option<String>,
+        refresh: bool,
+    },
+    Spawn {
+        agent: AgentKind,
+        host: Option<String>,
+        dir: Option<String>,
+    },
 }
 
 const MAX_MUTE_SECS: u64 = 7 * 86_400;
@@ -339,10 +369,16 @@ enum Keyword {
     Stop,
     Mute,
     Unmute,
+    Snap,
+    Interrupt,
+    Suspend,
+    Wake,
+    Quota,
+    Spawn,
 }
 
 /// CJK keywords match as prefixes (no space needed); longest first.
-const CJK_KEYWORDS: [(&str, Keyword); 10] = [
+const CJK_KEYWORDS: [(&str, Keyword); 17] = [
     ("取消静音", Keyword::Unmute),
     ("新功能", Keyword::Feature),
     ("帮助", Keyword::Help),
@@ -353,10 +389,17 @@ const CJK_KEYWORDS: [(&str, Keyword); 10] = [
     ("拒绝", Keyword::Reject),
     ("停止", Keyword::Stop),
     ("静音", Keyword::Mute),
+    ("快照", Keyword::Snap),
+    ("终端", Keyword::Snap),
+    ("中断", Keyword::Interrupt),
+    ("休眠", Keyword::Suspend),
+    ("唤醒", Keyword::Wake),
+    ("额度", Keyword::Quota),
+    ("新建", Keyword::Spawn),
 ];
 
 /// English keywords match the whole first token, case-insensitively.
-const EN_KEYWORDS: [(&str, Keyword); 11] = [
+const EN_KEYWORDS: [(&str, Keyword); 19] = [
     ("help", Keyword::Help),
     ("status", Keyword::Status),
     ("ls", Keyword::Status),
@@ -368,6 +411,14 @@ const EN_KEYWORDS: [(&str, Keyword); 11] = [
     ("stop", Keyword::Stop),
     ("mute", Keyword::Mute),
     ("unmute", Keyword::Unmute),
+    ("snap", Keyword::Snap),
+    ("term", Keyword::Snap),
+    ("cancel", Keyword::Interrupt),
+    ("suspend", Keyword::Suspend),
+    ("wake", Keyword::Wake),
+    ("resume", Keyword::Wake),
+    ("quota", Keyword::Quota),
+    ("spawn", Keyword::Spawn),
 ];
 
 fn split_keyword(text: &str) -> Option<(Keyword, &str)> {
@@ -508,10 +559,16 @@ pub fn parse_text_command(text: &str) -> Result<TextCommand, String> {
                 reason: (!reason.is_empty()).then(|| reason.to_string()),
             })
         }
-        Keyword::Stop => match optional_pipeline(rest).0 {
-            Some(pipeline_id) => Ok(TextCommand::Stop { pipeline_id }),
-            None => Err("用法：停止 <P-id>".into()),
-        },
+        Keyword::Stop => {
+            if rest.trim().is_empty() {
+                Ok(TextCommand::Interrupt)
+            } else {
+                match optional_pipeline(rest) {
+                    (Some(pipeline_id), "") => Ok(TextCommand::Stop { pipeline_id }),
+                    _ => Err("用法：停止 <P-id>（不带参数则在话题内中断当前会话）".into()),
+                }
+            }
+        }
         Keyword::Mute => {
             let (tok, _) = split_token(rest);
             if let Some((hour, minute)) = parse_hhmm(tok) {
@@ -527,6 +584,81 @@ pub fn parse_text_command(text: &str) -> Result<TextCommand, String> {
             }
         }
         Keyword::Unmute => Ok(TextCommand::Unmute),
+        Keyword::Snap => {
+            if rest.trim().is_empty() {
+                Ok(TextCommand::Snap { lines: None })
+            } else {
+                let (tok, after) = split_token(rest);
+                if !after.is_empty() {
+                    return Err("用法：/snap [行数(10..120)]".into());
+                }
+                let n = tok
+                    .parse::<usize>()
+                    .map_err(|_| "用法：/snap [行数(10..120)]".to_string())?;
+                Ok(TextCommand::Snap {
+                    lines: Some(n.clamp(SNAP_MIN_LINES, SNAP_MAX_LINES)),
+                })
+            }
+        }
+        Keyword::Interrupt => {
+            if rest.trim().is_empty() {
+                Ok(TextCommand::Interrupt)
+            } else {
+                Err("用法：/cancel（不带参数，中断当前话题会话）".into())
+            }
+        }
+        Keyword::Suspend => {
+            if rest.trim().is_empty() {
+                Ok(TextCommand::Suspend)
+            } else {
+                Err("用法：/suspend（不带参数，休眠当前话题会话）".into())
+            }
+        }
+        Keyword::Wake => {
+            if rest.trim().is_empty() {
+                Ok(TextCommand::Wake)
+            } else {
+                Err("用法：/wake（不带参数，唤醒当前话题会话）".into())
+            }
+        }
+        Keyword::Quota => {
+            let mut host: Option<String> = None;
+            let mut refresh = false;
+            let mut tokens = rest.split_whitespace();
+            for tok in tokens.by_ref().take(2) {
+                if tok.eq_ignore_ascii_case("refresh") || tok == "刷新" {
+                    refresh = true;
+                } else if host.is_none() {
+                    host = Some(tok.to_string());
+                } else {
+                    return Err("用法：/quota [主机] [refresh]".into());
+                }
+            }
+            if tokens.next().is_some() {
+                return Err("用法：/quota [主机] [refresh]".into());
+            }
+            Ok(TextCommand::Quota { host, refresh })
+        }
+        Keyword::Spawn => {
+            let (agent_tok, after) = split_token(rest);
+            let agent = AgentKind::parse_coding_agent(agent_tok)
+                .ok_or_else(|| "用法：/spawn <claude|codex|agy> [主机] [目录]".to_string())?;
+            let (host, dir) = if after.is_empty() {
+                (None, None)
+            } else {
+                let (arg1, arg2_rest) = split_token(after);
+                if arg2_rest.is_empty() {
+                    if arg1.starts_with(['/', '~', '.']) {
+                        (None, Some(arg1.to_string()))
+                    } else {
+                        (Some(arg1.to_string()), None)
+                    }
+                } else {
+                    (Some(arg1.to_string()), Some(arg2_rest.trim().to_string()))
+                }
+            };
+            Ok(TextCommand::Spawn { agent, host, dir })
+        }
     }
 }
 
@@ -938,6 +1070,7 @@ pub fn build_test_card(text: &str) -> Value {
         binding_form: Vec::new(),
         reply_session: None,
         target_chat_override: None,
+        interactive_prompt: None,
     };
     build_card(&n, &mut new_nonce)
 }
@@ -966,9 +1099,260 @@ pub fn build_topic_test_card(text: &str, overflow_mode: OverflowMode, web_base_u
         binding_form: Vec::new(),
         reply_session: None,
         target_chat_override: None,
+        interactive_prompt: None,
     };
     build_topic_delivery_plan(&n, overflow_mode, web_base_url, None, &[], &mut new_nonce)
         .primary_card
+}
+
+/// Strip ANSI CSI and OSC escape sequences cleanly for readable terminal snapshots.
+fn strip_ansi_escapes(text: &str) -> String {
+    if !text.contains('\x1b') && !text.contains('\r') {
+        return text.to_string();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\r' {
+            continue;
+        }
+        if c != '\x1b' {
+            out.push(c);
+            continue;
+        }
+        match chars.peek().copied() {
+            Some('[') => {
+                let _ = chars.next();
+                for nc in chars.by_ref() {
+                    if ('@'..='~').contains(&nc) {
+                        break;
+                    }
+                }
+            }
+            Some(']') => {
+                let _ = chars.next();
+                while let Some(nc) = chars.next() {
+                    if nc == '\x07' {
+                        break;
+                    }
+                    if nc == '\x1b' && chars.peek() == Some(&'\\') {
+                        let _ = chars.next();
+                        break;
+                    }
+                }
+            }
+            Some(_) => {
+                let _ = chars.next();
+            }
+            None => {}
+        }
+    }
+    out
+}
+
+fn format_fenced_code_block(lang: &str, code: &str) -> String {
+    let fence = if code.contains("```") { "````" } else { "```" };
+    format!("{fence}{lang}\n{}\n{fence}", code.trim_end())
+}
+
+fn format_snap_code_block(
+    target: &SessionReplyTarget,
+    raw_text: &str,
+    requested_lines: usize,
+) -> String {
+    let cleaned = strip_ansi_escapes(raw_text);
+    let trimmed = cleaned.trim_end_matches(['\n', ' ']);
+    let header = format!(
+        "📸 **终端快照**（{} · 最近 {requested_lines} 行）",
+        format_session_place(target)
+    );
+    if trimmed.trim().is_empty() {
+        return format!("{header}\n_（终端输出为空）_");
+    }
+    let max_code_bytes = MAX_REPLY_BYTES.saturating_sub(header.len() + 64);
+    let mut tail_lines: Vec<&str> = trimmed.lines().collect();
+    // Keep the bottom-most lines within Feishu reply budget.
+    let mut kept: Vec<&str> = Vec::new();
+    let mut total_bytes = 0usize;
+    for line in tail_lines.drain(..).rev() {
+        let add = line.len() + usize::from(!kept.is_empty());
+        if total_bytes + add > max_code_bytes && !kept.is_empty() {
+            break;
+        }
+        total_bytes += add;
+        kept.push(line);
+    }
+    kept.reverse();
+    let body = if kept.is_empty() {
+        truncate_bytes(trimmed, max_code_bytes).to_string()
+    } else {
+        kept.join("\n")
+    };
+    format!("{header}\n{}", format_fenced_code_block("text", &body))
+}
+
+fn format_quota_summary(resp: &crate::core::quota::QuotaSnapshotResponse) -> String {
+    use crate::core::quota::QuotaStatus;
+
+    let mut lines = vec![format!("📊 **额度查询**（主机 `{}`）", resp.host_id)];
+    if resp.agents.is_empty() {
+        lines.push("- 暂无可用额度信息".into());
+        return lines.join("\n");
+    }
+    for rep in &resp.agents {
+        let note = rep
+            .plan_note
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|n| format!("（{n}）"))
+            .unwrap_or_default();
+        if rep.status != QuotaStatus::Ok {
+            let msg = rep.message.as_deref().unwrap_or("无额度数据");
+            lines.push(format!("- **{}**{note}：{msg}", rep.agent));
+            continue;
+        }
+        lines.push(format!("- **{}**{note}", rep.agent));
+        if let Some(c) = &rep.credits {
+            let lbl = c
+                .label
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("余额");
+            lines.push(format!("  - {lbl}：{:.2} {}", c.remaining, c.unit));
+        }
+        for grp in &rep.groups {
+            if grp.buckets.is_empty() {
+                lines.push(format!("  - **{}**：无窗口数据", grp.name));
+                continue;
+            }
+            for b in &grp.buckets {
+                let pct_txt = if let Some(rem) = b.remaining_pct {
+                    format!("剩余 {rem:.0}%")
+                } else if let Some(used) = b.used_pct {
+                    format!("已用 {used:.0}%")
+                } else if b.disabled {
+                    "已禁用".into()
+                } else {
+                    "可用".into()
+                };
+                let reset_txt = b
+                    .reset_time_raw
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|r| format!(" · 重置 {r}"))
+                    .unwrap_or_default();
+                let window_txt = if b.window.trim().is_empty() {
+                    String::new()
+                } else {
+                    format!(" ({})", b.window.trim())
+                };
+                lines.push(format!(
+                    "  - **{}** / {}{window_txt}：{pct_txt}{reset_txt}",
+                    grp.name, b.name
+                ));
+            }
+        }
+    }
+    lines.join("\n")
+}
+
+fn build_writein_button_name(
+    raw_nonce: &str,
+    opt_index: Option<usize>,
+    active_index: usize,
+    trigger: Option<WriteInTrigger>,
+) -> String {
+    let mut clean_nonce: String = raw_nonce
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .collect();
+    if clean_nonce.is_empty() {
+        clean_nonce.push('0');
+    }
+    let meta = match opt_index {
+        Some(oi) if oi < 100 && active_index < 100 => {
+            let tc = match trigger {
+                Some(WriteInTrigger::Direct) | None => 'd',
+                Some(WriteInTrigger::Enter) => 'e',
+                Some(WriteInTrigger::Tab) => 't',
+            };
+            format!("_{oi}_{active_index}_{tc}")
+        }
+        _ => String::new(),
+    };
+    let max_nonce = MAX_CARD_COMPONENT_NAME.saturating_sub(FORM_WRITEIN_PREFIX.len() + meta.len());
+    let nonce_part: String = clean_nonce.chars().take(max_nonce.min(8)).collect();
+    format!("{FORM_WRITEIN_PREFIX}{nonce_part}{meta}")
+}
+
+fn blocked_session_ids(notice: &Notice) -> (Option<&str>, Option<&str>) {
+    let sid = notice
+        .reply_session
+        .as_ref()
+        .map(|r| r.session_id.as_str())
+        .or_else(|| notice.session_id.as_ref().map(|s| s.as_str()));
+    let pane = notice
+        .reply_session
+        .as_ref()
+        .and_then(|r| r.pane_id.as_ref())
+        .map(|p| p.as_str());
+    (sid, pane)
+}
+
+struct PromptKeyContext<'a> {
+    sid: Option<&'a str>,
+    pane: Option<&'a str>,
+    active_index: Option<usize>,
+    multi_select: Option<bool>,
+}
+
+fn prompt_key_callback_button(
+    label: &str,
+    action_key: &str,
+    style: ActionStyle,
+    ctx: &PromptKeyContext<'_>,
+    nonce: &mut dyn FnMut() -> String,
+) -> Value {
+    let mut val = Map::new();
+    val.insert("starfane".into(), json!(1));
+    val.insert("op".into(), json!("prompt_key"));
+    if let Some(sid) = ctx.sid {
+        val.insert("session_id".into(), json!(sid));
+    }
+    if let Some(pane) = ctx.pane {
+        val.insert("pane_id".into(), json!(pane));
+    }
+    val.insert("action_key".into(), json!(action_key));
+    if let Some(ai) = ctx.active_index {
+        val.insert("active_index".into(), json!(ai));
+    }
+    if let Some(ms) = ctx.multi_select {
+        val.insert("multi_select".into(), json!(ms));
+    }
+    val.insert("nonce".into(), json!(nonce()));
+    json!({
+        "tag": "button",
+        "text": plain(label),
+        "type": button_type(style),
+        "behaviors": [{ "type": "callback", "value": Value::Object(val) }]
+    })
+}
+
+fn blocked_fallback_buttons(notice: &Notice, nonce: &mut dyn FnMut() -> String) -> Vec<Value> {
+    let (sid_opt, pane_opt) = blocked_session_ids(notice);
+    let ctx = PromptKeyContext {
+        sid: sid_opt,
+        pane: pane_opt,
+        active_index: None,
+        multi_select: None,
+    };
+    vec![
+        prompt_key_callback_button("↵ 确认 (Enter)", "Enter", ActionStyle::Primary, &ctx, nonce),
+        prompt_key_callback_button("取消 (Esc)", "Escape", ActionStyle::Default, &ctx, nonce),
+    ]
 }
 
 fn append_notice_meta_and_controls(
@@ -1093,6 +1477,375 @@ fn append_notice_meta_and_controls(
     }
 }
 
+fn append_prompt_controls_and_meta(
+    elements: &mut Vec<Value>,
+    notice: &Notice,
+    prompt: &ParsedInteractivePrompt,
+    extra_buttons: Vec<Value>,
+    nonce: &mut dyn FnMut() -> String,
+) {
+    let (sid_opt, pane_opt) = blocked_session_ids(notice);
+
+    let mut badge_parts = vec![match prompt.kind {
+        InteractivePromptKind::Permission => "🔐 **权限审批**".to_string(),
+        InteractivePromptKind::Question => "❓ **交互选择**".to_string(),
+    }];
+    if let (Some(cur), Some(total)) = (prompt.step_current, prompt.step_total) {
+        badge_parts.push(format!("第 {cur}/{total} 题"));
+    }
+    if let Some(header) = prompt
+        .header
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        badge_parts.push(format!("`{header}`"));
+    }
+
+    let mut prompt_md = vec![badge_parts.join(" · ")];
+    if let Some(reason) = prompt
+        .reason
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        prompt_md.push(format!("**Reason:** {reason}"));
+    }
+    if let Some(cmd) = prompt
+        .command_preview
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        prompt_md.push(format_fenced_code_block("bash", cmd));
+    }
+    if !prompt.title.trim().is_empty() {
+        prompt_md.push(format!("**{}**", prompt.title.trim()));
+    }
+
+    let mut desc_lines = Vec::new();
+    let mut opt_cols = Vec::new();
+    let mut writein_opt: Option<(usize, u8, String, WriteInTrigger)> = None;
+
+    for opt in &prompt.options {
+        if opt.is_write_in {
+            if writein_opt.is_none() {
+                writein_opt = Some((
+                    opt.index,
+                    opt.number,
+                    opt.label.clone(),
+                    opt.write_in_trigger,
+                ));
+            }
+            continue;
+        }
+        if let Some(desc) = opt
+            .description
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            desc_lines.push(format!("- **{}. {}**：{desc}", opt.number, opt.label));
+        }
+        let rec = if opt.recommended { " (推荐)" } else { "" };
+        let raw_label = if prompt.multi_select {
+            let box_icon = if opt.checked { "☑" } else { "☐" };
+            format!("{box_icon} {}. {}{rec}", opt.number, opt.label)
+        } else {
+            let active_mark = if opt.active { "▶ " } else { "" };
+            format!("{active_mark}{}. {}{rec}", opt.number, opt.label)
+        };
+        let btn_label = truncate_chars(&raw_label, 48);
+        let style = if opt.checked || opt.active || opt.recommended {
+            ActionStyle::Primary
+        } else {
+            ActionStyle::Default
+        };
+        let mut val = Map::new();
+        val.insert("starfane".into(), json!(1));
+        val.insert("op".into(), json!("prompt_option"));
+        if let Some(sid) = sid_opt {
+            val.insert("session_id".into(), json!(sid));
+        }
+        if let Some(pane) = pane_opt {
+            val.insert("pane_id".into(), json!(pane));
+        }
+        val.insert("opt_index".into(), json!(opt.index));
+        val.insert("active_index".into(), json!(prompt.active_index));
+        val.insert("multi_select".into(), json!(prompt.multi_select));
+        val.insert("choice_label".into(), json!(truncate_chars(&opt.label, 80)));
+        val.insert("nonce".into(), json!(nonce()));
+        opt_cols.push(json!({
+            "tag": "column",
+            "width": "auto",
+            "elements": [{
+                "tag": "button",
+                "text": plain(&btn_label),
+                "type": button_type(style),
+                "behaviors": [{ "type": "callback", "value": Value::Object(val) }]
+            }]
+        }));
+    }
+
+    if !desc_lines.is_empty() {
+        prompt_md.push(desc_lines.join("\n"));
+    }
+    elements.push(json!({ "tag": "markdown", "content": prompt_md.join("\n") }));
+
+    if !opt_cols.is_empty() {
+        elements.push(json!({
+            "tag": "column_set",
+            "flex_mode": "flow",
+            "horizontal_spacing": "8px",
+            "columns": opt_cols
+        }));
+    }
+
+    let key_ctx = PromptKeyContext {
+        sid: sid_opt,
+        pane: pane_opt,
+        active_index: Some(prompt.active_index),
+        multi_select: Some(prompt.multi_select),
+    };
+    let mut footer_buttons: Vec<Value> = Vec::new();
+    match prompt.kind {
+        InteractivePromptKind::Permission => {
+            footer_buttons.push(prompt_key_callback_button(
+                "↵ 确认 (Enter)",
+                "Enter",
+                ActionStyle::Default,
+                &key_ctx,
+                nonce,
+            ));
+            if prompt.has_amend {
+                footer_buttons.push(prompt_key_callback_button(
+                    "Tab 修改",
+                    "Tab",
+                    ActionStyle::Default,
+                    &key_ctx,
+                    nonce,
+                ));
+            }
+            if prompt.has_expand {
+                footer_buttons.push(prompt_key_callback_button(
+                    "Ctrl+G 展开",
+                    "C-g",
+                    ActionStyle::Default,
+                    &key_ctx,
+                    nonce,
+                ));
+            }
+            footer_buttons.push(prompt_key_callback_button(
+                "取消 (Esc)",
+                "Escape",
+                ActionStyle::Default,
+                &key_ctx,
+                nonce,
+            ));
+        }
+        InteractivePromptKind::Question => {
+            let is_multi_step = prompt.step_total.is_some_and(|t| t > 1);
+            if prompt.has_prev || is_multi_step {
+                footer_buttons.push(prompt_key_callback_button(
+                    "← 上一题",
+                    "Left",
+                    ActionStyle::Default,
+                    &key_ctx,
+                    nonce,
+                ));
+            }
+            if prompt.has_next || is_multi_step {
+                footer_buttons.push(prompt_key_callback_button(
+                    "→ 下一题",
+                    "Right",
+                    ActionStyle::Default,
+                    &key_ctx,
+                    nonce,
+                ));
+            }
+            let enter_style = if prompt.multi_select || prompt.in_write_in_mode {
+                ActionStyle::Primary
+            } else {
+                ActionStyle::Default
+            };
+            footer_buttons.push(prompt_key_callback_button(
+                "↵ 提交 (Enter)",
+                "Enter",
+                enter_style,
+                &key_ctx,
+                nonce,
+            ));
+            footer_buttons.push(prompt_key_callback_button(
+                "取消 (Esc)",
+                "Escape",
+                ActionStyle::Default,
+                &key_ctx,
+                nonce,
+            ));
+        }
+    }
+
+    let mut footer_cols: Vec<Value> = footer_buttons
+        .into_iter()
+        .chain(extra_buttons)
+        .map(|btn| {
+            json!({
+                "tag": "column",
+                "width": "auto",
+                "elements": [btn]
+            })
+        })
+        .collect();
+    for a in &notice.actions {
+        let value = action_value(&a.op, notice, a.finding_id.as_deref(), &nonce());
+        footer_cols.push(json!({
+            "tag": "column",
+            "width": "auto",
+            "elements": [{
+                "tag": "button",
+                "text": plain(&a.label),
+                "type": button_type(a.style),
+                "behaviors": [{ "type": "callback", "value": value }]
+            }]
+        }));
+    }
+    if !footer_cols.is_empty() {
+        elements.push(json!({
+            "tag": "column_set",
+            "flex_mode": "flow",
+            "horizontal_spacing": "8px",
+            "columns": footer_cols
+        }));
+    }
+
+    if prompt.in_write_in_mode || writein_opt.is_some() {
+        let hint = if let Some((_, num, ref lbl, _)) = writein_opt {
+            format!("✏️ **自由输入（{num}. {lbl}）**：")
+        } else {
+            "✏️ **当前处于自由输入模式**：请直接填写内容并提交".to_string()
+        };
+        elements.push(json!({ "tag": "markdown", "content": hint }));
+        let (wi_idx, wi_trig) = match writein_opt {
+            Some((idx, _, _, trig)) => (Some(idx), Some(trig)),
+            None => (None, None),
+        };
+        let btn_name = build_writein_button_name(&nonce(), wi_idx, prompt.active_index, wi_trig);
+        elements.push(json!({
+            "tag": "form",
+            "name": "wi_form",
+            "vertical_spacing": "8px",
+            "elements": [
+                {
+                    "tag": "input",
+                    "name": "writein_text",
+                    "required": true,
+                    "width": "fill",
+                    "placeholder": plain("输入自定义回答并发送...")
+                },
+                {
+                    "tag": "button",
+                    "name": btn_name,
+                    "text": plain("发送自定义回答"),
+                    "type": "primary_filled",
+                    "width": "fill",
+                    "form_action_type": "submit"
+                }
+            ]
+        }));
+    }
+
+    let mut meta = Vec::new();
+    if let Some(p) = &notice.pipeline_id {
+        meta.push(format!("`{p}`"));
+    }
+    if let Some(s) = sid_opt {
+        meta.push(format!("session `{s}`"));
+    }
+    if !meta.is_empty() {
+        elements.push(json!({
+            "tag": "markdown",
+            "content": format!("<font color='grey'>{}</font>", escape_feishu_font_text(&meta.join(" · ")))
+        }));
+    }
+}
+
+fn build_interactive_prompt_card(
+    target: &SessionReplyTarget,
+    prompt: &ParsedInteractivePrompt,
+    receipt: Option<&str>,
+    nonce: &mut dyn FnMut() -> String,
+) -> Value {
+    let mut elements = Vec::new();
+    if let Some(rcpt) = receipt.map(str::trim).filter(|s| !s.is_empty()) {
+        elements.push(json!({
+            "tag": "markdown",
+            "content": format!("<font color='green'>{}</font>", escape_feishu_font_text(rcpt))
+        }));
+    }
+    let place = format_session_place(target);
+    let title = match prompt.kind {
+        InteractivePromptKind::Permission => format!("⏸ {place} 需要审批"),
+        InteractivePromptKind::Question => format!("⌨ {place} 等待选择"),
+    };
+    let notice = Notice {
+        key: format!("prompt-{}", target.session_id),
+        kind: NoticeKind::Blocked,
+        title: title.clone(),
+        body_md: prompt.title.clone(),
+        pipeline_id: None,
+        session_id: Some(target.session_id.clone()),
+        review_id: None,
+        actions: Vec::new(),
+        binding_form: Vec::new(),
+        reply_session: Some(target.clone()),
+        target_chat_override: None,
+        interactive_prompt: Some(prompt.clone()),
+    };
+    append_prompt_controls_and_meta(&mut elements, &notice, prompt, Vec::new(), nonce);
+    let summary = card_summary_text(&title, Some(&prompt.title));
+    build_card_2_0(
+        &title,
+        header_template(NoticeKind::Blocked),
+        &summary,
+        elements,
+    )
+}
+
+fn build_prompt_resolved_card(
+    target: &SessionReplyTarget,
+    receipt_desc: &str,
+    is_cancel: bool,
+) -> Value {
+    let place = format_session_place(target);
+    let (title, template, note) = if is_cancel {
+        (
+            format!("🚫 {place} · 已取消"),
+            "grey",
+            "已发送取消操作（Esc），交互提示已关闭。",
+        )
+    } else {
+        (
+            format!("✅ {place} · 已处理"),
+            "turquoise",
+            "交互提示已响应，等待 Agent 继续执行。",
+        )
+    };
+    let elements = vec![
+        json!({
+            "tag": "markdown",
+            "content": format!(
+                "✅ 已发送：{receipt_desc}\n<font color='grey'>{note}</font>"
+            )
+        }),
+        json!({
+            "tag": "markdown",
+            "content": format!("<font color='grey'>session `{}`</font>", escape_feishu_font_text(target.session_id.as_str()))
+        }),
+    ];
+    let summary = card_summary_text(&title, Some(receipt_desc));
+    build_card_2_0(&title, template, &summary, elements)
+}
+
 fn build_continuation_cards(notice: &Notice, chunks: &[String], total_parts: usize) -> Vec<Value> {
     let mut cards = Vec::with_capacity(chunks.len());
     for (idx, chunk) in chunks.iter().enumerate() {
@@ -1160,13 +1913,28 @@ fn build_notice_cards_with_mentions(
         total_parts = 1;
         continuation_chunks = Vec::new();
     }
-    append_notice_meta_and_controls(
-        &mut elements,
-        notice,
-        Vec::new(),
-        "引用回复或下方输入发给 Agent",
-        nonce,
-    );
+    if notice.kind == NoticeKind::Blocked {
+        if let Some(prompt) = notice.interactive_prompt.as_ref() {
+            append_prompt_controls_and_meta(&mut elements, notice, prompt, Vec::new(), nonce);
+        } else {
+            let fallback = blocked_fallback_buttons(notice, nonce);
+            append_notice_meta_and_controls(
+                &mut elements,
+                notice,
+                fallback,
+                "引用回复或下方输入发给 Agent",
+                nonce,
+            );
+        }
+    } else {
+        append_notice_meta_and_controls(
+            &mut elements,
+            notice,
+            Vec::new(),
+            "引用回复或下方输入发给 Agent",
+            nonce,
+        );
+    }
 
     let summary_hint = parsed_summary_hint(notice);
     let summary = card_summary_text(&notice.title, summary_hint.as_deref());
@@ -1296,6 +2064,23 @@ fn parsed_summary_hint(notice: &Notice) -> Option<String> {
     })
 }
 
+fn anchor_action_button(label: &str, op: &str, target: &SessionReplyTarget, nonce: &str) -> Value {
+    let mut v = Map::new();
+    v.insert("starfane".into(), json!(1));
+    v.insert("op".into(), json!(op));
+    v.insert("session_id".into(), json!(target.session_id.as_str()));
+    if let Some(p) = &target.pane_id {
+        v.insert("pane_id".into(), json!(p.as_str()));
+    }
+    v.insert("nonce".into(), json!(nonce));
+    json!({
+        "tag": "button",
+        "text": plain(label),
+        "type": "default",
+        "behaviors": [{ "type": "callback", "value": Value::Object(v) }]
+    })
+}
+
 /// Build the per-pane topic root anchor Card 2.0 and its deduplication signature.
 /// Returns `(card_json, anchor_sig)` so identical state/summary updates skip unnecessary `patch`.
 pub fn build_pane_anchor_card(
@@ -1328,6 +2113,8 @@ pub fn build_pane_anchor_card(
         NoticeKind::Error => "出错",
         _ => "回合结束",
     });
+    let is_suspended =
+        state_text.contains("休眠") || state_text.to_ascii_lowercase().contains("suspend");
     let pane_desc = target
         .tmux_target
         .as_deref()
@@ -1344,6 +2131,7 @@ pub fn build_pane_anchor_card(
         .unwrap_or_default();
     let template = match kind {
         NoticeKind::Blocked | NoticeKind::Error => header_template(kind),
+        _ if is_suspended => "grey",
         _ if state_text.contains("运行") => "blue",
         _ => "turquoise",
     };
@@ -1378,24 +2166,47 @@ pub fn build_pane_anchor_card(
             "content": "<font color='grey'>📌 本话题绑定此窗格：话题内 `@机器人` 或在卡片输入框回复直达 Agent；`/clear` 或重启后继续复用本话题</font>"
         }),
     ];
+    let (suspend_label, suspend_op, suspend_mode) = if is_suspended {
+        ("⚡ 唤醒", "anchor_wake", "wake")
+    } else {
+        ("💤 休眠", "anchor_suspend", "suspend")
+    };
+    let mut action_cols = vec![
+        json!({
+            "tag": "column",
+            "width": "auto",
+            "elements": [anchor_action_button("📸 快照", "anchor_snap", target, &new_nonce())]
+        }),
+        json!({
+            "tag": "column",
+            "width": "auto",
+            "elements": [anchor_action_button(suspend_label, suspend_op, target, &new_nonce())]
+        }),
+        json!({
+            "tag": "column",
+            "width": "auto",
+            "elements": [anchor_action_button("📊 额度", "anchor_quota", target, &new_nonce())]
+        }),
+    ];
     let web_url = build_web_session_url(web_base_url, Some(&target.session_id));
     if let Some(ref u) = web_url {
-        elements.push(json!({
-            "tag": "column_set",
-            "flex_mode": "flow",
-            "horizontal_spacing": "8px",
-            "columns": [{
-                "tag": "column",
-                "width": "auto",
-                "elements": [open_url_button("🌐 Web 控制台", u)]
-            }]
+        action_cols.push(json!({
+            "tag": "column",
+            "width": "auto",
+            "elements": [open_url_button("🌐 Web 控制台", u)]
         }));
     }
+    elements.push(json!({
+        "tag": "column_set",
+        "flex_mode": "flow",
+        "horizontal_spacing": "8px",
+        "columns": action_cols
+    }));
 
     let summary = card_summary_text(&title, clean_hint.or(Some(state_text)));
     let card = build_card_2_0(&title, template, &summary, elements);
     let sig = format!(
-        "{title}|{template}|{state_text}|{model_suffix}|{}|{}|{}",
+        "{title}|{template}|{state_text}|{suspend_mode}|{model_suffix}|{}|{}|{}",
         target.cwd.as_deref().unwrap_or(""),
         clean_hint.unwrap_or(""),
         web_url.as_deref().unwrap_or("")
@@ -1636,13 +2447,28 @@ fn build_topic_delivery_plan(
         }
     }
 
-    append_notice_meta_and_controls(
-        &mut elements,
-        notice,
-        extra_buttons,
-        "话题内 @机器人、引用回复或下方输入发给 Agent",
-        nonce,
-    );
+    if notice.kind == NoticeKind::Blocked {
+        if let Some(prompt) = notice.interactive_prompt.as_ref() {
+            append_prompt_controls_and_meta(&mut elements, notice, prompt, extra_buttons, nonce);
+        } else {
+            extra_buttons.extend(blocked_fallback_buttons(notice, nonce));
+            append_notice_meta_and_controls(
+                &mut elements,
+                notice,
+                extra_buttons,
+                "话题内 @机器人、引用回复或下方输入发给 Agent",
+                nonce,
+            );
+        }
+    } else {
+        append_notice_meta_and_controls(
+            &mut elements,
+            notice,
+            extra_buttons,
+            "话题内 @机器人、引用回复或下方输入发给 Agent",
+            nonce,
+        );
+    }
     let summary_hint = parsed_summary_hint(notice);
     let summary = card_summary_text(&notice.title, summary_hint.as_deref());
     let primary_card = build_card_2_0(
@@ -1739,6 +2565,19 @@ fn build_paged_output_card(
 // Event extraction
 // ---------------------------------------------------------------------------
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InboundAttachmentKind {
+    Image,
+    File,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InboundAttachment {
+    pub kind: InboundAttachmentKind,
+    pub file_key: String,
+    pub file_name: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Mention {
     pub key: String,
@@ -1761,6 +2600,7 @@ pub struct InboundMessage {
     pub thread_id: Option<String>,
     /// `None` when the event carries no mention info.
     pub mentioned: Option<bool>,
+    pub attachments: Vec<InboundAttachment>,
 }
 
 fn str_at<'a>(v: &'a Value, path: &[&str]) -> Option<&'a str> {
@@ -1775,9 +2615,10 @@ fn owned(v: Option<&str>) -> Option<String> {
     v.map(str::to_string)
 }
 
-/// Extract readable text from Feishu `text` JSON (`{"text": "..."}`) or `post` rich-text JSON.
-fn extract_post_node(node: &Value) -> String {
+/// Extract readable text and embedded `img` attachments from a Feishu `post` rich-text node.
+fn extract_post_node(node: &Value) -> (String, Vec<InboundAttachment>) {
     let mut parts: Vec<String> = Vec::new();
+    let mut attachments: Vec<InboundAttachment> = Vec::new();
     if let Some(title) = node
         .get("title")
         .and_then(Value::as_str)
@@ -1806,6 +2647,20 @@ fn extract_post_node(node: &Value) -> String {
                             line.push_str(n);
                         }
                     }
+                    "img" => {
+                        if let Some(key) = el
+                            .get("image_key")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            attachments.push(InboundAttachment {
+                                kind: InboundAttachmentKind::Image,
+                                file_key: key.to_string(),
+                                file_name: None,
+                            });
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -1814,31 +2669,103 @@ fn extract_post_node(node: &Value) -> String {
             }
         }
     }
-    parts.join("\n")
+    (parts.join("\n"), attachments)
 }
 
-/// Message content: plain text, `text` JSON payload, or `post` rich-text JSON payload.
-fn content_text(raw: &str) -> String {
-    match serde_json::from_str::<Value>(raw) {
-        Ok(Value::Object(m)) => {
-            if let Some(t) = m.get("text").and_then(Value::as_str) {
-                return t.to_string();
-            }
-            let direct = extract_post_node(&Value::Object(m.clone()));
-            if !direct.is_empty() {
-                return direct;
-            }
-            for v in m.values() {
-                if v.is_object() {
-                    let sub = extract_post_node(v);
-                    if !sub.is_empty() {
-                        return sub;
-                    }
+/// Extract `(text, attachments)` across `text`, `post`, `image`, and `file` payloads.
+fn content_text_and_attachments(message_type: &str, raw: &str) -> (String, Vec<InboundAttachment>) {
+    let parsed = serde_json::from_str::<Value>(raw);
+    match message_type {
+        "image" => {
+            if let Ok(Value::Object(m)) = parsed {
+                if let Some(key) = m
+                    .get("image_key")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    return (
+                        String::new(),
+                        vec![InboundAttachment {
+                            kind: InboundAttachmentKind::Image,
+                            file_key: key.to_string(),
+                            file_name: None,
+                        }],
+                    );
                 }
             }
-            raw.to_string()
+            (String::new(), Vec::new())
         }
-        _ => raw.to_string(),
+        "file" => {
+            if let Ok(Value::Object(m)) = parsed {
+                if let Some(key) = m
+                    .get("file_key")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    let fname = m
+                        .get("file_name")
+                        .or_else(|| m.get("fileName"))
+                        .or_else(|| m.get("name"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
+                    return (
+                        String::new(),
+                        vec![InboundAttachment {
+                            kind: InboundAttachmentKind::File,
+                            file_key: key.to_string(),
+                            file_name: fname,
+                        }],
+                    );
+                }
+            }
+            (String::new(), Vec::new())
+        }
+        "post" => match parsed {
+            Ok(Value::Object(m)) => {
+                if let Some(t) = m.get("text").and_then(Value::as_str) {
+                    return (t.to_string(), Vec::new());
+                }
+                let (direct_txt, direct_att) = extract_post_node(&Value::Object(m.clone()));
+                if !direct_txt.is_empty() || !direct_att.is_empty() {
+                    return (direct_txt, direct_att);
+                }
+                for v in m.values() {
+                    if v.is_object() {
+                        let (sub_txt, sub_att) = extract_post_node(v);
+                        if !sub_txt.is_empty() || !sub_att.is_empty() {
+                            return (sub_txt, sub_att);
+                        }
+                    }
+                }
+                (String::new(), Vec::new())
+            }
+            _ => (raw.to_string(), Vec::new()),
+        },
+        _ => match parsed {
+            Ok(Value::Object(m)) => {
+                if let Some(t) = m.get("text").and_then(Value::as_str) {
+                    return (t.to_string(), Vec::new());
+                }
+                let (direct_txt, direct_att) = extract_post_node(&Value::Object(m.clone()));
+                if !direct_txt.is_empty() || !direct_att.is_empty() {
+                    return (direct_txt, direct_att);
+                }
+                for v in m.values() {
+                    if v.is_object() {
+                        let (sub_txt, sub_att) = extract_post_node(v);
+                        if !sub_txt.is_empty() || !sub_att.is_empty() {
+                            return (sub_txt, sub_att);
+                        }
+                    }
+                }
+                (raw.to_string(), Vec::new())
+            }
+            _ => (raw.to_string(), Vec::new()),
+        },
     }
 }
 
@@ -1902,9 +2829,11 @@ pub fn extract_message(v: &Value) -> Option<InboundMessage> {
     };
     let message_id = str_at(msg, &["message_id"]).or_else(|| str_at(msg, &["id"]))?;
     let chat_id = str_at(msg, &["chat_id"]).unwrap_or("");
+    let message_type = str_at(msg, &["message_type"]).unwrap_or("text");
     let mentions = parse_mentions(msg.get("mentions"));
-    let text = content_text(str_at(msg, &["content"]).unwrap_or(""));
-    let text = strip_mentions(&text, mentions.as_deref().unwrap_or(&[]));
+    let (raw_text, attachments) =
+        content_text_and_attachments(message_type, str_at(msg, &["content"]).unwrap_or(""));
+    let text = strip_mentions(&raw_text, mentions.as_deref().unwrap_or(&[]));
     Some(InboundMessage {
         event_id,
         message_id: message_id.to_string(),
@@ -1912,12 +2841,13 @@ pub fn extract_message(v: &Value) -> Option<InboundMessage> {
         p2p: str_at(msg, &["chat_type"]) == Some("p2p"),
         sender_open_id: sender_open_id.unwrap_or("").to_string(),
         sender_type,
-        message_type: str_at(msg, &["message_type"]).unwrap_or("text").to_string(),
+        message_type: message_type.to_string(),
         text,
         root_id: owned(str_at(msg, &["root_id"])),
         parent_id,
         thread_id: owned(str_at(msg, &["thread_id"]).or_else(|| str_at(v, &["thread_id"]))),
         mentioned: mentions.map(|m| !m.is_empty()),
+        attachments,
     })
 }
 
@@ -1939,6 +2869,18 @@ pub struct ActionValue {
     pub page_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub page: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub opt_index: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_index: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub multi_select: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub choice_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub writein_trigger: Option<String>,
     #[serde(default)]
     pub nonce: String,
 }
@@ -2022,8 +2964,29 @@ pub fn extract_card_action(v: &Value) -> Option<CardAction> {
     Some(action)
 }
 
+fn action_value_with_op(op: &str, nonce: String) -> ActionValue {
+    ActionValue {
+        starfane: 1,
+        op: op.into(),
+        pipeline_id: None,
+        review_id: None,
+        finding_id: None,
+        session_id: None,
+        pane_id: None,
+        page_id: None,
+        page: None,
+        opt_index: None,
+        active_index: None,
+        multi_select: None,
+        action_key: None,
+        choice_label: None,
+        writein_trigger: None,
+        nonce,
+    }
+}
+
 /// The effective starfane action: the callback value, or a form submit button whose
-/// name encodes `bc_<nonce>` / `bc_<nonce>_<pipeline_id>` or `rs_<nonce>` / `rs_<nonce>_<session_id>`.
+/// name encodes `bc_<nonce>` / `rs_<nonce>` / `wi_<nonce>[_<opt>_<act>_<trig>]` / `wi_submit`.
 pub fn resolve_card_value(action: &CardAction) -> Option<ActionValue> {
     if let Some(v) = &action.value {
         return (v.starfane == 1).then(|| v.clone());
@@ -2031,33 +2994,43 @@ pub fn resolve_card_value(action: &CardAction) -> Option<ActionValue> {
     let name = action.action_name.as_deref()?;
     if let Some(rest) = name.strip_prefix(FORM_CONFIRM_PREFIX) {
         let (nonce, pid) = rest.split_once('_').unwrap_or((rest, ""));
-        return Some(ActionValue {
-            starfane: 1,
-            op: "confirm_pipeline".into(),
-            pipeline_id: (!pid.is_empty()).then(|| pid.to_string()),
-            review_id: None,
-            finding_id: None,
-            session_id: None,
-            pane_id: None,
-            page_id: None,
-            page: None,
-            nonce: nonce.to_string(),
-        });
+        let mut val = action_value_with_op("confirm_pipeline", nonce.to_string());
+        val.pipeline_id = (!pid.is_empty()).then(|| pid.to_string());
+        return Some(val);
     }
     if let Some(rest) = name.strip_prefix(FORM_REPLY_PREFIX) {
         let (nonce, sid) = rest.split_once('_').unwrap_or((rest, ""));
-        return Some(ActionValue {
-            starfane: 1,
-            op: "reply_session".into(),
-            pipeline_id: None,
-            review_id: None,
-            finding_id: None,
-            session_id: (!sid.is_empty()).then(|| sid.to_string()),
-            pane_id: None,
-            page_id: None,
-            page: None,
-            nonce: nonce.to_string(),
-        });
+        let mut val = action_value_with_op("reply_session", nonce.to_string());
+        val.session_id = (!sid.is_empty()).then(|| sid.to_string());
+        return Some(val);
+    }
+    if name == "wi_submit" {
+        let nonce = action
+            .event_id
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .or_else(|| action.message_id.as_deref().filter(|s| !s.is_empty()))
+            .unwrap_or("wi_submit")
+            .to_string();
+        return Some(action_value_with_op("prompt_writein", nonce));
+    }
+    if let Some(rest) = name.strip_prefix(FORM_WRITEIN_PREFIX) {
+        let parts: Vec<&str> = rest.split('_').collect();
+        let nonce = parts.first().copied().unwrap_or("").to_string();
+        let mut val = action_value_with_op("prompt_writein", nonce);
+        if parts.len() >= 3 {
+            val.opt_index = parts[1].parse::<usize>().ok();
+            val.active_index = parts[2].parse::<usize>().ok();
+        }
+        if parts.len() >= 4 {
+            val.writein_trigger = match parts[3] {
+                "d" => Some("direct".into()),
+                "e" => Some("enter".into()),
+                "t" => Some("tab".into()),
+                _ => None,
+            };
+        }
+        return Some(val);
     }
     None
 }
@@ -2428,6 +3401,70 @@ pub struct LarkCli {
     chat_id: String,
     overflow_mode: OverflowMode,
     web_base_url: String,
+    diag: Option<Arc<FeishuDiagnosticsTracker>>,
+}
+
+struct TempDirGuard {
+    path: PathBuf,
+}
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
+fn check_lark_json_ok(stdout: &str, op: &str) -> Result<(), String> {
+    let trimmed = stdout.trim();
+    if trimmed.is_empty() {
+        return Ok(());
+    }
+    let check_val = |v: &Value| -> Result<(), String> {
+        if v.get("ok").and_then(Value::as_bool) == Some(false) {
+            let msg = v
+                .get("error")
+                .and_then(|e| e.get("message"))
+                .or_else(|| v.get("msg"))
+                .and_then(Value::as_str)
+                .unwrap_or("request failed");
+            return Err(format!("{op} failed: {msg}"));
+        }
+        if let Some(code) = v.get("code").and_then(Value::as_i64) {
+            if code != 0 {
+                let msg = v.get("msg").and_then(Value::as_str).unwrap_or("error");
+                return Err(format!("{op} code {code}: {msg}"));
+            }
+        }
+        Ok(())
+    };
+    if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
+        return check_val(&v);
+    }
+    for line in trimmed.lines().rev() {
+        if let Ok(v) = serde_json::from_str::<Value>(line.trim()) {
+            check_val(&v)?;
+        }
+    }
+    Ok(())
+}
+
+fn sanitize_download_filename(raw: Option<&str>) -> String {
+    let base = raw
+        .and_then(|s| Path::new(s.trim()).file_name())
+        .and_then(|s| s.to_str())
+        .unwrap_or("");
+    let cleaned: String = base
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
+                c
+            } else {
+                '-'
+            }
+        })
+        .take(64)
+        .collect();
+    cleaned.trim_start_matches(['.', '-']).to_string()
 }
 
 fn is_transient_cli_error(msg: &str) -> bool {
@@ -2462,6 +3499,30 @@ impl LarkCli {
             chat_id: cfg.chat_id.trim().to_string(),
             overflow_mode: cfg.overflow_mode,
             web_base_url: cfg.web_base_url.trim().to_string(),
+            diag: None,
+        }
+    }
+
+    pub fn with_diagnostics(mut self, diag: Arc<FeishuDiagnosticsTracker>) -> Self {
+        self.diag = Some(diag);
+        self
+    }
+
+    fn record_diag<T>(
+        &self,
+        kind: &str,
+        started: Instant,
+        detail: Option<String>,
+        res: &Result<T, String>,
+    ) {
+        if let Some(ref diag) = self.diag {
+            let latency_ms = started.elapsed().as_millis() as u64;
+            match res {
+                Ok(_) => diag.record_delivery(kind, true, latency_ms, detail, None),
+                Err(err) => {
+                    diag.record_delivery(kind, false, latency_ms, detail, Some(err.clone()))
+                }
+            }
         }
     }
 
@@ -2583,6 +3644,7 @@ impl LarkCli {
         card: &Value,
         key: &str,
     ) -> Result<String, String> {
+        let started = Instant::now();
         let mut a = Self::base("+messages-send");
         a.extend([
             "--chat-id".into(),
@@ -2594,7 +3656,9 @@ impl LarkCli {
             "--idempotency-key".into(),
             idempotency_key(key),
         ]);
-        self.exec_for_id(a).await
+        let res = self.exec_for_id(a).await;
+        self.record_diag("send_card", started, Some(chat_id.to_string()), &res);
+        res
     }
 
     pub async fn reply_card(&self, root: &str, card: &Value, key: &str) -> Result<String, String> {
@@ -2608,6 +3672,7 @@ impl LarkCli {
         key: &str,
         in_thread: bool,
     ) -> Result<String, String> {
+        let started = Instant::now();
         let mut a = Self::base("+messages-reply");
         a.extend(["--message-id".into(), root.to_string()]);
         if in_thread {
@@ -2621,10 +3686,13 @@ impl LarkCli {
             "--idempotency-key".into(),
             idempotency_key(key),
         ]);
-        self.exec_for_id(a).await
+        let res = self.exec_for_id(a).await;
+        self.record_diag("reply_card", started, Some(root.to_string()), &res);
+        res
     }
 
     pub async fn patch_card(&self, message_id: &str, card: &Value) -> Result<(), String> {
+        let started = Instant::now();
         let data = json!({ "content": card.to_string() }).to_string();
         let a = vec![
             "im".into(),
@@ -2637,19 +3705,149 @@ impl LarkCli {
             "--data".into(),
             data,
         ];
-        let stdout = self.exec(&a).await?;
-        if let Ok(v) = serde_json::from_str::<Value>(stdout.trim()) {
-            if let Some(code) = v.get("code").and_then(Value::as_i64) {
-                if code != 0 {
-                    let msg = v
-                        .get("msg")
-                        .and_then(Value::as_str)
-                        .unwrap_or("patch error");
-                    return Err(format!("patch code {code}: {msg}"));
-                }
-            }
+        let res = async {
+            let stdout = self.exec(&a).await?;
+            check_lark_json_ok(&stdout, "patch")
         }
-        Ok(())
+        .await;
+        self.record_diag("patch_card", started, Some(message_id.to_string()), &res);
+        res
+    }
+
+    /// Download a Feishu image/file resource safely via `/tmp` (respecting `lark-cli`'s
+    /// `--output` allowlist) and persist it with `0600` inside `dest_dir` (`0700`).
+    pub async fn download_message_resource(
+        &self,
+        message_id: &str,
+        att: &InboundAttachment,
+        dest_dir: &Path,
+    ) -> Result<PathBuf, String> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let started = Instant::now();
+        let res = async {
+            let tmp_root = if Path::new("/tmp").is_dir() {
+                PathBuf::from("/tmp")
+            } else {
+                std::env::temp_dir()
+            };
+            let tmp_dir = tmp_root.join(format!(
+                "starfane-lark-dl-{}-{}",
+                std::process::id(),
+                new_nonce()
+            ));
+            std::fs::create_dir_all(&tmp_dir)
+                .map_err(|e| format!("failed to create resource staging dir: {e}"))?;
+            let _ = std::fs::set_permissions(&tmp_dir, std::fs::Permissions::from_mode(0o700));
+            let _guard = TempDirGuard {
+                path: tmp_dir.clone(),
+            };
+            let tmp_out = tmp_dir.join("resource.bin");
+            let type_arg = match att.kind {
+                InboundAttachmentKind::Image => "image",
+                InboundAttachmentKind::File => "file",
+            };
+            let mut a = Self::base("+messages-resources-download");
+            a.extend([
+                "--message-id".into(),
+                message_id.to_string(),
+                "--file-key".into(),
+                att.file_key.clone(),
+                "--type".into(),
+                type_arg.to_string(),
+                "--output".into(),
+                tmp_out.to_string_lossy().into_owned(),
+            ]);
+            let stdout = self.exec_with(&a, None, Some(&tmp_dir)).await?;
+            check_lark_json_ok(&stdout, "download resource")?;
+
+            let downloaded = if tmp_out.is_file() {
+                tmp_out
+            } else {
+                std::fs::read_dir(&tmp_dir)
+                    .map_err(|e| format!("read staging dir {}: {e}", tmp_dir.display()))?
+                    .filter_map(Result::ok)
+                    .map(|e| e.path())
+                    .find(|p| p.is_file())
+                    .ok_or_else(|| {
+                        format!(
+                            "downloaded resource missing for key {} in {}",
+                            att.file_key,
+                            tmp_dir.display()
+                        )
+                    })?
+            };
+            let meta = std::fs::metadata(&downloaded)
+                .map_err(|e| format!("stat downloaded resource: {e}"))?;
+            let len = meta.len();
+            if len == 0 {
+                return Err("downloaded resource is empty".into());
+            }
+            if len > MAX_INBOUND_RESOURCE_BYTES as u64 {
+                return Err(format!(
+                    "downloaded resource too large ({len} bytes, max {MAX_INBOUND_RESOURCE_BYTES})"
+                ));
+            }
+            let bytes =
+                std::fs::read(&downloaded).map_err(|e| format!("read downloaded resource: {e}"))?;
+            if bytes.is_empty() || bytes.len() > MAX_INBOUND_RESOURCE_BYTES {
+                return Err(format!(
+                    "invalid downloaded resource size: {} bytes",
+                    bytes.len()
+                ));
+            }
+
+            let sanitized = sanitize_download_filename(att.file_name.as_deref());
+            let final_name = match att.kind {
+                InboundAttachmentKind::Image => {
+                    let has_img_ext = Path::new(&sanitized)
+                        .extension()
+                        .and_then(|s| s.to_str())
+                        .is_some_and(|ext| {
+                            matches!(
+                                ext.to_ascii_lowercase().as_str(),
+                                "png" | "jpg" | "jpeg" | "gif" | "webp"
+                            )
+                        });
+                    if !sanitized.is_empty() && has_img_ext {
+                        format!("lark-{}-{sanitized}", new_nonce())
+                    } else {
+                        let ext = crate::core::uploads::detect_image_magic(&bytes)
+                            .map(|(_, e)| e)
+                            .unwrap_or("bin");
+                        if sanitized.is_empty() {
+                            format!("lark-img-{}.{ext}", new_nonce())
+                        } else {
+                            format!("lark-{}-{sanitized}.{ext}", new_nonce())
+                        }
+                    }
+                }
+                InboundAttachmentKind::File => {
+                    if sanitized.is_empty() {
+                        format!("lark-file-{}.bin", new_nonce())
+                    } else {
+                        format!("lark-{}-{sanitized}", new_nonce())
+                    }
+                }
+            };
+
+            std::fs::create_dir_all(dest_dir)
+                .map_err(|e| format!("create inputs dir {}: {e}", dest_dir.display()))?;
+            std::fs::set_permissions(dest_dir, std::fs::Permissions::from_mode(0o700))
+                .map_err(|e| format!("chmod inputs dir {}: {e}", dest_dir.display()))?;
+            let final_path = dest_dir.join(&final_name);
+            crate::store::write_private(&final_path, &bytes)
+                .map_err(|e| format!("save resource {}: {e}", final_path.display()))?;
+            Ok(final_path)
+        }
+        .await;
+        self.record_diag(
+            "download_resource",
+            started,
+            Some(att.file_key.clone()),
+            &res,
+        );
+        res
     }
 
     pub async fn reply_file(
@@ -2660,6 +3858,7 @@ impl LarkCli {
         in_thread: bool,
         key: &str,
     ) -> Result<String, String> {
+        let started = Instant::now();
         let safe_name: String = Path::new(filename)
             .file_name()
             .and_then(|s| s.to_str())
@@ -2685,10 +3884,15 @@ impl LarkCli {
         ));
         std::fs::create_dir_all(&tmp_dir)
             .map_err(|e| format!("failed to create attachment staging dir: {e}"))?;
+        let _guard = TempDirGuard {
+            path: tmp_dir.clone(),
+        };
         let file_path = tmp_dir.join(&safe_name);
         if let Err(e) = std::fs::write(&file_path, bytes) {
-            let _ = std::fs::remove_dir_all(&tmp_dir);
-            return Err(format!("failed to stage attachment {safe_name}: {e}"));
+            let err = format!("failed to stage attachment {safe_name}: {e}");
+            let res: Result<String, String> = Err(err);
+            self.record_diag("upload_file", started, Some(safe_name), &res);
+            return res;
         }
 
         let mut a = Self::base("+messages-reply");
@@ -2698,19 +3902,22 @@ impl LarkCli {
         }
         a.extend([
             "--file".into(),
-            safe_name,
+            safe_name.clone(),
             "--idempotency-key".into(),
             idempotency_key(key),
         ]);
-        let res = self.exec_with(&a, None, Some(&tmp_dir)).await;
-        let _ = std::fs::remove_dir_all(&tmp_dir);
-        let stdout = res?;
-        extract_message_id(&stdout).ok_or_else(|| {
-            format!(
-                "no message_id in lark-cli file reply: {}",
-                truncate_bytes(stdout.trim(), 200)
-            )
-        })
+        let res = async {
+            let stdout = self.exec_with(&a, None, Some(&tmp_dir)).await?;
+            extract_message_id(&stdout).ok_or_else(|| {
+                format!(
+                    "no message_id in lark-cli file reply: {}",
+                    truncate_bytes(stdout.trim(), 200)
+                )
+            })
+        }
+        .await;
+        self.record_diag("upload_file", started, Some(safe_name), &res);
+        res
     }
 
     pub async fn create_doc(
@@ -2719,6 +3926,7 @@ impl LarkCli {
         markdown: &str,
         parent_token: Option<&str>,
     ) -> Result<String, String> {
+        let started = Instant::now();
         let clean_title = flag_safe(&truncate_chars(title.trim(), 80));
         let mut a = vec![
             "docs".into(),
@@ -2728,19 +3936,24 @@ impl LarkCli {
             "--doc-format".into(),
             "markdown".into(),
             "--title".into(),
-            clean_title,
+            clean_title.clone(),
         ];
         if let Some(pt) = parent_token.map(str::trim).filter(|s| !s.is_empty()) {
             a.extend(["--parent-token".into(), pt.to_string()]);
         }
         a.extend(["--content".into(), "-".into()]);
-        let stdout = self.exec_with(&a, Some(markdown.as_bytes()), None).await?;
-        extract_doc_url(&stdout).ok_or_else(|| {
-            format!(
-                "no document URL in lark-cli docs +create output: {}",
-                truncate_bytes(stdout.trim(), 200)
-            )
-        })
+        let res = async {
+            let stdout = self.exec_with(&a, Some(markdown.as_bytes()), None).await?;
+            extract_doc_url(&stdout).ok_or_else(|| {
+                format!(
+                    "no document URL in lark-cli docs +create output: {}",
+                    truncate_bytes(stdout.trim(), 200)
+                )
+            })
+        }
+        .await;
+        self.record_diag("create_doc", started, Some(clean_title), &res);
+        res
     }
 
     pub async fn reply_markdown(
@@ -2870,18 +4083,40 @@ async fn forward_stderr(
 }
 
 /// Run one `lark-cli event consume` process until it exits or `tx` closes.
+#[cfg(test)]
 async fn consume_once(
     bin: &str,
     key: &'static str,
     tx: &mpsc::UnboundedSender<Inbound>,
 ) -> Result<(), String> {
-    let mut child = Command::new(bin)
+    consume_once_with_diag(bin, key, tx, None).await
+}
+
+async fn consume_once_with_diag(
+    bin: &str,
+    key: &'static str,
+    tx: &mpsc::UnboundedSender<Inbound>,
+    diag: Option<&FeishuDiagnosticsTracker>,
+) -> Result<(), String> {
+    let mut child = match Command::new(bin)
         .args(["event", "consume", key, "--as", "bot"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .map_err(|e| format!("failed to spawn {bin}: {e}"))?;
+    {
+        Ok(c) => c,
+        Err(e) => {
+            let err = format!("failed to spawn {bin}: {e}");
+            if let Some(d) = diag {
+                d.consumer_error(key, err.clone());
+            }
+            return Err(err);
+        }
+    };
+    if let Some(d) = diag {
+        d.consumer_starting(key, child.id());
+    }
     let mut guard = TermGuard { pid: child.id() };
     // Kept open for the whole run: lark-cli stops consuming on stdin EOF.
     let _stdin = child.stdin.take().ok_or("child stdin unavailable")?;
@@ -2891,57 +4126,109 @@ async fn consume_once(
     tokio::spawn(forward_stderr(key, stderr, ready_tx));
 
     match tokio::time::timeout(READY_TIMEOUT, ready_rx).await {
-        Ok(Ok(())) => log::info!("feishu: consuming `{key}`"),
+        Ok(Ok(())) => {
+            log::info!("feishu: consuming `{key}`");
+            if let Some(d) = diag {
+                d.consumer_ready(key, child.id());
+            }
+        }
         Ok(Err(_)) => {
             let status = child.wait().await.map_err(|e| e.to_string())?;
             guard.disarm();
-            return Err(format!("exited before ready ({status})"));
+            let err = format!("exited before ready ({status})");
+            if let Some(d) = diag {
+                d.consumer_error(key, err.clone());
+            }
+            return Err(err);
         }
-        Err(_) => return Err(format!("not ready within {READY_TIMEOUT:?}")),
+        Err(_) => {
+            let err = format!("not ready within {READY_TIMEOUT:?}");
+            if let Some(d) = diag {
+                d.consumer_error(key, err.clone());
+            }
+            return Err(err);
+        }
     }
 
     let mut lines = BufReader::new(stdout).lines();
+    let mut heartbeat = tokio::time::interval(CONSUMER_HEARTBEAT_INTERVAL);
+    heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    heartbeat.tick().await;
     loop {
-        match lines.next_line().await {
-            Ok(Some(line)) => {
-                let line = line.trim();
-                if line.is_empty() {
-                    continue;
-                }
-                match serde_json::from_str::<Value>(line) {
-                    Ok(payload) => {
-                        if tx.send(Inbound { key, payload }).is_err() {
-                            return Ok(());
-                        }
-                    }
-                    Err(e) => log::warn!(
-                        "feishu: bad NDJSON from `{key}`: {e}: {}",
-                        truncate_bytes(line, 200)
-                    ),
+        tokio::select! {
+            _ = heartbeat.tick() => {
+                if let Some(d) = diag {
+                    d.consumer_heartbeat(key);
                 }
             }
-            Ok(None) => break,
-            Err(e) => return Err(format!("reading stdout failed: {e}")),
+            next = lines.next_line() => match next {
+                Ok(Some(line)) => {
+                    let line = line.trim();
+                    if line.is_empty() {
+                        continue;
+                    }
+                    match serde_json::from_str::<Value>(line) {
+                        Ok(payload) => {
+                            if let Some(d) = diag {
+                                d.consumer_event(key);
+                            }
+                            if tx.send(Inbound { key, payload }).is_err() {
+                                if let Some(d) = diag {
+                                    d.consumer_stopped(key);
+                                }
+                                return Ok(());
+                            }
+                        }
+                        Err(e) => log::warn!(
+                            "feishu: bad NDJSON from `{key}`: {e}: {}",
+                            truncate_bytes(line, 200)
+                        ),
+                    }
+                }
+                Ok(None) => break,
+                Err(e) => {
+                    let err = format!("reading stdout failed: {e}");
+                    if let Some(d) = diag {
+                        d.consumer_error(key, err.clone());
+                    }
+                    return Err(err);
+                }
+            }
         }
     }
     let status = child.wait().await.map_err(|e| e.to_string())?;
     guard.disarm();
     if status.success() {
+        if let Some(d) = diag {
+            d.consumer_stopped(key);
+        }
         Ok(())
     } else {
-        Err(format!("exited with {status}"))
+        let err = format!("exited with {status}");
+        if let Some(d) = diag {
+            d.consumer_error(key, err.clone());
+        }
+        Err(err)
     }
 }
 
-async fn consume_forever(bin: String, key: &'static str, tx: mpsc::UnboundedSender<Inbound>) {
+async fn consume_forever(
+    bin: String,
+    key: &'static str,
+    tx: mpsc::UnboundedSender<Inbound>,
+    diag: Option<Arc<FeishuDiagnosticsTracker>>,
+) {
     let mut backoff = BACKOFF_MIN;
     loop {
         let started = Instant::now();
-        match consume_once(&bin, key, &tx).await {
+        match consume_once_with_diag(&bin, key, &tx, diag.as_deref()).await {
             Ok(()) => log::warn!("feishu: `{key}` consumer exited"),
             Err(e) => log::warn!("feishu: `{key}` consumer failed: {e}"),
         }
         if tx.is_closed() {
+            if let Some(ref d) = diag {
+                d.consumer_stopped(key);
+            }
             return;
         }
         if started.elapsed() >= HEALTHY_RUN {
@@ -3687,14 +4974,23 @@ impl Adapter {
             log::debug!("feishu: group message without @bot ignored");
             return;
         }
-        if msg.message_type != "text" && msg.message_type != "post" {
+        if !matches!(
+            msg.message_type.as_str(),
+            "text" | "post" | "image" | "file"
+        ) {
             log::debug!("feishu: ignoring {} message", msg.message_type);
             return;
         }
         let text = sanitize_text(&msg.text);
         self.core.audit(
             AUDIT_SOURCE,
-            json!({ "event": "message", "text": text, "detail": detail }),
+            json!({
+                "event": "message",
+                "message_type": msg.message_type,
+                "text": text,
+                "attachment_count": msg.attachments.len(),
+                "detail": detail
+            }),
         );
         let ctx_pipeline = [
             msg.root_id.as_deref(),
@@ -3714,44 +5010,57 @@ impl Adapter {
             self.core
                 .record_feishu_session_message(&msg.message_id, target.clone());
         }
-        let reply = match (parsed, ctx_session) {
-            // In quote-replies or topic replies to a session card (outside a pipeline card),
-            // forward natural text unless prefixed with `/`.
-            (Ok(cmd), Some(target))
-                if is_quote_reply && !explicit_slash && ctx_pipeline.is_none() =>
+        let reply = if !msg.attachments.is_empty() {
+            match self
+                .handle_inbound_attachments(&msg, ctx_session.as_ref(), &text)
+                .await
             {
-                if !text.is_empty() {
-                    self.forward_quote_reply(&target, text).await
-                } else {
-                    self.exec_text(cmd, &msg, ctx_pipeline).await
+                Ok((ack, target)) => {
+                    session_ctx_for_record = Some(target);
+                    Ok(ack)
                 }
+                Err(e) => Err(e),
             }
-            (Ok(cmd), _) => self.exec_text(cmd, &msg, ctx_pipeline).await,
-            (Err(_), Some(target)) if !text.is_empty() => {
-                self.forward_quote_reply(&target, text).await
-            }
-            (Err(_), None)
-                if msg.p2p
-                    && self.cfg.p2p_fallback_enabled
-                    && !explicit_slash
-                    && !text.is_empty() =>
-            {
-                match self.dispatch_p2p_fallback(&msg, text).await {
-                    Ok((ack, target)) => {
-                        session_ctx_for_record = Some(target);
-                        Ok(ack)
+        } else {
+            match (parsed, ctx_session.as_ref()) {
+                // In quote-replies or topic replies to a session card (outside a pipeline card),
+                // forward natural text unless prefixed with `/`.
+                (Ok(cmd), Some(target))
+                    if is_quote_reply && !explicit_slash && ctx_pipeline.is_none() =>
+                {
+                    if !text.is_empty() {
+                        self.forward_quote_reply(target, text).await
+                    } else {
+                        self.exec_text(cmd, &msg, ctx_pipeline, Some(target)).await
                     }
-                    Err(e) => Err(e),
                 }
+                (Ok(cmd), ctx_sess) => self.exec_text(cmd, &msg, ctx_pipeline, ctx_sess).await,
+                (Err(_), Some(target)) if !text.is_empty() => {
+                    self.forward_quote_reply(target, text).await
+                }
+                (Err(_), None)
+                    if msg.p2p
+                        && self.cfg.p2p_fallback_enabled
+                        && !explicit_slash
+                        && !text.is_empty() =>
+                {
+                    match self.dispatch_p2p_fallback(&msg, text).await {
+                        Ok((ack, target)) => {
+                            session_ctx_for_record = Some(target);
+                            Ok(ack)
+                        }
+                        Err(e) => Err(e),
+                    }
+                }
+                (Err(_), None) if !msg.p2p && is_quote_reply && !explicit_slash => Ok(
+                    "ℹ️ 当前话题尚未绑定具体 Agent 窗格（测试卡片或手动新建的话题不会关联终端）。\n\
+                    - 回复编码窗格：请在该窗格自动创建的话题内 `@机器人` 或用卡片输入框回复，或发 `回复 %pane 内容`\n\
+                    - 对话兜底助手：请前往与机器人的 **1v1 单聊** 直接发送消息\n\
+                    - 查看在线窗格与指令：发送 `状态` 或 `帮助`"
+                        .to_string(),
+                ),
+                (Err(e), _) => Err(e),
             }
-            (Err(_), None) if !msg.p2p && is_quote_reply && !explicit_slash => Ok(
-                "ℹ️ 当前话题尚未绑定具体 Agent 窗格（测试卡片或手动新建的话题不会关联终端）。\n\
-                - 回复编码窗格：请在该窗格自动创建的话题内 `@机器人` 或用卡片输入框回复，或发 `回复 %pane 内容`\n\
-                - 对话兜底助手：请前往与机器人的 **1v1 单聊** 直接发送消息\n\
-                - 查看在线窗格与指令：发送 `状态` 或 `帮助`"
-                    .to_string(),
-            ),
-            (Err(e), _) => Err(e),
         };
         let body = match reply {
             Ok(s) => s,
@@ -3840,45 +5149,47 @@ impl Adapter {
         })
     }
 
-    async fn dispatch_p2p_fallback(
+    async fn resolve_existing_p2p_fallback(
         &self,
-        msg: &InboundMessage,
-        text: String,
-    ) -> Result<(String, crate::notice::SessionReplyTarget), String> {
+        chat_id: &str,
+        message_id: &str,
+    ) -> Option<SessionReplyTarget> {
         let now = starfane_proto::id::now_ms();
-        if let Some(binding) = self.core.feishu_p2p_fallback() {
-            if let Ok(v) = self.run_cmd(DaemonCommand::GetState).await {
-                if let Ok(snap) = serde_json::from_value::<StateSnapshot>(v) {
-                    if let Some(live) = snap.sessions.iter().find(|s| {
-                        s.state != starfane_proto::SessionState::Ended
-                            && (s.session_id == binding.session_id
-                                || (binding.pane_id.is_some() && binding.pane_id == s.pane))
-                    }) {
-                        if live.state == starfane_proto::SessionState::Suspended {
-                            if let Err(e) = self.core.resume_session(&live.session_id).await {
-                                log::warn!(
-                                    "feishu: failed to wake suspended p2p fallback session {}: {}",
-                                    live.session_id,
-                                    e.message
-                                );
-                            }
-                        }
-                        self.core.set_feishu_p2p_fallback(FeishuP2pFallbackBinding {
-                            chat_id: msg.chat_id.clone(),
-                            pane_id: live.pane.clone(),
-                            session_id: live.session_id.clone(),
-                            updated_ms: now,
-                        });
-                        let target = session_reply_target_from_snapshot(live);
-                        self.core
-                            .record_feishu_session_message(&msg.message_id, target.clone());
-                        let ack = self.forward_quote_reply(&target, text).await?;
-                        return Ok((ack, target));
-                    }
-                }
+        let binding = self.core.feishu_p2p_fallback()?;
+        let v = self.run_cmd(DaemonCommand::GetState).await.ok()?;
+        let snap = serde_json::from_value::<StateSnapshot>(v).ok()?;
+        let live = snap.sessions.iter().find(|s| {
+            s.state != starfane_proto::SessionState::Ended
+                && (s.session_id == binding.session_id
+                    || (binding.pane_id.is_some() && binding.pane_id == s.pane))
+        })?;
+        if live.state == starfane_proto::SessionState::Suspended {
+            if let Err(e) = self.core.resume_session(&live.session_id).await {
+                log::warn!(
+                    "feishu: failed to wake suspended p2p fallback session {}: {}",
+                    live.session_id,
+                    e.message
+                );
             }
         }
+        self.core.set_feishu_p2p_fallback(FeishuP2pFallbackBinding {
+            chat_id: chat_id.to_string(),
+            pane_id: live.pane.clone(),
+            session_id: live.session_id.clone(),
+            updated_ms: now,
+        });
+        let target = session_reply_target_from_snapshot(live);
+        self.core
+            .record_feishu_session_message(message_id, target.clone());
+        Some(target)
+    }
 
+    async fn spawn_p2p_fallback_target(
+        &self,
+        msg: &InboundMessage,
+        initial_prompt: Option<String>,
+    ) -> Result<SessionReplyTarget, String> {
+        let now = starfane_proto::id::now_ms();
         let agent = parse_fallback_agent(&self.cfg.p2p_fallback_agent);
         let cwd = {
             let trimmed = self.cfg.p2p_fallback_cwd.trim();
@@ -3908,7 +5219,7 @@ impl Adapter {
                 project_root: Some(cwd.clone()),
                 tmux_session: Some(tmux_session),
                 name: Some("feishu-p2p".into()),
-                prompt: Some(text),
+                prompt: initial_prompt,
                 from_session: None,
             })
             .await?;
@@ -3933,8 +5244,7 @@ impl Adapter {
             .and_then(Value::as_str)
             .map(str::to_string)
             .or_else(|| tmux_target.clone());
-        let mut target =
-            crate::notice::SessionReplyTarget::basic(sid.clone(), pane.clone(), tmux_label, agent);
+        let mut target = SessionReplyTarget::basic(sid.clone(), pane.clone(), tmux_label, agent);
         target.host_id = Some("local".to_string());
         target.cwd = Some(cwd);
         target.tmux_target = tmux_target;
@@ -3947,6 +5257,22 @@ impl Adapter {
         });
         self.core
             .record_feishu_session_message(&msg.message_id, target.clone());
+        Ok(target)
+    }
+
+    async fn dispatch_p2p_fallback(
+        &self,
+        msg: &InboundMessage,
+        text: String,
+    ) -> Result<(String, crate::notice::SessionReplyTarget), String> {
+        if let Some(target) = self
+            .resolve_existing_p2p_fallback(&msg.chat_id, &msg.message_id)
+            .await
+        {
+            let ack = self.forward_quote_reply(&target, text).await?;
+            return Ok((ack, target));
+        }
+        let target = self.spawn_p2p_fallback_target(msg, Some(text)).await?;
         Ok((
             format!(
                 "🚀 已启动单聊兜底助手（{}），正在处理并将在完成后直接回复到本单聊",
@@ -3954,6 +5280,90 @@ impl Adapter {
             ),
             target,
         ))
+    }
+
+    async fn handle_inbound_attachments(
+        &self,
+        msg: &InboundMessage,
+        ctx_session: Option<&SessionReplyTarget>,
+        user_text: &str,
+    ) -> Result<(String, SessionReplyTarget), String> {
+        let target = if let Some(t) = ctx_session {
+            t.clone()
+        } else if msg.p2p && self.cfg.p2p_fallback_enabled {
+            if let Some(existing) = self
+                .resolve_existing_p2p_fallback(&msg.chat_id, &msg.message_id)
+                .await
+            {
+                existing
+            } else {
+                self.spawn_p2p_fallback_target(msg, None).await?
+            }
+        } else {
+            return Err(
+                "请先进入已绑定窗格的话题内（或在 1v1 单聊开启兜底助手后）发送图片或文件。"
+                    .to_string(),
+            );
+        };
+        self.core
+            .record_feishu_session_message(&msg.message_id, target.clone());
+
+        let inputs_dir = self.core.inputs_dir();
+        let capped: Vec<&InboundAttachment> = msg
+            .attachments
+            .iter()
+            .take(MAX_INBOUND_ATTACHMENTS)
+            .collect();
+        let mut local_files: Vec<(String, PathBuf)> = Vec::with_capacity(capped.len());
+        let mut kinds: Vec<InboundAttachmentKind> = Vec::with_capacity(capped.len());
+        for att in &capped {
+            let local_path = self
+                .lark
+                .download_message_resource(&msg.message_id, att, &inputs_dir)
+                .await
+                .map_err(|e| format!("下载飞书附件失败：{e}"))?;
+            let stage_name = local_path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("attachment.bin")
+                .to_string();
+            local_files.push((stage_name, local_path));
+            kinds.push(att.kind);
+        }
+
+        let staged_map = self
+            .core
+            .stage_input_files_for_session(&target.session_id, &local_files)
+            .await
+            .map_err(api_msg)?;
+
+        let mut lines: Vec<String> = Vec::with_capacity(local_files.len() + 1);
+        for (kind, (_, local_path)) in kinds.iter().zip(local_files.iter()) {
+            let path_str = staged_map
+                .get(local_path)
+                .cloned()
+                .unwrap_or_else(|| local_path.display().to_string());
+            match kind {
+                InboundAttachmentKind::Image => lines.push(format!("[图片: {path_str}]")),
+                InboundAttachmentKind::File => lines.push(format!("[文件: {path_str}]")),
+            }
+        }
+        if !user_text.trim().is_empty() {
+            lines.push(user_text.trim().to_string());
+        }
+        let forward_text = lines.join("\n");
+        let ack = self.forward_quote_reply(&target, forward_text).await?;
+        let extra = if msg.attachments.len() > MAX_INBOUND_ATTACHMENTS {
+            format!(
+                "（已转发 {}/{} 个附件，单条上限 {}）",
+                local_files.len(),
+                msg.attachments.len(),
+                MAX_INBOUND_ATTACHMENTS
+            )
+        } else {
+            format!("（含 {} 个附件）", local_files.len())
+        };
+        Ok((format!("{ack} {extra}"), target))
     }
 
     async fn resolve_card_session_target(
@@ -4007,11 +5417,85 @@ impl Adapter {
         ))
     }
 
+    async fn resolve_msg_session_target(
+        &self,
+        msg: &InboundMessage,
+        ctx_session: Option<&SessionReplyTarget>,
+    ) -> Result<SessionReplyTarget, String> {
+        if let Some(t) = ctx_session {
+            return Ok(t.clone());
+        }
+        if msg.p2p {
+            if let Some(t) = self
+                .resolve_existing_p2p_fallback(&msg.chat_id, &msg.message_id)
+                .await
+            {
+                return Ok(t);
+            }
+        }
+        Err("请在绑定会话的话题或引用卡片内使用此指令".into())
+    }
+
+    async fn capture_session_snapshot_text(
+        &self,
+        target: &SessionReplyTarget,
+        lines: usize,
+    ) -> Result<String, String> {
+        let pane = target
+            .pane_id
+            .as_ref()
+            .ok_or_else(|| format!("会话 `{}` 没有关联终端窗格", target.session_id))?;
+        let preview = self
+            .core
+            .capture_pane(
+                pane,
+                starfane_tmux::CaptureRequest {
+                    lines: lines.clamp(SNAP_MIN_LINES, SNAP_MAX_LINES),
+                    before_line: None,
+                    all: false,
+                },
+            )
+            .await
+            .map_err(api_msg)?;
+        Ok(format_snap_code_block(target, &preview.text, lines))
+    }
+
+    async fn suspend_session_msg(&self, target: &SessionReplyTarget) -> Result<String, String> {
+        match self.core.suspend_session(&target.session_id, false).await {
+            Ok(_) => Ok(format!("💤 已休眠 {}", format_session_place(target))),
+            Err(e) => {
+                let lower = e.message.to_ascii_lowercase();
+                if lower.contains("resume") || lower.contains("conversation") {
+                    Err(format!(
+                        "无法休眠 {}：{}（该会话尚无可用于恢复的会话 ID，请先完成一轮对话或等待 session_id 写入）",
+                        format_session_place(target),
+                        e.message
+                    ))
+                } else {
+                    Err(format!(
+                        "无法休眠 {}：{}",
+                        format_session_place(target),
+                        e.message
+                    ))
+                }
+            }
+        }
+    }
+
+    async fn wake_session_msg(&self, target: &SessionReplyTarget) -> Result<String, String> {
+        self.core
+            .resume_session(&target.session_id)
+            .await
+            .map_err(|e| format!("唤醒 {} 失败：{}", format_session_place(target), e.message))?;
+        Ok(format!("⚡ 已唤醒 {}", format_session_place(target)))
+    }
+
     async fn exec_text(
         &mut self,
         cmd: TextCommand,
         msg: &InboundMessage,
         ctx: Option<PipelineId>,
+        ctx_session: Option<&SessionReplyTarget>,
     ) -> Result<String, String> {
         let pick = |explicit: Option<PipelineId>| {
             explicit
@@ -4179,6 +5663,91 @@ impl Adapter {
                 self.core.set_feishu_mute(None);
                 Ok("🔔 已取消静音".into())
             }
+            TextCommand::Snap { lines } => {
+                let target = self.resolve_msg_session_target(msg, ctx_session).await?;
+                let n = lines
+                    .unwrap_or(SNAP_DEFAULT_LINES)
+                    .clamp(SNAP_MIN_LINES, SNAP_MAX_LINES);
+                self.capture_session_snapshot_text(&target, n).await
+            }
+            TextCommand::Interrupt => {
+                if let (Some(pid), None) = (ctx, ctx_session) {
+                    self.run_cmd(DaemonCommand::PipelineAction {
+                        pipeline_id: pid.clone(),
+                        action: PipelineAction::Cancel,
+                    })
+                    .await?;
+                    return Ok(format!("🛑 `{pid}` 已停止"));
+                }
+                let target = self.resolve_msg_session_target(msg, ctx_session).await?;
+                self.core
+                    .send_session_keys(&target.session_id, &["C-c".to_string()], None, false)
+                    .await
+                    .map_err(api_msg)?;
+                Ok(format!(
+                    "🛑 已向 {} 发送中断信号 (Ctrl+C)",
+                    format_session_place(&target)
+                ))
+            }
+            TextCommand::Suspend => {
+                let target = self.resolve_msg_session_target(msg, ctx_session).await?;
+                self.suspend_session_msg(&target).await
+            }
+            TextCommand::Wake => {
+                let target = self.resolve_msg_session_target(msg, ctx_session).await?;
+                self.wake_session_msg(&target).await
+            }
+            TextCommand::Quota { host, refresh: _ } => {
+                let effective_host = host
+                    .as_deref()
+                    .or_else(|| ctx_session.and_then(|t| t.host_id.as_deref()))
+                    .unwrap_or("local");
+                let snap = self
+                    .core
+                    .refresh_quota(effective_host, Some(AgentKind::Agy))
+                    .await
+                    .map_err(api_msg)?;
+                Ok(format_quota_summary(&snap))
+            }
+            TextCommand::Spawn { agent, host, dir } => {
+                let host_id = host
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(HostId::new);
+                let out = self
+                    .core
+                    .spawn_direct_session(agent, host_id, dir, None, None, None, None, None)
+                    .await
+                    .map_err(api_msg)?;
+                let sid = out.get("session_id").and_then(Value::as_str).unwrap_or("?");
+                let resp_host = out
+                    .get("host_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("local");
+                let resp_pane = out
+                    .get("pane_id")
+                    .or_else(|| out.get("pane"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("?");
+                let resp_cwd = out.get("cwd").and_then(Value::as_str).unwrap_or("?");
+                let web_link = build_web_session_url(
+                    &self.cfg.web_base_url,
+                    (!sid.is_empty() && sid != "?")
+                        .then(|| SessionId::new(sid))
+                        .as_ref(),
+                );
+                let mut msg_lines = vec![
+                    format!("🚀 已启动 **{agent}** 会话"),
+                    format!("- 主机：`{resp_host}` · 窗格：`{resp_pane}`"),
+                    format!("- 目录：`{resp_cwd}`"),
+                    format!("- 会话：`{sid}`"),
+                ];
+                if let Some(url) = web_link {
+                    msg_lines.push(format!("- Web：[打开控制台]({url})"));
+                }
+                Ok(msg_lines.join("\n"))
+            }
         }
     }
 
@@ -4307,6 +5876,17 @@ impl Adapter {
                     .unwrap_or("");
                 format!("rs:{}:{txt}", value.nonce)
             }
+        } else if value.op.starts_with("prompt_") || value.op.starts_with("anchor_") {
+            if let Some(ev_id) = action.event_id.as_deref().filter(|s| !s.is_empty()) {
+                format!("e:{ev_id}")
+            } else {
+                format!(
+                    "p:{}:{}:{}",
+                    value.op,
+                    value.nonce,
+                    value.opt_index.map(|i| i.to_string()).unwrap_or_default()
+                )
+            }
         } else {
             format!("n:{}", value.nonce)
         };
@@ -4318,8 +5898,60 @@ impl Adapter {
             AUDIT_SOURCE,
             json!({ "event": "card_action", "detail": detail }),
         );
+        let cb_started = Instant::now();
         if value.op == "expand_page" {
             self.handle_expand_page(&action, &value, is_p2p_chat).await;
+            self.core.feishu_diagnostics().record_delivery(
+                "callback",
+                true,
+                cb_started.elapsed().as_millis() as u64,
+                Some(value.op),
+                None,
+            );
+            return;
+        }
+        if matches!(
+            value.op.as_str(),
+            "prompt_option" | "prompt_key" | "prompt_writein"
+        ) {
+            let res = self.handle_prompt_action(&action, &value).await;
+            let (ok, err) = match &res {
+                Ok(()) => (true, None),
+                Err(e) => (false, Some(e.clone())),
+            };
+            self.core.feishu_diagnostics().record_delivery(
+                "callback",
+                ok,
+                cb_started.elapsed().as_millis() as u64,
+                Some(value.op),
+                err,
+            );
+            if let Err(e) = res {
+                self.reply_for_card(&action, None, None, &format!("❌ {e}"))
+                    .await;
+            }
+            return;
+        }
+        if matches!(
+            value.op.as_str(),
+            "anchor_snap" | "anchor_suspend" | "anchor_wake" | "anchor_quota"
+        ) {
+            let res = self.handle_anchor_action(&action, &value).await;
+            let (ok, err) = match &res {
+                Ok(()) => (true, None),
+                Err(e) => (false, Some(e.clone())),
+            };
+            self.core.feishu_diagnostics().record_delivery(
+                "callback",
+                ok,
+                cb_started.elapsed().as_millis() as u64,
+                Some(value.op),
+                err,
+            );
+            if let Err(e) = res {
+                self.reply_for_card(&action, None, None, &format!("❌ {e}"))
+                    .await;
+            }
             return;
         }
         let pipeline_id = value
@@ -4341,22 +5973,39 @@ impl Adapter {
                 .or(action.input_value.as_deref())
                 .unwrap_or("");
             let reply_text = sanitize_text(raw_reply);
+            let mut cb_ok = false;
+            let mut cb_err = None;
             let (reply_target, text) = if reply_text.is_empty() {
+                cb_err = Some("reply_session：回复内容为空".to_string());
                 (None, "❌ reply_session：回复内容为空".to_string())
             } else {
                 match self.resolve_card_session_target(&action, &value).await {
                     Ok(target) => {
                         let msg = match self.forward_quote_reply(&target, reply_text).await {
-                            Ok(ok_msg) => ok_msg,
+                            Ok(ok_msg) => {
+                                cb_ok = true;
+                                ok_msg
+                            }
                             Err(e) => {
+                                cb_err = Some(e.clone());
                                 format!("❌ 转发给 {} 失败：{e}", format_session_place(&target))
                             }
                         };
                         (Some(target), msg)
                     }
-                    Err(e) => (None, format!("❌ {e}")),
+                    Err(e) => {
+                        cb_err = Some(e.clone());
+                        (None, format!("❌ {e}"))
+                    }
                 }
             };
+            self.core.feishu_diagnostics().record_delivery(
+                "callback",
+                cb_ok,
+                cb_started.elapsed().as_millis() as u64,
+                Some(value.op),
+                cb_err,
+            );
             self.reply_for_card(&action, pipeline_id.as_ref(), reply_target.as_ref(), &text)
                 .await;
             return;
@@ -4373,6 +6022,17 @@ impl Adapter {
             }
             Err(e) => Err(e),
         };
+        let (cb_ok, cb_err) = match &result {
+            Ok(_) => (true, None),
+            Err(e) => (false, Some(e.clone())),
+        };
+        self.core.feishu_diagnostics().record_delivery(
+            "callback",
+            cb_ok,
+            cb_started.elapsed().as_millis() as u64,
+            Some(value.op.clone()),
+            cb_err,
+        );
         let pid_text = pipeline_id
             .as_ref()
             .map_or(String::new(), |p| format!(" `{p}`"));
@@ -4382,6 +6042,256 @@ impl Adapter {
         };
         self.reply_for_card(&action, pipeline_id.as_ref(), None, &text)
             .await;
+    }
+
+    async fn capture_live_prompt(
+        &self,
+        target: &SessionReplyTarget,
+    ) -> Option<ParsedInteractivePrompt> {
+        let pane = target.pane_id.as_ref()?;
+        let preview = self
+            .core
+            .capture_pane(
+                pane,
+                starfane_tmux::CaptureRequest {
+                    lines: 45,
+                    before_line: None,
+                    all: false,
+                },
+            )
+            .await
+            .ok()?;
+        starfane_tmux::parse_interactive_prompt(target.agent, &preview.text)
+    }
+
+    async fn handle_prompt_action(
+        &self,
+        action: &CardAction,
+        value: &ActionValue,
+    ) -> Result<(), String> {
+        let target = self.resolve_card_session_target(action, value).await?;
+        let live_prompt = self.capture_live_prompt(&target).await;
+
+        let arrow_keys = |from: usize, to: usize| -> Result<Vec<String>, String> {
+            let delta = to.abs_diff(from);
+            if delta > 15 {
+                return Err(format!("选项偏移过大（{delta} > 15）"));
+            }
+            Ok(if to > from {
+                vec!["Down".to_string(); delta]
+            } else if from > to {
+                vec!["Up".to_string(); delta]
+            } else {
+                Vec::new()
+            })
+        };
+
+        let mut is_cancel = false;
+        let (keys, submit_txt, is_writein, receipt_desc): (
+            Vec<String>,
+            Option<String>,
+            bool,
+            String,
+        ) = match value.op.as_str() {
+            "prompt_option" => {
+                let opt_index = value.opt_index.ok_or("prompt_option 缺少 opt_index")?;
+                let live_active = live_prompt
+                    .as_ref()
+                    .map(|p| p.active_index)
+                    .or(value.active_index)
+                    .unwrap_or(0);
+                let multi = live_prompt
+                    .as_ref()
+                    .map(|p| p.multi_select)
+                    .or(value.multi_select)
+                    .unwrap_or(false);
+                let mut ks = arrow_keys(live_active, opt_index)?;
+                ks.push(if multi {
+                    "Space".to_string()
+                } else {
+                    "Enter".to_string()
+                });
+                let label = live_prompt
+                    .as_ref()
+                    .and_then(|p| p.options.get(opt_index))
+                    .map(|o| o.label.clone())
+                    .or_else(|| value.choice_label.clone())
+                    .unwrap_or_else(|| format!("选项 {}", opt_index + 1));
+                let desc = if multi {
+                    format!("切换 {}. {label}", opt_index + 1)
+                } else {
+                    format!("选择 {}. {label}", opt_index + 1)
+                };
+                (ks, None, false, desc)
+            }
+            "prompt_key" => {
+                let raw_key = value
+                    .action_key
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or("prompt_key 缺少 action_key")?;
+                starfane_tmux::validate_interactive_key(raw_key)
+                    .map_err(|e| format!("不允许的按键 `{raw_key}`：{e}"))?;
+                is_cancel = raw_key == "Escape";
+                let desc = match raw_key {
+                    "Enter" => "↵ 确认 / 提交".to_string(),
+                    "Escape" => "取消 (Esc)".to_string(),
+                    "Tab" => "Tab 修改".to_string(),
+                    "C-g" => "Ctrl+G 展开".to_string(),
+                    "Left" => "← 上一题".to_string(),
+                    "Right" => "→ 下一题".to_string(),
+                    other => other.to_string(),
+                };
+                (vec![raw_key.to_string()], None, false, desc)
+            }
+            "prompt_writein" => {
+                let raw = action
+                    .form_value
+                    .get("writein_text")
+                    .or_else(|| action.form_value.get("reply_text"))
+                    .map(String::as_str)
+                    .or(action.input_value.as_deref())
+                    .unwrap_or("");
+                let clean_txt = sanitize_text(raw);
+                if clean_txt.is_empty() {
+                    return Err("自定义输入内容为空".into());
+                }
+                let ks = if let Some(ref lp) = live_prompt {
+                    if lp.in_write_in_mode {
+                        Vec::new()
+                    } else if let Some(wi) = lp.options.iter().find(|o| o.is_write_in) {
+                        let mut nav = arrow_keys(lp.active_index, wi.index)?;
+                        match wi.write_in_trigger {
+                            WriteInTrigger::Direct => {}
+                            WriteInTrigger::Enter => nav.push("Enter".into()),
+                            WriteInTrigger::Tab => nav.push("Tab".into()),
+                        }
+                        nav
+                    } else {
+                        Vec::new()
+                    }
+                } else if let Some(wi_idx) = value.opt_index {
+                    let mut nav = arrow_keys(value.active_index.unwrap_or(0), wi_idx)?;
+                    match value.writein_trigger.as_deref() {
+                        Some("enter") => nav.push("Enter".into()),
+                        Some("tab") => nav.push("Tab".into()),
+                        _ => {}
+                    }
+                    nav
+                } else {
+                    Vec::new()
+                };
+                let desc = format!("输入「{}」", truncate_chars(&clean_txt, 40));
+                (ks, Some(clean_txt), true, desc)
+            }
+            other => return Err(format!("未知交互操作 `{other}`")),
+        };
+
+        self.core
+            .send_session_keys(&target.session_id, &keys, submit_txt.as_deref(), is_writein)
+            .await
+            .map_err(api_msg)?;
+
+        tokio::time::sleep(POST_SEND_RECAPTURE_DELAY).await;
+        let next_prompt = self.capture_live_prompt(&target).await;
+        if let Some(updated) = next_prompt {
+            let receipt = format!("✅ 已发送：{receipt_desc}");
+            let updated_card =
+                build_interactive_prompt_card(&target, &updated, Some(&receipt), &mut new_nonce);
+            if let Some(mid) = action.message_id.as_deref() {
+                if self.lark.patch_card(mid, &updated_card).await.is_ok() {
+                    self.core.record_feishu_session_message(mid, target);
+                    return Ok(());
+                }
+            }
+            self.reply_for_card(action, None, Some(&target), &receipt)
+                .await;
+            return Ok(());
+        }
+
+        if !is_cancel {
+            self.core
+                .mark_feishu_reply_waiter(Some(&target.session_id), target.pane_id.as_ref());
+        }
+        let resolved_card = build_prompt_resolved_card(&target, &receipt_desc, is_cancel);
+        if let Some(mid) = action.message_id.as_deref() {
+            if self.lark.patch_card(mid, &resolved_card).await.is_ok() {
+                self.core.record_feishu_session_message(mid, target);
+                return Ok(());
+            }
+        }
+        self.reply_for_card(
+            action,
+            None,
+            Some(&target),
+            &format!("✅ 已发送：{receipt_desc}"),
+        )
+        .await;
+        Ok(())
+    }
+
+    async fn handle_anchor_action(
+        &self,
+        action: &CardAction,
+        value: &ActionValue,
+    ) -> Result<(), String> {
+        let target = self.resolve_card_session_target(action, value).await?;
+        match value.op.as_str() {
+            "anchor_snap" => {
+                let snap_md = self
+                    .capture_session_snapshot_text(&target, SNAP_DEFAULT_LINES)
+                    .await?;
+                self.reply_for_card(action, None, Some(&target), &snap_md)
+                    .await;
+                Ok(())
+            }
+            "anchor_suspend" => {
+                let msg = self.suspend_session_msg(&target).await?;
+                self.reply_for_card(action, None, Some(&target), &msg).await;
+                if let Some(mid) = action.message_id.as_deref() {
+                    let mut patched = target.clone();
+                    patched.state_label = Some("已休眠".into());
+                    let (card, _) = build_pane_anchor_card(
+                        &patched,
+                        NoticeKind::TurnComplete,
+                        Some("会话已休眠"),
+                        &self.cfg.web_base_url,
+                    );
+                    let _ = self.lark.patch_card(mid, &card).await;
+                }
+                Ok(())
+            }
+            "anchor_wake" => {
+                let msg = self.wake_session_msg(&target).await?;
+                self.reply_for_card(action, None, Some(&target), &msg).await;
+                if let Some(mid) = action.message_id.as_deref() {
+                    let mut patched = target.clone();
+                    patched.state_label = Some("空闲".into());
+                    let (card, _) = build_pane_anchor_card(
+                        &patched,
+                        NoticeKind::TurnComplete,
+                        Some("会话已唤醒"),
+                        &self.cfg.web_base_url,
+                    );
+                    let _ = self.lark.patch_card(mid, &card).await;
+                }
+                Ok(())
+            }
+            "anchor_quota" => {
+                let host = target.host_id.as_deref().unwrap_or("local");
+                let snap = self
+                    .core
+                    .refresh_quota(host, Some(AgentKind::Agy))
+                    .await
+                    .map_err(api_msg)?;
+                let summary = format_quota_summary(&snap);
+                self.reply_for_card(action, None, Some(&target), &summary)
+                    .await;
+                Ok(())
+            }
+            other => Err(format!("未知锚点操作 `{other}`")),
+        }
     }
 
     /// For ConfirmPipeline, drop overrides equal to the current bindings.
@@ -4525,7 +6435,9 @@ pub async fn run(core: Core) {
     if cfg.allow_open_ids.is_empty() {
         log::warn!("feishu: allow_open_ids is empty; every inbound command will be rejected");
     }
-    let lark = Arc::new(LarkCli::new(&cfg));
+    let diag = core.feishu_diagnostics();
+    diag.set_enabled(true);
+    let lark = Arc::new(LarkCli::new(&cfg).with_diagnostics(diag.clone()));
     core.set_feishu(lark.clone());
     let mut notices = core.take_notice_rx();
     if notices.is_none() {
@@ -4533,7 +6445,12 @@ pub async fn run(core: Core) {
     }
     let (tx, mut events) = mpsc::unbounded_channel::<Inbound>();
     for key in [MESSAGE_EVENT, CARD_EVENT] {
-        tokio::spawn(consume_forever(lark.bin.clone(), key, tx.clone()));
+        tokio::spawn(consume_forever(
+            lark.bin.clone(),
+            key,
+            tx.clone(),
+            Some(diag.clone()),
+        ));
     }
     drop(tx);
     let mut adapter = Adapter {
@@ -4584,6 +6501,7 @@ mod tests {
             binding_form: vec![],
             reply_session: None,
             target_chat_override: None,
+            interactive_prompt: None,
         }
     }
 
@@ -4750,7 +6668,8 @@ mod tests {
                 pipeline_id: PipelineId::new("P-3")
             })
         );
-        assert!(parse_text_command("stop").is_err());
+        assert_eq!(parse_text_command("stop"), Ok(TextCommand::Interrupt));
+        assert!(parse_text_command("stop bogus").is_err());
     }
 
     #[test]
@@ -4980,6 +6899,12 @@ mod tests {
             pane_id: None,
             page_id: None,
             page: None,
+            opt_index: None,
+            active_index: None,
+            multi_select: None,
+            action_key: None,
+            choice_label: None,
+            writein_trigger: None,
             nonce: "n".into(),
         };
         let pid = Some(PipelineId::new("P-1"));
@@ -5563,6 +7488,7 @@ echo "{{\"data\":{{\"message_id\":\"om_msg_${{n}}\"}}}}"
             binding_form: vec![],
             reply_session: Some(target.clone()),
             target_chat_override: None,
+            interactive_prompt: None,
         };
 
         // 1st notice: no existing thread → sends top-level card (om_msg_1) and records thread root.
@@ -5668,6 +7594,7 @@ echo "{{\"data\":{{\"message_id\":\"om_msg_${{n}}\"}}}}"
             binding_form: vec![],
             reply_session: Some(target.clone()),
             target_chat_override: None,
+            interactive_prompt: None,
         };
         let cards_5k = build_notice_cards(&n_5k, &mut counter());
         assert_eq!(cards_5k.len(), 1);
@@ -5702,6 +7629,7 @@ echo "{{\"data\":{{\"message_id\":\"om_msg_${{n}}\"}}}}"
             binding_form: vec![],
             reply_session: Some(target),
             target_chat_override: None,
+            interactive_prompt: None,
         };
         let cards_30k = build_notice_cards(&n_30k, &mut counter());
         assert!(cards_30k.len() >= 3, "cards={}", cards_30k.len());
@@ -5883,6 +7811,7 @@ echo "{{\"data\":{{\"message_id\":\"om_c_${{n}}\"}}}}"
             binding_form: vec![],
             reply_session: Some(target.clone()),
             target_chat_override: None,
+            interactive_prompt: None,
         };
         adapter.on_notice(notice).await;
 
@@ -6065,6 +7994,7 @@ echo "{{\"data\":{{\"message_id\":\"om_t_${{n}}\"}}}}"
             binding_form: vec![],
             reply_session: Some(t.clone()),
             target_chat_override: None,
+            interactive_prompt: None,
         };
 
         // 1st notice -> creates anchor card (om_t_1) + in-thread reply (om_t_2).
@@ -6149,6 +8079,7 @@ echo "{{\"data\":{{\"message_id\":\"om_t_${{n}}\"}}}}"
             binding_form: vec![],
             reply_session: Some(target.clone()),
             target_chat_override: None,
+            interactive_prompt: None,
         };
 
         // Tier 1 (Short) -> inline markdown directly without `collapsible_panel`.
@@ -6273,6 +8204,7 @@ echo "{{\"data\":{{\"message_id\":\"om_t_${{n}}\"}}}}"
             binding_form: vec![],
             reply_session: Some(target.clone()),
             target_chat_override: None,
+            interactive_prompt: None,
         };
         adapter.on_notice(n_doc).await;
         let doc_calls = std::fs::read_to_string(&log_file).unwrap();
@@ -6299,6 +8231,7 @@ echo "{{\"data\":{{\"message_id\":\"om_t_${{n}}\"}}}}"
             binding_form: vec![],
             reply_session: Some(target),
             target_chat_override: None,
+            interactive_prompt: None,
         };
         adapter2.on_notice(n_web).await;
         let page_id = adapter2
@@ -6362,6 +8295,7 @@ echo "{{\"data\":{{\"message_id\":\"om_t_${{n}}\"}}}}"
             binding_form: vec![],
             reply_session: Some(p2p_target.clone()),
             target_chat_override: Some("oc_p2p_chat".into()),
+            interactive_prompt: None,
         };
         adapter.on_notice(n_p2p).await;
 
@@ -6491,6 +8425,7 @@ echo "{{\"data\":{{\"message_id\":\"om_t_${{n}}\"}}}}"
             binding_form: vec![],
             reply_session: Some(target.clone()),
             target_chat_override: None,
+            interactive_prompt: None,
         };
 
         // 1. Topic reply primary card with single ID (`<at id=ou_me></at>`), unescaped, with summary.
@@ -6628,6 +8563,7 @@ echo "{{\"data\":{{\"message_id\":\"om_t_${{n}}\"}}}}"
             binding_form: vec![],
             reply_session: Some(target.clone()),
             target_chat_override: p2p_chat.map(str::to_string),
+            interactive_prompt: None,
         };
 
         // 1. Branch B (topic_mode = true): anchor (`+messages-send`) has NO `<at`, reply (`+messages-reply`) HAS `<at id=ou_me></at>`, both have `summary`.
@@ -6748,5 +8684,1016 @@ echo "{{\"data\":{{\"message_id\":\"om_t_${{n}}\"}}}}"
             "{reply_line}"
         );
         let _ = std::fs::remove_dir_all(&dir6);
+    }
+
+    #[test]
+    fn interactive_prompt_card_layouts_and_form_constraints() {
+        use starfane_tmux::{
+            InteractivePromptKind, InteractivePromptOption, ParsedInteractivePrompt, WriteInTrigger,
+        };
+
+        let target = crate::notice::SessionReplyTarget::basic(
+            SessionId::new("sess-int-1"),
+            Some(PaneId::new("%51")),
+            Some("main-dev".into()),
+            AgentKind::Claude,
+        );
+        let perm_prompt = ParsedInteractivePrompt {
+            kind: InteractivePromptKind::Permission,
+            header: Some("Bash command".into()),
+            title: "Do you want to proceed?".into(),
+            reason: Some("Clean stale build artifacts".into()),
+            command_preview: Some("rm -rf ./dist".into()),
+            multi_select: false,
+            in_write_in_mode: false,
+            active_index: 0,
+            step_current: None,
+            step_total: None,
+            has_prev: false,
+            has_next: false,
+            has_amend: true,
+            has_expand: true,
+            options: vec![
+                InteractivePromptOption {
+                    index: 0,
+                    number: 1,
+                    label: "Yes".into(),
+                    description: None,
+                    active: true,
+                    checked: false,
+                    recommended: true,
+                    is_write_in: false,
+                    write_in_trigger: WriteInTrigger::Direct,
+                },
+                InteractivePromptOption {
+                    index: 1,
+                    number: 2,
+                    label: "Yes, allow for session".into(),
+                    description: None,
+                    active: false,
+                    checked: false,
+                    recommended: false,
+                    is_write_in: false,
+                    write_in_trigger: WriteInTrigger::Direct,
+                },
+                InteractivePromptOption {
+                    index: 2,
+                    number: 3,
+                    label: "No".into(),
+                    description: None,
+                    active: false,
+                    checked: false,
+                    recommended: false,
+                    is_write_in: false,
+                    write_in_trigger: WriteInTrigger::Direct,
+                },
+            ],
+        };
+        let perm_notice = Notice {
+            key: "perm-1".into(),
+            kind: NoticeKind::Blocked,
+            title: "⏸ claude · main-dev (%51) 需要审批".into(),
+            body_md: "**窗口**：main-dev\n**状态**：等待审批\n".into(),
+            pipeline_id: None,
+            session_id: Some(target.session_id.clone()),
+            review_id: None,
+            actions: vec![],
+            binding_form: vec![],
+            reply_session: Some(target.clone()),
+            target_chat_override: None,
+            interactive_prompt: Some(perm_prompt),
+        };
+        for card in [
+            build_card(&perm_notice, &mut counter()),
+            build_topic_delivery_plan(
+                &perm_notice,
+                OverflowMode::Web,
+                "http://127.0.0.1:7878",
+                None,
+                &[],
+                &mut counter(),
+            )
+            .primary_card,
+        ] {
+            let s = card.to_string();
+            assert!(s.contains("权限审批"), "{s}");
+            assert!(s.contains("Reason:"), "{s}");
+            assert!(s.contains("Clean stale build artifacts"), "{s}");
+            assert!(s.contains("```bash\\nrm -rf ./dist\\n```"), "{s}");
+            assert!(s.contains("Do you want to proceed?"), "{s}");
+            assert!(s.contains("\"op\":\"prompt_option\""), "{s}");
+            assert!(s.contains("\"op\":\"prompt_key\""), "{s}");
+            assert!(s.contains("\"action_key\":\"Enter\""), "{s}");
+            assert!(s.contains("\"action_key\":\"Tab\""), "{s}");
+            assert!(s.contains("\"action_key\":\"C-g\""), "{s}");
+            assert!(s.contains("\"action_key\":\"Escape\""), "{s}");
+            assert!(!s.contains("reply_form"), "{s}");
+        }
+
+        // Multi-select + multi-step + write-in option: form MUST be top-level with <= 20 char ASCII names.
+        let q_prompt = ParsedInteractivePrompt {
+            kind: InteractivePromptKind::Question,
+            header: None,
+            title: "Pick target components".into(),
+            reason: None,
+            command_preview: None,
+            multi_select: true,
+            in_write_in_mode: false,
+            active_index: 1,
+            step_current: Some(2),
+            step_total: Some(3),
+            has_prev: true,
+            has_next: true,
+            has_amend: false,
+            has_expand: false,
+            options: vec![
+                InteractivePromptOption {
+                    index: 0,
+                    number: 1,
+                    label: "API".into(),
+                    description: Some("Backend router".into()),
+                    active: false,
+                    checked: true,
+                    recommended: false,
+                    is_write_in: false,
+                    write_in_trigger: WriteInTrigger::Direct,
+                },
+                InteractivePromptOption {
+                    index: 1,
+                    number: 2,
+                    label: "UI".into(),
+                    description: None,
+                    active: true,
+                    checked: false,
+                    recommended: true,
+                    is_write_in: false,
+                    write_in_trigger: WriteInTrigger::Direct,
+                },
+                InteractivePromptOption {
+                    index: 2,
+                    number: 3,
+                    label: "Type something.".into(),
+                    description: None,
+                    active: false,
+                    checked: false,
+                    recommended: false,
+                    is_write_in: true,
+                    write_in_trigger: WriteInTrigger::Enter,
+                },
+            ],
+        };
+        let mut q_notice = perm_notice.clone();
+        q_notice.interactive_prompt = Some(q_prompt);
+        let q_card = build_card(&q_notice, &mut counter());
+        let qs = q_card.to_string();
+        assert!(qs.contains("交互选择"), "{qs}");
+        assert!(qs.contains("第 2/3 题"), "{qs}");
+        assert!(qs.contains("☑ 1. API"), "{qs}");
+        assert!(qs.contains("☐ 2. UI (推荐)"), "{qs}");
+        assert!(qs.contains("\"action_key\":\"Left\""), "{qs}");
+        assert!(qs.contains("\"action_key\":\"Right\""), "{qs}");
+        // Write-in option should NOT appear as a `prompt_option` button; instead top-level `wi_form` renders.
+        assert!(!qs.contains("\"opt_index\":2"), "{qs}");
+        let top_elems = q_card["body"]["elements"].as_array().unwrap();
+        let form = top_elems
+            .iter()
+            .find(|e| e["tag"] == "form" && e["name"] == "wi_form")
+            .expect("top-level wi_form required");
+        for elem in top_elems {
+            if elem["tag"] == "collapsible_panel" || elem["tag"] == "interactive_container" {
+                assert!(!elem.to_string().contains("\"tag\":\"form\""));
+            }
+        }
+        let form_elems = form["elements"].as_array().unwrap();
+        let input = form_elems.iter().find(|e| e["tag"] == "input").unwrap();
+        assert_eq!(input["name"], "writein_text");
+        let submit = form_elems
+            .iter()
+            .find(|e| e["form_action_type"] == "submit")
+            .unwrap();
+        let sname = submit["name"].as_str().unwrap();
+        assert!(sname.starts_with("wi_"), "{sname}");
+        assert!(sname.len() <= MAX_CARD_COMPONENT_NAME, "{sname}");
+        assert!(sname.chars().next().unwrap().is_ascii_alphabetic());
+        assert!(sname.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'));
+        assert!(submit.get("behaviors").is_none());
+
+        // Fallback Blocked notice (interactive_prompt: None) preserves quick Enter/Esc alongside reply_form.
+        let mut fb_notice = perm_notice;
+        fb_notice.interactive_prompt = None;
+        let fb_card = build_card(&fb_notice, &mut counter());
+        let fbs = fb_card.to_string();
+        assert!(fbs.contains("reply_form"), "{fbs}");
+        assert!(fbs.contains("\"action_key\":\"Enter\""), "{fbs}");
+        assert!(fbs.contains("\"action_key\":\"Escape\""), "{fbs}");
+    }
+
+    #[test]
+    fn action_value_backcompat_and_prompt_writein_resolution() {
+        // Legacy ActionValue JSON without Phase 2 fields deserializes cleanly.
+        let legacy: ActionValue = serde_json::from_value(json!({
+            "starfane": 1,
+            "op": "approve_plan",
+            "pipeline_id": "P-1",
+            "nonce": "n1"
+        }))
+        .unwrap();
+        assert_eq!(legacy.opt_index, None);
+        assert_eq!(legacy.action_key, None);
+
+        // New `prompt_option` callback payload parses cleanly.
+        let opt_payload = json!({
+            "event_id": "ev_opt_1",
+            "operator_id": "ou_me",
+            "chat_id": "oc_main",
+            "message_id": "om_card_1",
+            "action_tag": "button",
+            "action_value": {
+                "starfane": 1,
+                "op": "prompt_option",
+                "session_id": "sess-1",
+                "pane_id": "%51",
+                "opt_index": 2,
+                "active_index": 0,
+                "multi_select": true,
+                "choice_label": "API",
+                "nonce": "N123"
+            }
+        });
+        let act = extract_card_action(&opt_payload).unwrap();
+        let val = resolve_card_value(&act).unwrap();
+        assert_eq!(val.op, "prompt_option");
+        assert_eq!(val.opt_index, Some(2));
+        assert_eq!(val.active_index, Some(0));
+        assert_eq!(val.multi_select, Some(true));
+        assert_eq!(val.choice_label.as_deref(), Some("API"));
+
+        // Both `wi_<nonce>_<opt>_<act>_<trig>` and `wi_submit` resolve to `prompt_writein`.
+        let wi_act = extract_card_action(&json!({
+            "operator_id": "ou_me",
+            "message_id": "om_card_1",
+            "action_tag": "button",
+            "action_name": "wi_NONCE001_2_0_e",
+            "form_value": { "writein_text": "use postgres" }
+        }))
+        .unwrap();
+        let wi_val = resolve_card_value(&wi_act).unwrap();
+        assert_eq!(wi_val.op, "prompt_writein");
+        assert_eq!(wi_val.nonce, "NONCE001");
+        assert_eq!(wi_val.opt_index, Some(2));
+        assert_eq!(wi_val.active_index, Some(0));
+        assert_eq!(wi_val.writein_trigger.as_deref(), Some("enter"));
+
+        let wi_plain = extract_card_action(&json!({
+            "event_id": "ev_wi_2",
+            "operator_id": "ou_me",
+            "message_id": "om_card_1",
+            "action_tag": "button",
+            "action_name": "wi_submit",
+            "form_value": { "writein_text": "custom answer" }
+        }))
+        .unwrap();
+        let wi_plain_val = resolve_card_value(&wi_plain).unwrap();
+        assert_eq!(wi_plain_val.op, "prompt_writein");
+        assert_eq!(wi_plain_val.nonce, "ev_wi_2");
+    }
+
+    #[test]
+    fn parse_phase2_shortcut_commands_and_guard_natural_language() {
+        assert_eq!(
+            parse_text_command("/snap"),
+            Ok(TextCommand::Snap { lines: None })
+        );
+        assert_eq!(
+            parse_text_command("snap 80"),
+            Ok(TextCommand::Snap { lines: Some(80) })
+        );
+        assert_eq!(
+            parse_text_command("term 3"),
+            Ok(TextCommand::Snap { lines: Some(10) })
+        );
+        assert_eq!(
+            parse_text_command("快照 500"),
+            Ok(TextCommand::Snap { lines: Some(120) })
+        );
+        assert_eq!(
+            parse_text_command("终端"),
+            Ok(TextCommand::Snap { lines: None })
+        );
+        assert!(parse_text_command("snap a photo").is_err());
+
+        assert_eq!(parse_text_command("/cancel"), Ok(TextCommand::Interrupt));
+        assert_eq!(parse_text_command("cancel"), Ok(TextCommand::Interrupt));
+        assert_eq!(parse_text_command("中断"), Ok(TextCommand::Interrupt));
+        assert_eq!(parse_text_command("/stop"), Ok(TextCommand::Interrupt));
+        assert_eq!(parse_text_command("停止"), Ok(TextCommand::Interrupt));
+        assert_eq!(
+            parse_text_command("stop P-123"),
+            Ok(TextCommand::Stop {
+                pipeline_id: PipelineId::new("P-123")
+            })
+        );
+        assert!(parse_text_command("cancel the deployment").is_err());
+        assert!(parse_text_command("中断一下").is_err());
+
+        assert_eq!(parse_text_command("/suspend"), Ok(TextCommand::Suspend));
+        assert_eq!(parse_text_command("休眠"), Ok(TextCommand::Suspend));
+        assert_eq!(parse_text_command("/wake"), Ok(TextCommand::Wake));
+        assert_eq!(parse_text_command("resume"), Ok(TextCommand::Wake));
+        assert_eq!(parse_text_command("唤醒"), Ok(TextCommand::Wake));
+
+        assert_eq!(
+            parse_text_command("/quota"),
+            Ok(TextCommand::Quota {
+                host: None,
+                refresh: false
+            })
+        );
+        assert_eq!(
+            parse_text_command("quota sg-vps refresh"),
+            Ok(TextCommand::Quota {
+                host: Some("sg-vps".into()),
+                refresh: true
+            })
+        );
+        assert_eq!(
+            parse_text_command("额度 刷新"),
+            Ok(TextCommand::Quota {
+                host: None,
+                refresh: true
+            })
+        );
+
+        assert_eq!(
+            parse_text_command("/spawn codex"),
+            Ok(TextCommand::Spawn {
+                agent: AgentKind::Codex,
+                host: None,
+                dir: None
+            })
+        );
+        assert_eq!(
+            parse_text_command("新建 claude sg-vps /opt/repo"),
+            Ok(TextCommand::Spawn {
+                agent: AgentKind::Claude,
+                host: Some("sg-vps".into()),
+                dir: Some("/opt/repo".into())
+            })
+        );
+        assert_eq!(
+            parse_text_command("/spawn agy ~/workspace/app"),
+            Ok(TextCommand::Spawn {
+                agent: AgentKind::Agy,
+                host: None,
+                dir: Some("~/workspace/app".into())
+            })
+        );
+        assert!(parse_text_command("/spawn shell").is_err());
+    }
+
+    #[test]
+    fn anchor_card_renders_quick_actions_and_updates_sig_on_suspend_toggle() {
+        let mut target = crate::notice::SessionReplyTarget::basic(
+            SessionId::new("sess-anchor-1"),
+            Some(PaneId::new("%11")),
+            Some("main-dev".into()),
+            AgentKind::Agy,
+        );
+        target.state_label = Some("空闲".into());
+        let (card_idle, sig_idle) = build_pane_anchor_card(
+            &target,
+            NoticeKind::TurnComplete,
+            Some("ok"),
+            "http://127.0.0.1:7878",
+        );
+        let s_idle = card_idle.to_string();
+        assert!(s_idle.contains("\"op\":\"anchor_snap\""), "{s_idle}");
+        assert!(s_idle.contains("\"op\":\"anchor_suspend\""), "{s_idle}");
+        assert!(s_idle.contains("\"op\":\"anchor_quota\""), "{s_idle}");
+        assert!(s_idle.contains("open_url"), "{s_idle}");
+        assert!(!s_idle.contains("\"op\":\"anchor_wake\""), "{s_idle}");
+
+        target.state_label = Some("已休眠".into());
+        let (card_susp, sig_susp) = build_pane_anchor_card(
+            &target,
+            NoticeKind::TurnComplete,
+            Some("ok"),
+            "http://127.0.0.1:7878",
+        );
+        let s_susp = card_susp.to_string();
+        assert!(s_susp.contains("\"op\":\"anchor_wake\""), "{s_susp}");
+        assert!(!s_susp.contains("\"op\":\"anchor_suspend\""), "{s_susp}");
+        assert_ne!(sig_idle, sig_susp);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn inbound_image_file_post_extraction_and_temp_download_into_inputs_dir() {
+        use std::os::unix::fs::PermissionsExt;
+
+        // 1. Extract image, file, and post-with-image cleanly without leaking JSON into text.
+        let img_msg = extract_message(&json!({
+            "message_id": "om_img_1",
+            "chat_id": "oc_team",
+            "chat_type": "group",
+            "root_id": "om_topic_root",
+            "message_type": "image",
+            "content": "{\"image_key\":\"img_v3_abc\"}"
+        }))
+        .unwrap();
+        assert_eq!(img_msg.message_type, "image");
+        assert_eq!(img_msg.text, "");
+        assert_eq!(
+            img_msg.attachments,
+            vec![InboundAttachment {
+                kind: InboundAttachmentKind::Image,
+                file_key: "img_v3_abc".into(),
+                file_name: None,
+            }]
+        );
+
+        let file_msg = extract_message(&json!({
+            "header": { "event_id": "ev_f1" },
+            "event": {
+                "sender": { "sender_id": { "open_id": "ou_me" }, "sender_type": "user" },
+                "message": {
+                    "message_id": "om_file_1",
+                    "chat_id": "oc_dm",
+                    "chat_type": "p2p",
+                    "message_type": "file",
+                    "content": "{\"file_key\":\"file_v3_xyz\",\"file_name\":\"../../etc/passwd.log\"}"
+                }
+            }
+        }))
+        .unwrap();
+        assert_eq!(file_msg.message_type, "file");
+        assert_eq!(file_msg.text, "");
+        assert_eq!(
+            file_msg.attachments,
+            vec![InboundAttachment {
+                kind: InboundAttachmentKind::File,
+                file_key: "file_v3_xyz".into(),
+                file_name: Some("../../etc/passwd.log".into()),
+            }]
+        );
+
+        let post_msg = extract_message(&json!({
+            "message_id": "om_post_1",
+            "chat_id": "oc_team",
+            "chat_type": "group",
+            "message_type": "post",
+            "content": "{\"zh_cn\":{\"title\":\"报错截图\",\"content\":[[{\"tag\":\"text\",\"text\":\"请分析这个\"},{\"tag\":\"img\",\"image_key\":\"img_v3_post1\"}]]}}"
+        }))
+        .unwrap();
+        assert!(post_msg.text.contains("报错截图"));
+        assert!(post_msg.text.contains("请分析这个"));
+        assert_eq!(
+            post_msg.attachments,
+            vec![InboundAttachment {
+                kind: InboundAttachmentKind::Image,
+                file_key: "img_v3_post1".into(),
+                file_name: None,
+            }]
+        );
+
+        // 2. Fake `lark-cli` enforces `--output` is strictly under `/tmp`, writes valid PNG bytes,
+        //    and verifies `download_message_resource` creates 0600 file in `inputs_dir`, detects `.png`
+        //    via magic bytes, records diagnostics, and cleans up `/tmp` staging directory.
+        let dir = std::env::temp_dir().join(format!(
+            "starfane-lark-dltest-{}",
+            starfane_proto::id::new_id("T")
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("fake-lark-cli");
+        let empty_flag = dir.join("write_empty");
+        std::fs::write(
+            &script,
+            format!(
+                r#"#!/bin/bash
+set -e
+EMPTY="{empty}"
+OUT=""
+prev=""
+for a in "$@"; do
+  if [ "$prev" = "--output" ]; then OUT="$a"; fi
+  prev="$a"
+done
+case "$OUT" in
+  /tmp/*) ;;
+  *) echo "unsafe output path outside /tmp: $OUT" >&2; exit 2 ;;
+esac
+if [ -f "$EMPTY" ]; then
+  : > "$OUT"
+else
+  # Minimal valid 1x1 PNG
+  printf '\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x02\x00\x00\x00\x90wS\xde' > "$OUT"
+fi
+echo '{{"ok":true}}'
+"#,
+                empty = empty_flag.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let diag = Arc::new(FeishuDiagnosticsTracker::new());
+        let fcfg = FeishuConfig {
+            enabled: true,
+            lark_cli: script.to_string_lossy().into_owned(),
+            chat_id: "oc_team".into(),
+            allow_open_ids: vec!["ou_me".into()],
+            ..FeishuConfig::default()
+        };
+        let lark = LarkCli::new(&fcfg).with_diagnostics(diag.clone());
+        let inputs_dir = dir.join("inputs");
+        let saved = lark
+            .download_message_resource("om_img_1", &img_msg.attachments[0], &inputs_dir)
+            .await
+            .expect("download should succeed via /tmp staging");
+        assert!(saved.starts_with(&inputs_dir));
+        assert_eq!(saved.extension().and_then(|s| s.to_str()), Some("png"));
+        assert_eq!(
+            std::fs::metadata(&saved).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+
+        // Sanitized filename prevents path traversal for `file` attachments.
+        let saved_file = lark
+            .download_message_resource("om_file_1", &file_msg.attachments[0], &inputs_dir)
+            .await
+            .expect("file download should sanitize filename");
+        assert!(saved_file.starts_with(&inputs_dir));
+        assert!(saved_file
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .ends_with("passwd.log"));
+
+        // Empty resource rejected and error recorded in diagnostics.
+        std::fs::write(&empty_flag, "1").unwrap();
+        assert!(lark
+            .download_message_resource("om_img_empty", &img_msg.attachments[0], &inputs_dir)
+            .await
+            .is_err());
+
+        let snap = diag.snapshot();
+        assert_eq!(snap.total_sent, 2);
+        assert_eq!(snap.total_errors, 1);
+        assert_eq!(snap.recent_events[0].kind, "download_resource");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn prompt_callbacks_patch_card_and_diagnostics_track_consumer_and_ops() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "starfane-lark-phase2-e2e-{}",
+            starfane_proto::id::new_id("T")
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let lark_log = dir.join("lark_calls.log");
+        let tmux_log = dir.join("tmux_calls.log");
+        let screen_file = dir.join("screen.txt");
+        let count_file = dir.join("lark_cnt");
+        let fake_lark = dir.join("fake-lark-cli");
+        let fake_tmux = dir.join("fake-tmux");
+
+        // Initial screen: 2-option multi-select question prompt on agy.
+        std::fs::write(
+            &screen_file,
+            "Question 1/2: Which targets?\n❯ 1. [ ] Alpha\n  2. [ ] Beta\n\n↑/↓ Navigate · Space to toggle · Enter to submit · Esc to cancel\n",
+        )
+        .unwrap();
+
+        std::fs::write(
+            &fake_lark,
+            format!(
+                r#"#!/bin/bash
+set -e
+LOG="{log}"
+CNT="{cnt}"
+if [ "$1" = "event" ] && [ "$2" = "consume" ]; then
+  echo "[event] ready event_key=$3" >&2
+  echo '{{"ok":true,"event_id":"ev_stream_1"}}'
+  read -t 1 _ || true
+  exit 0
+fi
+n=0
+if [ -f "$CNT" ]; then n=$(cat "$CNT"); fi
+n=$((n + 1))
+echo "$n" > "$CNT"
+echo "CALL#$n|$*" >> "$LOG"
+if [ "$1" = "im" ] && [ "$2" = "messages" ] && [ "$3" = "patch" ]; then
+  echo '{{"code":0}}'
+  exit 0
+fi
+if [ "$2" = "+messages-resources-download" ]; then
+  OUT=""
+  prev=""
+  for a in "$@"; do
+    if [ "$prev" = "--output" ]; then OUT="$a"; fi
+    prev="$a"
+  done
+  printf '\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x02\x00\x00\x00\x90wS\xde' > "$OUT"
+  echo '{{"ok":true}}'
+  exit 0
+fi
+echo "{{\"data\":{{\"message_id\":\"om_p2_${{n}}\"}}}}"
+"#,
+                log = lark_log.display(),
+                cnt = count_file.display(),
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_lark, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        // Fake tmux logs all keys/pastes and updates `screen.txt` on Space vs Enter so 250ms re-capture
+        // exercises both in-place multi-select card refresh AND prompt resolution confirmation!
+        std::fs::write(
+            &fake_tmux,
+            format!(
+                r#"#!/bin/bash
+set -e
+LOG="{log}"
+SCR="{scr}"
+case "$*" in
+  *"list-panes"*)
+    printf '%%71\tmain\t@1\t0\t0\t99999\tagy\t{dir}\t1\t1\t0\t0\t0\t0\t0\t0\t10\tdev\t\t0\t45\n'
+    ;;
+  *"list-clients"*)
+    exit 0
+    ;;
+  *"display-message"*"history_size"*)
+    printf '0\t45\t0\t0\n'
+    ;;
+  *"display-message"*)
+    printf '0\t0\t\n'
+    ;;
+  *"capture-pane"*)
+    cat "$SCR"
+    ;;
+  *"load-buffer"*)
+    PASTE=$(cat)
+    echo "PASTE|$PASTE" >> "$LOG"
+    ;;
+  *"paste-buffer"*)
+    echo "PASTE_BUFFER|$*" >> "$LOG"
+    ;;
+  *"send-keys"*)
+    echo "KEYS|$*" >> "$LOG"
+    if [[ "$*" == *"Space"* ]]; then
+      cat > "$SCR" <<'EOF'
+Question 1/2: Which targets?
+  1. [ ] Alpha
+❯ 2. [x] Beta
+
+↑/↓ Navigate · Space to toggle · Enter to submit · Esc to cancel
+EOF
+    elif [[ "$*" == *"C-m"* ]]; then
+      cat > "$SCR" <<'EOF'
+\x1b[32mWorking on your selected targets...\x1b[0m
+? for shortcuts
+EOF
+    fi
+    ;;
+esac
+"#,
+                log = tmux_log.display(),
+                scr = screen_file.display(),
+                dir = dir.display(),
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_tmux, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let fake_agy = dir.join("fake-agy");
+        std::fs::write(
+            &fake_agy,
+            "#!/bin/bash\necho '{\"status\":\"ok\",\"plan\":\"Pro\",\"credits\":{\"remaining\":42.5,\"unit\":\"USD\"}}'\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_agy, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let fcfg = FeishuConfig {
+            enabled: true,
+            lark_cli: fake_lark.to_string_lossy().into_owned(),
+            chat_id: "oc_topic_main".into(),
+            allow_open_ids: vec!["ou_me".into()],
+            allow_chat_ids: vec!["oc_topic_main".into()],
+            topic_mode: true,
+            overflow_mode: OverflowMode::Web,
+            web_base_url: "http://127.0.0.1:7878".into(),
+            ..FeishuConfig::default()
+        };
+        let mut cfg = crate::config::StarfaneConfig {
+            feishu: fcfg.clone(),
+            ..Default::default()
+        };
+        cfg.paths.tmux = fake_tmux.to_string_lossy().into_owned();
+        cfg.paths.agy = fake_agy.to_string_lossy().into_owned();
+        cfg.zellij.enabled = false;
+        cfg.agents.claude.allowed_hosts = vec!["sg-vps".into()];
+        let core = Core::new(&crate::DaemonConfig {
+            socket: dir.join("starfane.sock"),
+            state_dir: dir.join("state"),
+            web_dir: None,
+            config: cfg,
+            foreground: true,
+        })
+        .unwrap();
+
+        // Register a live local session so send_session_keys + capture_pane + stage_input_files work end-to-end.
+        let sid = SessionId::new("sess-p2-1");
+        let pane = PaneId::new("%71");
+        {
+            let mut st = crate::core::lock(&core.inner.state);
+            st.sessions.insert(
+                sid.clone(),
+                starfane_proto::SessionRecord {
+                    session_id: sid.clone(),
+                    agent: AgentKind::Agy,
+                    pane: Some(pane.clone()),
+                    pane_resolution: starfane_proto::PaneResolution::Env,
+                    cwd: Some(dir.to_string_lossy().into_owned()),
+                    git_root: None,
+                    model: None,
+                    effort: None,
+                    state: starfane_proto::SessionState::NeedsInput,
+                    state_since_ms: 1000,
+                    last_event_id: None,
+                    last_event_ms: 1000,
+                    last_message: None,
+                    last_error: None,
+                    parent_session_id: None,
+                    is_subagent: false,
+                    subagent_count: 0,
+                    active_subagents: 0,
+                    stage: None,
+                    unread_inbox: 0,
+                    confidence: starfane_proto::Confidence::Exact,
+                    tmux_target: Some("main:0.0".into()),
+                    tmux_label: Some("main-dev".into()),
+                    discovered_only: false,
+                    transcript_path: None,
+                    metrics: None,
+                    host_id: None,
+                    host_display_name: None,
+                    mux_kind: None,
+                    resume_id: None,
+                    suspended_at_ms: None,
+                },
+            );
+        }
+        let target = SessionReplyTarget::basic(
+            sid.clone(),
+            Some(pane.clone()),
+            Some("main-dev".into()),
+            AgentKind::Agy,
+        );
+        core.record_feishu_session_message("om_prompt_card", target.clone());
+        core.record_feishu_session_message("om_anchor_card", target.clone());
+
+        let diag = core.feishu_diagnostics();
+        let lark = Arc::new(LarkCli::new(&fcfg).with_diagnostics(diag.clone()));
+        let mut adapter = Adapter {
+            core: core.clone(),
+            lark,
+            cfg: fcfg,
+            seen: Dedupe::new(64),
+            paged_outputs: PagedOutputs::default(),
+        };
+
+        // 1. Consumer diagnostics tracking via `consume_once_with_diag`.
+        let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
+        consume_once_with_diag(
+            &fake_lark.to_string_lossy(),
+            MESSAGE_EVENT,
+            &ev_tx,
+            Some(&diag),
+        )
+        .await
+        .expect("consume_once_with_diag");
+        assert!(ev_rx.try_recv().is_ok());
+
+        // 2. Multi-select click on option 2 (active=0 -> Down + Space) -> patches same card with updated prompt!
+        adapter
+            .on_card(&json!({
+                "event_id": "ev_ms_1",
+                "operator_id": "ou_me",
+                "chat_id": "oc_topic_main",
+                "message_id": "om_prompt_card",
+                "action_tag": "button",
+                "action_value": {
+                    "starfane": 1,
+                    "op": "prompt_option",
+                    "session_id": sid.as_str(),
+                    "pane_id": "%71",
+                    "opt_index": 1,
+                    "active_index": 0,
+                    "multi_select": true,
+                    "choice_label": "Beta",
+                    "nonce": "N_CARD_1"
+                }
+            }))
+            .await;
+
+        // 3. Submit via `prompt_key: Enter` -> resolves prompt, patches resolved card without stale buttons!
+        adapter
+            .on_card(&json!({
+                "event_id": "ev_ms_submit",
+                "operator_id": "ou_me",
+                "chat_id": "oc_topic_main",
+                "message_id": "om_prompt_card",
+                "action_tag": "button",
+                "action_value": {
+                    "starfane": 1,
+                    "op": "prompt_key",
+                    "session_id": sid.as_str(),
+                    "pane_id": "%71",
+                    "action_key": "Enter",
+                    "nonce": "N_CARD_1"
+                }
+            }))
+            .await;
+
+        // 4. `/snap 20` and `anchor_snap` strip ANSI & send snapshot reply; `/stop` sends `C-c`.
+        adapter
+            .on_message(&json!({
+                "message_id": "om_cmd_snap",
+                "chat_id": "oc_topic_main",
+                "chat_type": "group",
+                "sender_id": "ou_me",
+                "sender_type": "user",
+                "message_type": "text",
+                "root_id": "om_anchor_card",
+                "content": "{\"text\":\"/snap 20\"}"
+            }))
+            .await;
+        adapter
+            .on_message(&json!({
+                "message_id": "om_cmd_stop",
+                "chat_id": "oc_topic_main",
+                "chat_type": "group",
+                "sender_id": "ou_me",
+                "sender_type": "user",
+                "message_type": "text",
+                "root_id": "om_anchor_card",
+                "content": "{\"text\":\"/stop\"}"
+            }))
+            .await;
+
+        // 5. Inbound image in bound topic downloads via `/tmp` and forwards `[图片: <path>]`.
+        adapter
+            .on_message(&json!({
+                "message_id": "om_in_img",
+                "chat_id": "oc_topic_main",
+                "chat_type": "group",
+                "sender_id": "ou_me",
+                "sender_type": "user",
+                "message_type": "image",
+                "root_id": "om_anchor_card",
+                "content": "{\"image_key\":\"img_v3_topic\"}"
+            }))
+            .await;
+
+        // 6. Anchor quick actions (`anchor_snap`, `anchor_quota`) and `prompt_writein` callback.
+        adapter
+            .on_card(&json!({
+                "event_id": "ev_anc_snap",
+                "operator_id": "ou_me",
+                "chat_id": "oc_topic_main",
+                "message_id": "om_anchor_card",
+                "action_tag": "button",
+                "action_value": {
+                    "starfane": 1,
+                    "op": "anchor_snap",
+                    "session_id": sid.as_str(),
+                    "pane_id": "%71",
+                    "nonce": "N_ANC_1"
+                }
+            }))
+            .await;
+        adapter
+            .on_card(&json!({
+                "event_id": "ev_anc_quota",
+                "operator_id": "ou_me",
+                "chat_id": "oc_topic_main",
+                "message_id": "om_anchor_card",
+                "action_tag": "button",
+                "action_value": {
+                    "starfane": 1,
+                    "op": "anchor_quota",
+                    "session_id": sid.as_str(),
+                    "pane_id": "%71",
+                    "nonce": "N_ANC_2"
+                }
+            }))
+            .await;
+
+        std::fs::write(
+            &screen_file,
+            "Question: Preferred DB?\n❯ 1. Postgres\n  2. SQLite\n  3. Type something.\n\n↑/↓ Navigate · Enter to select · Esc to cancel\n",
+        )
+        .unwrap();
+        adapter
+            .on_card(&json!({
+                "event_id": "ev_wi_1",
+                "operator_id": "ou_me",
+                "chat_id": "oc_topic_main",
+                "message_id": "om_prompt_card",
+                "action_tag": "button",
+                "action_name": "wi_WINCE01_2_0_e",
+                "form_value": { "writein_text": "DuckDB" }
+            }))
+            .await;
+
+        // 7. `/spawn claude` respects `[agents.claude].allowed_hosts` policy.
+        adapter
+            .on_message(&json!({
+                "message_id": "om_cmd_spawn",
+                "chat_id": "oc_topic_main",
+                "chat_type": "group",
+                "sender_id": "ou_me",
+                "sender_type": "user",
+                "message_type": "text",
+                "mentions": [{"key": "@_user_1", "name": "bot"}],
+                "content": "{\"text\":\"@_user_1 /spawn claude\"}"
+            }))
+            .await;
+
+        let tmux_calls = std::fs::read_to_string(&tmux_log).unwrap();
+        assert!(tmux_calls.contains("send-keys -t %71 Down"), "{tmux_calls}");
+        assert!(
+            tmux_calls.contains("send-keys -t %71 Space"),
+            "{tmux_calls}"
+        );
+        assert!(tmux_calls.contains("send-keys -t %71 C-m"), "{tmux_calls}");
+        assert!(tmux_calls.contains("send-keys -t %71 C-c"), "{tmux_calls}");
+        assert!(
+            tmux_calls.contains("PASTE|[图片: ") && tmux_calls.contains(".png]"),
+            "{tmux_calls}"
+        );
+        assert!(tmux_calls.contains("PASTE|DuckDB"), "{tmux_calls}");
+
+        let lark_calls = std::fs::read_to_string(&lark_log).unwrap();
+        let patch_lines: Vec<&str> = lark_calls
+            .lines()
+            .filter(|l| l.contains("messages patch --as bot --message-id om_prompt_card"))
+            .collect();
+        assert_eq!(
+            patch_lines.len(),
+            3,
+            "expected 3 in-place patches:\n{lark_calls}"
+        );
+        assert!(patch_lines[0].contains("☑ 2. Beta"), "{}", patch_lines[0]);
+        assert!(
+            patch_lines[1].contains("已发送：↵ 确认 / 提交"),
+            "{}",
+            patch_lines[1]
+        );
+        assert!(
+            !patch_lines[1].contains("prompt_option"),
+            "{}",
+            patch_lines[1]
+        );
+        assert!(
+            patch_lines[2].contains("已发送：输入「DuckDB」"),
+            "{}",
+            patch_lines[2]
+        );
+        assert!(lark_calls.contains("终端快照"), "{lark_calls}");
+        assert!(
+            !lark_calls.contains("\x1b["),
+            "ANSI escape leaked:\n{lark_calls}"
+        );
+        assert!(lark_calls.contains("额度查询"), "{lark_calls}");
+        assert!(lark_calls.contains("allowed_hosts"), "{lark_calls}");
+        assert!(
+            lark_calls.contains("已向 agy · main-dev (%71) 发送中断信号"),
+            "{lark_calls}"
+        );
+
+        let snap = diag.snapshot();
+        assert!(snap.enabled);
+        assert_eq!(snap.consumers.len(), 1);
+        assert_eq!(snap.consumers[0].key, MESSAGE_EVENT);
+        assert_eq!(snap.consumers[0].status, "stopped");
+        assert_eq!(snap.consumers[0].event_count, 1);
+        assert!(snap.total_sent >= 5, "total_sent={}", snap.total_sent);
+        assert!(snap
+            .recent_events
+            .iter()
+            .any(|e| e.kind == "callback" && e.ok));
+        assert!(snap
+            .recent_events
+            .iter()
+            .any(|e| e.kind == "patch_card" && e.ok));
+        assert!(snap
+            .recent_events
+            .iter()
+            .any(|e| e.kind == "download_resource" && e.ok));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
