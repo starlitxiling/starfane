@@ -177,6 +177,7 @@ export const UI = {
   spawnErr: '',
   selSession: null,
   composerMode: 'direct',
+  mobileComposerToolsOpen: false,
   outputMode: 'reading',
   autoRefreshPreview: true,
   autoConfirm: true,

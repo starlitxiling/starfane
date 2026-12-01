@@ -359,17 +359,35 @@ fn has_bottom_chat_composer_chrome(bottom: &[&str]) -> bool {
     })
 }
 
-/// True when `line` matches a selector navigation/submit footer line of AGY `ask_question`,
-/// Claude Code `AskUserQuestion`, or Codex CLI `request_user_input`.
+/// True when `line` matches a selector navigation/submit/approval footer line of AGY,
+/// Claude Code, or Codex CLI.
 fn is_interactive_question_footer(line: &str) -> bool {
     let fl = line.to_ascii_lowercase();
     let has_nav_and_action = fl.contains("navigate")
         && [
-            "submit", "select", "toggle", "skip", "cancel", "confirm", "next", "prev", "continue",
-            "switch", "back",
+            "submit",
+            "select",
+            "toggle",
+            "skip",
+            "cancel",
+            "confirm",
+            "next",
+            "prev",
+            "continue",
+            "switch",
+            "back",
+            "amend",
+            "edit/expand",
+            "expand",
+            "ctrl+g",
         ]
         .iter()
         .any(|kw| fl.contains(kw));
+    let has_amend_or_expand_footer = (fl.contains("tab amend")
+        || fl.contains("tab to amend")
+        || fl.contains("edit/expand")
+        || fl.contains("ctrl+g"))
+        && (fl.contains("esc") || fl.contains("navigate") || fl.contains("↑") || fl.contains("↓"));
     let has_submit_and_modifier = [
         "enter to submit",
         "enter to select",
@@ -415,15 +433,77 @@ fn is_interactive_question_footer(line: &str) -> bool {
         || fl.contains("enter to submit answer")
         || (fl.contains("unanswered") && fl.contains("enter") && fl.contains("submit"));
     has_nav_and_action
+        || has_amend_or_expand_footer
         || has_submit_and_modifier
         || has_toggle
         || has_writein_footer
         || has_codex_notes
 }
 
-/// Parse a numbered TUI chooser row (`[>❯›▸▶]? [1-9]. [checkbox]? <text>`), returning
-/// `(option_number, has_cursor_marker, has_checkbox_marker)`.
-fn parse_question_option_line(line: &str) -> Option<(u8, bool, bool)> {
+fn is_footer_status_continuation(line: &str) -> bool {
+    let fl = line.to_ascii_lowercase();
+    fl.contains("esc to cancel")
+        || fl.contains("esc cancel")
+        || fl.contains("context left")
+        || fl.contains("shift+tab")
+        || fl.contains("edit/expand")
+        || fl.contains("tab amend")
+        || fl.starts_with("auto ·")
+        || fl.contains(" · high")
+        || fl.contains(" · medium")
+        || fl.contains(" · low")
+}
+
+/// Locate the active TUI menu footer near the bottom of `window`, supporting both single-line
+/// footers and 2-line wrapped/split footers (such as AGY's `↑/↓ Navigate · tab Amend · ...`
+/// above `esc to cancel · ...`). Returns `(footer_start_idx_in_window, lowercased_footer_text)`.
+fn find_interactive_menu_footer(window: &[&str]) -> Option<(usize, String)> {
+    let bottom_start = window.len().saturating_sub(6);
+    let bottom = &window[bottom_start..];
+    for i in (0..bottom.len()).rev() {
+        // Keep the footer anchored within the bottom 4 non-empty lines unless only 1-2 short
+        // status/continuation lines sit beneath it.
+        let dist_from_end = bottom.len() - 1 - i;
+        if dist_from_end >= 4
+            && !bottom[i + 1..]
+                .iter()
+                .all(|l| is_footer_status_continuation(l))
+        {
+            continue;
+        }
+        if parse_question_option_line(bottom[i]).is_some() {
+            continue;
+        }
+        if is_interactive_question_footer(bottom[i]) {
+            let mut combined = bottom[i].to_ascii_lowercase();
+            if i + 1 < bottom.len() && is_footer_status_continuation(bottom[i + 1]) {
+                combined.push(' ');
+                combined.push_str(&bottom[i + 1].to_ascii_lowercase());
+            }
+            return Some((bottom_start + i, combined));
+        }
+        if i + 1 < bottom.len()
+            && parse_question_option_line(bottom[i + 1]).is_none()
+            && is_footer_status_continuation(bottom[i + 1])
+        {
+            let joined = format!("{} {}", bottom[i], bottom[i + 1]);
+            if is_interactive_question_footer(&joined) {
+                return Some((bottom_start + i, joined.to_ascii_lowercase()));
+            }
+        }
+    }
+    None
+}
+
+struct ParsedInteractiveDialog<'a> {
+    body: &'a [&'a str],
+    footer_lower: String,
+    option_count: usize,
+    has_cursor_or_checkbox: bool,
+    option_texts_lower: Vec<String>,
+}
+
+fn strip_option_prefix_and_checkbox(line: &str) -> Option<(u8, bool, bool, String)> {
     let mut s = line.trim_start();
     let mut has_cursor = false;
     if let Some(first) = s.chars().next() {
@@ -449,7 +529,19 @@ fn parse_question_option_line(line: &str) -> Option<(u8, bool, bool)> {
         || rest.starts_with("[✔]")
         || rest.starts_with('☐')
         || rest.starts_with('☑');
-    Some((digit as u8 - b'0', has_cursor, has_checkbox))
+    Some((
+        digit as u8 - b'0',
+        has_cursor,
+        has_checkbox,
+        rest.to_ascii_lowercase(),
+    ))
+}
+
+/// Parse a numbered TUI chooser row (`[>❯›▸▶]? [1-9]. [checkbox]? <text>`), returning
+/// `(option_number, has_cursor_marker, has_checkbox_marker)`.
+fn parse_question_option_line(line: &str) -> Option<(u8, bool, bool)> {
+    let (num, has_cursor, has_checkbox, _) = strip_option_prefix_and_checkbox(line)?;
+    Some((num, has_cursor, has_checkbox))
 }
 
 fn line_is_question_header_or_tabs(line: &str) -> bool {
@@ -464,40 +556,16 @@ fn line_is_question_header_or_tabs(line: &str) -> bool {
     is_q || is_tabs
 }
 
-/// Detect whether terminal screen text displays an interactive multi-choice / single-choice /
-/// Write-in question widget from AGY (`ask_question`), Claude Code (`AskUserQuestion`), or
-/// Codex CLI (`request_user_input`).
-///
-/// Walks bottom-up from an active selector footer in the bottom 4 non-empty lines to isolate ONLY
-/// the bottom-most chooser dialog so numbered lists earlier in scrollback never bleed in.
-pub fn detect_interactive_question_prompt(agent: AgentKind, text: &str) -> Option<&'static str> {
-    if agent == AgentKind::Shell || text.trim().is_empty() {
+fn parse_interactive_dialog<'a>(clean_lines: &'a [&'a str]) -> Option<ParsedInteractiveDialog<'a>> {
+    if clean_lines.len() < 3 {
         return None;
     }
-    if detect_folder_trust_prompt(agent, text).is_some()
-        || detect_codex_update_prompt(agent, text).is_some()
-    {
-        return None;
-    }
-    let clean = strip_ansi_escapes(text);
-    let non_empty: Vec<&str> = clean
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty())
-        .collect();
-    if non_empty.len() < 3 {
-        return None;
-    }
-    let window = &non_empty[non_empty.len().saturating_sub(32)..];
-    let bottom_start = window.len().saturating_sub(4);
-    let bottom4 = &window[bottom_start..];
+    let window = &clean_lines[clean_lines.len().saturating_sub(36)..];
+    let bottom4 = &window[window.len().saturating_sub(4)..];
     if has_bottom_chat_composer_chrome(bottom4) {
         return None;
     }
-    let footer_rel = bottom4
-        .iter()
-        .rposition(|l| is_interactive_question_footer(l))?;
-    let footer_idx = bottom_start + footer_rel;
+    let (footer_idx, footer_lower) = find_interactive_menu_footer(window)?;
     let raw_body = &window[..footer_idx];
     if raw_body.is_empty() {
         return None;
@@ -537,24 +605,156 @@ pub fn detect_interactive_question_prompt(agent: AgentKind, text: &str) -> Optio
 
     let mut option_count = 0usize;
     let mut has_cursor_or_checkbox = false;
+    let mut option_texts_lower = Vec::new();
     for line in body {
-        if let Some((_, cur, chk)) = parse_question_option_line(line) {
+        if let Some((_, cur, chk, text_lower)) = strip_option_prefix_and_checkbox(line) {
             option_count += 1;
             if cur || chk {
                 has_cursor_or_checkbox = true;
             }
+            option_texts_lower.push(text_lower);
         }
     }
 
-    let fl = window[footer_idx].to_ascii_lowercase();
-    let has_header = body.iter().any(|l| line_is_question_header_or_tabs(l));
+    Some(ParsedInteractiveDialog {
+        body,
+        footer_lower,
+        option_count,
+        has_cursor_or_checkbox,
+        option_texts_lower,
+    })
+}
+
+fn is_permission_dialog(dialog: &ParsedInteractiveDialog<'_>) -> bool {
+    if dialog.option_count < 2 || !dialog.has_cursor_or_checkbox {
+        return false;
+    }
+    let has_question_header = dialog
+        .body
+        .iter()
+        .any(|l| line_is_question_header_or_tabs(l));
+    let fl = &dialog.footer_lower;
+    let has_footer_perm_cue = fl.contains("tab amend")
+        || fl.contains("tab to amend")
+        || fl.contains("edit/expand")
+        || fl.contains("ctrl+g");
+    let has_strong_body_cue = dialog.body.iter().any(|l| {
+        let ll = l.to_ascii_lowercase();
+        ll.contains("run this command?")
+            || ll.contains("requesting permission")
+            || ll.contains("do you want to proceed")
+            || ll.contains("do you want to run")
+            || ll.contains("would you like to run")
+            || ll.contains("allow this command")
+            || ll.contains("allow this tool")
+            || ll.contains("allow execution")
+            || ll.contains("approve this command")
+            || ll.contains("approve tool")
+            || ll.contains("permission required")
+            || ll.contains("execute this command?")
+            || ll.trim() == "run command?"
+    });
+    let has_reason_line = dialog
+        .body
+        .iter()
+        .any(|l| l.trim_start().to_ascii_lowercase().starts_with("reason:"));
+    let has_perm_framing =
+        has_footer_perm_cue || has_strong_body_cue || (!has_question_header && has_reason_line);
+    if !has_perm_framing {
+        return false;
+    }
+    let has_approve_option = dialog.option_texts_lower.iter().any(|opt| {
+        opt.starts_with("yes")
+            || opt.starts_with("allow")
+            || opt.starts_with("always allow")
+            || opt.starts_with("approve")
+            || opt.starts_with("run ")
+            || opt.starts_with("run,")
+            || opt == "run"
+            || opt.starts_with("proceed")
+            || opt.starts_with("confirm")
+            || opt.starts_with("accept")
+            || opt.starts_with("grant")
+    });
+    let has_reject_option = dialog.option_texts_lower.iter().any(|opt| {
+        opt.starts_with("no")
+            || opt.starts_with("deny")
+            || opt.starts_with("reject")
+            || opt.starts_with("cancel")
+            || opt.starts_with("decline")
+            || opt.starts_with("abort")
+    });
+    has_approve_option && has_reject_option
+}
+
+/// Detect whether terminal screen text displays an interactive command/tool permission approval
+/// prompt (e.g. AGY `Command / Reason: / Requesting permission for: / Run this command?`,
+/// Claude `Do you want to proceed?`, or Codex command approval).
+pub fn detect_interactive_permission_prompt(agent: AgentKind, text: &str) -> Option<&'static str> {
+    if agent == AgentKind::Shell || text.trim().is_empty() {
+        return None;
+    }
+    if detect_folder_trust_prompt(agent, text).is_some()
+        || detect_codex_update_prompt(agent, text).is_some()
+    {
+        return None;
+    }
+    let clean = strip_ansi_escapes(text);
+    let non_empty: Vec<&str> = clean
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    let dialog = parse_interactive_dialog(&non_empty)?;
+    if !is_permission_dialog(&dialog) {
+        return None;
+    }
+    Some(match agent {
+        AgentKind::Agy => "command permission awaiting approval in AGY",
+        AgentKind::Claude => "command permission awaiting approval in Claude",
+        AgentKind::Codex => "command permission awaiting approval in Codex",
+        AgentKind::Shell => unreachable!(),
+    })
+}
+
+/// Detect whether terminal screen text displays an interactive multi-choice / single-choice /
+/// Write-in question widget from AGY (`ask_question`), Claude Code (`AskUserQuestion`), or
+/// Codex CLI (`request_user_input`).
+///
+/// Walks bottom-up from an active selector footer near the bottom of the capture to isolate ONLY
+/// the bottom-most chooser dialog so numbered lists earlier in scrollback never bleed in.
+pub fn detect_interactive_question_prompt(agent: AgentKind, text: &str) -> Option<&'static str> {
+    if agent == AgentKind::Shell || text.trim().is_empty() {
+        return None;
+    }
+    if detect_folder_trust_prompt(agent, text).is_some()
+        || detect_codex_update_prompt(agent, text).is_some()
+    {
+        return None;
+    }
+    let clean = strip_ansi_escapes(text);
+    let non_empty: Vec<&str> = clean
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    let dialog = parse_interactive_dialog(&non_empty)?;
+    if is_permission_dialog(&dialog) {
+        return None;
+    }
+
+    let fl = &dialog.footer_lower;
+    let has_header = dialog
+        .body
+        .iter()
+        .any(|l| line_is_question_header_or_tabs(l));
     let footer_allows_writein =
         (fl.contains("submit") || fl.contains("confirm") || fl.contains("select"))
             && (fl.contains("esc")
                 || fl.contains("back")
                 || fl.contains("cancel")
                 || fl.contains("notes"));
-    let has_writein_cue = body.iter().any(|l| {
+    let has_writein_cue = dialog.body.iter().any(|l| {
         let lt = l.trim_start();
         let ll = lt.to_ascii_lowercase();
         lt.starts_with('>')
@@ -567,7 +767,7 @@ pub fn detect_interactive_question_prompt(agent: AgentKind, text: &str) -> Optio
     });
     let active_writein = has_header && footer_allows_writein && has_writein_cue;
 
-    if (option_count >= 2 && has_cursor_or_checkbox) || active_writein {
+    if (dialog.option_count >= 2 && dialog.has_cursor_or_checkbox) || active_writein {
         Some(match agent {
             AgentKind::Agy => "interactive question awaiting selection in AGY",
             AgentKind::Claude => "interactive question awaiting selection in Claude",
@@ -580,8 +780,8 @@ pub fn detect_interactive_question_prompt(agent: AgentKind, text: &str) -> Optio
 }
 
 /// True when `reason` matches any of the static heuristic interactive/startup prompt strings
-/// produced by [`detect_folder_trust_prompt`], [`detect_codex_update_prompt`], or
-/// [`detect_interactive_question_prompt`].
+/// produced by [`detect_folder_trust_prompt`], [`detect_codex_update_prompt`],
+/// [`detect_interactive_permission_prompt`], or [`detect_interactive_question_prompt`].
 pub fn is_heuristic_interactive_prompt_reason(reason: Option<&str>) -> bool {
     matches!(
         reason.map(str::trim),
@@ -591,6 +791,9 @@ pub fn is_heuristic_interactive_prompt_reason(reason: Option<&str>) -> bool {
                 | "claude waiting for mcp server approval"
                 | "agy waiting for folder trust approval"
                 | "codex waiting on update prompt"
+                | "command permission awaiting approval in AGY"
+                | "command permission awaiting approval in Claude"
+                | "command permission awaiting approval in Codex"
                 | "interactive question awaiting selection in AGY"
                 | "interactive question awaiting selection in Claude"
                 | "interactive question awaiting selection in Codex"
@@ -600,10 +803,12 @@ pub fn is_heuristic_interactive_prompt_reason(reason: Option<&str>) -> bool {
 }
 
 /// Detect any interactive blocking prompt (folder-trust confirmation, Codex `Update available`,
-/// or active question chooser across Claude/Codex/AGY) where L2 text injection must be blocked.
+/// interactive command/tool permission approval, or active question chooser across
+/// Claude/Codex/AGY) where L2 text injection must be blocked.
 pub fn detect_blocking_startup_prompt(agent: AgentKind, text: &str) -> Option<&'static str> {
     detect_folder_trust_prompt(agent, text)
         .or_else(|| detect_codex_update_prompt(agent, text))
+        .or_else(|| detect_interactive_permission_prompt(agent, text))
         .or_else(|| detect_interactive_question_prompt(agent, text))
 }
 
@@ -670,7 +875,7 @@ pub fn adaptive_paste_settle_ms(base_ms: u64, text: &str) -> u64 {
 /// True when `line` is a horizontal TUI divider rule (e.g. `──────` bordering an input box).
 fn is_tui_divider_line(line: &str) -> bool {
     let t = line.trim();
-    t.chars().count() >= 8
+    t.chars().count() >= 4
         && t.chars().all(|c| {
             matches!(
                 c,

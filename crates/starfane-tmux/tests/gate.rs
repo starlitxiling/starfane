@@ -8,11 +8,11 @@ use starfane_proto::{AgentKind, GateCheck, PaneId, PaneResolution, SessionState,
 use starfane_tmux::{
     adaptive_paste_settle_ms, check_injection_gate, check_injection_gate_with_screen,
     detect_blocking_startup_prompt, detect_codex_update_prompt, detect_folder_trust_prompt,
-    detect_interactive_question_prompt, is_bare_slash_command,
-    is_heuristic_interactive_prompt_reason, is_paste_stuck_in_prompt, is_user_watching,
-    parse_client_line, parse_clients, parse_pane_line, parse_panes, pid_ancestors, resolve_pane,
-    validate_pointer_text, ClientInfo, GateConfig, PaneHint, PaneInfo, PaneStatus, SpawnWindow,
-    Tmux, TmuxError, FIELD_SEP,
+    detect_interactive_permission_prompt, detect_interactive_question_prompt,
+    is_bare_slash_command, is_heuristic_interactive_prompt_reason, is_paste_stuck_in_prompt,
+    is_user_watching, parse_client_line, parse_clients, parse_pane_line, parse_panes,
+    pid_ancestors, resolve_pane, validate_pointer_text, ClientInfo, GateConfig, PaneHint, PaneInfo,
+    PaneStatus, SpawnWindow, Tmux, TmuxError, FIELD_SEP,
 };
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -2223,4 +2223,123 @@ Waiting for next prompt
     assert!(!is_heuristic_interactive_prompt_reason(Some(
         "hook reported permission timeout"
     )));
+}
+
+#[test]
+fn detect_interactive_permission_prompts_and_negative_guards() {
+    let agy_cmd_perm = "\
+Command
+────────────────────────────────────────────────────────────────────────────────
+
+  Reason: Check the starfane API health and sessions endpoint cleanly without
+  shell injection errors.
+
+  Requesting permission for:
+    curl -s http://127.0.0.1:7878/api/sessions | python3 -c \"import sys, json; print(len(json.load(sys.stdin)))\"
+
+Run this command?
+
+> 1. Yes, run command
+  2. Yes, and allow this command pattern in this workspace
+  3. Always allow commands from `starfane` workspace (or similar)
+  4. No, cancel
+
+  ↑/↓ Navigate · tab Amend · ctrl+g edit/expand command
+esc to cancel                         auto · Gemini 4 Neon · high
+";
+    assert_eq!(
+        detect_interactive_permission_prompt(AgentKind::Agy, agy_cmd_perm),
+        Some("command permission awaiting approval in AGY")
+    );
+    assert_eq!(
+        detect_interactive_question_prompt(AgentKind::Agy, agy_cmd_perm),
+        None,
+        "permission approval modal must not double-classify as an ask_question prompt"
+    );
+    assert_eq!(
+        detect_blocking_startup_prompt(AgentKind::Agy, agy_cmd_perm),
+        Some("command permission awaiting approval in AGY")
+    );
+    assert!(is_heuristic_interactive_prompt_reason(Some(
+        "command permission awaiting approval in AGY"
+    )));
+    assert_eq!(
+        detect_interactive_permission_prompt(AgentKind::Shell, agy_cmd_perm),
+        None
+    );
+
+    // Claude / Codex command permission prompts also classify as interactive permissions.
+    let claude_perm = "\
+Bash command
+
+  git status --short
+  Do you want to proceed?
+
+❯ 1. Yes
+  2. Yes, and don't ask again for git status commands in ~/Work/workflow
+  3. No
+
+Esc to cancel · Tab to amend
+";
+    assert_eq!(
+        detect_interactive_permission_prompt(AgentKind::Claude, claude_perm),
+        Some("command permission awaiting approval in Claude")
+    );
+
+    // Negative guard: normal ask_question with Yes / No options stays NeedsInput (Question), not Permission.
+    let agy_yes_no_question = "\
+Question
+────────────────────────────────────────────────────────────────────────────────
+
+Question 1/2: Enable FTP backup mode?
+
+> 1. Yes
+  2. No
+  3. Write-in...
+
+  ↑/↓ Navigate · → Next · enter Submit · esc Skip
+esc to cancel
+";
+    assert_eq!(
+        detect_interactive_permission_prompt(AgentKind::Agy, agy_yes_no_question),
+        None
+    );
+    assert_eq!(
+        detect_interactive_question_prompt(AgentKind::Agy, agy_yes_no_question),
+        Some("interactive question awaiting selection in AGY")
+    );
+
+    // Real AGY screenshot capture with wrapped underscore divider lines and 3-line bottom footer.
+    let agy_cmd_perm_screenshot = "\
+Command
+____________________________________________________________________________________________________
+______
+
+Reason: The command permanently deletes pre-existing application files, user data,
+preferences, and a DMG file outside the workspace using rm -rf.
+Requesting permission for:
+  setopt null_glob
+
+  echo \"=== 1. Check if MuMu/Unlock touched /etc/hosts or LaunchAgents/Daemons recently ===\"
+  ls -la /etc/hosts
+  … (38 lines hidden)
+
+Run this command?
+> 1. Yes, run command
+  2. Yes, and always allow in this conversation for commands that start with 'setopt'
+  3. Yes, and always allow for commands that start with 'setopt' (Persist to settings.json)
+  4. No, cancel
+
+  ↑/↓ Navigate · tab Amend · ctrl+g edit/expand command
+esc to cancel
+auto · Gemini 4 Neon · high
+";
+    assert_eq!(
+        detect_interactive_permission_prompt(AgentKind::Agy, agy_cmd_perm_screenshot),
+        Some("command permission awaiting approval in AGY")
+    );
+    assert_eq!(
+        detect_interactive_question_prompt(AgentKind::Agy, agy_cmd_perm_screenshot),
+        None
+    );
 }

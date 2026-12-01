@@ -147,8 +147,9 @@ pub fn validate_interactive_key(key: &str) -> Result<&'static str, TmuxError> {
         "8" => Ok("8"),
         "9" => Ok("9"),
         "C-c" => Ok("C-c"),
+        "C-g" => Ok("C-g"),
         _ => Err(TmuxError::InvalidRequest(format!(
-            "unsupported interactive key {key:?}; allowed: Enter, Escape, Up, Down, Left, Right, Tab, Space, Backspace, y, n, 1..9, C-c"
+            "unsupported interactive key {key:?}; allowed: Enter, Escape, Up, Down, Left, Right, Tab, Space, Backspace, y, n, 1..9, C-c, C-g"
         ))),
     }
 }
@@ -264,6 +265,7 @@ mod tests {
             assert_eq!(validate_interactive_key(d).unwrap(), d);
         }
         assert_eq!(validate_interactive_key("C-c").unwrap(), "C-c");
+        assert_eq!(validate_interactive_key("C-g").unwrap(), "C-g");
 
         for bad in [
             "",

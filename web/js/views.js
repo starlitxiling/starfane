@@ -158,6 +158,107 @@ export function renderInteractivePromptBar(s, opts = {}) {
     }, spec.label);
   };
 
+  if (parsed && parsed.kind === 'permission') {
+    const optionsListEl = parsed.options.length > 0
+      ? h('div', {
+        class: 'prompt-choice-list',
+        role: 'radiogroup',
+        'aria-label': parsed.title,
+      }, parsed.options.map((opt) => {
+        const isOptBusy = UI.busy.has(`key:${sid}:opt:${opt.index}`);
+        return h('button', {
+          type: 'button',
+          class: `prompt-choice-opt${opt.active ? ' is-active' : ''}${isOptBusy ? ' is-busy' : ''}`,
+          'data-choice-idx': String(opt.index),
+          'data-prompt-sid': sid,
+          role: 'radio',
+          'aria-checked': opt.active ? 'true' : 'false',
+          disabled: !canSend || sessionBusy,
+          onclick: () => {
+            const delta = opt.index - parsed.activeIndex;
+            const arrows = delta > 0 ? Array(delta).fill('Down') : Array(-delta).fill('Up');
+            const shortOpt = opt.label.length > 28 ? `${opt.label.slice(0, 28)}…` : opt.label;
+            sendSessionKeysApi(sid, {
+              keys: [...arrows, 'Enter'],
+              busyTag: `opt:${opt.index}`,
+              toastLabel: L(`已选择：${shortOpt}`, `Selected: ${shortOpt}`),
+            });
+          },
+        },
+        h('span', { class: 'prompt-choice-box is-radio' }, String(opt.number)),
+        h('span', { class: 'prompt-choice-main' },
+          h('span', { class: 'prompt-choice-label-row' },
+            h('span', { class: 'prompt-choice-label' }, opt.label),
+            opt.recommended ? span('tag prompt-rec-tag', L('推荐', 'Recommended')) : null),
+          opt.description ? h('span', { class: 'prompt-choice-desc' }, opt.description) : null),
+        opt.active ? span('prompt-choice-cur', L('当前行', 'Cursor')) : null);
+      }))
+      : null;
+
+    const footerEl = h('div', { class: 'prompt-choice-footer' },
+      (parsed.actions.hasAmend || parsed.actions.hasExpand)
+        ? h('div', { class: 'prompt-choice-nav' },
+          parsed.actions.hasAmend
+            ? makeKeyBtn({ key: 'Tab', label: L('修改 (Tab)', 'Amend (Tab)'), cls: 'sm prompt-action-btn', title: L('发送 Tab 键修改授权范围或补充意见', 'Send Tab to amend permission scope') })
+            : null,
+          parsed.actions.hasExpand
+            ? makeKeyBtn({ key: 'C-g', label: L('展开/编辑 (Ctrl+G)', 'Expand / Edit (Ctrl+G)'), cls: 'sm prompt-action-btn', title: L('发送 Ctrl+G 展开或编辑完整命令', 'Send Ctrl+G to expand or edit full command') })
+            : null)
+        : null,
+      h('div', { class: 'prompt-choice-submit' },
+        makeKeyBtn({ key: 'Escape', label: L('取消 (Esc)', 'Cancel (Esc)'), cls: 'sm prompt-action-btn is-cancel', title: L('发送 Esc 取消执行', 'Send Escape to cancel') }),
+        makeKeyBtn({
+          key: 'Enter',
+          label: L('↵ 确认执行 (Enter)', '↵ Confirm (Enter)'),
+          cls: 'primary sm prompt-action-btn is-confirm',
+          title: L('发送 Enter 确认当前选项', 'Send Enter to confirm current option'),
+        })));
+
+    const rawFallbackSpecs = [
+      { key: 'Up', label: '↑', cls: 'xs prompt-action-btn', title: L('方向上键 (Up)', 'Up arrow') },
+      { key: 'Down', label: '↓', cls: 'xs prompt-action-btn', title: L('方向下键 (Down)', 'Down arrow') },
+      { key: 'Tab', label: 'Tab', cls: 'xs prompt-action-btn', title: L('Tab 修改 (Amend)', 'Tab (Amend)') },
+      { key: 'C-g', label: 'Ctrl+G', cls: 'xs prompt-action-btn', title: L('展开或编辑命令 (Ctrl+G)', 'Expand/edit command (Ctrl+G)') },
+      { key: 'Enter', label: 'Enter', cls: 'xs prompt-action-btn', title: L('回车确认 (Enter)', 'Enter') },
+      { key: 'Escape', label: 'Esc', cls: 'xs prompt-action-btn is-cancel', title: L('Esc 取消', 'Escape') },
+    ];
+    const rawPreviewEl = snippet
+      ? h('pre', { class: 'prompt-action-preview', 'aria-label': L('终端原始预览', 'Raw terminal preview') }, snippet)
+      : null;
+    const rawDetailsEl = h('details', { class: 'prompt-raw-details' },
+      h('summary', { class: 'prompt-raw-summary' }, L('终端按键与原始预览', 'Raw keys & terminal preview')),
+      h('div', { class: 'prompt-raw-body' },
+        h('div', { class: 'prompt-raw-keys' }, rawFallbackSpecs.map(makeKeyBtn)),
+        rawPreviewEl));
+
+    return h('div', {
+      class: `prompt-action-card prompt-choice-card prompt-perm-card is-${variant}`,
+      role: 'region',
+      'aria-label': L('终端命令权限审批卡片', 'Interactive command permission prompt'),
+      'data-prompt-bar-sid': sid,
+    },
+    h('div', { class: 'prompt-action-head' },
+      h('div', { class: 'prompt-action-title-wrap' },
+        h('i', { class: 'dot dot-needs_permission', 'aria-hidden': 'true' }),
+        h('strong', { class: 'prompt-action-title' }, L('等待命令权限审批', 'Command permission required'))),
+      h('div', { class: 'prompt-choice-badges' },
+        span('tag prompt-choice-step', L('权限审批', 'Permission')),
+        parsed.header ? span('tag prompt-choice-mode', parsed.header) : null)),
+    parsed.reason
+      ? h('div', { class: 'prompt-perm-reason' }, h('strong', null, L('原因：', 'Reason: ')), parsed.reason)
+      : null,
+    parsed.commandPreview
+      ? h('pre', { class: 'prompt-perm-cmd', 'aria-label': L('待授权命令预览', 'Command preview') }, parsed.commandPreview)
+      : null,
+    h('div', { class: 'prompt-choice-q' }, parsed.title),
+    !canSend
+      ? h('div', { class: 'prompt-action-nopane' }, L('当前会话未绑定终端 pane，无法发送交互选择', 'No terminal pane attached — interactive selection unavailable'))
+      : null,
+    optionsListEl,
+    footerEl,
+    rawDetailsEl);
+  }
+
   if (parsed && parsed.kind === 'question') {
     const writeInState = UI.promptWriteIn.get(sid);
     const showWriteIn = Boolean(parsed.inWriteInMode || writeInState?.open);

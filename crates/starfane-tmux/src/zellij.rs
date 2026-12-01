@@ -583,6 +583,7 @@ fn map_interactive_key_for_zellij(key: &str) -> Result<&'static str, TmuxError> 
         "Space" => Ok("Space"),
         "Backspace" => Ok("Backspace"),
         "C-c" => Ok("Ctrl c"),
+        "C-g" => Ok("Ctrl g"),
         "y" => Ok("y"),
         "n" => Ok("n"),
         "1" => Ok("1"),

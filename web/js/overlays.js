@@ -141,6 +141,7 @@ export function openDrawer(kind, params) {
 
 export function closeDrawer() {
   UI.drawer = null;
+  lastDrawerSig = '';
   APP.schedule();
 }
 
@@ -231,17 +232,65 @@ export function closeModal() {
   APP.schedule();
 }
 
+let lastDrawerSig = '';
+
+function computeDrawerSig(d) {
+  const lang = getLang();
+  const busySig = [...UI.busy].sort().join(',');
+  if (d.kind === 'session') {
+    const s = S.sessions.get(d.sessionId);
+    const ho = S.handoffs.get(d.sessionId);
+    const evs = (S.activity || []).filter((e) => e.session_id === d.sessionId || (s?.pane && e.pane === s.pane)).slice(0, 15);
+    return `session|${lang}|${d.sessionId}|${s?.state || ''}|${s?.last_event_ms || 0}|${s?.last_error || ''}|${s?.tmux_target || ''}|${s?.pane || ''}|${s?.suspended_at_ms || 0}|${s?.metrics?.context_used_tokens || 0}|${s?.metrics?.total_output_tokens || 0}|${ho?.state || ''}|${ho?.items?.length || 0}|${evs.map((e) => e.id).join(',')}|${busySig}`;
+  }
+  if (d.kind === 'terminal') {
+    const dMode = UI.drawerPvLines;
+    const pv = S.previews.get(pvKeyOf(d.pane, dMode));
+    return `terminal|${lang}|${d.pane}|${dMode}|${pv?.state || ''}|${pv?.updatedMs || 0}|${pv?.staleErr || ''}|${pv?.err || ''}|${pv?.text?.length || 0}`;
+  }
+  if (d.kind === 'artifact') {
+    const a = S.artifacts.get(d.artifactId);
+    return `artifact|${lang}|${d.artifactId}|${a?.state || ''}|${a?.err || ''}|${a?.data ? 1 : 0}`;
+  }
+  if (d.kind === 'finding') {
+    const rev = S.reviews.get(d.reviewId);
+    const af = rev?.findings?.find((x) => x.finding.id === d.findingId);
+    return `finding|${lang}|${d.reviewId}|${d.findingId}|${d.dropped ? 1 : 0}|${af?.falsifier?.verdict || ''}|${af?.feedback ? 1 : 0}|${busySig}`;
+  }
+  if (d.kind === 'pipeline') {
+    const p = S.pipelines.get(d.pipelineId);
+    return `pipeline|${lang}|${d.pipelineId}|${p?.status || ''}|${p?.updated_ms || 0}`;
+  }
+  if (d.kind === 'outline') {
+    const s = S.sessions.get(d.sessionId) || currentSession();
+    const prompts = s ? APP.collectUserPrompts(s) : [];
+    const lastP = prompts[prompts.length - 1];
+    return `outline|${lang}|${s?.session_id || ''}|${prompts.length}|${lastP?.idx ?? ''}:${lastP?.ts_ms ?? ''}`;
+  }
+  if (d.kind === 'paste') {
+    const list = UI.attachments.get(d.sessionId) || [];
+    const att = list.find((x) => x.id === d.attachmentId);
+    return `paste|${lang}|${d.sessionId}|${d.attachmentId}|${att?.bytes || 0}|${att?.lines || 0}|${att?.path || ''}`;
+  }
+  return `${d.kind}|${lang}`;
+}
+
 export function renderDrawer() {
   const root = $('#drawer-root');
   if (!UI.drawer) {
+    lastDrawerSig = '';
     root.className = 'drawer-root';
     root.setAttribute('aria-hidden', 'true');
     root.replaceChildren();
     return;
   }
+  const d = UI.drawer;
+  const sig = computeDrawerSig(d);
+  if (root.classList.contains('open') && lastDrawerSig === sig) return;
+  lastDrawerSig = sig;
+  const openDetailKeys = new Set([...root.querySelectorAll('details[data-k][open]')].map((x) => x.dataset.k));
   root.className = 'drawer-root open';
   root.setAttribute('aria-hidden', 'false');
-  const d = UI.drawer;
   let title = L('详情检查器', 'Inspector');
   let sub = '';
   let body = null;
@@ -311,6 +360,11 @@ export function renderDrawer() {
         h('div', { class: 'grow' }, h('h3', null, title), sub ? h('div', { class: 'muted mono', style: 'font-size:12px;margin-top:2px' }, sub) : null),
         btn(L('关闭', 'Close'), { cls: 'ghost sm', onclick: closeDrawer })),
       h('div', { class: 'drawer-body' }, body)));
+  if (openDetailKeys.size) {
+    for (const det of root.querySelectorAll('details[data-k]')) {
+      if (openDetailKeys.has(det.dataset.k)) det.open = true;
+    }
+  }
 }
 
 function drawerOutline(s, prompts) {
@@ -564,7 +618,7 @@ function drawerSession(s) {
     evs.length ? h('div', { class: 'stack-xs' },
       h('div', { class: 'sec-h' }, L(`近期实时事件（${evs.length}）`, `Recent Events (${evs.length})`)),
       evs.map((e) => h('div', { class: 'row', style: 'font-size:12.5px' }, span('mono dim', clock(e.ts_ms)), span('tag', e.kind), span('muted trunc grow', e.detail?.error || e.detail?.tool_summary || e.detail?.last_message || e.native_event || '')))) : null,
-    h('details', null, h('summary', null, L('查看原始 Session JSON', 'Raw Session JSON')), h('pre', { class: 'code-block' }, JSON.stringify(s, null, 2))));
+    h('details', { 'data-k': 'raw-sess-json' }, h('summary', null, L('查看原始 Session JSON', 'Raw Session JSON')), h('pre', { class: 'code-block' }, JSON.stringify(s, null, 2))));
 }
 
 function drawerArtifact(id) {
@@ -617,7 +671,7 @@ function drawerArtifact(id) {
   return h('div', { class: 'stack' },
     h('div', { class: 'row' }, span('tag', d.kind || 'artifact'), hd.author ? [agentTag(hd.author.agent), modelTag(hd.author.model)] : null, hd.commit ? span('mono muted', `@${short(hd.commit, 8)}`) : null),
     content,
-    h('details', null, h('summary', null, L('查看原始 Artifact JSON', 'Raw Artifact JSON')), h('pre', { class: 'code-block' }, JSON.stringify(d, null, 2))));
+    h('details', { 'data-k': 'raw-art-json' }, h('summary', null, L('查看原始 Artifact JSON', 'Raw Artifact JSON')), h('pre', { class: 'code-block' }, JSON.stringify(d, null, 2))));
 }
 
 function drawerFinding(rev, af, dropped) {
@@ -674,7 +728,7 @@ function drawerPipeline(p) {
       [L('原始话术', 'Utterance'), p.source?.utterance || '—'],
       [L('创建时间', 'Created'), p.created_ms ? new Date(p.created_ms).toLocaleString(localeTag(), { hour12: false }) : '—'],
     ]),
-    h('details', null, h('summary', null, L('查看原始 Pipeline JSON', 'Raw Pipeline JSON')), h('pre', { class: 'code-block' }, JSON.stringify(p, null, 2))));
+    h('details', { 'data-k': 'raw-pipe-json' }, h('summary', null, L('查看原始 Pipeline JSON', 'Raw Pipeline JSON')), h('pre', { class: 'code-block' }, JSON.stringify(p, null, 2))));
 }
 
 function drawerPaste(sid, att) {
@@ -789,22 +843,36 @@ export function renderModal() {
     lastModalListSig = '';
     d.replaceChildren(renameHostModalBody());
   } else if (want === 'close-session') {
+    const sid = UI.closeSessionId || '';
+    const s = sid ? S.sessions.get(sid) : null;
+    const siblingsSig = s ? siblingSplitPanesOf(s).map((x) => `${x.session_id}:${x.tmux_target || ''}`).join(',') : '';
+    const sig = `close-session|${getLang()}|${sid}|${s?.state || ''}|${s?.pane || ''}|${canCloseSessionWindow(s) ? 1 : 0}|${siblingsSig}|${UI.busy.has(`close-session:${sid}`) ? 1 : 0}|${UI.busy.has(`suspend:${sid}`) ? 1 : 0}`;
+    if (wasOpen && lastModalKey === 'close-session' && lastModalCoreSig === sig) return;
     lastModalKey = 'close-session';
-    lastModalCoreSig = '';
+    lastModalCoreSig = sig;
     lastModalListSig = '';
     d.replaceChildren(closeSessionModalBody());
   } else if (want === 'suspend-fresh') {
+    const sid = UI.suspendFreshSessionId || '';
+    const s = sid ? S.sessions.get(sid) : null;
+    const sig = `suspend-fresh|${getLang()}|${sid}|${s?.state || ''}|${s?.pane || ''}|${canSuspendSession(s) ? 1 : 0}|${UI.busy.has(`suspend:${sid}`) ? 1 : 0}`;
+    if (wasOpen && lastModalKey === 'suspend-fresh' && lastModalCoreSig === sig) return;
     lastModalKey = 'suspend-fresh';
-    lastModalCoreSig = '';
+    lastModalCoreSig = sig;
     lastModalListSig = '';
     d.replaceChildren(suspendFreshModalBody());
   } else if (want === 'usage') {
-    lastModalKey = 'usage';
-    lastModalCoreSig = '';
-    lastModalListSig = '';
     const tab = UI.usageTab === 'quota' ? 'quota' : 'tokens';
+    const hid = S.quotaHost || 'local';
+    const qSnap = S.quotaByHost.get(hid);
+    const sig = tab === 'quota'
+      ? `usage|quota|${getLang()}|${hid}|${qSnap?.updated_ms || 0}|${S.quotaErrByHost.get(hid) || ''}|${[...S.quotaLoading].sort().join(',')}|${S.hosts.size}`
+      : `usage|tokens|${getLang()}|${S.usageDays || 14}|${S.usageState}|${S.usageErr || ''}|${S.usageSelDate || ''}|${S.usage?.daily?.length || 0}|${S.usage?.today?.total_tokens ?? ''}|${S.usage?.range_totals?.total_tokens ?? ''}`;
+    if (wasOpen && lastModalKey === 'usage' && lastModalCoreSig === sig) return;
+    lastModalKey = 'usage';
+    lastModalCoreSig = sig;
+    lastModalListSig = '';
     if (tab === 'quota') {
-      const hid = S.quotaHost || 'local';
       if (!S.quotaByHost.has(hid) && !S.quotaLoading.has(`${hid}:all`) && !S.quotaErrByHost.has(hid)) {
         loadQuotaCache(hid);
       }

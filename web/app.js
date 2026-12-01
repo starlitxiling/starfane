@@ -44,6 +44,7 @@ import {
   connState,
   currentSession,
   enc,
+  hashStr,
   isFinished,
   muted,
   notifyTopSig,
@@ -54,7 +55,7 @@ import {
   rootSessions,
   systemTheme,
 } from './js/store.js';
-import { renderTop } from './js/topbar.js';
+import { renderTop, syncConnTitle } from './js/topbar.js';
 import { viewInbox, viewPipelines, viewReviews } from './js/views.js';
 import {
   ackSessionError,
@@ -73,6 +74,7 @@ let dirtyWhileHidden = false;
 let dirtyWhileComposing = false;
 let composing = false;
 let lastTopSig = '';
+let lastNonWsViewSig = '';
 let lastDrawerMounted = false;
 let lastModalWant = null;
 
@@ -109,7 +111,39 @@ function computeTopSig(alerts) {
   );
   const upMin = S.uptimeMs != null ? Math.floor(S.uptimeMs / 60000) : -1;
   const localQuotaTs = S.quotaByHost.get('local')?.updated_ms || 0;
-  return `${getLang()}|${resolvedTheme()}|${UI.themePref}|${UI.themeMenu ? 1 : 0}|${systemTheme()}|${UI.view}|${cs}|${S.conn}|${S.restarting ? 1 : 0}|${S.uiUpdateAvailable ? 1 : 0}|${S.version}|${S.lastSeq}|${upMin}|${liveSessions}|${alerts}|${activePipes}|${pendingVerdicts}|${localQuotaTs}|${S.quotaLoading.size}|${notifyTopSig()}`;
+  const todayTok = S.todayUsage?.total_tokens ?? '';
+  const todayIn = S.todayUsage?.input_tokens ?? '';
+  const todayOut = S.todayUsage?.output_tokens ?? '';
+  return `${getLang()}|${resolvedTheme()}|${UI.themePref}|${UI.themeMenu ? 1 : 0}|${systemTheme()}|${UI.view}|${cs}|${S.conn}|${S.restarting ? 1 : 0}|${S.uiUpdateAvailable ? 1 : 0}|${S.version}|${todayTok}|${todayIn}|${todayOut}|${upMin}|${liveSessions}|${alerts}|${activePipes}|${pendingVerdicts}|${localQuotaTs}|${S.quotaLoading.size}|${notifyTopSig()}`;
+}
+
+function computeNonWsViewSig() {
+  const busySig = [...UI.busy].sort().join(',');
+  const head = `${UI.view}|${getLang()}|${resolvedTheme()}|${S.authNeeded ? 1 : 0}|${S.loaded ? 1 : 0}|${S.loadError || ''}|${UI.arg || ''}|${busySig}|${S.artifacts.size}|${S.activity?.length || 0}`;
+  if (!S.loaded) return head;
+  if (UI.view === 'pipelines') {
+    const pSig = allPipelines().map((p) => {
+      const stages = Array.isArray(p.stages)
+        ? p.stages.map((st) => `${st?.id || ''}:${st?.status || ''}:${st?.session_id || ''}:${(st?.artifacts || []).length}`).join(',')
+        : '';
+      return `${p.id}:${p.status}:${p.current_stage || ''}:${p.updated_ms || 0}:${UI.selStage?.[p.id] || ''}:${stages}`;
+    }).join('|');
+    return hashStr(`${head}|${UI.pipeFilter}|${pSig}|${[...UI.open].sort().join(',')}`);
+  }
+  if (UI.view === 'reviews') {
+    const rSig = [...S.reviews.values()].map((r) => `${r.id}:${r.status || ''}:${(r.findings || []).map((f) => `${f.finding?.id}:${f.falsifier?.verdict || ''}:${f.feedback ? 1 : 0}`).join(';')}`).join('|');
+    return hashStr(`${head}|${UI.revTab}|${UI.precAgent}|${S.reviewsState}|${S.reviewsErr || ''}|${S.precisionState}|${S.precisionErr || ''}|${S.precision?.length || 0}|${rSig}|${[...UI.open].sort().join(',')}`);
+  }
+  const sessSig = rootSessions().map((s) => {
+    const tr = S.transcripts.get(s.session_id);
+    const lt = S.liveTails.get(s.session_id);
+    const pv = s.pane ? S.previews.get(pvKeyOf(s.pane)) : null;
+    const wi = UI.promptWriteIn.get(s.session_id);
+    return `${s.session_id}:${s.state}:${s.last_event_ms || 0}:${s.last_error || ''}:${s.pane || ''}:${tr?.liveTailUpdatedMs || tr?.updatedMs || 0}:${lt?.hash || ''}:${pv?.hash || ''}:${wi?.open ? 1 : 0}`;
+  }).join('|');
+  const pipeMin = allPipelines().map((p) => `${p.id}:${p.status}:${p.current_stage || ''}:${p.updated_ms || 0}`).join('|');
+  const revMin = [...S.reviews.values()].map((r) => `${r.id}:${(r.findings || []).filter((f) => f.falsifier?.verdict === 'needs_human' && !f.feedback).length}`).join('|');
+  return hashStr(`${head}|${alertCount()}|${sessSig}|${pipeMin}|${revMin}|${[...UI.open].sort().join(',')}`);
 }
 
 function renderView() {
@@ -121,9 +155,13 @@ function renderView() {
   if (el.className !== wantCls) el.className = wantCls;
   if (appEl) appEl.classList.toggle('is-ws-view', wantFull);
   if (isWs) {
+    lastNonWsViewSig = '';
     mountOrPatchWorkspace(el);
     return;
   }
+  const viewSig = computeNonWsViewSig();
+  if (viewSig === lastNonWsViewSig && el.firstChild) return;
+  lastNonWsViewSig = viewSig;
   let content;
   if (S.authNeeded && !S.loaded) {
     content = emptyState(
@@ -170,6 +208,8 @@ function rerender() {
   if (topSig !== lastTopSig || !UI.topShell) {
     lastTopSig = topSig;
     renderTop();
+  } else {
+    syncConnTitle();
   }
   renderView();
   if (UI.drawer || lastDrawerMounted) {
@@ -223,6 +263,7 @@ function openSession(id) {
   UI.selSession = id;
   UI.arg = id;
   UI.mobileSessionsOpen = false;
+  UI.mobileComposerToolsOpen = false;
   const s = S.sessions.get(id);
   if (s) loadSessionOutput(s, { silent: false });
   const wantHash = `#/workspace/${enc(id)}`;
@@ -233,6 +274,7 @@ function openSession(id) {
 function route() {
   const prevSid = UI.selSession;
   UI.mobileSessionsOpen = false;
+  UI.mobileComposerToolsOpen = false;
   const raw = location.hash.replace(/^#\/?/, '') || 'workspace';
   const slash = raw.indexOf('/');
   let v = slash === -1 ? raw : raw.slice(0, slash);
@@ -328,11 +370,13 @@ document.addEventListener('click', (e) => {
   if (UI.themeMenu && !e.target.closest('.theme-wrap')) { UI.themeMenu = false; schedule(); }
   if (UI.muteMenu && !e.target.closest('.mute-wrap')) { UI.muteMenu = false; schedule(); }
   if (UI.slash.open && !e.target.closest('.composer-card')) closeSlashMenu();
+  if (UI.mobileComposerToolsOpen && !e.target.closest('.composer-card')) { UI.mobileComposerToolsOpen = false; schedule(); }
 });
 window.addEventListener('hashchange', route);
 document.addEventListener('keydown', (e) => {
   if (e.key === 'Escape' && UI.themeMenu) { UI.themeMenu = false; schedule(); return; }
   if (e.key === 'Escape' && UI.muteMenu) { UI.muteMenu = false; schedule(); return; }
+  if (e.key === 'Escape' && UI.mobileComposerToolsOpen) { UI.mobileComposerToolsOpen = false; schedule(); return; }
   if (e.key === 'Escape' && UI.drawer) { closeDrawer(); return; }
   if (e.key === 'Escape' && UI.mobileSessionsOpen) { UI.mobileSessionsOpen = false; schedule(); return; }
   if (e.metaKey || e.ctrlKey || e.altKey) return;

@@ -245,7 +245,29 @@ export function sessionTotalTokens(m) {
   return Number.isFinite(tot) && tot > 0 ? tot : null;
 }
 
-export function buildTelemetryStrip(s) {
+export function patchTelemetryStripEl(el, s) {
+  if (!el) return el;
+  const sid = s?.session_id || '';
+  if (el.dataset.telSid !== sid) el.dataset.telSid = sid;
+  let refs = el._telRefs;
+  if (!refs) {
+    const emptyEl = span('ws-tel-empty ws-hidden', '');
+    const ctxTextEl = document.createTextNode('');
+    const ctxFillEl = h('i');
+    const ctxBarEl = h('span', { class: 'm-bar ws-hidden' }, ctxFillEl);
+    const ctxEl = h('span', { class: 'ws-tel-pill ws-hidden' }, ctxTextEl, ctxBarEl);
+    const usageBtn = h('button', {
+      type: 'button',
+      class: 'ws-tel-pill ws-tel-usage ws-hidden',
+      onclick: () => { UI.modal = 'usage'; APP.rerender(); },
+    });
+    const tpsEl = h('span', { class: 'ws-tel-pill ws-hidden' });
+    const ttftEl = h('span', { class: 'ws-tel-pill ws-hidden' });
+    refs = { emptyEl, ctxEl, ctxTextEl, ctxBarEl, ctxFillEl, usageBtn, tpsEl, ttftEl };
+    el._telRefs = refs;
+    el.replaceChildren(emptyEl, ctxEl, usageBtn, tpsEl, ttftEl);
+  }
+
   const m = s?.metrics;
   const pctVal = ctxPctOf(m);
   const tpsVal = tpsOf(m);
@@ -255,27 +277,89 @@ export function buildTelemetryStrip(s) {
   const hasUsed = isFin(m?.context_used_tokens);
   const hasWin = isFin(m?.context_window_tokens) && m.context_window_tokens > 0;
   const hasCtx = pctVal != null || hasUsed;
-  if (!hasCtx && tpsVal == null && ttftVal == null && totVal == null) {
-    return h('div', { class: 'ws-telemetry', 'data-tel-sid': s?.session_id || '' },
-      span('ws-tel-empty', L('遥测待采集', 'Telemetry pending')));
+  const isEmpty = !hasCtx && tpsVal == null && ttftVal == null && totVal == null;
+
+  refs.emptyEl.classList.toggle('ws-hidden', !isEmpty);
+  if (isEmpty) {
+    const emptyTxt = L('遥测待采集', 'Telemetry pending');
+    if (refs.emptyEl.textContent !== emptyTxt) refs.emptyEl.textContent = emptyTxt;
+    refs.ctxEl.classList.add('ws-hidden');
+    refs.usageBtn.classList.add('ws-hidden');
+    refs.tpsEl.classList.add('ws-hidden');
+    refs.ttftEl.classList.add('ws-hidden');
+    return el;
   }
-  let ctxText = '';
-  if (hasUsed && hasWin && pctVal != null) ctxText = `${L('上下文', 'CTX')} ${fmtTokens(m.context_used_tokens)} / ${fmtTokens(m.context_window_tokens)} · ${Math.round(pctVal)}%`;
-  else if (pctVal != null) ctxText = `${L('上下文', 'CTX')} ${Math.round(pctVal)}%`;
-  else if (hasUsed) ctxText = `${L('上下文', 'CTX')} ${fmtTokens(m.context_used_tokens)}`;
-  const ctxTipParts = [];
-  if (m?.source && m.source !== 'none') ctxTipParts.push(`${L('来源：', 'Source: ')}${metricsSrcLabel(m.source)}`);
-  if (isFin(m?.total_input_tokens) || isFin(m?.total_output_tokens)) {
-    ctxTipParts.push(L(`累计输入 ${fmtTokens(m?.total_input_tokens)} · 输出 ${fmtTokens(m?.total_output_tokens)}`, `Total in ${fmtTokens(m?.total_input_tokens)} · out ${fmtTokens(m?.total_output_tokens)}`));
+
+  if (hasCtx) {
+    let ctxText = '';
+    if (hasUsed && hasWin && pctVal != null) ctxText = `${L('上下文', 'CTX')} ${fmtTokens(m.context_used_tokens)} / ${fmtTokens(m.context_window_tokens)} · ${Math.round(pctVal)}%`;
+    else if (pctVal != null) ctxText = `${L('上下文', 'CTX')} ${Math.round(pctVal)}%`;
+    else if (hasUsed) ctxText = `${L('上下文', 'CTX')} ${fmtTokens(m.context_used_tokens)}`;
+    const ctxTipParts = [];
+    if (m?.source && m.source !== 'none') ctxTipParts.push(`${L('来源：', 'Source: ')}${metricsSrcLabel(m.source)}`);
+    if (isFin(m?.total_input_tokens) || isFin(m?.total_output_tokens)) {
+      ctxTipParts.push(L(`累计输入 ${fmtTokens(m?.total_input_tokens)} · 输出 ${fmtTokens(m?.total_output_tokens)}`, `Total in ${fmtTokens(m?.total_input_tokens)} · out ${fmtTokens(m?.total_output_tokens)}`));
+    }
+    const ctxCls = tone === 'high' ? ' ws-tel-high' : tone === 'warn' ? ' ws-tel-warn' : '';
+    const wantCtxClass = `ws-tel-pill${ctxCls}`;
+    if (refs.ctxEl.className !== wantCtxClass) refs.ctxEl.className = wantCtxClass;
+    const wantCtxTitle = ctxTipParts.join(' | ') || L('上下文容量', 'Context window');
+    if (refs.ctxEl.title !== wantCtxTitle) refs.ctxEl.title = wantCtxTitle;
+    if (refs.ctxTextEl.nodeValue !== ctxText) refs.ctxTextEl.nodeValue = ctxText;
+    if (pctVal != null) {
+      const wantBarCls = `m-bar${tone !== 'ok' ? ` m-${tone}` : ''}`;
+      if (refs.ctxBarEl.className !== wantBarCls) refs.ctxBarEl.className = wantBarCls;
+      const w = `${Math.max(0, Math.min(100, pctVal)).toFixed(1)}%`;
+      if (refs.ctxFillEl.style.width !== w) refs.ctxFillEl.style.width = w;
+    } else {
+      refs.ctxBarEl.classList.add('ws-hidden');
+    }
+  } else {
+    refs.ctxEl.classList.add('ws-hidden');
   }
-  const tpsTipParts = [];
-  if (isFin(m?.last_output_tokens) && isFin(m?.last_duration_ms)) {
-    tpsTipParts.push(L(`速度样本（含思考）：${fmtTokens(m.last_output_tokens)} tok / ${fmtMs(m.last_duration_ms)}`, `Speed sample (incl. thinking): ${fmtTokens(m.last_output_tokens)} tok / ${fmtMs(m.last_duration_ms)}`));
+
+  if (totVal != null) {
+    const totHit = isFin(m?.total_cache_read_tokens) && m.total_cache_read_tokens > 0
+      ? cacheHitRate(m?.total_input_tokens, m.total_cache_read_tokens)
+      : null;
+    const usageTipParts = [
+      L(`会话总消耗：${fmtTokens(totVal)} tokens`, `Session total: ${fmtTokens(totVal)} tokens`),
+      L(`输入 ${fmtTokens(m?.total_input_tokens || 0)} · 输出 ${fmtTokens(m?.total_output_tokens || 0)}`, `In ${fmtTokens(m?.total_input_tokens || 0)} · Out ${fmtTokens(m?.total_output_tokens || 0)}`),
+      ...(isFin(m?.total_cache_read_tokens) && m.total_cache_read_tokens > 0
+        ? [L(
+          `缓存命中 ${fmtTokens(m.total_cache_read_tokens)}${totHit != null ? `（命中率 ${fmtHitRate(totHit)}）` : ''}`,
+          `Cache read ${fmtTokens(m.total_cache_read_tokens)}${totHit != null ? ` (${fmtHitRate(totHit)} hit)` : ''}`,
+        )]
+        : []),
+      L('点击查看每日 Token 用量统计', 'Click to view daily token usage dashboard'),
+    ];
+    refs.usageBtn.classList.remove('ws-hidden');
+    const wantUsageTitle = usageTipParts.join(' | ');
+    if (refs.usageBtn.title !== wantUsageTitle) refs.usageBtn.title = wantUsageTitle;
+    const wantUsageText = L(`消耗 ${fmtTokens(totVal)}`, `Used ${fmtTokens(totVal)}`);
+    if (refs.usageBtn.textContent !== wantUsageText) refs.usageBtn.textContent = wantUsageText;
+  } else {
+    refs.usageBtn.classList.add('ws-hidden');
   }
-  if (ttftVal != null) tpsTipParts.push(L(`最近首字 TTFT：${fmtMs(ttftVal)}`, `Latest TTFT: ${fmtMs(ttftVal)}`));
-  if (m?.source && m.source !== 'none') tpsTipParts.push(`${L('来源：', 'Source: ')}${metricsSrcLabel(m.source)}`);
-  const ttftTipParts = [];
+
+  if (tpsVal != null) {
+    const tpsTipParts = [];
+    if (isFin(m?.last_output_tokens) && isFin(m?.last_duration_ms)) {
+      tpsTipParts.push(L(`速度样本（含思考）：${fmtTokens(m.last_output_tokens)} tok / ${fmtMs(m.last_duration_ms)}`, `Speed sample (incl. thinking): ${fmtTokens(m.last_output_tokens)} tok / ${fmtMs(m.last_duration_ms)}`));
+    }
+    if (ttftVal != null) tpsTipParts.push(L(`最近首字 TTFT：${fmtMs(ttftVal)}`, `Latest TTFT: ${fmtMs(ttftVal)}`));
+    if (m?.source && m.source !== 'none') tpsTipParts.push(`${L('来源：', 'Source: ')}${metricsSrcLabel(m.source)}`);
+    refs.tpsEl.classList.remove('ws-hidden');
+    const wantTpsTitle = tpsTipParts.join(' | ') || L('输出速度', 'Output speed');
+    if (refs.tpsEl.title !== wantTpsTitle) refs.tpsEl.title = wantTpsTitle;
+    const wantTpsText = `${tpsVal.toFixed(1)} tok/s`;
+    if (refs.tpsEl.textContent !== wantTpsText) refs.tpsEl.textContent = wantTpsText;
+  } else {
+    refs.tpsEl.classList.add('ws-hidden');
+  }
+
   if (ttftVal != null) {
+    const ttftTipParts = [];
     const turnCnt = Array.isArray(m?.recent_turns) ? m.recent_turns.length : 0;
     ttftTipParts.push(L(`最近首字延迟：${fmtMs(ttftVal)}`, `Latest TTFT: ${fmtMs(ttftVal)}`));
     if (isFin(m?.avg_ttft_ms) && m.avg_ttft_ms > 0) {
@@ -283,39 +367,23 @@ export function buildTelemetryStrip(s) {
     }
     ttftTipParts.push(L(`已记录回合：${turnCnt}`, `Recorded turns: ${turnCnt}`));
     if (m?.source && m.source !== 'none') ttftTipParts.push(`${L('来源：', 'Source: ')}${metricsSrcLabel(m.source)}`);
-  }
-  const totHit = totVal != null && isFin(m?.total_cache_read_tokens) && m.total_cache_read_tokens > 0
-    ? cacheHitRate(m?.total_input_tokens, m.total_cache_read_tokens)
-    : null;
-  const usageTipParts = totVal != null ? [
-    L(`会话总消耗：${fmtTokens(totVal)} tokens`, `Session total: ${fmtTokens(totVal)} tokens`),
-    L(`输入 ${fmtTokens(m?.total_input_tokens || 0)} · 输出 ${fmtTokens(m?.total_output_tokens || 0)}`, `In ${fmtTokens(m?.total_input_tokens || 0)} · Out ${fmtTokens(m?.total_output_tokens || 0)}`),
-    ...(isFin(m?.total_cache_read_tokens) && m.total_cache_read_tokens > 0
-      ? [L(
-        `缓存命中 ${fmtTokens(m.total_cache_read_tokens)}${totHit != null ? `（命中率 ${fmtHitRate(totHit)}）` : ''}`,
-        `Cache read ${fmtTokens(m.total_cache_read_tokens)}${totHit != null ? ` (${fmtHitRate(totHit)} hit)` : ''}`,
-      )]
-      : []),
-    L('点击查看每日 Token 用量统计', 'Click to view daily token usage dashboard'),
-  ] : [];
-  const ctxCls = tone === 'high' ? ' ws-tel-high' : tone === 'warn' ? ' ws-tel-warn' : '';
-  const ttftCls = ttftVal != null ? (() => {
     const t = ttftTone(ttftVal);
-    return t === 'fast' ? ' ttft-fast' : t === 'slow' ? ' ttft-slow' : '';
-  })() : '';
-  return h('div', { class: 'ws-telemetry', 'data-tel-sid': s?.session_id || '' },
-    hasCtx ? h('span', { class: `ws-tel-pill${ctxCls}`, title: ctxTipParts.join(' | ') || L('上下文容量', 'Context window') },
-      ctxText, pctVal != null ? ctxBar(pctVal, false) : null) : null,
-    totVal != null ? h('button', {
-      type: 'button',
-      class: 'ws-tel-pill ws-tel-usage',
-      title: usageTipParts.join(' | '),
-      onclick: () => { UI.modal = 'usage'; APP.rerender(); },
-    }, L(`消耗 ${fmtTokens(totVal)}`, `Used ${fmtTokens(totVal)}`)) : null,
-    tpsVal != null ? h('span', { class: 'ws-tel-pill', title: tpsTipParts.join(' | ') || L('输出速度', 'Output speed') },
-      `${tpsVal.toFixed(1)} tok/s`) : null,
-    ttftVal != null ? h('span', { class: `ws-tel-pill${ttftCls}`, title: ttftTipParts.join(' | ') || L('首字延迟', 'Time to first token') },
-      L(`首字 ${fmtMs(ttftVal)}`, `TTFT ${fmtMs(ttftVal)}`)) : null);
+    const ttftCls = t === 'fast' ? ' ttft-fast' : t === 'slow' ? ' ttft-slow' : '';
+    const wantTtftCls = `ws-tel-pill${ttftCls}`;
+    if (refs.ttftEl.className !== wantTtftCls) refs.ttftEl.className = wantTtftCls;
+    const wantTtftTitle = ttftTipParts.join(' | ') || L('首字延迟', 'Time to first token');
+    if (refs.ttftEl.title !== wantTtftTitle) refs.ttftEl.title = wantTtftTitle;
+    const wantTtftText = L(`首字 ${fmtMs(ttftVal)}`, `TTFT ${fmtMs(ttftVal)}`);
+    if (refs.ttftEl.textContent !== wantTtftText) refs.ttftEl.textContent = wantTtftText;
+  } else {
+    refs.ttftEl.classList.add('ws-hidden');
+  }
+  return el;
+}
+
+export function buildTelemetryStrip(s) {
+  const el = h('div', { class: 'ws-telemetry', 'data-tel-sid': s?.session_id || '' });
+  return patchTelemetryStripEl(el, s);
 }
 
 export function errText(e) {

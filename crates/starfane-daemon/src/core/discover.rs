@@ -648,7 +648,7 @@ pub(crate) fn reconcile_discovered_panes_with_restarts(
         .sessions
         .iter()
         .filter(|(_, s)| {
-            if !s.discovered_only || !s.is_local_host() {
+            if !s.discovered_only || s.is_subagent || !s.is_local_host() {
                 return false;
             }
             match s.pane.as_ref() {
@@ -790,6 +790,12 @@ fn classify_heuristic_prompt(agent: AgentKind, tail: &str) -> Option<HeuristicPr
         return Some(HeuristicPromptMatch::Input {
             reason,
             native_event: "tmux_startup_modal_heuristic",
+        });
+    }
+    if let Some(reason) = starfane_tmux::detect_interactive_permission_prompt(agent, tail) {
+        return Some(HeuristicPromptMatch::Permission {
+            reason,
+            native_event: "tmux_permission_prompt_heuristic",
         });
     }
     if let Some(reason) = starfane_tmux::detect_interactive_question_prompt(agent, tail) {
@@ -6171,5 +6177,112 @@ esc to cancel
             None,
             "local discovery must never match or revive a remote host session"
         );
+    }
+
+    #[test]
+    fn reconcile_preserves_discovered_local_subagents_without_pane() {
+        let mut st = State::default();
+        let pane = PaneId::new("%51");
+        let parent_sid = SessionId::new("local-agy-parent");
+        let sub_sid = SessionId::new("local-agy-parent:sub:worker-1");
+
+        let mut parent = mk_claim_test_session(
+            parent_sid.as_str(),
+            Some("%51"),
+            None,
+            false,
+            SessionState::Working,
+            None,
+        );
+        parent.is_subagent = false;
+        parent.tmux_target = Some("work:0.0".into());
+        parent.tmux_label = Some("work-main".into());
+        parent.cwd = Some("/tmp/repo".into());
+        parent.git_root = Some("/tmp/repo".into());
+        parent.model = Some("gemini-pro-orchestrator-neon".into());
+        parent.effort = Some("high".into());
+        st.sessions.insert(parent_sid.clone(), parent);
+
+        let mut sub =
+            mk_claim_test_session(sub_sid.as_str(), None, None, true, SessionState::Idle, None);
+        sub.is_subagent = true;
+        sub.parent_session_id = Some(parent_sid.clone());
+        st.sessions.insert(sub_sid.clone(), sub);
+
+        let live: HashSet<PaneId> = [pane].into_iter().collect();
+        let discovered = vec![mk_dp(
+            "%51",
+            "work:0.0",
+            AgentKind::Agy,
+            Some("gemini-pro-orchestrator-neon"),
+        )];
+
+        let delta = reconcile_discovered_panes(&mut st, &discovered, &live, 20_000);
+        assert!(
+            !delta.changed,
+            "local SQLite-discovered subagent without pane must not churn between Ended and Idle"
+        );
+        assert_eq!(st.sessions[&sub_sid].state, SessionState::Idle);
+    }
+
+    #[test]
+    fn hooked_pane_permission_prompt_transitions_to_needs_permission_and_recovers() {
+        let mut st = State::default();
+        let agy_sid = SessionId::new("hook-agy-perm-62");
+        let mut rec = mk_claim_test_session(
+            agy_sid.as_str(),
+            Some("%62"),
+            None,
+            false,
+            SessionState::Working,
+            None,
+        );
+        rec.model = Some("gemini-pro-orchestrator-neon".into());
+        st.sessions.insert(agy_sid.clone(), rec);
+
+        let agy_perm = "\
+Command
+────────────────────────────────────────────────────────────────────────────────
+
+  Reason: Check the starfane API health and sessions endpoint cleanly without
+  shell injection errors.
+
+  Requesting permission for:
+    curl -s http://127.0.0.1:7878/api/sessions | python3 -c \"import sys, json; print(len(json.load(sys.stdin)))\"
+
+Run this command?
+
+> 1. Yes, run command
+  2. Yes, and allow this command pattern in this workspace
+  3. Always allow commands from `starfane` workspace
+  4. No, cancel
+
+  ↑/↓ Navigate · tab Amend · ctrl+g edit/expand command
+esc to cancel                         auto · Gemini 4 Neon · high
+";
+        let (updated, ev_opt) =
+            apply_hooked_pane_interactive_prompt(&mut st, &agy_sid, agy_perm, 5_000).unwrap();
+        assert_eq!(updated.state, SessionState::NeedsPermission);
+        assert_eq!(
+            updated.last_error.as_deref(),
+            Some("command permission awaiting approval in AGY")
+        );
+        let ev = ev_opt.unwrap();
+        assert_eq!(ev.kind, EventKind::NeedsPermission);
+        assert_eq!(ev.native_event, "tmux_permission_prompt_heuristic");
+
+        // Unchanged screen stays idempotent.
+        assert!(apply_hooked_pane_interactive_prompt(&mut st, &agy_sid, agy_perm, 8_000).is_none());
+
+        // Returning to normal chat clears ONLY the heuristic permission state.
+        let cleared = apply_hooked_pane_interactive_prompt(
+            &mut st,
+            &agy_sid,
+            "Command finished.\n> \nesc to interrupt\n",
+            11_000,
+        )
+        .unwrap();
+        assert_eq!(cleared.0.state, SessionState::Idle);
+        assert_eq!(cleared.0.last_error, None);
     }
 }

@@ -283,16 +283,16 @@ export function renderChunkedTerminal(text) {
   return h('div', { class: 'term-chunks' }, chunks);
 }
 
-const PURE_BOX_RE = /^\s*[─━═╭╮╰╯┌┐└┘├┤┬┴┼│\s]{4,}\s*$/;
+const PURE_BOX_RE = /^\s*[─━═_╭╮╰╯┌┐└┘├┤┬┴┼│\s]{4,}\s*$/;
 const TUI_CHROME_RE = /(?:^\s*\?\s*for shortcuts\b|shift\+tab to cycle|esc to interrupt|alt\+s\b|context left\b|←\s*(?:\d+\s+)?agents?\b|←\s*for agents\b|^\s*›\s*Ask Codex to do anything\s*$|^\s*⏵⏵\s*auto mode\b|^\s*●\s*\[\d{2}:\d{2}:\d{2}\]\s*cron\b|^\s*(?:Opus|Sonnet|Haiku|Claude|GPT-[^\s|]+)\s+[^|\n]*(?:\|\s*~\/|·\s*~\/))/i;
 const EMPTY_PROMPT_RE = /^\s*[❯›>]\s*$/;
 const WORKED_FOR_RE = /^\s*(?:Worked for\s+\S+\s*[•·]|[✻✳✶✢·*]\s+[A-Z][a-z]+\s+for\s+\d)/i;
 
 // Interactive TUI menu cursor detection (prevents Claude/Codex/AGY approval & picker menus
 // from being misparsed as fake `你 #N` user bubbles in Reading view).
-const TUI_MENU_OPTION_RE = /^(?:\d+\.\s+)?(?:continue without using th(?:is|ese) mcp\b|use th(?:is|ese) mcp servers?\b|use th(?:is|ese) and all future\b|yes,\s*i trust this (?:folder|workspace|project|directory)\b|yes,\s*proceed\b|yes,\s*continue\b|yes,\s*don'?t ask again\b|yes,\s*allow\b|no,\s*exit\b|no,\s*cancel\b|no,\s*skip\b|no,\s*and tell\b|trust and continue\b|back to agent command center\b|allow once\b|allow always\b|allow for this session\b|always allow\b|update now\b|skip until next version\b)/i;
-const TUI_MENU_HEADER_RE = /(?:new mcp servers? found\b|mcp servers? may execute code|trust this (?:folder|workspace|project|directory)|do you trust the (?:files|contents) (?:in|of) this|is this a project you created or one you trust|quick safety check|folder access\b|update available\b|do you want to (?:proceed|continue|run|allow|make this edit|create|delete|overwrite)|would you like to (?:proceed|continue|allow)|select an option\b|choose an option\b|accessing workspace:)/i;
-const TUI_MENU_FOOTER_RE = /(?:enter to confirm|esc to cancel|enter(?: to)? continue|esc(?: to)? (?:skip|back|cancel)|↑\/↓\s*(?:to\s*)?navigate|up\/down\s*(?:to\s*)?navigate|press enter\b|space to (?:select|toggle)|tab to amend)/i;
+const TUI_MENU_OPTION_RE = /^(?:\d+\.\s+)?(?:continue without using th(?:is|ese) mcp\b|use th(?:is|ese) mcp servers?\b|use th(?:is|ese) and all future\b|yes,\s*i trust this (?:folder|workspace|project|directory)\b|yes,\s*run command\b|yes,\s*and always allow\b|yes,\s*and allow\b|yes,\s*proceed\b|yes,\s*continue\b|yes,\s*don'?t ask again\b|yes,\s*allow\b|no,\s*exit\b|no,\s*cancel\b|no,\s*skip\b|no,\s*and tell\b|trust and continue\b|back to agent command center\b|allow once\b|allow always\b|allow for this session\b|always allow\b|update now\b|skip until next version\b)/i;
+const TUI_MENU_HEADER_RE = /(?:new mcp servers? found\b|mcp servers? may execute code|trust this (?:folder|workspace|project|directory)|do you trust the (?:files|contents) (?:in|of) this|is this a project you created or one you trust|quick safety check|folder access\b|update available\b|run this command\?|requesting permission for:|do you want to (?:proceed|continue|run|allow|make this edit|create|delete|overwrite)|would you like to (?:proceed|continue|allow)|select an option\b|choose an option\b|accessing workspace:)/i;
+const TUI_MENU_FOOTER_RE = /(?:enter to confirm|esc to cancel|enter(?: to)? continue|esc(?: to)? (?:skip|back|cancel)|↑\/↓\s*(?:to\s*)?navigate|up\/down\s*(?:to\s*)?navigate|press enter\b|space to (?:select|toggle)|tab\s+(?:to\s+)?amend|ctrl\+g\s+edit\/expand)/i;
 const TUI_MENU_BOUNDARY_RE = /^\s*(?:⏺|❯\s+\S|›\s+\S)/;
 const TUI_PEER_EXCLUDE_RE = /^\s*(?:[•●▪⏺⎿❯›>#\-*]|```)/;
 
@@ -305,7 +305,7 @@ function unboxLine(line) {
 export function isTuiMenuSelectionLine(lines, idx, rawOptionText = null) {
   if (!Array.isArray(lines) || idx < 0 || idx >= lines.length) return false;
   const rawLine = unboxLine(lines[idx]);
-  const cursorMatch = rawLine.match(/^(\s*)[❯›]\s+(.+)$/);
+  const cursorMatch = rawLine.match(/^(\s*)[❯›>]\s+(.+)$/);
   const opt = String(rawOptionText ?? cursorMatch?.[2] ?? '').trim();
   if (!opt) return false;
 
@@ -431,8 +431,10 @@ const RECOMMENDED_TAG_RE = /\(\s*recommended\s*\)|（\s*推荐\s*）/ig;
 function isQuestionFooterLine(trimmedLine) {
   const fl = trimmedLine.toLowerCase();
   const hasNavAction = fl.includes('navigate')
-    && ['submit', 'select', 'toggle', 'skip', 'cancel', 'confirm', 'next', 'prev', 'continue', 'switch', 'back']
+    && ['submit', 'select', 'toggle', 'skip', 'cancel', 'confirm', 'next', 'prev', 'continue', 'switch', 'back', 'amend', 'edit/expand', 'expand', 'ctrl+g']
       .some((kw) => fl.includes(kw));
+  const hasAmendOrExpand = (fl.includes('tab amend') || fl.includes('tab to amend') || fl.includes('edit/expand') || fl.includes('ctrl+g'))
+    && (fl.includes('esc') || fl.includes('navigate') || fl.includes('↑') || fl.includes('↓'));
   const hasSubmitModifier = [
     'enter to submit', 'enter to select', 'enter to confirm', 'enter to continue',
     'enter submit', 'enter confirm', 'enter continue',
@@ -447,7 +449,58 @@ function isQuestionFooterLine(trimmedLine) {
   const hasCodexNotes = fl.includes('tab or esc to add notes')
     || fl.includes('enter to submit answer')
     || (fl.includes('unanswered') && fl.includes('enter') && fl.includes('submit'));
-  return hasNavAction || hasSubmitModifier || hasToggle || hasWriteIn || hasCodexNotes;
+  return hasNavAction || hasAmendOrExpand || hasSubmitModifier || hasToggle || hasWriteIn || hasCodexNotes;
+}
+
+function isFooterContinuationLine(trimmedLine) {
+  const fl = String(trimmedLine || '').toLowerCase();
+  return fl.includes('esc to cancel')
+    || fl.includes('esc cancel')
+    || fl.includes('context left')
+    || fl.includes('shift+tab')
+    || fl.includes('edit/expand')
+    || fl.includes('tab amend')
+    || fl.startsWith('auto ·')
+    || fl.includes(' · high')
+    || fl.includes(' · medium')
+    || fl.includes(' · low');
+}
+
+function locateMenuFooter(win, optStartRe) {
+  const bottomStart = Math.max(0, win.length - 6);
+  for (let i = win.length - 1; i >= bottomStart; i--) {
+    const distFromEnd = win.length - 1 - i;
+    if (distFromEnd >= 4) {
+      let allCont = true;
+      for (let k = i + 1; k < win.length; k++) {
+        if (!isFooterContinuationLine(win[k].trim)) { allCont = false; break; }
+      }
+      if (!allCont) continue;
+    }
+    if (optStartRe.test(win[i].raw)) continue;
+    if (isQuestionFooterLine(win[i].trim)) {
+      const parts = [win[i].trim];
+      if (i + 1 < win.length && isFooterContinuationLine(win[i + 1].trim)) {
+        parts.push(win[i + 1].trim);
+      }
+      if (i + 2 < win.length && parts.length === 2 && isFooterContinuationLine(win[i + 2].trim)) {
+        parts.push(win[i + 2].trim);
+      }
+      const footerText = parts.join(' ');
+      return { footerIdx: i, footerText, footerLower: footerText.toLowerCase() };
+    }
+    if (i + 1 < win.length && !optStartRe.test(win[i + 1].raw) && isFooterContinuationLine(win[i + 1].trim)) {
+      const parts = [win[i].trim, win[i + 1].trim];
+      if (i + 2 < win.length && isFooterContinuationLine(win[i + 2].trim)) {
+        parts.push(win[i + 2].trim);
+      }
+      const combined = parts.join(' ');
+      if (isQuestionFooterLine(combined)) {
+        return { footerIdx: i, footerText: combined, footerLower: combined.toLowerCase() };
+      }
+    }
+  }
+  return null;
 }
 
 function joinWrappedText(prev, next) {
@@ -478,10 +531,94 @@ function parseQuestionTabsLine(trimmedLine) {
   return tabs.length >= 2 ? tabs : null;
 }
 
+function anchorOptionBlockStart(dialogBody, optStartRe, isQuestionStepLine) {
+  let prevNum = Infinity;
+  let firstOptIdx = -1;
+  let optCount = 0;
+  for (let i = dialogBody.length - 1; i >= 0; i--) {
+    const line = dialogBody[i];
+    if (PURE_BOX_RE.test(line.trim)) {
+      if (optCount > 0) break;
+      continue;
+    }
+    const om = line.raw.match(optStartRe);
+    if (om) {
+      const n = Number(om[3]);
+      if (optCount === 0 || n < prevNum) {
+        optCount++;
+        prevNum = n;
+        firstOptIdx = i;
+        if (n === 1) break;
+        continue;
+      }
+      break;
+    }
+    if (optCount === 0) {
+      if (/^[>❯›]\s*/.test(line.trim) || /[?？:：]$/.test(line.trim) || isQuestionStepLine(line.trim) || parseQuestionTabsLine(line.trim)) {
+        return dialogBody.length;
+      }
+    } else if (line.indent === 0 && (/[?？:：]$/.test(line.trim) || isQuestionStepLine(line.trim))) {
+      break;
+    }
+  }
+  return optCount > 0 && firstOptIdx >= 0 ? firstOptIdx : dialogBody.length;
+}
+
+function extractPermissionPreFields(preLines) {
+  let header = '';
+  let mode = 'top';
+  const reasonLines = [];
+  const cmdLines = [];
+  const promptLines = [];
+  const looseCmdLines = [];
+  const permPromptRe = /^(?:run this command\??|do you want to (?:proceed|run)\??|do you want to run\b.*\??|would you like to run\b.*\??|allow this (?:command|tool)\??|approve\b.*\??|execute this command\??|run command\??)$/i;
+
+  for (let i = 0; i < preLines.length; i++) {
+    const line = preLines[i];
+    const t = line.trim;
+    if (!t || PURE_BOX_RE.test(t)) continue;
+    if (!header && !reasonLines.length && !cmdLines.length && /^(?:command|bash command|permission|tool permission)$/i.test(t)) {
+      header = t;
+      continue;
+    }
+    const reasonMatch = t.match(/^Reason\s*:\s*(.*)$/i);
+    if (reasonMatch) {
+      mode = 'reason';
+      if (reasonMatch[1]?.trim()) reasonLines.push(reasonMatch[1].trim());
+      continue;
+    }
+    const reqMatch = t.match(/^Requesting permission for\s*:\s*(.*)$/i);
+    if (reqMatch) {
+      mode = 'command';
+      if (reqMatch[1]?.trim()) cmdLines.push(reqMatch[1].trim());
+      continue;
+    }
+    if (permPromptRe.test(t)) {
+      mode = 'prompt';
+      promptLines.push(t);
+      continue;
+    }
+    if (mode === 'reason') {
+      reasonLines.push(t);
+    } else if (mode === 'command') {
+      cmdLines.push(line.raw.replace(/^ {2}/, ''));
+    } else if (mode === 'prompt') {
+      promptLines.push(t);
+    } else {
+      looseCmdLines.push(line.raw.replace(/^ {2}/, ''));
+    }
+  }
+  const reason = reasonLines.reduce((acc, s) => joinWrappedText(acc, s), '').trim();
+  const cmdSource = cmdLines.length ? cmdLines : looseCmdLines;
+  const commandPreview = cmdSource.join('\n').trim();
+  const title = promptLines.join(' ').trim() || L('是否允许执行？', 'Allow this action?');
+  return { header, reason, commandPreview, title };
+}
+
 /**
- * Pure structured parser for interactive question / multi-choice / Write-in TUI prompts
- * across AGY (`ask_question`), Claude Code (`AskUserQuestion`), and Codex CLI (`request_user_input`).
- * Returns `null` when the terminal snippet is not an active question chooser.
+ * Pure structured parser for interactive permission approvals & question / multi-choice / Write-in TUI
+ * prompts across AGY, Claude Code, and Codex CLI.
+ * Returns `null` when the terminal snippet is not an active interactive chooser/permission dialog.
  */
 export function parseInteractivePrompt(rawText, agent = '') {
   const normAgent = String(agent || '').toLowerCase();
@@ -498,25 +635,17 @@ export function parseInteractivePrompt(rawText, agent = '') {
   }
   if (nonEmpty.length < 3) return null;
 
-  const win = nonEmpty.slice(-34);
-  const bottomStart = Math.max(0, win.length - 4);
-  const bottom4 = win.slice(bottomStart);
+  const win = nonEmpty.slice(-40);
+  const bottom4 = win.slice(Math.max(0, win.length - 4));
   if (bottom4.some((l) => QUESTION_CHAT_CHROME_GUARD_RE.test(l.trim))) {
     return null;
   }
 
-  let footerRel = -1;
-  for (let i = bottom4.length - 1; i >= 0; i--) {
-    if (isQuestionFooterLine(bottom4[i].trim)) {
-      footerRel = i;
-      break;
-    }
-  }
-  if (footerRel < 0) return null;
+  const optStartRe = /^(\s*)([>❯›▸▶])?\s*([1-9])\.\s+(.*)$/;
+  const footer = locateMenuFooter(win, optStartRe);
+  if (!footer) return null;
 
-  const footerIdx = bottomStart + footerRel;
-  const footerText = win[footerIdx].trim;
-  const footerLower = footerText.toLowerCase();
+  const { footerIdx, footerText, footerLower } = footer;
   const body = win.slice(0, footerIdx);
   if (!body.length) return null;
 
@@ -524,17 +653,22 @@ export function parseInteractivePrompt(rawText, agent = '') {
   if (STARTUP_MODAL_GUARD_RE.test(joinedBody)) return null;
 
   const isQuestionStepLine = (t) => /^(?:question|问题)\s*\d+\s*(?:\/|of)\s*\d+(?:\s*\([^)]*\))?(?:\s*[:：]\s*.*)?$/i.test(t);
-  const optStartRe = /^(\s*)([>❯›▸▶])?\s*([1-9])\.\s+(.*)$/;
 
   // Walk bottom-up from the footer line to isolate ONLY the active bottom-most chooser block,
   // preventing numbered markdown lists or agent reasoning higher up in scrollback from bleeding in.
   let dialogStart = 0;
+  let boxHeader = '';
   let seenOpt = false;
   let seenOptOne = false;
   for (let i = body.length - 1; i >= 0; i--) {
     const t = body[i].trim;
     if (PURE_BOX_RE.test(t)) {
       dialogStart = i + 1;
+      let k = i - 1;
+      while (k >= 0 && PURE_BOX_RE.test(body[k].trim)) k--;
+      if (k >= 0 && /^(?:command|bash command|permission|tool permission)$/i.test(body[k].trim)) {
+        boxHeader = body[k].trim;
+      }
       break;
     }
     const om = body[i].raw.match(optStartRe);
@@ -552,16 +686,15 @@ export function parseInteractivePrompt(rawText, agent = '') {
       dialogStart = i + 1;
       break;
     }
-    if (isQuestionStepLine(t)) {
-      dialogStart = i;
-      break;
-    }
-    if (parseQuestionTabsLine(t)) {
+    if (isQuestionStepLine(t) || parseQuestionTabsLine(t)) {
       dialogStart = i;
       break;
     }
   }
   const dialogBody = body.slice(dialogStart);
+  const firstOptIdx = anchorOptionBlockStart(dialogBody, optStartRe, isQuestionStepLine);
+  const preLines = dialogBody.slice(0, firstOptIdx);
+  const optionSlice = dialogBody.slice(firstOptIdx);
 
   let stepCurrent = null;
   let stepTotal = null;
@@ -569,36 +702,46 @@ export function parseInteractivePrompt(rawText, agent = '') {
   let tabs = [];
   let hasQuestionBanner = false;
   const preOptionTitleLines = [];
+  let inWriteInCue = false;
+
+  for (let i = 0; i < preLines.length; i++) {
+    const line = preLines[i];
+    const lt = line.trim;
+    if (!lt || PURE_BOX_RE.test(lt)) continue;
+
+    const parsedTabs = parseQuestionTabsLine(lt);
+    if (parsedTabs) {
+      tabs = parsedTabs;
+      hasQuestionBanner = true;
+      continue;
+    }
+    if (/^(?:question|问题)$/i.test(lt)) {
+      hasQuestionBanner = true;
+      continue;
+    }
+    const stepMatch = lt.match(/^(?:question|问题)\s*(\d+)\s*(?:\/|of)\s*(\d+)(?:\s*\([^)]*\))?(?:\s*[:：]\s*(.*))?$/i);
+    if (stepMatch) {
+      stepCurrent = Number(stepMatch[1]);
+      stepTotal = Number(stepMatch[2]);
+      hasQuestionBanner = true;
+      const rest = String(stepMatch[3] || '').trim();
+      if (rest) inlineTitle = rest;
+      continue;
+    }
+    const ll = lt.toLowerCase();
+    if (/^[>❯›]\s*/.test(lt) || ll.startsWith('write-in') || ll.startsWith('type something') || ll.startsWith('notes:') || ll.startsWith('your answer')) {
+      inWriteInCue = true;
+      continue;
+    }
+    preOptionTitleLines.push(lt);
+  }
+
   const options = [];
   let foundCursor = false;
   let hasAnyCheckbox = false;
-  let inWriteInCue = false;
-
-  for (let i = 0; i < dialogBody.length; i++) {
-    const line = dialogBody[i];
-    if (PURE_BOX_RE.test(line.trim)) continue;
-
-    if (!options.length) {
-      const parsedTabs = parseQuestionTabsLine(line.trim);
-      if (parsedTabs) {
-        tabs = parsedTabs;
-        hasQuestionBanner = true;
-        continue;
-      }
-      if (/^(?:question|问题)$/i.test(line.trim)) {
-        hasQuestionBanner = true;
-        continue;
-      }
-      const stepMatch = line.trim.match(/^(?:question|问题)\s*(\d+)\s*(?:\/|of)\s*(\d+)(?:\s*\([^)]*\))?(?:\s*[:：]\s*(.*))?$/i);
-      if (stepMatch) {
-        stepCurrent = Number(stepMatch[1]);
-        stepTotal = Number(stepMatch[2]);
-        hasQuestionBanner = true;
-        const rest = String(stepMatch[3] || '').trim();
-        if (rest) inlineTitle = rest;
-        continue;
-      }
-    }
+  for (let i = 0; i < optionSlice.length; i++) {
+    const line = optionSlice[i];
+    if (!line.trim || PURE_BOX_RE.test(line.trim)) continue;
 
     const optMatch = line.raw.match(optStartRe);
     if (optMatch) {
@@ -647,19 +790,7 @@ export function parseInteractivePrompt(rawText, agent = '') {
       continue;
     }
 
-    if (!options.length) {
-      const lt = line.trim;
-      const ll = lt.toLowerCase();
-      if (/^[>❯›]\s*/.test(lt) || ll.startsWith('write-in') || ll.startsWith('type something') || ll.startsWith('notes:') || ll.startsWith('your answer')) {
-        inWriteInCue = true;
-        continue;
-      }
-      if (/^(?:question|问题)$/i.test(lt)) {
-        hasQuestionBanner = true;
-        continue;
-      }
-      preOptionTitleLines.push(lt);
-    } else {
+    if (options.length) {
       const prevOpt = options[options.length - 1];
       if (line.indent >= prevOpt.indent + 3 && prevOpt.indent <= 4) {
         prevOpt.description = joinWrappedText(prevOpt.description, line.trim);
@@ -683,6 +814,38 @@ export function parseInteractivePrompt(rawText, agent = '') {
 
   const activeIdx = options.findIndex((o) => o.active);
   const resolvedActive = activeIdx >= 0 ? activeIdx : 0;
+
+  if (!inWriteInMode) {
+    const optLabels = options.map((o) => o.label.toLowerCase());
+    const hasApproveOpt = optLabels.some((t) => /^(?:yes\b|allow\b|always allow\b|approve\b|run\b|proceed\b|confirm\b|accept\b|grant\b)/.test(t));
+    const hasRejectOpt = optLabels.some((t) => /^(?:no\b|deny\b|reject\b|cancel\b|decline\b|abort\b)/.test(t));
+    const joinedPre = preLines.map((l) => l.trim).join('\n');
+    const hasFooterPermCue = /(?:tab\s+(?:to\s+)?amend|edit\/expand|ctrl\+g)/i.test(footerLower);
+    const hasBodyPermCue = /(?:run this command\?|requesting permission\b|do you want to (?:proceed|run)|would you like to run|allow this (?:command|tool)|approve this|permission required|^reason:)/im.test(joinedPre);
+    if (hasApproveOpt && hasRejectOpt && (hasFooterPermCue || hasBodyPermCue) && !hasQuestionBanner) {
+      const { header, reason, commandPreview, title } = extractPermissionPreFields(preLines);
+      const resolvedHeader = header || boxHeader;
+      const inferredAgent = normAgent || (hasFooterPermCue || /\brequesting permission\b/i.test(joinedPre) ? 'agy' : 'claude');
+      return {
+        kind: 'permission',
+        agent: inferredAgent,
+        header: resolvedHeader,
+        reason,
+        commandPreview,
+        title,
+        activeIndex: resolvedActive,
+        options: options.map(({ indent: _indent, rowCheckbox: _rc, ...rest }) => rest),
+        actions: {
+          hasAmend: /tab\s+(?:to\s+)?amend|\bamend\b/i.test(footerLower),
+          hasExpand: /ctrl\+g|edit\/expand/i.test(footerLower),
+          hasSubmit: true,
+          hasCancel: /\b(?:esc|cancel|reject|deny)\b/i.test(footerLower),
+        },
+        footerText,
+      };
+    }
+  }
+
   const multiSelect = hasAnyCheckbox || footerHasToggle;
   const title = inlineTitle || preOptionTitleLines.join(' ').trim() || L('请选择一个选项', 'Choose an option');
 

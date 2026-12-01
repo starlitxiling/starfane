@@ -82,6 +82,27 @@ function themeModeIcon(mode) {
   ]);
 }
 
+function bellIcon(muted = false) {
+  const base = {
+    class: 'top-bell-ico',
+    viewBox: '0 0 24 24',
+    width: '15',
+    height: '15',
+    fill: 'none',
+    stroke: 'currentColor',
+    'stroke-width': '1.9',
+    'stroke-linecap': 'round',
+    'stroke-linejoin': 'round',
+    'aria-hidden': 'true',
+  };
+  const nodes = [
+    svgNode('path', { d: 'M18 8a6 6 0 0 0-12 0c0 7-3 9-3 9h18s-3-2-3-9' }),
+    svgNode('path', { d: 'M10.3 21a1.94 1.94 0 0 0 3.4 0' }),
+  ];
+  if (muted) nodes.push(svgNode('line', { x1: 3, y1: 3, x2: 21, y2: 21 }));
+  return svgNode('svg', base, nodes);
+}
+
 function mobileTabIcon(v) {
   const base = {
     class: 'mnav-ico',
@@ -430,6 +451,7 @@ function buildTopbarPillState(now) {
   const partialCount = mutedChannelCount(now);
 
   if (isGlobal) {
+    const remain = muteRemain(S.muteUntil);
     return {
       cls: 'btn sm pill on mute-pill-muted',
       title: L(
@@ -437,8 +459,10 @@ function buildTopbarPillState(now) {
         `All notifications muted until ${muteUntilLabel(S.muteUntil)}`,
       ),
       kids: [
-        h('i', { class: 'dot dot-needs_permission' }),
-        L(`通知已静音 · ${muteRemain(S.muteUntil)}`, `Muted · ${muteRemain(S.muteUntil)}`),
+        h('i', { class: 'dot dot-needs_permission mute-dot-desk' }),
+        span('mute-ico-mob', bellIcon(true)),
+        span('mute-lbl-desk', L(`通知已静音 · ${remain}`, `Muted · ${remain}`)),
+        span('mute-lbl-mob', remain),
       ],
     };
   }
@@ -450,18 +474,21 @@ function buildTopbarPillState(now) {
       cls: 'btn sm pill on mute-pill-partial',
       title: L(`部分通知渠道已静音：${tipList}`, `Channels muted: ${tipList}`),
       kids: [
-        h('i', { class: 'dot dot-needs_permission' }),
-        L(`通知 · ${partialCount} 渠道静音`, `Notify · ${partialCount} muted`),
+        h('i', { class: 'dot dot-needs_permission mute-dot-desk' }),
+        span('mute-ico-mob', bellIcon(true)),
+        span('mute-lbl-desk', L(`通知 · ${partialCount} 渠道静音`, `Notify · ${partialCount} muted`)),
+        span('mute-lbl-mob', String(partialCount)),
       ],
     };
   }
   if (S.notifiersLoaded && count === 0) {
     return {
-      cls: 'btn sm pill mute-pill-none',
+      cls: 'btn sm pill mute-pill-none mute-pill-icon-only',
       title: L('未配置外部通知渠道，点击查看配置说明', 'No external notification channels configured; click for setup info'),
       kids: [
-        h('i', { class: 'dot dot-idle' }),
-        L('通知：未配置', 'Notify: None'),
+        h('i', { class: 'dot dot-idle mute-dot-desk' }),
+        span('mute-ico-mob', bellIcon(false)),
+        span('mute-lbl-desk', L('通知：未配置', 'Notify: None')),
       ],
     };
   }
@@ -469,13 +496,14 @@ function buildTopbarPillState(now) {
     ? L(`通知：开启 (${count})`, `Notify: On (${count})`)
     : L('通知：开启', 'Notify: On');
   return {
-    cls: 'btn sm pill',
+    cls: 'btn sm pill mute-pill-icon-only',
     title: count > 0
       ? L(`已启用 ${count} 个通知渠道，点击设置静音或发送测试`, `${count} notification channel${count === 1 ? '' : 's'} active; click to mute or test`)
       : L('打开通知静音与渠道设置', 'Open notification mute & channel settings'),
     kids: [
-      ...(count > 0 ? [h('i', { class: 'dot dot-live' })] : []),
-      activeText,
+      ...(count > 0 ? [h('i', { class: 'dot dot-live mute-dot-desk' })] : []),
+      span(`mute-ico-mob${count > 0 ? ' is-active' : ''}`, bellIcon(false)),
+      span('mute-lbl-desk', activeText),
     ],
   };
 }
@@ -530,6 +558,16 @@ function buildThemePopover() {
       span('theme-opt-sub', opt.sub)),
     active ? span('theme-opt-check', '✓') : null);
   }));
+}
+
+export function syncConnTitle() {
+  const TOP = UI.topShell;
+  if (!TOP?.connPill) return;
+  const cs = connState();
+  const connTip = `starfane ${S.version || '?'} · SSE ${S.conn} · seq ${S.lastSeq}${S.uptimeMs != null ? ` · ${L('运行', 'up')} ${dur(S.uptimeMs)}` : ''}`;
+  TOP.connPill.title = cs !== 'live'
+    ? `${connTip} · ${L('点击立即重连', 'Click to reconnect now')}`
+    : connTip;
 }
 
 export function renderTop() {
@@ -681,7 +719,10 @@ export function renderTop() {
   const todayLabel = todayTok != null
     ? L(`今日 ${fmtTokens(todayTok)} tok`, `Today ${fmtTokens(todayTok)} tok`)
     : L('Token 统计', 'Tokens');
-  TOP.usageBtn.textContent = todayLabel;
+  TOP.usageBtn.replaceChildren(
+    span('top-usage-desk', todayLabel),
+    span('top-usage-mob', todayTok != null ? fmtTokens(todayTok) : L('用量', 'Usage')),
+  );
   TOP.usageBtn.title = todayTok != null
     ? L(`今日总消耗 ${fmtTokens(todayTok)} tokens（输入 ${fmtTokens(S.todayUsage?.input_tokens || 0)} · 输出 ${fmtTokens(S.todayUsage?.output_tokens || 0)}），点击查看每日与会话用量`, `Today ${fmtTokens(todayTok)} tokens (in ${fmtTokens(S.todayUsage?.input_tokens || 0)} · out ${fmtTokens(S.todayUsage?.output_tokens || 0)}) — click for usage stats`)
     : L('查看每日与会话 Token 消耗统计', 'View daily & per-session token usage');

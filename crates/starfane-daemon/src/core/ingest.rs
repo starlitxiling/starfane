@@ -486,13 +486,29 @@ fn apply_event(
         if ev.kind == EventKind::SubagentEnd {
             parent.active_subagents = parent.active_subagents.saturating_sub(1);
         }
+        let hold_heuristic_prompt =
+            matches!(
+                parent.state,
+                SessionState::NeedsPermission | SessionState::NeedsInput
+            ) && !matches!(ev.kind, EventKind::NeedsPermission | EventKind::NeedsInput)
+                && starfane_tmux::is_heuristic_interactive_prompt_reason(
+                    parent.last_error.as_deref(),
+                );
         let parent_next =
             if parent.state == SessionState::Suspended && ev.kind != EventKind::SubagentStart {
                 SessionState::Suspended
+            } else if hold_heuristic_prompt {
+                parent.state
             } else {
                 parent.state.next_from_subagent(ev.kind)
             };
+        let saved_err = hold_heuristic_prompt
+            .then(|| parent.last_error.clone())
+            .flatten();
         touch(parent, ev, parent_next);
+        if hold_heuristic_prompt && saved_err.is_some() {
+            parent.last_error = saved_err;
+        }
         let parent_snapshot = parent.clone();
 
         let sub = st.sessions.entry(sub_id.clone()).or_insert_with(|| {
@@ -1057,5 +1073,56 @@ mod tests {
         apply_event(&mut st, &wake_ev, None, Some(pane), PaneResolution::Env);
         assert_eq!(st.sessions[&sid].state, SessionState::Starting);
         assert_eq!(st.sessions[&sid].suspended_at_ms, None);
+    }
+
+    #[test]
+    fn subagent_activity_does_not_clear_parent_heuristic_permission_or_input() {
+        let mut st = State::default();
+        let root_sid = SessionId::new("agy-root-perm-1");
+        let pane = PaneId::new("%21");
+        let mut start_ev = mk_agy_idle_event(root_sid.as_str(), 1_000);
+        start_ev.kind = EventKind::Working;
+        start_ev.native_event = "SessionStart".into();
+
+        let mut parent = new_record(
+            root_sid.clone(),
+            &start_ev,
+            Some(pane.clone()),
+            PaneResolution::Env,
+            None,
+        );
+        parent.state = SessionState::NeedsPermission;
+        parent.last_error = Some("command permission awaiting approval in AGY".into());
+        st.sessions.insert(root_sid.clone(), parent);
+
+        let mut sub_ev = mk_agy_idle_event(root_sid.as_str(), 2_000);
+        sub_ev.id = EventId::new("E-SUB-TOOL-1");
+        sub_ev.subagent_id = Some("worker-1".into());
+        sub_ev.kind = EventKind::ToolStart;
+        sub_ev.native_event = "PreToolUse".into();
+        apply_event(
+            &mut st,
+            &sub_ev,
+            None,
+            Some(pane.clone()),
+            PaneResolution::Env,
+        );
+        assert_eq!(st.sessions[&root_sid].state, SessionState::NeedsPermission);
+        assert_eq!(
+            st.sessions[&root_sid].last_error.as_deref(),
+            Some("command permission awaiting approval in AGY")
+        );
+
+        let mut sub_done = sub_ev;
+        sub_done.id = EventId::new("E-SUB-DONE-1");
+        sub_done.ts_ms = 3_000;
+        sub_done.kind = EventKind::TurnComplete;
+        sub_done.native_event = "Stop".into();
+        apply_event(&mut st, &sub_done, None, Some(pane), PaneResolution::Env);
+        assert_eq!(st.sessions[&root_sid].state, SessionState::NeedsPermission);
+        assert_eq!(
+            st.sessions[&root_sid].last_error.as_deref(),
+            Some("command permission awaiting approval in AGY")
+        );
     }
 }

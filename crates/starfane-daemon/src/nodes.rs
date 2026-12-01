@@ -39,13 +39,13 @@ use starfane_proto::{
 use starfane_tmux::{
     adaptive_paste_settle_ms, cap_page_bytes, classify_panes_with_git_lookup,
     detect_blocking_startup_prompt, detect_codex_update_prompt, detect_folder_trust_prompt,
-    detect_interactive_question_prompt, is_paste_stuck_in_prompt, parse_panes,
-    parse_zellij_pane_id, qualify_host_pane, qualify_host_session, shell_single_quote,
-    trim_and_cap_tail, validate_interactive_key, validate_interactive_text, CaptureRequest,
-    ClientInfo, ConduitLane, DiscoverOptions, DiscoveredPane, ExecTransport, FocusOutcome,
-    GateConfig, PaneInfo, PanePreview, PaneStatus, SshConduitPool, SshExec, TerminalMux, Tmux,
-    TmuxError, ZellijMux, MAX_CAPTURE_BYTES, MAX_CAPTURE_LINES, MAX_FULL_CAPTURE_BYTES,
-    MAX_FULL_CAPTURE_LINES,
+    detect_interactive_permission_prompt, detect_interactive_question_prompt,
+    is_paste_stuck_in_prompt, parse_panes, parse_zellij_pane_id, qualify_host_pane,
+    qualify_host_session, shell_single_quote, trim_and_cap_tail, validate_interactive_key,
+    validate_interactive_text, CaptureRequest, ClientInfo, ConduitLane, DiscoverOptions,
+    DiscoveredPane, ExecTransport, FocusOutcome, GateConfig, PaneInfo, PanePreview, PaneStatus,
+    SshConduitPool, SshExec, TerminalMux, Tmux, TmuxError, ZellijMux, MAX_CAPTURE_BYTES,
+    MAX_CAPTURE_LINES, MAX_FULL_CAPTURE_BYTES, MAX_FULL_CAPTURE_LINES,
 };
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::{Hash, Hasher};
@@ -1392,7 +1392,7 @@ pub fn parse_ssh_compound_v2_output(
             if let Some(p) = cur_pane.take() {
                 if p.as_str() == pid_raw.trim() {
                     out.captured_tails
-                        .insert(p, trim_and_cap_tail(&cur_buf, 20, MAX_CAPTURE_BYTES));
+                        .insert(p, trim_and_cap_tail(&cur_buf, 36, MAX_CAPTURE_BYTES));
                 }
             }
             cur_buf.clear();
@@ -1852,6 +1852,16 @@ fn apply_ssh_pane_tail_watch(
             SessionState::NeedsInput,
             EventKind::NeedsInput,
             "tmux_startup_modal_heuristic",
+            reason,
+        );
+    }
+
+    if let Some(reason) = detect_interactive_permission_prompt(agent, tail) {
+        return apply_prompt(
+            entry,
+            SessionState::NeedsPermission,
+            EventKind::NeedsPermission,
+            "tmux_permission_prompt_heuristic",
             reason,
         );
     }
@@ -5660,7 +5670,7 @@ fn parse_dirty_panes_output(stdout: &str) -> ParsedDirtyPanes {
             if let Some(p) = cur_pane.take() {
                 if p.as_str() == pid_raw.trim() {
                     out.captured_tails
-                        .insert(p, trim_and_cap_tail(&cur_buf, 20, MAX_CAPTURE_BYTES));
+                        .insert(p, trim_and_cap_tail(&cur_buf, 36, MAX_CAPTURE_BYTES));
                 }
             }
             cur_buf.clear();

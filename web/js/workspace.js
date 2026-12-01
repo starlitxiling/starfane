@@ -33,6 +33,7 @@ import {
   fmtMs,
   h,
   isFin,
+  patchTelemetryStripEl,
   skeleton,
   span,
   statusInd,
@@ -299,15 +300,78 @@ function modeSwitchIcon(toRaw) {
   ]);
 }
 
-function buildMobCtxEl(s) {
+function infoDotsIcon() {
+  return wsSvg({
+    class: 'ws-head-ico',
+    viewBox: '0 0 20 20',
+    width: '16',
+    height: '16',
+    fill: 'currentColor',
+    stroke: 'none',
+    'aria-hidden': 'true',
+  }, [
+    ['circle', { cx: 4.5, cy: 10, r: 1.5 }],
+    ['circle', { cx: 10, cy: 10, r: 1.5 }],
+    ['circle', { cx: 15.5, cy: 10, r: 1.5 }],
+  ]);
+}
+
+function plusIcon() {
+  return wsSvg({
+    class: 'comp-mob-ico',
+    viewBox: '0 0 20 20',
+    width: '16',
+    height: '16',
+    fill: 'none',
+    stroke: 'currentColor',
+    'stroke-width': '2',
+    'stroke-linecap': 'round',
+    'aria-hidden': 'true',
+  }, [
+    ['line', { x1: 10, y1: 4.5, x2: 10, y2: 15.5 }],
+    ['line', { x1: 4.5, y1: 10, x2: 15.5, y2: 10 }],
+  ]);
+}
+
+function sendArrowIcon() {
+  return wsSvg({
+    class: 'comp-mob-ico',
+    viewBox: '0 0 20 20',
+    width: '16',
+    height: '16',
+    fill: 'none',
+    stroke: 'currentColor',
+    'stroke-width': '2.1',
+    'stroke-linecap': 'round',
+    'stroke-linejoin': 'round',
+    'aria-hidden': 'true',
+  }, [
+    ['line', { x1: 10, y1: 15, x2: 10, y2: 5 }],
+    ['path', { d: 'M5.5 9.5L10 5l4.5 4.5' }],
+  ]);
+}
+
+function patchMobCtxEl(el, s) {
+  if (!el) return el;
+  const sid = s?.session_id || '';
+  if (el.dataset.mobTelSid !== sid) el.dataset.mobTelSid = sid;
   const pctVal = ctxPctOf(s?.metrics);
-  if (pctVal == null) return h('span', { class: 'ws-mob-ctx ws-hidden', 'data-mob-tel-sid': s?.session_id || '' });
+  if (pctVal == null) {
+    if (el.className !== 'ws-mob-ctx ws-hidden') el.className = 'ws-mob-ctx ws-hidden';
+    if (el.textContent !== '') el.textContent = '';
+    return el;
+  }
   const tone = ctxTone(pctVal);
   const toneCls = tone === 'high' ? ' ws-tel-high' : tone === 'warn' ? ' ws-tel-warn' : '';
-  return h('span', {
-    class: `ws-mob-ctx${toneCls}`,
-    'data-mob-tel-sid': s?.session_id || '',
-  }, `CTX ${Math.round(pctVal)}%`);
+  const wantCls = `ws-mob-ctx${toneCls}`;
+  const wantTxt = `CTX ${Math.round(pctVal)}%`;
+  if (el.className !== wantCls) el.className = wantCls;
+  if (el.textContent !== wantTxt) el.textContent = wantTxt;
+  return el;
+}
+
+function buildMobCtxEl(s) {
+  return patchMobCtxEl(h('span', { class: 'ws-mob-ctx ws-hidden', 'data-mob-tel-sid': s?.session_id || '' }), s);
 }
 
 function describeDeliveryIssue(r) {
@@ -387,9 +451,9 @@ export function patchTelemetryStrip(sessionId) {
   if (el && s && el.dataset.telSid === sessionId) {
     const nextTelSig = telemetrySigOf(s);
     if (W && W.telSig === nextTelSig) return;
-    el.replaceWith(buildTelemetryStrip(s));
+    patchTelemetryStripEl(el, s);
     const mobCtx = W?.headEl?.querySelector('.ws-mob-ctx[data-mob-tel-sid]');
-    if (mobCtx && mobCtx.dataset.mobTelSid === sessionId) mobCtx.replaceWith(buildMobCtxEl(s));
+    if (mobCtx && mobCtx.dataset.mobTelSid === sessionId) patchMobCtxEl(mobCtx, s);
     if (W) W.telSig = nextTelSig;
   }
 }
@@ -701,20 +765,6 @@ function sessionAlertBanner(s) {
       h('strong', null, L(`会话${stateText(s.state)}`, `Session: ${stateText(s.state)}`)),
       h('span', null, detail)),
     btn(L('清除异常状态', 'Clear error state'), { cls: 'sm danger', busyKey: `ack:${s.session_id}`, onclick: () => ackSessionError(s) }));
-}
-
-function buildRttPill(rttMs, syncMs = null) {
-  if (typeof rttMs !== 'number' || !Number.isFinite(rttMs) || rttMs < 0) return null;
-  const label = fmtRtt(rttMs);
-  if (!label) return null;
-  const hasSync = typeof syncMs === 'number' && Number.isFinite(syncMs) && syncMs >= 0;
-  const title = hasSync
-    ? L(`网络延迟 ${Math.round(rttMs)}ms · 同步耗时 ${Math.round(syncMs)}ms`, `Network RTT ${Math.round(rttMs)}ms · Sync ${Math.round(syncMs)}ms`)
-    : L(`往返延迟 ${label}`, `Round-trip latency ${label}`);
-  return h('span', {
-    class: `tag mono rtt-pill rtt-${rttTone(rttMs)}`,
-    title,
-  }, label);
 }
 
 function buildStaleBanner(s, staleErr, onRetry) {
@@ -1100,7 +1150,7 @@ function renderMessageCard(s, msg, absSeq, userIdx = null, hasLaterAssistantInTu
       : h('span', { class: 'row' },
         h('i', { class: `dot agent-dot-${s.agent || 'x'}` }),
         span(`tag a-${s.agent || 'x'}`, agentName),
-        meLabel ? span('mono muted', meLabel) : null,
+        meLabel ? span('mono muted msg-model-lbl', meLabel) : null,
         buildDelegationPill(delegation)),
     h('span', { class: 'row' }, makeQuoteBtn(), msg.ts_ms ? span('tabular dim', clock(msg.ts_ms)) : null)),
   msg.text
@@ -1807,8 +1857,175 @@ function outlineRailPane(s, prompts) {
   return railEl;
 }
 
-function sidebarSessionItem(s, splitWindowKeys = null) {
-  const curId = currentSession()?.session_id;
+function reconcileKeyed(container, desiredNodes) {
+  for (let i = 0; i < desiredNodes.length; i++) {
+    const node = desiredNodes[i];
+    const cur = container.childNodes[i];
+    if (cur !== node) container.insertBefore(node, cur || null);
+  }
+  while (container.childNodes.length > desiredNodes.length) {
+    container.lastChild.remove();
+  }
+}
+
+function patchRttBadgeEl(el, rttMs, syncMs = null) {
+  if (typeof rttMs !== 'number' || !Number.isFinite(rttMs) || rttMs < 0) {
+    el.classList.add('ws-hidden');
+    return;
+  }
+  const label = fmtRtt(rttMs);
+  if (!label) {
+    el.classList.add('ws-hidden');
+    return;
+  }
+  const hasSync = typeof syncMs === 'number' && Number.isFinite(syncMs) && syncMs >= 0;
+  const title = hasSync
+    ? L(`网络延迟 ${Math.round(rttMs)}ms · 同步耗时 ${Math.round(syncMs)}ms`, `Network RTT ${Math.round(rttMs)}ms · Sync ${Math.round(syncMs)}ms`)
+    : L(`往返延迟 ${label}`, `Round-trip latency ${label}`);
+  const wantCls = `tag mono rtt-pill rtt-${rttTone(rttMs)}`;
+  if (el.className !== wantCls) el.className = wantCls;
+  if (el.title !== title) el.title = title;
+  if (el.textContent !== label) el.textContent = label;
+}
+
+function reconcileSidebarSubItem(W, c, curId, lang, seenSubIds) {
+  seenSubIds.add(c.session_id);
+  let entry = W.sideSubMap.get(c.session_id);
+  if (!entry) {
+    const dotEl = h('i', { class: 'dot' });
+    const nameEl = h('span', { class: 'trunc grow' });
+    const stateEl = h('span', { class: 'dim', style: 'font-size:11px' });
+    const btnEl = h('button', {
+      type: 'button',
+      class: 'ws-sub-item',
+      onpointerenter: (e) => scheduleHoverPrefetch(entry.sess, e),
+      onpointerleave: () => cancelHoverPrefetch(entry.sess?.session_id),
+      onclick: () => { cancelHoverPrefetch(); APP.openSession(entry.sess.session_id); },
+    }, dotEl, nameEl, stateEl);
+    entry = { btnEl, dotEl, nameEl, stateEl, sess: c, sig: '' };
+    W.sideSubMap.set(c.session_id, entry);
+  }
+  entry.sess = c;
+  const sel = curId === c.session_id;
+  const nameTxt = subagentDisplayName(c);
+  const stTxt = stateText(c.state);
+  const sig = `${lang}|${c.state}|${sel ? 1 : 0}|${nameTxt}`;
+  if (entry.sig === sig) return entry.btnEl;
+  entry.sig = sig;
+  const wantCls = `ws-sub-item${sel ? ' sel' : ''}`;
+  if (entry.btnEl.className !== wantCls) entry.btnEl.className = wantCls;
+  const wantDotCls = `dot dot-${c.state}`;
+  if (entry.dotEl.className !== wantDotCls) entry.dotEl.className = wantDotCls;
+  if (entry.dotEl.title !== stTxt) entry.dotEl.title = stTxt;
+  if (entry.nameEl.textContent !== nameTxt) entry.nameEl.textContent = nameTxt;
+  if (entry.stateEl.textContent !== stTxt) entry.stateEl.textContent = stTxt;
+  return entry.btnEl;
+}
+
+function createSidebarItemEntry(W, s) {
+  const dotEl = h('i', { class: 'dot' });
+  const agentEl = agentTag(s.agent);
+  const targetEl = h('span', { class: 'ws-item-target grow' });
+  const paneEl = h('span', { class: 'tag host-pfx ws-hidden' });
+  const topRow = h('div', { class: 'ws-item-top' }, dotEl, agentEl, targetEl, paneEl);
+
+  const subMetaEl = h('span', { class: 'trunc grow' });
+  const suspTagEl = span('tag soft-suspended ws-hidden', L('已休眠', 'Suspended'));
+  const muxTagEl = span('tag mux-zj ws-hidden', 'zellij');
+  const legacyTagEl = span('tag legacy ws-hidden', L('tmux 发现', 'tmux discovered'));
+  const subCntTagEl = span('tag tabular ws-item-subcnt ws-hidden', '');
+  const subRow = h('div', { class: 'ws-item-sub' }, subMetaEl, suspTagEl, muxTagEl, legacyTagEl, subCntTagEl);
+
+  const modelEl = h('div', { class: 'ws-item-model ws-hidden' });
+
+  const ctxTxtEl = document.createTextNode('');
+  const ctxFillEl = h('i');
+  const ctxBarEl = h('span', { class: 'm-bar sm' }, ctxFillEl);
+  const ctxPillEl = h('span', { class: 'row-nowrap ws-hidden', style: 'gap:5px' }, ctxTxtEl, ctxBarEl);
+  const tpsEl = span('muted ws-hidden', '');
+  const ttftEl = h('span', { class: 'ws-item-ttft ws-hidden' });
+  const metricsEl = h('div', { class: 'ws-item-metrics ws-hidden' }, ctxPillEl, tpsEl, ttftEl);
+
+  const msgEl = h('div', { class: 'ws-item-msg ws-hidden' });
+
+  let entry = null;
+  const cardBtn = h('button', {
+    type: 'button',
+    class: 'ws-item',
+    'data-sid': s.session_id,
+    onpointerenter: (e) => scheduleHoverPrefetch(entry.sess, e),
+    onpointerleave: () => cancelHoverPrefetch(entry.sess?.session_id),
+    onclick: () => { cancelHoverPrefetch(); APP.openSession(entry.sess.session_id); },
+  }, topRow, subRow, modelEl, metricsEl, msgEl);
+
+  const closeBtn = h('button', {
+    type: 'button',
+    class: 'ws-item-close ws-hidden',
+    'data-close-sid': s.session_id,
+    onclick: (e) => {
+      e.stopPropagation();
+      openCloseSessionModal(entry.sess.session_id);
+    },
+  }, closeCrossIcon());
+
+  const wrapEl = h('div', { class: 'ws-item-wrap' }, cardBtn, closeBtn);
+
+  const subToggleBtn = h('button', {
+    type: 'button',
+    class: 'ws-sub-toggle',
+    onclick: () => {
+      const subOpenKey = `subs:${entry.sess.session_id}`;
+      if (UI.open.has(subOpenKey)) UI.open.delete(subOpenKey);
+      else UI.open.add(subOpenKey);
+      APP.rerender();
+    },
+  });
+  const subListEl = h('div', { class: 'stack-xs ws-hidden', style: 'gap:2px' });
+  const subWrapEl = h('div', { class: 'ws-sub-wrap ws-hidden' }, subToggleBtn, subListEl);
+  const rootEl = h('div', { class: 'stack-xs ws-item-entry', style: 'gap:2px' }, wrapEl, subWrapEl);
+
+  entry = {
+    rootEl,
+    wrapEl,
+    cardBtn,
+    closeBtn,
+    dotEl,
+    agentEl,
+    targetEl,
+    paneEl,
+    subMetaEl,
+    suspTagEl,
+    muxTagEl,
+    legacyTagEl,
+    subCntTagEl,
+    modelEl,
+    metricsEl,
+    ctxPillEl,
+    ctxTxtEl,
+    ctxBarEl,
+    ctxFillEl,
+    tpsEl,
+    ttftEl,
+    msgEl,
+    subWrapEl,
+    subToggleBtn,
+    subListEl,
+    sess: s,
+    cardSig: '',
+    subSig: '',
+  };
+  return entry;
+}
+
+function reconcileSidebarItem(W, s, splitWindowKeys, curId, lang, seenItemIds, seenSubIds) {
+  seenItemIds.add(s.session_id);
+  let entry = W.sideItemMap.get(s.session_id);
+  if (!entry) {
+    entry = createSidebarItemEntry(W, s);
+    W.sideItemMap.set(s.session_id, entry);
+  }
+  entry.sess = s;
+
   const sel = curId === s.session_id;
   const subs = subagentsOf(s.session_id).filter((c) => UI.showEnded || c.state !== 'ended');
   const subCount = subs.length || s.subagent_count || 0;
@@ -1818,84 +2035,436 @@ function sidebarSessionItem(s, splitWindowKeys = null) {
   const pctVal = ctxPctOf(s.metrics);
   const tpsVal = tpsOf(s.metrics);
   const ttftVal = ttftOf(s.metrics);
-  const tone = ctxTone(pctVal);
-  const primaryTitle = s.tmux_label || s.tmux_target || base(s.git_root || s.cwd);
-  const subMeta = s.tmux_label && s.tmux_target ? s.tmux_target : base(s.git_root || s.cwd);
-  const meLabel = modelEffortLabel(s.model, s.effort);
-  const paneBadge = paneDisplayId(s);
-  const cardPaneBadge = shortPaneId(s);
   const mux = muxKindOf(s);
   const closable = canCloseSessionWindow(s);
   const isSplit = Boolean(closable && splitWindowKeys && splitWindowKeys.has(windowGroupKeyOf(s)));
-  const cardBtn = h('button', {
-    type: 'button',
-    class: `ws-item${sel ? ' sel' : ''}${s.state === 'suspended' ? ' is-suspended' : ''}`,
-    'data-sid': s.session_id,
-    onpointerenter: (e) => scheduleHoverPrefetch(s, e),
-    onpointerleave: () => cancelHoverPrefetch(s.session_id),
-    onclick: () => { cancelHoverPrefetch(); APP.openSession(s.session_id); },
-  },
-  h('div', { class: 'ws-item-top' },
-    h('i', { class: `dot dot-${s.state}`, title: stateText(s.state) }),
-    agentTag(s.agent),
-    h('span', { class: 'ws-item-target grow', title: primaryTitle }, primaryTitle),
-    cardPaneBadge ? h('span', { class: 'tag host-pfx', title: paneBadge || cardPaneBadge }, cardPaneBadge) : null),
-  h('div', { class: 'ws-item-sub' },
-    h('span', { class: 'trunc grow' }, subMeta),
-    s.state === 'suspended' ? span('tag soft-suspended', L('已休眠', 'Suspended')) : null,
-    mux === 'zellij' ? span('tag mux-zj', 'zellij') : null,
-    s.discovered_only && mux !== 'zellij' ? span('tag legacy', L('tmux 发现', 'tmux discovered')) : null,
-    subCount ? span('tag tabular', L(`${subCount} 子会话`, `${subCount} subagents`)) : null),
-  meLabel ? h('div', { class: 'ws-item-model', title: meLabel }, meLabel) : null,
-  (pctVal != null || tpsVal != null || ttftVal != null) ? h('div', { class: 'ws-item-metrics' },
-    pctVal != null ? h('span', { class: `row-nowrap${tone === 'high' ? ' ws-tel-high' : tone === 'warn' ? ' ws-tel-warn' : ''}`, style: 'gap:5px' },
-      `CTX ${Math.round(pctVal)}%`, ctxBar(pctVal, true)) : null,
-    tpsVal != null ? span('muted', `${tpsVal.toFixed(1)} tok/s`) : null,
-    ttftVal != null ? h('span', {
-      class: `ws-item-ttft${ttftTone(ttftVal) === 'fast' ? ' ttft-fast' : ttftTone(ttftVal) === 'slow' ? ' ttft-slow' : ' muted'}`,
-      title: isFin(s.metrics?.avg_ttft_ms) && s.metrics.avg_ttft_ms > 0
-        ? L(`最近首字 ${fmtMs(ttftVal)} · 平均 ${fmtMs(s.metrics.avg_ttft_ms)}`, `Latest TTFT ${fmtMs(ttftVal)} · Avg ${fmtMs(s.metrics.avg_ttft_ms)}`)
-        : L(`最近首字延迟 ${fmtMs(ttftVal)}`, `Latest TTFT ${fmtMs(ttftVal)}`),
-    }, L(`首字 ${fmtMs(ttftVal)}`, `TTFT ${fmtMs(ttftVal)}`)) : null) : null,
-  s.last_message ? h('div', { class: 'ws-item-msg' }, s.last_message) : null);
-  const closeTip = isSplit
-    ? L(`关闭窗格 ${sessionLabel(s)}`, `Close pane ${sessionLabel(s)}`)
-    : L(`关闭窗口 ${sessionLabel(s)}`, `Close window ${sessionLabel(s)}`);
-  const card = h('div', { class: `ws-item-wrap${closable ? ' has-close' : ''}${sel ? ' is-sel' : ''}` },
-    cardBtn,
-    closable ? h('button', {
+
+  const cardSig = `${lang}|${s.state}|${sel ? 1 : 0}|${s.agent}|${s.tmux_label || ''}|${s.tmux_target || ''}|${s.git_root || ''}|${s.cwd || ''}|${s.pane || ''}|${s.model || ''}|${s.effort || ''}|${mux}|${s.discovered_only ? 1 : 0}|${subCount}|${subs.length}|${subsOpen ? 1 : 0}|${closable ? 1 : 0}|${isSplit ? 1 : 0}|${pctVal ?? ''}|${tpsVal ?? ''}|${ttftVal ?? ''}|${s.metrics?.avg_ttft_ms ?? ''}|${hashStr(s.last_message || '')}`;
+  if (entry.cardSig !== cardSig) {
+    entry.cardSig = cardSig;
+    const primaryTitle = s.tmux_label || s.tmux_target || base(s.git_root || s.cwd);
+    const subMeta = s.tmux_label && s.tmux_target ? s.tmux_target : base(s.git_root || s.cwd);
+    const meLabel = modelEffortLabel(s.model, s.effort);
+    const paneBadge = paneDisplayId(s);
+    const cardPaneBadge = shortPaneId(s);
+    const tone = ctxTone(pctVal);
+
+    const wantWrapCls = `ws-item-wrap${closable ? ' has-close' : ''}${sel ? ' is-sel' : ''}${subs.length ? ' has-sub-row' : ''}`;
+    if (entry.wrapEl.className !== wantWrapCls) entry.wrapEl.className = wantWrapCls;
+    const wantCardCls = `ws-item${sel ? ' sel' : ''}${s.state === 'suspended' ? ' is-suspended' : ''}`;
+    if (entry.cardBtn.className !== wantCardCls) entry.cardBtn.className = wantCardCls;
+
+    const wantDotCls = `dot dot-${s.state}`;
+    const wantDotTip = stateText(s.state);
+    if (entry.dotEl.className !== wantDotCls) entry.dotEl.className = wantDotCls;
+    if (entry.dotEl.title !== wantDotTip) entry.dotEl.title = wantDotTip;
+
+    const wantAgCls = `tag a-${s.agent || 'x'}`;
+    const wantAgTxt = s.agent || '?';
+    if (entry.agentEl.className !== wantAgCls) entry.agentEl.className = wantAgCls;
+    if (entry.agentEl.textContent !== wantAgTxt) entry.agentEl.textContent = wantAgTxt;
+
+    if (entry.targetEl.title !== primaryTitle) entry.targetEl.title = primaryTitle;
+    if (entry.targetEl.textContent !== primaryTitle) entry.targetEl.textContent = primaryTitle;
+
+    if (cardPaneBadge) {
+      entry.paneEl.classList.remove('ws-hidden');
+      const pTip = paneBadge || cardPaneBadge;
+      if (entry.paneEl.title !== pTip) entry.paneEl.title = pTip;
+      if (entry.paneEl.textContent !== cardPaneBadge) entry.paneEl.textContent = cardPaneBadge;
+    } else {
+      entry.paneEl.classList.add('ws-hidden');
+    }
+
+    if (entry.subMetaEl.textContent !== subMeta) entry.subMetaEl.textContent = subMeta;
+    entry.suspTagEl.classList.toggle('ws-hidden', s.state !== 'suspended');
+    const suspTxt = L('已休眠', 'Suspended');
+    if (s.state === 'suspended' && entry.suspTagEl.textContent !== suspTxt) entry.suspTagEl.textContent = suspTxt;
+    entry.muxTagEl.classList.toggle('ws-hidden', mux !== 'zellij');
+    const showLegacy = Boolean(s.discovered_only && mux !== 'zellij');
+    entry.legacyTagEl.classList.toggle('ws-hidden', !showLegacy);
+    const legTxt = L('tmux 发现', 'tmux discovered');
+    if (showLegacy && entry.legacyTagEl.textContent !== legTxt) entry.legacyTagEl.textContent = legTxt;
+    entry.subCntTagEl.classList.toggle('ws-hidden', !subCount);
+    if (subCount) {
+      const subCntTxt = L(`${subCount} 子会话`, `${subCount} subagents`);
+      if (entry.subCntTagEl.textContent !== subCntTxt) entry.subCntTagEl.textContent = subCntTxt;
+    }
+
+    if (meLabel) {
+      entry.modelEl.classList.remove('ws-hidden');
+      if (entry.modelEl.title !== meLabel) entry.modelEl.title = meLabel;
+      if (entry.modelEl.textContent !== meLabel) entry.modelEl.textContent = meLabel;
+    } else {
+      entry.modelEl.classList.add('ws-hidden');
+    }
+
+    const hasAnyMetric = pctVal != null || tpsVal != null || ttftVal != null;
+    entry.metricsEl.classList.toggle('ws-hidden', !hasAnyMetric);
+    if (hasAnyMetric) {
+      if (pctVal != null) {
+        const wantCtxCls = `row-nowrap${tone === 'high' ? ' ws-tel-high' : tone === 'warn' ? ' ws-tel-warn' : ''}`;
+        if (entry.ctxPillEl.className !== wantCtxCls) entry.ctxPillEl.className = wantCtxCls;
+        const wantCtxTxt = `CTX ${Math.round(pctVal)}%`;
+        if (entry.ctxTxtEl.nodeValue !== wantCtxTxt) entry.ctxTxtEl.nodeValue = wantCtxTxt;
+        const wantBarCls = `m-bar sm${tone !== 'ok' ? ` m-${tone}` : ''}`;
+        if (entry.ctxBarEl.className !== wantBarCls) entry.ctxBarEl.className = wantBarCls;
+        const w = `${Math.max(0, Math.min(100, pctVal)).toFixed(1)}%`;
+        if (entry.ctxFillEl.style.width !== w) entry.ctxFillEl.style.width = w;
+      } else {
+        entry.ctxPillEl.classList.add('ws-hidden');
+      }
+      if (tpsVal != null) {
+        entry.tpsEl.classList.remove('ws-hidden');
+        const tpsTxt = `${tpsVal.toFixed(1)} tok/s`;
+        if (entry.tpsEl.textContent !== tpsTxt) entry.tpsEl.textContent = tpsTxt;
+      } else {
+        entry.tpsEl.classList.add('ws-hidden');
+      }
+      if (ttftVal != null) {
+        const ttTone = ttftTone(ttftVal);
+        const wantTtCls = `ws-item-ttft${ttTone === 'fast' ? ' ttft-fast' : ttTone === 'slow' ? ' ttft-slow' : ' muted'}`;
+        if (entry.ttftEl.className !== wantTtCls) entry.ttftEl.className = wantTtCls;
+        const ttTip = isFin(s.metrics?.avg_ttft_ms) && s.metrics.avg_ttft_ms > 0
+          ? L(`最近首字 ${fmtMs(ttftVal)} · 平均 ${fmtMs(s.metrics.avg_ttft_ms)}`, `Latest TTFT ${fmtMs(ttftVal)} · Avg ${fmtMs(s.metrics.avg_ttft_ms)}`)
+          : L(`最近首字延迟 ${fmtMs(ttftVal)}`, `Latest TTFT ${fmtMs(ttftVal)}`);
+        if (entry.ttftEl.title !== ttTip) entry.ttftEl.title = ttTip;
+        const ttTxt = L(`首字 ${fmtMs(ttftVal)}`, `TTFT ${fmtMs(ttftVal)}`);
+        if (entry.ttftEl.textContent !== ttTxt) entry.ttftEl.textContent = ttTxt;
+      } else {
+        entry.ttftEl.classList.add('ws-hidden');
+      }
+    }
+
+    if (s.last_message) {
+      entry.msgEl.classList.remove('ws-hidden');
+      if (entry.msgEl.textContent !== s.last_message) entry.msgEl.textContent = s.last_message;
+    } else {
+      entry.msgEl.classList.add('ws-hidden');
+    }
+
+    entry.closeBtn.classList.toggle('ws-hidden', !closable);
+    if (closable) {
+      const closeTip = isSplit
+        ? L(`关闭窗格 ${sessionLabel(s)}`, `Close pane ${sessionLabel(s)}`)
+        : L(`关闭窗口 ${sessionLabel(s)}`, `Close window ${sessionLabel(s)}`);
+      if (entry.closeBtn.title !== closeTip) {
+        entry.closeBtn.title = closeTip;
+        entry.closeBtn.setAttribute('aria-label', closeTip);
+      }
+    }
+  }
+
+  if (!subs.length) {
+    entry.subWrapEl.classList.add('ws-hidden');
+    entry.subListEl.classList.add('ws-hidden');
+    entry.subSig = '';
+    return entry.rootEl;
+  }
+
+  entry.subWrapEl.classList.remove('ws-hidden');
+  const toggleTxt = L(`↳ ${subs.length} 个子会话 ${subsOpen ? '▾' : '▸'}`, `↳ ${subs.length} subagents ${subsOpen ? '▾' : '▸'}`);
+  if (entry.subToggleBtn.textContent !== toggleTxt) entry.subToggleBtn.textContent = toggleTxt;
+  entry.subListEl.classList.toggle('ws-hidden', !subsOpen);
+  if (!subsOpen) {
+    entry.subSig = 'collapsed';
+    return entry.rootEl;
+  }
+
+  const subSig = `${lang}|${subs.map((c) => `${c.session_id}:${c.state}:${curId === c.session_id ? 1 : 0}:${subagentDisplayName(c)}`).join('|')}`;
+  const subNodes = subs.map((c) => reconcileSidebarSubItem(W, c, curId, lang, seenSubIds));
+  if (entry.subSig !== subSig) {
+    entry.subSig = subSig;
+    reconcileKeyed(entry.subListEl, subNodes);
+  }
+  return entry.rootEl;
+}
+
+function reconcileSidebarGroup(W, hbId, g, list, isCollapsed, activeRootId, curId, splitWindowKeys, lang, seenGroupKeys, seenItemIds, seenSubIds) {
+  const cKey = hbId === 'local' ? g : `${hbId}:${g}`;
+  seenGroupKeys.add(cKey);
+  let entry = W.sideGroupMap.get(cKey);
+  if (!entry) {
+    const caretEl = span('ws-group-caret', '▾');
+    const nameEl = h('span', { class: 'ws-group-name trunc' });
+    const attnDotEl = h('i', { class: 'dot ws-hidden' });
+    const leftEl = h('span', { class: 'row-nowrap', style: 'gap:5px;min-width:0' }, caretEl, nameEl, attnDotEl);
+    const cntEl = span('ws-group-cnt tabular', '0');
+    const btnEl = h('button', {
       type: 'button',
-      class: 'ws-item-close',
-      'data-close-sid': s.session_id,
-      title: closeTip,
-      'aria-label': closeTip,
-      onclick: (e) => {
-        e.stopPropagation();
-        openCloseSessionModal(s.session_id);
-      },
-    }, closeCrossIcon()) : null);
-  if (!subs.length) return card;
-  const subTree = h('div', { class: 'ws-sub-wrap' },
-    h('button', {
-      type: 'button',
-      class: 'ws-sub-toggle',
+      class: 'ws-group-btn',
       onclick: () => {
-        if (UI.open.has(subOpenKey)) UI.open.delete(subOpenKey);
-        else UI.open.add(subOpenKey);
+        const willExpand = UI.collapsedGroups.has(entry.cKey);
+        if (willExpand) UI.collapsedGroups.delete(entry.cKey);
+        else UI.collapsedGroups.add(entry.cKey);
+        if (entry.g === NON_TMUX_GROUP) {
+          try { localStorage.setItem(NON_TMUX_OPEN_KEY, willExpand ? '1' : '0'); } catch { /* ignore */ }
+        }
+        saveCollapsedGroups();
         APP.rerender();
       },
-    }, L(`↳ ${subs.length} 个子会话 ${subsOpen ? '▾' : '▸'}`, `↳ ${subs.length} subagents ${subsOpen ? '▾' : '▸'}`)),
-    subsOpen ? subs.map((c) => h('button', {
+    }, leftEl, cntEl);
+    const bodyEl = h('div', { class: 'ws-group-body' });
+    const groupEl = h('div', { class: 'ws-group' }, btnEl, bodyEl);
+    entry = { groupEl, btnEl, caretEl, nameEl, attnDotEl, cntEl, bodyEl, cKey, g, headSig: '' };
+    W.sideGroupMap.set(cKey, entry);
+  }
+  entry.cKey = cKey;
+  entry.g = g;
+
+  const hasSel = list.some((s) => s.session_id === activeRootId);
+  const attnSess = list.find((s) => ['needs_permission', 'needs_input', 'error'].includes(s.state))
+    || list.find((s) => s.state === 'working');
+  const headSig = `${lang}|${isCollapsed ? 1 : 0}|${hasSel ? 1 : 0}|${attnSess?.state || ''}|${list.length}|${groupDisplayName(g)}`;
+  if (entry.headSig !== headSig) {
+    entry.headSig = headSig;
+    const wantGroupCls = `ws-group${isCollapsed ? ' is-collapsed' : ' is-open'}${hasSel ? ' has-sel' : ''}`;
+    if (entry.groupEl.className !== wantGroupCls) entry.groupEl.className = wantGroupCls;
+    entry.btnEl.setAttribute('aria-expanded', String(!isCollapsed));
+    entry.caretEl.textContent = isCollapsed ? '▸' : '▾';
+    const dispName = groupDisplayName(g);
+    if (entry.nameEl.textContent !== dispName) entry.nameEl.textContent = dispName;
+    if (isCollapsed && attnSess) {
+      const wantAttnCls = `dot dot-${attnSess.state}`;
+      const wantAttnTip = stateText(attnSess.state);
+      if (entry.attnDotEl.className !== wantAttnCls) entry.attnDotEl.className = wantAttnCls;
+      if (entry.attnDotEl.title !== wantAttnTip) entry.attnDotEl.title = wantAttnTip;
+    } else {
+      entry.attnDotEl.classList.add('ws-hidden');
+    }
+    const cntStr = String(list.length);
+    if (entry.cntEl.textContent !== cntStr) entry.cntEl.textContent = cntStr;
+    entry.bodyEl.classList.toggle('ws-hidden', isCollapsed);
+  }
+
+  if (!isCollapsed) {
+    const itemEls = list.map((s) => reconcileSidebarItem(W, s, splitWindowKeys, curId, lang, seenItemIds, seenSubIds));
+    reconcileKeyed(entry.bodyEl, itemEls);
+  }
+  return entry.groupEl;
+}
+
+function reconcileSidebarHost(W, hb, q, activeRootId, curId, splitWindowKeys, lang, seenHostIds, seenGroupKeys, seenItemIds, seenSubIds) {
+  seenHostIds.add(hb.id);
+  let entry = W.sideHostMap.get(hb.id);
+  if (!entry) {
+    const caretEl = span('ws-host-caret', '▾');
+    const dotEl = h('i', { class: 'dot' });
+    const nameEl = h('span', { class: 'ws-host-name' });
+    const idEl = span('ws-host-id ws-hidden', hb.id);
+    const kindTagEl = span('tag ws-hidden', '');
+    const rttEl = span('tag mono rtt-pill ws-hidden', '');
+    const toggleBtn = h('button', {
       type: 'button',
-      class: `ws-sub-item${curId === c.session_id ? ' sel' : ''}`,
-      onpointerenter: (e) => scheduleHoverPrefetch(c, e),
-      onpointerleave: () => cancelHoverPrefetch(c.session_id),
-      onclick: () => { cancelHoverPrefetch(); APP.openSession(c.session_id); },
-    },
-    h('i', { class: `dot dot-${c.state}`, title: stateText(c.state) }),
-    h('span', { class: 'trunc grow' }, subagentDisplayName(c)),
-    h('span', { class: 'dim', style: 'font-size:11px' }, stateText(c.state)))) : null);
-  return h('div', { class: 'stack-xs', style: 'gap:2px' }, card, subTree);
+      class: 'ws-host-toggle',
+      'data-host-toggle': hb.id,
+      onclick: () => {
+        if (UI.collapsedHosts.has(entry.hid)) UI.collapsedHosts.delete(entry.hid);
+        else UI.collapsedHosts.add(entry.hid);
+        saveCollapsedHosts();
+        APP.rerender();
+      },
+    }, caretEl, dotEl, nameEl, idEl, kindTagEl, rttEl);
+    const renameBtn = h('button', {
+      type: 'button',
+      class: 'ws-host-rename',
+      'data-host': hb.id,
+      onclick: () => APP.openRenameHostModal(entry.hid),
+    }, '✎');
+    const totalEl = span('tag tabular', '0');
+    const actsEl = h('div', { class: 'row-nowrap ws-host-acts', style: 'gap:4px;flex-shrink:0' }, renameBtn, totalEl);
+    const headEl = h('div', { class: 'ws-host-head' }, toggleBtn, actsEl);
+
+    const bannerTagEl = span('tag', '');
+    const bannerRetryCdEl = span('ws-host-retry-cd tabular ws-hidden', '');
+    const bannerPauseBtn = btn(L('停止重试', 'Stop retry'), {
+      cls: 'xs ghost ws-host-pause-btn ws-hidden',
+      onclick: () => pauseHostRetryApi(entry.hid),
+    });
+    const bannerProbeBtn = btn(L('重连', 'Retry'), {
+      cls: 'xs ws-host-probe-btn',
+      onclick: () => probeHostApi(entry.hid),
+    });
+    const bannerErrEl = h('div', { class: 'ws-host-err ws-hidden' });
+    const bannerEl = h('div', { class: 'ws-host-banner ws-hidden' },
+      h('div', { class: 'ws-host-banner-top' },
+        bannerTagEl,
+        bannerRetryCdEl,
+        h('div', { class: 'ws-host-banner-acts' }, bannerPauseBtn, bannerProbeBtn)),
+      bannerErrEl);
+
+    const emptyHostEl = h('div', { class: 'dim ws-empty-host', style: 'font-size:12px;padding:2px 8px' }, L('暂无活跃会话', 'No active sessions'));
+    const hostEl = h('div', { class: 'ws-host-block', 'data-host-id': hb.id });
+    entry = {
+      hostEl,
+      headEl,
+      caretEl,
+      dotEl,
+      nameEl,
+      idEl,
+      kindTagEl,
+      rttEl,
+      toggleBtn,
+      renameBtn,
+      totalEl,
+      bannerEl,
+      bannerTagEl,
+      bannerRetryCdEl,
+      bannerPauseBtn,
+      bannerProbeBtn,
+      bannerErrEl,
+      emptyHostEl,
+      hid: hb.id,
+      headSig: '',
+      bannerSig: '',
+    };
+    W.sideHostMap.set(hb.id, entry);
+  }
+  entry.hid = hb.id;
+
+  const hRec = S.hosts.get(hb.id);
+  const hStatus = hRec?.status || 'online';
+  const hKind = hRec?.kind || (hb.id === 'local' ? 'local' : 'peer');
+  const hName = hostDisplayName(hb.id, [...hb.groups.values()][0]?.[0]);
+  const isRemote = hb.id !== 'local';
+  const hostCollapsed = !q && UI.collapsedHosts.has(hb.id);
+  const headSig = `${lang}|${hostCollapsed ? 1 : 0}|${hStatus}|${hKind}|${hName}|${hRec?.rtt_ms ?? ''}|${hRec?.sync_ms ?? ''}|${hRec?.active_endpoint || ''}|${hb.total}`;
+
+  if (entry.headSig !== headSig) {
+    entry.headSig = headSig;
+    const wantBlockCls = `ws-host-block${hostCollapsed ? ' is-collapsed' : ''}`;
+    if (entry.hostEl.className !== wantBlockCls) entry.hostEl.className = wantBlockCls;
+    const hasSync = isRemote && hStatus !== 'offline' && typeof hRec?.sync_ms === 'number' && Number.isFinite(hRec.sync_ms) && hRec.sync_ms >= 0;
+    const hostDotTip = [
+      hName,
+      hostStatusLabel(hStatus),
+      isRemote && hStatus !== 'offline' ? fmtRtt(hRec?.rtt_ms) : '',
+      hasSync ? L(`同步 ${fmtRtt(hRec.sync_ms)}`, `Sync ${fmtRtt(hRec.sync_ms)}`) : '',
+      hRec?.active_endpoint ? `(${hRec.active_endpoint})` : '',
+    ].filter(Boolean).join(' · ');
+    const toggleHostTip = hostCollapsed
+      ? L(`展开主机 ${hName}`, `Expand host ${hName}`)
+      : L(`收起主机 ${hName}`, `Collapse host ${hName}`);
+
+    entry.caretEl.textContent = hostCollapsed ? '▸' : '▾';
+    entry.toggleBtn.setAttribute('aria-expanded', String(!hostCollapsed));
+    entry.toggleBtn.setAttribute('aria-label', toggleHostTip);
+    if (entry.toggleBtn.title !== toggleHostTip) entry.toggleBtn.title = toggleHostTip;
+
+    const wantDotCls = `dot dot-${hStatus}`;
+    if (entry.dotEl.className !== wantDotCls) entry.dotEl.className = wantDotCls;
+    if (entry.dotEl.title !== hostDotTip) entry.dotEl.title = hostDotTip;
+
+    const wantNameTip = isRemote && hb.id !== hName ? `${hName} (${hb.id})` : hName;
+    if (entry.nameEl.title !== wantNameTip) entry.nameEl.title = wantNameTip;
+    if (entry.nameEl.textContent !== hName) entry.nameEl.textContent = hName;
+
+    entry.idEl.classList.toggle('ws-hidden', !(isRemote && hb.id !== hName));
+    if (isRemote && hb.id !== hName && entry.idEl.textContent !== hb.id) entry.idEl.textContent = hb.id;
+
+    if (hKind !== 'local') {
+      entry.kindTagEl.classList.remove('ws-hidden');
+      const kTxt = hKind === 'ssh' ? 'SSH' : 'Peer';
+      if (entry.kindTagEl.textContent !== kTxt) entry.kindTagEl.textContent = kTxt;
+    } else {
+      entry.kindTagEl.classList.add('ws-hidden');
+    }
+
+    if (isRemote && hStatus !== 'offline') patchRttBadgeEl(entry.rttEl, hRec?.rtt_ms, hRec?.sync_ms);
+    else entry.rttEl.classList.add('ws-hidden');
+
+    const renameTip = L(`重命名主机 ${hName}`, `Rename host ${hName}`);
+    if (entry.renameBtn.title !== renameTip) {
+      entry.renameBtn.title = renameTip;
+      entry.renameBtn.setAttribute('aria-label', renameTip);
+    }
+    const totStr = String(hb.total);
+    if (entry.totalEl.textContent !== totStr) entry.totalEl.textContent = totStr;
+  }
+
+  const showBanner = isRemote && (hStatus === 'degraded' || hStatus === 'offline');
+  const retryPaused = Boolean(hRec?.retry_paused);
+  const retryCd = showBanner && !retryPaused ? formatRetryCountdown(hRec?.next_retry_ms) : '';
+  const pauseBusy = UI.busy.has(`pause-host:${hb.id}`);
+  const probeBusy = UI.busy.has(`probe-host:${hb.id}`);
+  if (showBanner) {
+    const bSig = `${lang}|${hStatus}|${retryPaused ? 1 : 0}|${retryCd}|${pauseBusy ? 1 : 0}|${probeBusy ? 1 : 0}|${hRec?.error || ''}|${hName}`;
+    if (entry.bannerSig !== bSig) {
+      entry.bannerSig = bSig;
+      const wantBannerCls = `ws-host-banner is-${hStatus}${retryPaused ? ' is-paused' : ''}`;
+      if (entry.bannerEl.className !== wantBannerCls) entry.bannerEl.className = wantBannerCls;
+      const wantTagCls = `tag ${hStatus === 'offline' ? 'soft-red' : 'soft-amber'}`;
+      if (entry.bannerTagEl.className !== wantTagCls) entry.bannerTagEl.className = wantTagCls;
+      const stLbl = hostStatusLabel(hStatus);
+      if (entry.bannerTagEl.textContent !== stLbl) entry.bannerTagEl.textContent = stLbl;
+
+      if (retryPaused) {
+        entry.bannerRetryCdEl.className = 'ws-host-retry-cd ws-host-paused-txt';
+        const pausedTxt = L('已停止重试', 'Auto-retry paused');
+        if (entry.bannerRetryCdEl.textContent !== pausedTxt) entry.bannerRetryCdEl.textContent = pausedTxt;
+      } else if (retryCd) {
+        entry.bannerRetryCdEl.className = 'ws-host-retry-cd tabular';
+        if (entry.bannerRetryCdEl.textContent !== retryCd) entry.bannerRetryCdEl.textContent = retryCd;
+      } else {
+        entry.bannerRetryCdEl.className = 'ws-host-retry-cd tabular ws-hidden';
+      }
+
+      entry.bannerPauseBtn.classList.toggle('ws-hidden', retryPaused);
+      if (!retryPaused) {
+        const wantPauseCls = `btn xs ghost ws-host-pause-btn${pauseBusy ? ' is-busy' : ''}`;
+        if (entry.bannerPauseBtn.className !== wantPauseCls) entry.bannerPauseBtn.className = wantPauseCls;
+        entry.bannerPauseBtn.disabled = pauseBusy;
+        entry.bannerPauseBtn.textContent = L('停止重试', 'Stop retry');
+        entry.bannerPauseBtn.title = L(`停止自动重试主机 ${hName}`, `Pause automatic retries for host ${hName}`);
+      }
+      const wantProbeCls = `btn xs ws-host-probe-btn${probeBusy ? ' is-busy' : ''}`;
+      if (entry.bannerProbeBtn.className !== wantProbeCls) entry.bannerProbeBtn.className = wantProbeCls;
+      entry.bannerProbeBtn.disabled = probeBusy;
+      entry.bannerProbeBtn.textContent = L('重连', 'Retry');
+      entry.bannerProbeBtn.title = retryPaused
+        ? L(`恢复并重新连接主机 ${hName}`, `Resume and reconnect host ${hName}`)
+        : L(`立即重新探测主机 ${hName}`, `Probe and reconnect host ${hName} now`);
+
+      if (hRec?.error) {
+        entry.bannerErrEl.className = 'ws-host-err';
+        if (entry.bannerErrEl.title !== hRec.error) entry.bannerErrEl.title = hRec.error;
+        if (entry.bannerErrEl.textContent !== hRec.error) entry.bannerErrEl.textContent = hRec.error;
+      } else {
+        entry.bannerErrEl.className = 'ws-host-err ws-hidden';
+      }
+    }
+  } else {
+    entry.bannerSig = '';
+  }
+
+  let bodyNodes = [];
+  if (!hostCollapsed) {
+    const sortedGroups = [...hb.groups.entries()].sort((a, b) => {
+      if (a[0] === NON_TMUX_GROUP) return 1;
+      if (b[0] === NON_TMUX_GROUP) return -1;
+      const pa = Math.min(...a[1].map((s) => STATE_PRIO[s.state] ?? 5));
+      const pb = Math.min(...b[1].map((s) => STATE_PRIO[s.state] ?? 5));
+      return pa - pb || a[0].localeCompare(b[0]);
+    });
+    if (sortedGroups.length) {
+      bodyNodes = sortedGroups.map(([g, list]) => {
+        const cKey = hb.id === 'local' ? g : `${hb.id}:${g}`;
+        const isCollapsed = !q && UI.collapsedGroups.has(cKey);
+        return reconcileSidebarGroup(W, hb.id, g, list, isCollapsed, activeRootId, curId, splitWindowKeys, lang, seenGroupKeys, seenItemIds, seenSubIds);
+      });
+    } else {
+      const empTxt = L('暂无活跃会话', 'No active sessions');
+      if (entry.emptyHostEl.textContent !== empTxt) entry.emptyHostEl.textContent = empTxt;
+      bodyNodes = [entry.emptyHostEl];
+    }
+  }
+
+  reconcileKeyed(entry.hostEl, [
+    entry.headEl,
+    ...(showBanner ? [entry.bannerEl] : []),
+    ...bodyNodes,
+  ]);
+  return entry.hostEl;
 }
 
 export function createWorkspaceShell() {
@@ -1947,12 +2516,12 @@ export function createWorkspaceShell() {
       h('div', { class: 'ws-side-top' },
         h('div', { class: 'ws-side-title' }, L('会话列表', 'Sessions'), sideCount),
         h('div', { class: 'row-nowrap ws-side-top-acts', style: 'gap:6px' },
-          btn(L('+ 新建交互会话', '+ New Session'), { cls: 'sm', title: L('在 tmux 中新开 claude / codex / agy 交互会话（快捷键 n）', 'Spawn interactive claude / codex / agy session in tmux (shortcut n)'), onclick: () => APP.openSpawnModal() }),
+          btn([span('ws-new-desk', L('+ 新建交互会话', '+ New Session')), span('ws-new-mob', L('+ 新建', '+ New'))], { cls: 'sm', title: L('在 tmux 中新开 claude / codex / agy 交互会话（快捷键 n）', 'Spawn interactive claude / codex / agy session in tmux (shortcut n)'), onclick: () => APP.openSpawnModal() }),
           sideCloseBtn)),
       h('div', { class: 'ws-search-row' }, sideSearch, sideToggleSlot),
-      h('div', { class: 'row' },
+      h('div', { class: 'row ws-side-filter-row' },
         sideChips,
-        h('label', { class: 'row muted', style: 'font-size:12px;margin-left:auto;cursor:pointer' }, sideShowEnded, L('含已结束', 'Show ended')))),
+        h('label', { class: 'row muted ws-side-ended-lbl', style: 'font-size:12px;margin-left:auto;cursor:pointer' }, sideShowEnded, L('含已结束', 'Show ended')))),
     sideList);
 
   const headEl = h('header', { class: 'ws-chat-head' });
@@ -2080,6 +2649,7 @@ export function createWorkspaceShell() {
     if (attsSnapshot.some((a) => a.status === 'uploading')) { toast(L('图片仍在上传中，请稍候再发送', 'Image still uploading, please wait'), 'warn'); return; }
     if (!text && !attsSnapshot.length) { toast(L('请输入要发送的内容、图片或粘贴片段', 'Enter a message, image, or pasted snippet'), 'warn'); return; }
     closeSlashMenu();
+    UI.mobileComposerToolsOpen = false;
 
     const useOptimistic = s.agent !== 'shell' && UI.outputMode === 'reading' && UI.composerMode === 'direct';
     let optNonce = null;
@@ -2402,12 +2972,64 @@ export function createWorkspaceShell() {
     title: L('上传图片或截图（支持粘贴与拖拽）', 'Upload image or screenshot (supports paste & drag-drop)'),
     onclick: () => imgInput.click(),
   }, L('图片', 'Image'));
-  const sendBtn = h('button', { type: 'button', class: 'btn primary sm comp-send-btn', onclick: sendDirect }, L('发送', 'Send'));
-  const directRow = h('div', { class: 'composer-direct-row' }, ta, h('div', { class: 'composer-actions' }, imgInput, slashBtn, imgBtn, sendBtn));
+  const sendDeskLbl = span('comp-send-desk', L('发送', 'Send'));
+  const sendBtn = h('button', {
+    type: 'button',
+    class: 'btn primary sm comp-send-btn',
+    'aria-label': L('发送', 'Send'),
+    onclick: sendDirect,
+  }, sendDeskLbl, span('comp-send-mob', sendArrowIcon()));
+  const mobMoreBtn = h('button', {
+    type: 'button',
+    class: 'btn ghost sm comp-mob-more-btn',
+    'aria-label': L('更多输入工具', 'More composer tools'),
+    'aria-expanded': 'false',
+    title: L('命令 / 图片 / 协作模式', 'Commands / Image / Pipelines'),
+    onclick: () => {
+      UI.mobileComposerToolsOpen = !UI.mobileComposerToolsOpen;
+      APP.rerender();
+    },
+  }, plusIcon());
+  const mobToolSlash = h('button', {
+    type: 'button',
+    class: 'btn ghost xs',
+    onclick: () => {
+      UI.mobileComposerToolsOpen = false;
+      slashBtn.click();
+    },
+  }, L('/ 命令', '/ Cmd'));
+  const mobToolImg = h('button', {
+    type: 'button',
+    class: 'btn ghost xs',
+    onclick: () => {
+      UI.mobileComposerToolsOpen = false;
+      imgInput.click();
+    },
+  }, L('图片', 'Image'));
+  const mobToolFeature = h('button', {
+    type: 'button',
+    class: 'btn ghost xs',
+    onclick: () => {
+      UI.mobileComposerToolsOpen = false;
+      UI.composerMode = 'feature';
+      APP.rerender();
+    },
+  }, L('新功能协作', 'Feature'));
+  const mobToolDebug = h('button', {
+    type: 'button',
+    class: 'btn ghost xs',
+    onclick: () => {
+      UI.mobileComposerToolsOpen = false;
+      UI.composerMode = 'debug';
+      APP.rerender();
+    },
+  }, L('两速查错', 'Debug'));
+  const mobToolsBar = h('div', { class: 'comp-mob-tools ws-hidden' }, mobToolSlash, mobToolImg, mobToolFeature, mobToolDebug);
+  const directRow = h('div', { class: 'composer-direct-row' }, mobMoreBtn, ta, h('div', { class: 'composer-actions' }, imgInput, slashBtn, imgBtn, sendBtn));
   const pipeSlot = h('div', { class: 'stack-sm ws-hidden' });
   const readonlyHint = h('div', { class: 'comp-readonly ws-hidden' });
   const suspendBanner = h('div', { class: 'comp-suspend-banner ws-hidden' });
-  const card = h('div', { class: 'composer-card' }, slashEl, readonlyHint, suspendBanner, modeBar, deliveryAlertEl, attachBar, directRow, pipeSlot);
+  const card = h('div', { class: 'composer-card' }, slashEl, readonlyHint, suspendBanner, modeBar, deliveryAlertEl, attachBar, mobToolsBar, directRow, pipeSlot);
   let dragDepth = 0;
   card.addEventListener('dragenter', (e) => {
     if (UI.composerMode !== 'direct' || !e.dataTransfer?.types?.includes('Files')) return;
@@ -2436,7 +3058,7 @@ export function createWorkspaceShell() {
   });
   const promptBarSlot = h('div', { class: 'prompt-dock-wrap ws-hidden' });
   const dock = h('div', { class: 'composer-dock' }, card);
-  const comp = { dock, card, slashEl, readonlyHint, suspendBanner, modeBar, modeBtns, modeHint, deliveryAlertEl, renderDeliveryAlert, attachBar, directRow, ta, slashBtn, imgBtn, sendBtn, pipeSlot, sid: null, agent: null, lastSel: null, syncTaMetrics };
+  const comp = { dock, card, slashEl, readonlyHint, suspendBanner, modeBar, modeBtns, modeHint, deliveryAlertEl, renderDeliveryAlert, attachBar, mobToolsBar, mobMoreBtn, mobToolSlash, mobToolImg, mobToolFeature, mobToolDebug, directRow, ta, slashBtn, imgBtn, sendBtn, sendDeskLbl, pipeSlot, sid: null, agent: null, lastSel: null, syncTaMetrics };
   const convCol = h('div', { class: 'ws-conv-col' }, reopenBtn, chatStage, promptBarSlot, dock);
   const bodySplit = h('div', { class: 'ws-body-split' }, convCol);
   const emptyMain = emptyState(L('选择一个会话开始对话', 'Select a Session to Start'), L('从左侧点击任意正在运行的 tmux / Zellij 会话，即可查看实时终端并直接发送指令。', 'Pick any running tmux or Zellij session on the left to inspect output and send messages.'),
@@ -2572,7 +3194,11 @@ export function createWorkspaceShell() {
     railSig: '',
     promptBarSig: '',
     errBannerSig: '',
-    sideSig: '',
+    sideHostMap: new Map(),
+    sideGroupMap: new Map(),
+    sideItemMap: new Map(),
+    sideSubMap: new Map(),
+    sideEmptyKey: '',
     toggleSig: '',
     chipsSig: '',
     headSig: '',
@@ -2732,168 +3358,37 @@ export function patchWorkspace(W) {
     if (set.size > 1) splitWindowKeys.add(wk);
   }
 
-  // Signature-guard entire sidebar list so SSE bursts, tail ticks, and typing do ZERO sidebar rebuilds.
+  // Keyed in-place reconciliation keeps existing sidebar nodes attached across live SSE ticks,
+  // preventing :hover drops and close-button / title-ellipsis flicker.
   const curId = active?.session_id || '';
-  const sideSigParts = [lang, curId, activeRootId || '', q, UI.agentFilter, UI.showEnded ? 1 : 0, roots.length, S.hosts.size];
-  for (let hi = 0; hi < visibleHostBlocks.length; hi++) {
-    const hb = visibleHostBlocks[hi];
-    const hRec = S.hosts.get(hb.id);
-    const retryPaused = Boolean(hRec?.retry_paused);
-    const retryCd = hb.id !== 'local' && !retryPaused && (hRec?.status === 'degraded' || hRec?.status === 'offline')
-      ? formatRetryCountdown(hRec?.next_retry_ms)
-      : '';
-    const hostCollapsed = !q && UI.collapsedHosts.has(hb.id);
-    sideSigParts.push(`H:${hb.id}:${hostCollapsed ? 1 : 0}:${hRec?.display_name || ''}:${hRec?.status || ''}:${hRec?.rtt_ms ?? ''}:${hRec?.sync_ms ?? ''}:${retryPaused ? 1 : 0}:${retryCd}:${UI.busy.has(`probe-host:${hb.id}`) ? 1 : 0}:${UI.busy.has(`pause-host:${hb.id}`) ? 1 : 0}:${hRec?.error || ''}:${hb.total}`);
-    for (const [g, list] of hb.groups.entries()) {
-      const cKey = hb.id === 'local' ? g : `${hb.id}:${g}`;
-      const isCollapsed = !q && UI.collapsedGroups.has(cKey);
-      sideSigParts.push(`G:${cKey}:${isCollapsed ? 1 : 0}:${list.length}`);
-      for (let si = 0; si < list.length; si++) {
-        const x = list[si];
-        const subs = subagentsOf(x.session_id).filter((c) => UI.showEnded || c.state !== 'ended');
-        const subOpen = UI.open.has(`subs:${x.session_id}`) || subs.some((c) => c.session_id === curId);
-        const subSig = subs.length ? `${subOpen ? 1 : 0}:${subs.map((c) => `${c.session_id}:${c.state}:${c.tmux_label || ''}`).join(',')}` : '';
-        const isSplit = splitWindowKeys.has(windowGroupKeyOf(x)) ? 1 : 0;
-        sideSigParts.push(`S:${x.session_id}:${x.state}:${x.agent}:${x.tmux_label || ''}:${x.tmux_target || ''}:${x.pane || ''}:${x.model || ''}:${x.effort || ''}:${x.mux_kind || ''}:${x.discovered_only ? 1 : 0}:${x.subagent_count || 0}:${x.metrics?.context_used_pct ?? ''}:${x.metrics?.tps ?? ''}:${x.metrics?.ttft_ms ?? ''}:${x.metrics?.avg_ttft_ms ?? ''}:${hashStr(x.last_message || '')}:${isSplit}:${subSig}`);
-      }
-    }
-  }
-  const sideSig = hashStr(sideSigParts.join('|'));
-
-  if (W.sideSig !== sideSig) {
-    W.sideSig = sideSig;
-    const prevSideTop = W.sideList.scrollTop;
-    if (!shown.length && S.hosts.size <= 1) {
+  const prevSideTop = W.sideList.scrollTop;
+  const seenHostIds = new Set();
+  const seenGroupKeys = new Set();
+  const seenItemIds = new Set();
+  const seenSubIds = new Set();
+  if (!shown.length && S.hosts.size <= 1) {
+    const emptyKey = `${lang}:${roots.length ? 1 : 0}`;
+    if (W.sideEmptyKey !== emptyKey || W.sideList.firstChild?.className !== 'empty-state') {
+      W.sideEmptyKey = emptyKey;
       W.sideList.replaceChildren(emptyState(
         roots.length ? L('没有匹配的会话', 'No Matching Sessions') : L('暂未发现活跃会话', 'No Active Sessions Found'),
         roots.length ? L('尝试清空搜索关键词或切换 Agent 过滤条件。', 'Try clearing the search query or Agent filter.') : L('启动中的 tmux / Zellij 会话会自动同步到这里，也可直接新建一个交互会话。', 'Active tmux / Zellij sessions sync here automatically, or click below to create one.'),
         !roots.length ? btn(L('新建交互会话', 'New Session'), { cls: 'primary sm', onclick: () => APP.openSpawnModal() }) : null,
       ));
-    } else {
-      W.sideList.replaceChildren(...visibleHostBlocks.map((hb) => {
-        const hRec = S.hosts.get(hb.id);
-        const hStatus = hRec?.status || 'online';
-        const hKind = hRec?.kind || (hb.id === 'local' ? 'local' : 'peer');
-        const hName = hostDisplayName(hb.id, [...hb.groups.values()][0]?.[0]);
-        const sortedGroups = [...hb.groups.entries()].sort((a, b) => {
-          if (a[0] === NON_TMUX_GROUP) return 1;
-          if (b[0] === NON_TMUX_GROUP) return -1;
-          const pa = Math.min(...a[1].map((s) => STATE_PRIO[s.state] ?? 5));
-          const pb = Math.min(...b[1].map((s) => STATE_PRIO[s.state] ?? 5));
-          return pa - pb || a[0].localeCompare(b[0]);
-        });
-        const isRemote = hb.id !== 'local';
-        const hostCollapsed = !q && UI.collapsedHosts.has(hb.id);
-        const rttBadge = isRemote && hStatus !== 'offline' ? buildRttPill(hRec?.rtt_ms, hRec?.sync_ms) : null;
-        const hasSync = isRemote && hStatus !== 'offline' && typeof hRec?.sync_ms === 'number' && Number.isFinite(hRec.sync_ms) && hRec.sync_ms >= 0;
-        const hostDotTip = [
-          hName,
-          hostStatusLabel(hStatus),
-          isRemote && hStatus !== 'offline' ? fmtRtt(hRec?.rtt_ms) : '',
-          hasSync ? L(`同步 ${fmtRtt(hRec.sync_ms)}`, `Sync ${fmtRtt(hRec.sync_ms)}`) : '',
-          hRec?.active_endpoint ? `(${hRec.active_endpoint})` : '',
-        ].filter(Boolean).join(' · ');
-        const toggleHostTip = hostCollapsed
-          ? L(`展开主机 ${hName}`, `Expand host ${hName}`)
-          : L(`收起主机 ${hName}`, `Collapse host ${hName}`);
-        const hostHead = h('div', { class: 'ws-host-head' },
-          h('button', {
-            type: 'button',
-            class: 'ws-host-toggle',
-            'data-host-toggle': hb.id,
-            'aria-expanded': String(!hostCollapsed),
-            'aria-label': toggleHostTip,
-            title: toggleHostTip,
-            onclick: () => {
-              if (UI.collapsedHosts.has(hb.id)) UI.collapsedHosts.delete(hb.id);
-              else UI.collapsedHosts.add(hb.id);
-              saveCollapsedHosts();
-              APP.rerender();
-            },
-          },
-          span('ws-host-caret', hostCollapsed ? '▸' : '▾'),
-          h('i', { class: `dot dot-${hStatus}`, title: hostDotTip }),
-          h('span', { class: 'ws-host-name', title: isRemote && hb.id !== hName ? `${hName} (${hb.id})` : hName }, hName),
-          isRemote && hb.id !== hName ? span('ws-host-id', hb.id) : null,
-          hKind !== 'local' ? span('tag', hKind === 'ssh' ? 'SSH' : 'Peer') : null,
-          rttBadge),
-          h('div', { class: 'row-nowrap ws-host-acts', style: 'gap:4px;flex-shrink:0' },
-            h('button', {
-              type: 'button',
-              class: 'ws-host-rename',
-              'data-host': hb.id,
-              title: L(`重命名主机 ${hName}`, `Rename host ${hName}`),
-              'aria-label': L(`重命名主机 ${hName}`, `Rename host ${hName}`),
-              onclick: () => APP.openRenameHostModal(hb.id),
-            }, '✎'),
-            span('tag tabular', hb.total)));
-        const retryPaused = Boolean(hRec?.retry_paused);
-        const retryCd = isRemote && !retryPaused && (hStatus === 'degraded' || hStatus === 'offline')
-          ? formatRetryCountdown(hRec?.next_retry_ms)
-          : '';
-        const hostStatusBanner = isRemote && (hStatus === 'degraded' || hStatus === 'offline')
-          ? h('div', { class: `ws-host-banner is-${hStatus}${retryPaused ? ' is-paused' : ''}` },
-            h('div', { class: 'ws-host-banner-top' },
-              span(`tag ${hStatus === 'offline' ? 'soft-red' : 'soft-amber'}`, hostStatusLabel(hStatus)),
-              retryPaused
-                ? span('ws-host-retry-cd ws-host-paused-txt', L('已停止重试', 'Auto-retry paused'))
-                : (retryCd ? span('ws-host-retry-cd tabular', retryCd) : null),
-              h('div', { class: 'ws-host-banner-acts' },
-                !retryPaused ? btn(L('停止重试', 'Stop retry'), {
-                  cls: 'xs ghost ws-host-pause-btn',
-                  busyKey: `pause-host:${hb.id}`,
-                  title: L(`停止自动重试主机 ${hName}`, `Pause automatic retries for host ${hName}`),
-                  onclick: () => pauseHostRetryApi(hb.id),
-                }) : null,
-                btn(L('重连', 'Retry'), {
-                  cls: 'xs ws-host-probe-btn',
-                  busyKey: `probe-host:${hb.id}`,
-                  title: retryPaused
-                    ? L(`恢复并重新连接主机 ${hName}`, `Resume and reconnect host ${hName}`)
-                    : L(`立即重新探测主机 ${hName}`, `Probe and reconnect host ${hName} now`),
-                  onclick: () => probeHostApi(hb.id),
-                }))),
-            hRec?.error ? h('div', { class: 'ws-host-err', title: hRec.error }, hRec.error) : null)
-          : null;
-
-        const groupNodes = hostCollapsed ? [] : sortedGroups.map(([g, list]) => {
-          const cKey = hb.id === 'local' ? g : `${hb.id}:${g}`;
-          const isCollapsed = !q && UI.collapsedGroups.has(cKey);
-          const hasSel = list.some((s) => s.session_id === activeRootId);
-          const attnSess = list.find((s) => ['needs_permission', 'needs_input', 'error'].includes(s.state))
-            || list.find((s) => s.state === 'working');
-          const groupCls = `ws-group${isCollapsed ? ' is-collapsed' : ' is-open'}${hasSel ? ' has-sel' : ''}`;
-          return h('div', { class: groupCls },
-            h('button', {
-              type: 'button',
-              class: 'ws-group-btn',
-              'aria-expanded': String(!isCollapsed),
-              onclick: () => {
-                const willExpand = UI.collapsedGroups.has(cKey);
-                if (willExpand) UI.collapsedGroups.delete(cKey);
-                else UI.collapsedGroups.add(cKey);
-                if (g === NON_TMUX_GROUP) { try { localStorage.setItem(NON_TMUX_OPEN_KEY, willExpand ? '1' : '0'); } catch { /* ignore */ } }
-                saveCollapsedGroups();
-                APP.rerender();
-              },
-            },
-            h('span', { class: 'row-nowrap', style: 'gap:5px;min-width:0' },
-              span('ws-group-caret', isCollapsed ? '▸' : '▾'),
-              h('span', { class: 'ws-group-name trunc' }, groupDisplayName(g)),
-              isCollapsed && attnSess ? h('i', { class: `dot dot-${attnSess.state}`, title: stateText(attnSess.state) }) : null),
-            span('ws-group-cnt tabular', list.length)),
-            !isCollapsed ? h('div', { class: 'ws-group-body' }, list.map((s) => sidebarSessionItem(s, splitWindowKeys))) : null);
-        });
-        return h('div', { class: `ws-host-block${hostCollapsed ? ' is-collapsed' : ''}`, 'data-host-id': hb.id },
-          hostHead,
-          hostStatusBanner,
-          hostCollapsed
-            ? null
-            : (groupNodes.length ? groupNodes : h('div', { class: 'dim ws-empty-host', style: 'font-size:12px;padding:2px 8px' }, L('暂无活跃会话', 'No active sessions'))));
-      }));
     }
-    W.sideList.scrollTop = prevSideTop;
+  } else {
+    W.sideEmptyKey = '';
+    const hostEls = visibleHostBlocks.map((hb) => reconcileSidebarHost(
+      W, hb, q, activeRootId, curId, splitWindowKeys, lang,
+      seenHostIds, seenGroupKeys, seenItemIds, seenSubIds,
+    ));
+    reconcileKeyed(W.sideList, hostEls);
   }
+  for (const k of W.sideHostMap.keys()) if (!seenHostIds.has(k)) W.sideHostMap.delete(k);
+  for (const k of W.sideGroupMap.keys()) if (!seenGroupKeys.has(k)) W.sideGroupMap.delete(k);
+  for (const k of W.sideItemMap.keys()) if (!seenItemIds.has(k)) W.sideItemMap.delete(k);
+  for (const k of W.sideSubMap.keys()) if (!seenSubIds.has(k)) W.sideSubMap.delete(k);
+  if (W.sideList.scrollTop !== prevSideTop) W.sideList.scrollTop = prevSideTop;
 
   if (!active) {
     W.headEl.classList.add('ws-hidden');
@@ -2916,7 +3411,7 @@ export function patchWorkspace(W) {
   const isShell = s.agent === 'shell';
   const effectiveMode = isShell ? 'raw' : UI.outputMode;
   const headHostId = hostOf(s);
-  const showMobHost = S.hosts.size > 1 || isRemoteHost(headHostId);
+  const showMobHost = isRemoteHost(headHostId);
   const headHostLabel = showMobHost ? hostDisplayName(headHostId, s) : '';
   const canSusp = canSuspendSession(s);
   const canWake = canResumeSession(s);
@@ -2950,8 +3445,7 @@ export function patchWorkspace(W) {
     },
     h('span', { class: 'ws-mob-title-row' },
       h('i', { class: `dot dot-${s.state}` }),
-      h('span', { class: 'ws-mob-title-name trunc' }, displayTitle),
-      span('ws-mob-caret', '▾')),
+      h('span', { class: 'ws-mob-title-name trunc' }, displayTitle)),
     h('span', { class: 'ws-mob-sub-row' },
       span(`ws-mob-agent a-${s.agent || 'x'}`, s.agent || '?'),
       buildMobCtxEl(s),
@@ -2972,7 +3466,7 @@ export function patchWorkspace(W) {
         'aria-label': L('刷新终端视图', 'Refresh terminal view'),
         title: L('刷新终端', 'Refresh terminal'),
         onclick: () => { if (s.pane) loadPreview(s.pane, { mode: pvModeOf(s.pane), silent: false }); },
-      }, modeSwitchIcon(true), span(null, L('终端', 'Term')))
+      }, modeSwitchIcon(true), span('ws-mode-txt', L('终端', 'Term')))
       : h('button', {
         type: 'button',
         class: `btn sm ws-mob-mode-btn${effectiveMode === 'raw' ? ' on' : ''}`,
@@ -2987,7 +3481,7 @@ export function patchWorkspace(W) {
           }
           APP.rerender();
         },
-      }, modeSwitchIcon(effectiveMode === 'reading'), span(null, effectiveMode === 'reading' ? L('终端', 'Term') : L('阅读', 'Read')));
+      }, modeSwitchIcon(effectiveMode === 'reading'), span('ws-mode-txt', effectiveMode === 'reading' ? L('终端', 'Term') : L('阅读', 'Read')));
     const suspendWakeBtn = canWake
       ? btn(L('唤醒', 'Wake'), {
         cls: 'sm primary ws-head-wake-btn',
@@ -3006,9 +3500,10 @@ export function patchWorkspace(W) {
     const detailsBtn = h('button', {
       type: 'button',
       class: 'btn sm ws-head-info-btn',
+      'aria-label': L('会话详情', 'Session details'),
       title: L('展开右侧检查抽屉（切到终端 / 刷新 / 性能与上下文 / 元数据）', 'Open inspector drawer (terminal / refresh / metrics / metadata)'),
       onclick: () => APP.openDrawer('session', { sessionId: s.session_id }),
-    }, span('ws-lbl-desk', L('详情', 'Details')), span('ws-lbl-mob', L('详情', 'Info')));
+    }, span('ws-lbl-desk', L('详情', 'Details')), span('ws-lbl-mob', L('详情', 'Info')), span('ws-ico-mob', infoDotsIcon()));
     const deskPane = paneBadge ? span('tag host-pfx ws-head-desk-item', paneBadge) : null;
     const deskAgent = agentTag(s.agent);
     deskAgent.classList.add('ws-head-desk-item');
@@ -3069,6 +3564,10 @@ export function patchWorkspace(W) {
     C.sid = null;
     C.agent = null;
     closeSlashMenu();
+    UI.mobileComposerToolsOpen = false;
+    C.card.dataset.mode = 'direct';
+    C.card.classList.remove('has-critical-hint', 'is-mob-tools-open');
+    C.mobToolsBar.classList.add('ws-hidden');
     C.readonlyHint.classList.add('ws-hidden');
     C.modeBar.classList.add('ws-hidden');
     C.deliveryAlertEl.classList.add('ws-hidden');
@@ -3131,6 +3630,9 @@ export function patchWorkspace(W) {
     b.disabled = !!readOnlyMsg;
   }
   const isOfflineDirect = compIsRemote && compHostRec?.status === 'offline' && effCompMode === 'direct';
+  const isCriticalHint = Boolean(readOnlyMsg || isOfflineDirect);
+  C.card.dataset.mode = effCompMode;
+  C.card.classList.toggle('has-critical-hint', isCriticalHint);
   if (sending && effCompMode === 'direct') {
     const rttPart = compIsRemote && typeof compHostRec?.rtt_ms === 'number' && Number.isFinite(compHostRec.rtt_ms)
       ? ` · ${fmtRtt(compHostRec.rtt_ms)}`
@@ -3140,21 +3642,39 @@ export function patchWorkspace(W) {
       ? L(`正在通过 ${proto} 发送至 ${hostDisplayName(compHostId, s)}${rttPart}…`, `Sending over ${proto} to ${hostDisplayName(compHostId, s)}${rttPart}…`)
       : L('正在发送至终端…', 'Sending to terminal…');
     C.modeHint.classList.add('is-sending-hint', 'is-critical');
+    C.card.classList.add('has-critical-hint');
   } else {
     C.modeHint.classList.remove('is-sending-hint');
-    C.modeHint.classList.toggle('is-critical', Boolean(readOnlyMsg || isOfflineDirect));
+    C.modeHint.classList.toggle('is-critical', isCriticalHint);
     C.modeHint.textContent = readOnlyMsg || (isOfflineDirect
       ? L(`主机 ${hostDisplayName(compHostId, s)} 已离线 · 发送将尝试重连`, `Host ${hostDisplayName(compHostId, s)} is offline · send will attempt reconnect`)
       : (isShell
         ? L('发送终端命令或输入 · Cmd+Enter 执行', 'Send terminal command or input · Cmd+Enter to execute')
         : (effCompMode === 'direct' ? L('输入 / 唤出命令 · Cmd+Enter 发送', '/ for commands · Cmd+Enter to send') : L('可选模板 · 留空使用默认配置', 'Optional routing · Leave blank for defaults'))));
   }
+  const showMobTools = Boolean(UI.mobileComposerToolsOpen && effCompMode === 'direct' && !readOnlyMsg);
+  C.card.classList.toggle('is-mob-tools-open', showMobTools);
+  C.mobMoreBtn.classList.toggle('is-open', showMobTools);
+  C.mobMoreBtn.setAttribute('aria-expanded', showMobTools ? 'true' : 'false');
+  C.mobMoreBtn.disabled = !!readOnlyMsg;
+  C.mobToolsBar.classList.toggle('ws-hidden', !showMobTools);
+  C.mobToolSlash.classList.toggle('ws-hidden', isShell);
+  C.mobToolFeature.classList.toggle('ws-hidden', isShell);
+  C.mobToolDebug.classList.toggle('ws-hidden', isShell);
   if (effCompMode === 'direct' || readOnlyMsg) {
     C.directRow.classList.remove('ws-hidden');
     C.pipeSlot.classList.add('ws-hidden');
     const isMob = window.innerWidth <= 768;
     const wantRows = isMob ? 1 : 2;
     if (C.ta.rows !== wantRows) C.ta.rows = wantRows;
+    const ph = readOnlyMsg || (isMob
+      ? (isShell
+        ? L(`输入命令发送到 ${sessionLabel(s)}…`, `Send command to ${sessionLabel(s)}…`)
+        : L(`发消息给 ${sessionLabel(s)}…`, `Message ${sessionLabel(s)}…`))
+      : (isShell
+        ? L(`输入终端命令发送到 ${sessionLabel(s)}…（Cmd+Enter 执行）`, `Send terminal command to ${sessionLabel(s)}… (Cmd+Enter to execute)`)
+        : L(`发消息给 ${sessionLabel(s)}…（输入 / 唤出命令，Cmd+Enter 发送）`, `Message ${sessionLabel(s)}… (/ for commands, Cmd+Enter to send)`)));
+    if (C.ta.placeholder !== ph) C.ta.placeholder = ph;
     if (C.sid !== s.session_id) {
       if (C.sid) UI.drafts.set(`ws:msg:${C.sid}`, C.ta.value);
       C.sid = s.session_id;
@@ -3166,20 +3686,20 @@ export function patchWorkspace(W) {
       autoGrow(C.ta);
       C.syncTaMetrics?.();
       closeSlashMenu();
+      UI.mobileComposerToolsOpen = false;
+      C.card.classList.remove('is-mob-tools-open');
+      C.mobMoreBtn.classList.remove('is-open');
+      C.mobMoreBtn.setAttribute('aria-expanded', 'false');
+      C.mobToolsBar.classList.add('ws-hidden');
     } else {
       C.agent = s.agent;
       if (isShell) closeSlashMenu();
     }
-    const ph = readOnlyMsg || (isMob
-      ? (isShell
-        ? L(`输入命令发送到 ${sessionLabel(s)}…`, `Send command to ${sessionLabel(s)}…`)
-        : L(`发消息给 ${sessionLabel(s)}…`, `Message ${sessionLabel(s)}…`))
-      : (isShell
-        ? L(`输入终端命令发送到 ${sessionLabel(s)}…（Cmd+Enter 执行）`, `Send terminal command to ${sessionLabel(s)}… (Cmd+Enter to execute)`)
-        : L(`发消息给 ${sessionLabel(s)}…（输入 / 唤出命令，Cmd+Enter 发送）`, `Message ${sessionLabel(s)}… (/ for commands, Cmd+Enter to send)`)));
-    if (C.ta.placeholder !== ph) C.ta.placeholder = ph;
     const wantSendLabel = sending ? L('发送中…', 'Sending…') : L('发送', 'Send');
-    if (C.sendBtn.textContent !== wantSendLabel) C.sendBtn.textContent = wantSendLabel;
+    if (C.sendDeskLbl.textContent !== wantSendLabel) {
+      C.sendDeskLbl.textContent = wantSendLabel;
+      C.sendBtn.setAttribute('aria-label', wantSendLabel);
+    }
     C.ta.disabled = !!readOnlyMsg;
     C.slashBtn.classList.toggle('ws-hidden', isShell);
     C.slashBtn.disabled = !!readOnlyMsg;
