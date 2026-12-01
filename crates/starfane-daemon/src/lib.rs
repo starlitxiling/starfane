@@ -9,12 +9,14 @@ pub mod config;
 pub mod core;
 pub mod lark;
 pub mod mcp;
+pub mod migrate;
 pub mod nodes;
 pub mod notice;
 pub mod notify;
 pub mod peer_client;
 pub mod remote_mirror;
 pub mod store;
+pub mod sync;
 pub mod uds;
 pub mod web;
 

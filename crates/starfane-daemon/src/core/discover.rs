@@ -79,12 +79,18 @@ pub(crate) struct DiscoveryScanCache {
     /// Cached transcript birth timestamps keyed by `(path, dev, ino)` so steady-state ticks never
     /// re-open and JSON-parse transcript headers.
     transcript_births: HashMap<(PathBuf, u64, u64), Option<u64>>,
+    /// Epoch ms when `sweep_idle_auto_suspend` last ran (throttled to >= 30s).
+    last_auto_suspend_sweep_ms: u64,
+    /// Per-session backoff deadline (epoch ms) after an idle auto-suspend error (5 minutes).
+    auto_suspend_cooldown: HashMap<SessionId, u64>,
     pub(crate) home_override: Option<PathBuf>,
 }
 
 const MAX_CODEX_RESUME_PATH_CACHE: usize = 512;
 const MAX_TRANSCRIPT_BIRTH_CACHE: usize = 1024;
 const MIN_FINAL_EMPTY_BIRTH_FILE_LEN: u64 = 4096;
+const AUTO_SUSPEND_SWEEP_INTERVAL_MS: u64 = 30_000;
+const AUTO_SUSPEND_ERROR_COOLDOWN_MS: u64 = 5 * 60_000;
 
 impl DiscoveryScanCache {
     pub(crate) fn invalidate_tail_cache(&mut self, pane: &PaneId) {
@@ -3202,6 +3208,15 @@ impl Core {
             .map(|h| h.as_str().trim())
             .filter(|s| !s.is_empty() && *s != LOCAL_HOST_ID)
             .map(HostId::new);
+        let effective_host = remote_host_id
+            .as_ref()
+            .map(|h| h.as_str())
+            .unwrap_or(LOCAL_HOST_ID);
+        if !self.inner.cfg.agents.is_host_allowed(agent, effective_host) {
+            return Err(ApiError::bad_request(format!(
+                "spawning {agent} on host {effective_host:?} is disabled by [agents.{agent}].allowed_hosts"
+            )));
+        }
         if let Some(hid) = remote_host_id {
             let provider = self
                 .inner
@@ -3570,7 +3585,7 @@ impl Core {
 
         let now_ms = id::now_ms();
         let leg_id = (host_id.as_str() == LOCAL_HOST_ID).then(|| legacy_session_id(&pane));
-        let updated_sessions = {
+        let (updated_sessions, all_syncs_before_remove, removed_syncs) = {
             let mut st = lock(&self.inner.state);
             let mut updated = Vec::new();
             if let Some(rec) = st.sessions.get_mut(session_id) {
@@ -3605,7 +3620,20 @@ impl Core {
                         .as_ref()
                         .is_none_or(|leg| a.session_id.as_ref() != Some(leg))
             });
-            updated
+            let all_syncs: Vec<crate::sync::ManagedSyncRecord> =
+                st.syncs.values().cloned().collect();
+            let mut removed_syncs = Vec::new();
+            st.syncs.retain(|_, rec| {
+                let matches = rec.session_id == *session_id
+                    || leg_id.as_ref().is_some_and(|leg| rec.session_id == *leg);
+                if matches {
+                    removed_syncs.push(rec.clone());
+                    false
+                } else {
+                    true
+                }
+            });
+            (updated, all_syncs, removed_syncs)
         };
         if host_id.as_str() == LOCAL_HOST_ID {
             let mut dc = lock(&self.inner.discovery_cache);
@@ -3624,6 +3652,8 @@ impl Core {
         }
         self.refresh_attention();
         self.flush_snapshot_async().await;
+        self.terminate_removed_syncs_best_effort(&all_syncs_before_remove, &removed_syncs)
+            .await;
         self.audit(
             "web",
             serde_json::json!({
@@ -4064,6 +4094,7 @@ impl Core {
         }
         self.refresh_attention();
         self.flush_snapshot_async().await;
+        self.pause_session_syncs_on_suspend(session_id).await;
         self.audit(
             "web",
             serde_json::json!({
@@ -4084,6 +4115,171 @@ impl Core {
             "resume_id": persisted_resume_id,
             "session": updated_main,
         }))
+    }
+
+    /// Periodically auto-suspend long-idle coding-agent sessions when opted in via
+    /// `discovery.auto_suspend_idle_mins` or `nodes[].auto_suspend_idle_mins`.
+    ///
+    /// Enforces all 8 candidate guards, a 30s sweep throttle, fail-closed human-watching checks
+    /// (local tmux/zellij + remote SSH), pre-suspend re-verification, `allow_fresh = false`, and
+    /// a 5-minute per-session cooldown on error.
+    pub async fn sweep_idle_auto_suspend(&self) {
+        if self.is_shutting_down() {
+            return;
+        }
+        if self.inner.cfg.discovery.auto_suspend_idle_mins == 0
+            && !self
+                .inner
+                .cfg
+                .nodes
+                .iter()
+                .any(|n| n.auto_suspend_idle_mins.is_some_and(|m| m > 0))
+        {
+            return;
+        }
+        let now_ms = id::now_ms();
+        let cooldown_snapshot = {
+            let mut dc = lock(&self.inner.discovery_cache);
+            if dc.last_auto_suspend_sweep_ms > 0
+                && now_ms.saturating_sub(dc.last_auto_suspend_sweep_ms)
+                    < AUTO_SUSPEND_SWEEP_INTERVAL_MS
+            {
+                return;
+            }
+            dc.last_auto_suspend_sweep_ms = now_ms;
+            dc.auto_suspend_cooldown
+                .retain(|_, &mut until| until > now_ms);
+            dc.auto_suspend_cooldown.clone()
+        };
+
+        let remote_kinds: HashMap<HostId, crate::config::NodeKindConfig> = self
+            .inner
+            .remote_nodes
+            .iter()
+            .filter_map(|(hid, provider)| match provider.kind() {
+                HostKind::Ssh => Some((hid.clone(), crate::config::NodeKindConfig::Ssh)),
+                HostKind::Peer => Some((hid.clone(), crate::config::NodeKindConfig::Peer)),
+                HostKind::Local => None,
+            })
+            .collect();
+
+        let candidates: Vec<(SessionId, HostId, PaneId)> = {
+            let st = lock(&self.inner.state);
+            pick_idle_auto_suspend_candidates(
+                &st,
+                &self.inner.cfg,
+                &remote_kinds,
+                &cooldown_snapshot,
+                now_ms,
+            )
+            .into_iter()
+            .filter_map(|sid| {
+                let s = st.sessions.get(&sid)?;
+                let pane = s.pane.clone()?;
+                Some((sid, HostId::new(s.effective_host_id()), pane))
+            })
+            .collect()
+        };
+        if candidates.is_empty() {
+            return;
+        }
+
+        let inactive_secs = self.inner.cfg.gate.user_inactive_secs;
+        let has_local = candidates
+            .iter()
+            .any(|(_, host_id, _)| host_id.as_str() == LOCAL_HOST_ID);
+        let local_watch_snapshot = if has_local {
+            let core = self.clone();
+            tokio::task::spawn_blocking(move || {
+                let panes = core.inner.mux.list_all_panes().ok()?;
+                let clients = core.inner.mux.list_all_clients().ok()?;
+                Some((panes, clients, id::now_ms() / 1000))
+            })
+            .await
+            .ok()
+            .flatten()
+        } else {
+            None
+        };
+
+        for (sid, host_id, pane) in candidates {
+            if self.is_shutting_down() {
+                break;
+            }
+            // Human-watching guard (strictly fail-closed on probe errors or missing pane).
+            let user_watching = if host_id.as_str() == LOCAL_HOST_ID {
+                match &local_watch_snapshot {
+                    Some((panes, clients, now_s)) => panes
+                        .iter()
+                        .find(|p| p.pane_id == pane)
+                        .map(|info| {
+                            starfane_tmux::is_user_watching(info, clients, *now_s, inactive_secs)
+                        })
+                        .unwrap_or(true),
+                    None => true,
+                }
+            } else {
+                match self.inner.remote_nodes.get(&host_id).cloned() {
+                    Some(provider) => {
+                        let (_, raw_pane) = starfane_tmux::split_host_prefix(pane.as_str());
+                        provider
+                            .is_pane_user_watching(&PaneId::new(raw_pane), inactive_secs)
+                            .await
+                    }
+                    None => true,
+                }
+            };
+            if user_watching {
+                log::debug!(
+                    "idle auto-suspend: skipping {} on host {} (user watching or watch probe fail-closed)",
+                    sid,
+                    host_id
+                );
+                continue;
+            }
+
+            // Re-verify state is still strictly Idle with a verified resume_id (and all guards hold)
+            // after async watch probing before suspending. Never nest `state` and `discovery_cache` locks.
+            let retry_now = lock(&self.inner.discovery_cache)
+                .auto_suspend_cooldown
+                .clone();
+            let still_eligible = {
+                let st = lock(&self.inner.state);
+                let recheck = pick_idle_auto_suspend_candidates(
+                    &st,
+                    &self.inner.cfg,
+                    &remote_kinds,
+                    &retry_now,
+                    id::now_ms(),
+                );
+                recheck.contains(&sid)
+            };
+            if !still_eligible {
+                continue;
+            }
+
+            match self.suspend_session(&sid, false).await {
+                Ok(_) => {
+                    log::info!(
+                        "idle auto-suspend: suspended idle session {} on host {}",
+                        sid,
+                        host_id
+                    );
+                }
+                Err(e) => {
+                    let until = id::now_ms().saturating_add(AUTO_SUSPEND_ERROR_COOLDOWN_MS);
+                    lock(&self.inner.discovery_cache)
+                        .auto_suspend_cooldown
+                        .insert(sid.clone(), until);
+                    log::warn!(
+                        "idle auto-suspend: failed to suspend session {} on host {} (5m cooldown): {}",
+                        sid,
+                        host_id,
+                        e.message
+                    );
+                }
+            }
+        }
     }
 
     /// Wake a previously suspended session back into its live CLI conversation.
@@ -4180,7 +4376,7 @@ impl Core {
         };
 
         let now_ms = id::now_ms();
-        let updated_rec = {
+        let (updated_rec, syncs_to_resume) = {
             let mut st = lock(&self.inner.state);
             let rec = st
                 .sessions
@@ -4195,7 +4391,14 @@ impl Core {
             let snap = rec.clone();
             st.pane_watch.remove(&pane);
             st.pane_watch.remove(&new_pane);
-            snap
+            let mut to_resume = Vec::new();
+            for sync_rec in st.syncs.values_mut() {
+                if sync_rec.session_id == *session_id && sync_rec.paused_by_suspend {
+                    sync_rec.paused_by_suspend = false;
+                    to_resume.push(sync_rec.id.clone());
+                }
+            }
+            (snap, to_resume)
         };
         if host_id.as_str() == LOCAL_HOST_ID {
             let mut dc = lock(&self.inner.discovery_cache);
@@ -4217,6 +4420,13 @@ impl Core {
         self.publish_session(updated_rec.clone());
         self.refresh_attention();
         self.flush_snapshot_async().await;
+        for sync_id in syncs_to_resume {
+            if let Err(err) = self.inner.sync_client.resume_sync(&sync_id).await {
+                log::warn!(
+                    "resume_session: best-effort resume sync {sync_id} for session {session_id} failed: {err}"
+                );
+            }
+        }
         self.audit(
             "web",
             serde_json::json!({
@@ -4234,6 +4444,87 @@ impl Core {
             "session": updated_rec,
         }))
     }
+
+    pub(crate) async fn pause_session_syncs_on_suspend(&self, session_id: &SessionId) {
+        let sync_ids = {
+            let st = lock(&self.inner.state);
+            collect_sync_ids_to_pause_on_suspend(&st, session_id)
+        };
+        if sync_ids.is_empty() {
+            return;
+        }
+        let mut paused_ids = Vec::new();
+        for sync_id in sync_ids {
+            match self.inner.sync_client.pause_sync(&sync_id).await {
+                Ok(()) => paused_ids.push(sync_id),
+                Err(err) => {
+                    log::warn!(
+                        "suspend_session: best-effort pause sync {sync_id} for session {session_id} failed: {err}"
+                    );
+                }
+            }
+        }
+        if !paused_ids.is_empty() {
+            let mut changed = false;
+            {
+                let mut st = lock(&self.inner.state);
+                for sync_id in paused_ids {
+                    if let Some(rec) = st.syncs.get_mut(&sync_id) {
+                        if !rec.paused_by_suspend {
+                            rec.paused_by_suspend = true;
+                            changed = true;
+                        }
+                    }
+                }
+            }
+            if changed {
+                self.mark_dirty();
+                self.flush_snapshot_async().await;
+            }
+        }
+    }
+
+    pub(crate) async fn terminate_removed_syncs_best_effort(
+        &self,
+        all_before_remove: &[crate::sync::ManagedSyncRecord],
+        removed: &[crate::sync::ManagedSyncRecord],
+    ) {
+        for rec in removed {
+            if crate::sync::is_shared_sync_endpoint(all_before_remove, rec) {
+                continue;
+            }
+            if let Err(err) = self.inner.sync_client.terminate_sync(&rec.id).await {
+                log::warn!(
+                    "close_session_window: best-effort terminate sync {} for session {} failed: {err}",
+                    rec.id,
+                    rec.session_id
+                );
+            }
+        }
+    }
+}
+
+pub(crate) fn collect_sync_ids_to_pause_on_suspend(
+    st: &super::state::State,
+    session_id: &SessionId,
+) -> Vec<String> {
+    let live_others: Vec<crate::sync::ManagedSyncRecord> = st
+        .syncs
+        .values()
+        .filter(|other| {
+            other.session_id != *session_id
+                && st.sessions.get(&other.session_id).is_some_and(|s| {
+                    s.state != SessionState::Ended && s.state != SessionState::Suspended
+                })
+        })
+        .cloned()
+        .collect();
+    st.syncs
+        .values()
+        .filter(|rec| rec.session_id == *session_id && !rec.paused_by_suspend)
+        .filter(|rec| !crate::sync::is_shared_sync_endpoint(&live_others, rec))
+        .map(|rec| rec.id.clone())
+        .collect()
 }
 
 fn build_bare_interactive_cmd(
@@ -4325,6 +4616,124 @@ pub(crate) fn known_tmux_label(st: &State, pane: &PaneId) -> Option<String> {
                 && s.tmux_label.is_some()
         })
         .and_then(|s| s.tmux_label.clone())
+}
+
+fn is_pipeline_active(status: PipelineStatus) -> bool {
+    !matches!(
+        status,
+        PipelineStatus::Done | PipelineStatus::Cancelled | PipelineStatus::Failed
+    )
+}
+
+/// Pure eligibility filter for opt-in idle auto-suspend enforcing all 8 safety guards:
+/// 1. Effective `auto_suspend_idle_mins > 0` for `s.effective_host_id()`.
+/// 2. Split-ownership: ONLY `local` and `kind = "ssh"` sessions (never `kind = "peer"`).
+/// 3. Root session (`!is_subagent`), non-shell (`!agent.is_shell()`), live pane (`pane.is_some()`),
+///    strictly `SessionState::Idle`.
+/// 4. Idle duration >= threshold on BOTH `state_since_ms` and `last_event_ms`.
+/// 5. No active subagents (`active_subagents == 0` AND no child in `Working | Starting | NeedsPermission | NeedsInput`).
+/// 6. Not attached to any active (non-`Done`/`Cancelled`/`Failed`) pipeline stage.
+/// 7. Verified non-empty `resume_id` (NEVER auto-suspend without a resumable conversation ID).
+/// 8. Cooldown guard (`retry_after` not in the future).
+pub(crate) fn pick_idle_auto_suspend_candidates(
+    st: &State,
+    cfg: &crate::config::StarfaneConfig,
+    remote_kinds: &HashMap<HostId, crate::config::NodeKindConfig>,
+    retry_after: &HashMap<SessionId, u64>,
+    now_ms: u64,
+) -> Vec<SessionId> {
+    let mut parents_with_active_child: HashSet<&SessionId> = HashSet::new();
+    for child in st.sessions.values() {
+        if let Some(ref parent_id) = child.parent_session_id {
+            if is_subagent_active(child.state) {
+                parents_with_active_child.insert(parent_id);
+            }
+        }
+    }
+
+    let mut active_pipeline_sessions: HashSet<&SessionId> = HashSet::new();
+    let mut active_pipeline_panes: HashSet<&PaneId> = HashSet::new();
+    for pipeline in st.pipelines.values() {
+        if !is_pipeline_active(pipeline.status) {
+            continue;
+        }
+        for stage in &pipeline.stages {
+            if let Some(ref sid) = stage.session_id {
+                active_pipeline_sessions.insert(sid);
+            }
+            if let Some(ref pane) = stage.pane {
+                active_pipeline_panes.insert(pane);
+            }
+        }
+    }
+
+    let mut out = Vec::new();
+    for s in st.sessions.values() {
+        // Guard 1: effective threshold > 0 for this session's host.
+        let host_id = s.effective_host_id();
+        let mins = cfg.effective_auto_suspend_idle_mins(host_id);
+        if mins == 0 {
+            continue;
+        }
+        let threshold_ms = mins.saturating_mul(60_000);
+
+        // Guard 2: split ownership — only local and SSH nodes (skip peer nodes & unknown remotes).
+        if host_id != LOCAL_HOST_ID {
+            let Some(&crate::config::NodeKindConfig::Ssh) = remote_kinds.get(&HostId::new(host_id))
+            else {
+                continue;
+            };
+        }
+
+        // Guard 3: root coding-agent session with a live pane strictly in Idle state.
+        if s.is_subagent || s.agent.is_shell() || s.pane.is_none() || s.state != SessionState::Idle
+        {
+            continue;
+        }
+
+        // Guard 4: idle >= threshold on both state_since_ms and last_event_ms.
+        if now_ms.saturating_sub(s.state_since_ms) < threshold_ms
+            || now_ms.saturating_sub(s.last_event_ms) < threshold_ms
+        {
+            continue;
+        }
+
+        // Guard 5: no active subagents (counter or live child record).
+        if s.active_subagents > 0 || parents_with_active_child.contains(&s.session_id) {
+            continue;
+        }
+
+        // Guard 6: not attached to any active (non-Done/Cancelled/Failed) pipeline stage.
+        let attached_to_active_pipeline = active_pipeline_sessions.contains(&s.session_id)
+            || s.pane
+                .as_ref()
+                .is_some_and(|p| active_pipeline_panes.contains(p))
+            || s.stage.as_ref().is_some_and(|sr| {
+                st.pipelines
+                    .get(&sr.pipeline_id)
+                    .map(|p| is_pipeline_active(p.status))
+                    .unwrap_or(true)
+            });
+        if attached_to_active_pipeline {
+            continue;
+        }
+
+        // Guard 7: verified non-empty resume_id.
+        if !s.resume_id.as_deref().is_some_and(|r| !r.trim().is_empty()) {
+            continue;
+        }
+
+        // Guard 8: cooldown after previous failure.
+        if retry_after
+            .get(&s.session_id)
+            .is_some_and(|&until| now_ms < until)
+        {
+            continue;
+        }
+
+        out.push(s.session_id.clone());
+    }
+    out
 }
 
 #[cfg(test)]
@@ -6284,5 +6693,636 @@ esc to cancel                         auto · Gemini 4 Neon · high
         .unwrap();
         assert_eq!(cleared.0.state, SessionState::Idle);
         assert_eq!(cleared.0.last_error, None);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn mk_auto_suspend_session(
+        sid: &str,
+        agent: AgentKind,
+        host_id: Option<&str>,
+        pane: Option<&str>,
+        state: SessionState,
+        state_since_ms: u64,
+        last_event_ms: u64,
+        resume_id: Option<&str>,
+    ) -> SessionRecord {
+        SessionRecord {
+            session_id: SessionId::new(sid),
+            agent,
+            pane: pane.map(PaneId::new),
+            pane_resolution: PaneResolution::Env,
+            cwd: Some("/repo".into()),
+            git_root: None,
+            model: None,
+            effort: None,
+            state,
+            state_since_ms,
+            last_event_id: None,
+            last_event_ms,
+            last_message: None,
+            last_error: None,
+            parent_session_id: None,
+            is_subagent: false,
+            subagent_count: 0,
+            active_subagents: 0,
+            stage: None,
+            unread_inbox: 0,
+            confidence: Confidence::Exact,
+            tmux_target: Some("work:0.0".into()),
+            tmux_label: Some("work-main".into()),
+            discovered_only: false,
+            transcript_path: None,
+            metrics: None,
+            host_id: host_id.map(HostId::new),
+            host_display_name: None,
+            mux_kind: Some("tmux".into()),
+            resume_id: resume_id.map(str::to_string),
+            suspended_at_ms: None,
+        }
+    }
+
+    fn mk_pipeline(
+        pid: &str,
+        status: PipelineStatus,
+        stage_sid: Option<&str>,
+        stage_pane: Option<&str>,
+    ) -> PipelineSpec {
+        let mut stg = StageSpec::template(
+            StageKind::Plan,
+            StageBinding::from_shorthand("claude").unwrap(),
+            2,
+        );
+        stg.session_id = stage_sid.map(SessionId::new);
+        stg.pane = stage_pane.map(PaneId::new);
+        PipelineSpec {
+            v: 1,
+            id: PipelineId::new(pid),
+            playbook: PlaybookKind::Feature,
+            goal: "test".into(),
+            status,
+            created_ms: 1_000,
+            updated_ms: 1_000,
+            project: ProjectRef {
+                root: "/repo".into(),
+                base_branch: None,
+                worktree: WorktreeMode::None,
+            },
+            source: PipelineSource {
+                via: Via::Web,
+                utterance: None,
+                operator: None,
+            },
+            options: PipelineOptions::default(),
+            feishu_thread: None,
+            stages: vec![stg],
+        }
+    }
+
+    #[test]
+    fn pick_idle_auto_suspend_candidates_enforces_all_safety_guards() {
+        use crate::config::{NodeConfig, NodeKindConfig, StarfaneConfig};
+
+        let threshold_mins = 30u64;
+        let threshold_ms = threshold_mins * 60_000;
+        let now_ms = 10_000_000u64;
+        let old_ts = now_ms - threshold_ms; // exact threshold boundary
+        let recent_ts = now_ms - threshold_ms + 1;
+
+        let mut cfg = StarfaneConfig::default();
+        cfg.discovery.auto_suspend_idle_mins = threshold_mins;
+        cfg.nodes = vec![
+            NodeConfig {
+                id: "vps-ssh".into(),
+                kind: NodeKindConfig::Ssh,
+                ssh_target: "root@vps-ssh".into(),
+                ..NodeConfig::default()
+            },
+            NodeConfig {
+                id: "vps-optout".into(),
+                kind: NodeKindConfig::Ssh,
+                ssh_target: "root@vps-optout".into(),
+                auto_suspend_idle_mins: Some(0),
+                ..NodeConfig::default()
+            },
+            NodeConfig {
+                id: "vps-fast".into(),
+                kind: NodeKindConfig::Ssh,
+                ssh_target: "root@vps-fast".into(),
+                auto_suspend_idle_mins: Some(5),
+                ..NodeConfig::default()
+            },
+            NodeConfig {
+                id: "mac-peer".into(),
+                kind: NodeKindConfig::Peer,
+                endpoints: vec!["http://10.0.0.2:7878".into()],
+                ..NodeConfig::default()
+            },
+        ];
+
+        let mut remote_kinds = HashMap::new();
+        remote_kinds.insert(HostId::new("vps-ssh"), NodeKindConfig::Ssh);
+        remote_kinds.insert(HostId::new("vps-optout"), NodeKindConfig::Ssh);
+        remote_kinds.insert(HostId::new("vps-fast"), NodeKindConfig::Ssh);
+        remote_kinds.insert(HostId::new("mac-peer"), NodeKindConfig::Peer);
+
+        let mut st = State::default();
+
+        // Eligible: local root Claude session at exact threshold.
+        st.sessions.insert(
+            SessionId::new("ok-local"),
+            mk_auto_suspend_session(
+                "ok-local",
+                AgentKind::Claude,
+                None,
+                Some("%1"),
+                SessionState::Idle,
+                old_ts,
+                old_ts,
+                Some("resume-local"),
+            ),
+        );
+        // Eligible: SSH remote session.
+        st.sessions.insert(
+            SessionId::new("ok-ssh"),
+            mk_auto_suspend_session(
+                "ok-ssh",
+                AgentKind::Codex,
+                Some("vps-ssh"),
+                Some("vps-ssh:%2"),
+                SessionState::Idle,
+                old_ts - 10_000,
+                old_ts - 10_000,
+                Some("resume-ssh"),
+            ),
+        );
+        // Eligible: SSH node with lower per-node override (5m < global 30m).
+        st.sessions.insert(
+            SessionId::new("ok-ssh-fast"),
+            mk_auto_suspend_session(
+                "ok-ssh-fast",
+                AgentKind::Agy,
+                Some("vps-fast"),
+                Some("vps-fast:%3"),
+                SessionState::Idle,
+                now_ms - 5 * 60_000,
+                now_ms - 5 * 60_000,
+                Some("resume-fast"),
+            ),
+        );
+
+        // Guard 1: SSH node explicitly opted out (`Some(0)`).
+        st.sessions.insert(
+            SessionId::new("g1-optout"),
+            mk_auto_suspend_session(
+                "g1-optout",
+                AgentKind::Claude,
+                Some("vps-optout"),
+                Some("vps-optout:%4"),
+                SessionState::Idle,
+                old_ts,
+                old_ts,
+                Some("r-optout"),
+            ),
+        );
+
+        // Guard 2: Peer host skipped (split ownership) + unknown remote skipped.
+        st.sessions.insert(
+            SessionId::new("g2-peer"),
+            mk_auto_suspend_session(
+                "g2-peer",
+                AgentKind::Claude,
+                Some("mac-peer"),
+                Some("mac-peer:%5"),
+                SessionState::Idle,
+                old_ts,
+                old_ts,
+                Some("r-peer"),
+            ),
+        );
+        st.sessions.insert(
+            SessionId::new("g2-unknown-remote"),
+            mk_auto_suspend_session(
+                "g2-unknown-remote",
+                AgentKind::Claude,
+                Some("ghost-host"),
+                Some("ghost-host:%6"),
+                SessionState::Idle,
+                old_ts,
+                old_ts,
+                Some("r-ghost"),
+            ),
+        );
+
+        // Guard 3: subagent, shell, missing pane, non-Idle states.
+        let mut sub_rec = mk_auto_suspend_session(
+            "g3-subagent",
+            AgentKind::Claude,
+            None,
+            Some("%7"),
+            SessionState::Idle,
+            old_ts,
+            old_ts,
+            Some("r-sub"),
+        );
+        sub_rec.is_subagent = true;
+        st.sessions.insert(sub_rec.session_id.clone(), sub_rec);
+
+        st.sessions.insert(
+            SessionId::new("g3-shell"),
+            mk_auto_suspend_session(
+                "g3-shell",
+                AgentKind::Shell,
+                None,
+                Some("%8"),
+                SessionState::Idle,
+                old_ts,
+                old_ts,
+                Some("r-shell"),
+            ),
+        );
+        st.sessions.insert(
+            SessionId::new("g3-no-pane"),
+            mk_auto_suspend_session(
+                "g3-no-pane",
+                AgentKind::Claude,
+                None,
+                None,
+                SessionState::Idle,
+                old_ts,
+                old_ts,
+                Some("r-nopane"),
+            ),
+        );
+        for (label, state) in [
+            ("g3-working", SessionState::Working),
+            ("g3-starting", SessionState::Starting),
+            ("g3-perm", SessionState::NeedsPermission),
+            ("g3-input", SessionState::NeedsInput),
+            ("g3-error", SessionState::Error),
+            ("g3-suspended", SessionState::Suspended),
+            ("g3-ended", SessionState::Ended),
+        ] {
+            st.sessions.insert(
+                SessionId::new(label),
+                mk_auto_suspend_session(
+                    label,
+                    AgentKind::Claude,
+                    None,
+                    Some("%9"),
+                    state,
+                    old_ts,
+                    old_ts,
+                    Some("r-state"),
+                ),
+            );
+        }
+
+        // Guard 4: recent state_since_ms OR recent last_event_ms.
+        st.sessions.insert(
+            SessionId::new("g4-recent-state"),
+            mk_auto_suspend_session(
+                "g4-recent-state",
+                AgentKind::Claude,
+                None,
+                Some("%10"),
+                SessionState::Idle,
+                recent_ts,
+                old_ts,
+                Some("r-recent-state"),
+            ),
+        );
+        st.sessions.insert(
+            SessionId::new("g4-recent-event"),
+            mk_auto_suspend_session(
+                "g4-recent-event",
+                AgentKind::Claude,
+                None,
+                Some("%11"),
+                SessionState::Idle,
+                old_ts,
+                recent_ts,
+                Some("r-recent-event"),
+            ),
+        );
+
+        // Guard 5: active_subagents > 0 OR child session active (Working/Starting/NeedsPermission/NeedsInput).
+        let mut g5_cnt = mk_auto_suspend_session(
+            "g5-counter",
+            AgentKind::Claude,
+            None,
+            Some("%12"),
+            SessionState::Idle,
+            old_ts,
+            old_ts,
+            Some("r-g5c"),
+        );
+        g5_cnt.active_subagents = 1;
+        st.sessions.insert(g5_cnt.session_id.clone(), g5_cnt);
+
+        st.sessions.insert(
+            SessionId::new("g5-child-parent"),
+            mk_auto_suspend_session(
+                "g5-child-parent",
+                AgentKind::Agy,
+                None,
+                Some("%13"),
+                SessionState::Idle,
+                old_ts,
+                old_ts,
+                Some("r-g5p"),
+            ),
+        );
+        let mut active_child = mk_auto_suspend_session(
+            "g5-child-parent/w1",
+            AgentKind::Agy,
+            None,
+            None,
+            SessionState::NeedsPermission,
+            old_ts,
+            old_ts,
+            None,
+        );
+        active_child.is_subagent = true;
+        active_child.parent_session_id = Some(SessionId::new("g5-child-parent"));
+        st.sessions
+            .insert(active_child.session_id.clone(), active_child);
+
+        // Parent with only Idle/Ended child and active_subagents == 0 MUST remain eligible.
+        st.sessions.insert(
+            SessionId::new("ok-idle-child-parent"),
+            mk_auto_suspend_session(
+                "ok-idle-child-parent",
+                AgentKind::Agy,
+                None,
+                Some("%14"),
+                SessionState::Idle,
+                old_ts,
+                old_ts,
+                Some("r-okchild"),
+            ),
+        );
+        let mut idle_child = mk_auto_suspend_session(
+            "ok-idle-child-parent/w1",
+            AgentKind::Agy,
+            None,
+            None,
+            SessionState::Idle,
+            old_ts,
+            old_ts,
+            None,
+        );
+        idle_child.is_subagent = true;
+        idle_child.parent_session_id = Some(SessionId::new("ok-idle-child-parent"));
+        st.sessions
+            .insert(idle_child.session_id.clone(), idle_child);
+
+        // Guard 6: active pipeline stage blocks; Done/Cancelled/Failed pipeline allows.
+        let p_run = mk_pipeline(
+            "P-run",
+            PipelineStatus::Running,
+            Some("g6-pipe-active"),
+            None,
+        );
+        let p_wait = mk_pipeline("P-wait", PipelineStatus::AwaitingHuman, None, Some("%16"));
+        let p_done = mk_pipeline("P-done", PipelineStatus::Done, Some("ok-pipe-done"), None);
+        let p_cancel = mk_pipeline(
+            "P-cancel",
+            PipelineStatus::Cancelled,
+            Some("ok-pipe-cancel"),
+            None,
+        );
+        let p_fail = mk_pipeline("P-fail", PipelineStatus::Failed, Some("ok-pipe-fail"), None);
+        for p in [p_run, p_wait, p_done, p_cancel, p_fail] {
+            st.pipelines.insert(p.id.clone(), p);
+        }
+
+        let mut g6_active = mk_auto_suspend_session(
+            "g6-pipe-active",
+            AgentKind::Claude,
+            None,
+            Some("%15"),
+            SessionState::Idle,
+            old_ts,
+            old_ts,
+            Some("r-p1"),
+        );
+        g6_active.stage = Some(StageRef {
+            pipeline_id: PipelineId::new("P-run"),
+            stage: StageKind::Plan,
+        });
+        st.sessions.insert(g6_active.session_id.clone(), g6_active);
+
+        // Blocked via stage.pane match even when s.stage is None.
+        st.sessions.insert(
+            SessionId::new("g6-pipe-pane"),
+            mk_auto_suspend_session(
+                "g6-pipe-pane",
+                AgentKind::Claude,
+                None,
+                Some("%16"),
+                SessionState::Idle,
+                old_ts,
+                old_ts,
+                Some("r-p2"),
+            ),
+        );
+
+        // Terminal pipelines MUST NOT block.
+        for (sid, pid, pane) in [
+            ("ok-pipe-done", "P-done", "%17"),
+            ("ok-pipe-cancel", "P-cancel", "%18"),
+            ("ok-pipe-fail", "P-fail", "%19"),
+        ] {
+            let mut rec = mk_auto_suspend_session(
+                sid,
+                AgentKind::Claude,
+                None,
+                Some(pane),
+                SessionState::Idle,
+                old_ts,
+                old_ts,
+                Some("r-term"),
+            );
+            rec.stage = Some(StageRef {
+                pipeline_id: PipelineId::new(pid),
+                stage: StageKind::Plan,
+            });
+            st.sessions.insert(rec.session_id.clone(), rec);
+        }
+
+        // Guard 7: missing or blank resume_id MUST NEVER be auto-suspended.
+        st.sessions.insert(
+            SessionId::new("g7-no-resume"),
+            mk_auto_suspend_session(
+                "g7-no-resume",
+                AgentKind::Claude,
+                None,
+                Some("%20"),
+                SessionState::Idle,
+                old_ts,
+                old_ts,
+                None,
+            ),
+        );
+        st.sessions.insert(
+            SessionId::new("g7-blank-resume"),
+            mk_auto_suspend_session(
+                "g7-blank-resume",
+                AgentKind::Claude,
+                None,
+                Some("%21"),
+                SessionState::Idle,
+                old_ts,
+                old_ts,
+                Some("   "),
+            ),
+        );
+
+        // Guard 8: cooldown active vs expired.
+        st.sessions.insert(
+            SessionId::new("g8-cooldown-active"),
+            mk_auto_suspend_session(
+                "g8-cooldown-active",
+                AgentKind::Claude,
+                None,
+                Some("%22"),
+                SessionState::Idle,
+                old_ts,
+                old_ts,
+                Some("r-cd1"),
+            ),
+        );
+        st.sessions.insert(
+            SessionId::new("ok-cooldown-expired"),
+            mk_auto_suspend_session(
+                "ok-cooldown-expired",
+                AgentKind::Claude,
+                None,
+                Some("%23"),
+                SessionState::Idle,
+                old_ts,
+                old_ts,
+                Some("r-cd2"),
+            ),
+        );
+        let mut retry_after = HashMap::new();
+        retry_after.insert(SessionId::new("g8-cooldown-active"), now_ms + 1);
+        retry_after.insert(SessionId::new("ok-cooldown-expired"), now_ms);
+
+        let picked =
+            pick_idle_auto_suspend_candidates(&st, &cfg, &remote_kinds, &retry_after, now_ms);
+        let picked_strs: Vec<&str> = picked.iter().map(SessionId::as_str).collect();
+        assert_eq!(
+            picked_strs,
+            vec![
+                "ok-cooldown-expired",
+                "ok-idle-child-parent",
+                "ok-local",
+                "ok-pipe-cancel",
+                "ok-pipe-done",
+                "ok-pipe-fail",
+                "ok-ssh",
+                "ok-ssh-fast",
+            ]
+        );
+
+        // When global threshold is 0, ONLY nodes with explicit Some(n > 0) are eligible.
+        cfg.discovery.auto_suspend_idle_mins = 0;
+        let picked_node_only =
+            pick_idle_auto_suspend_candidates(&st, &cfg, &remote_kinds, &retry_after, now_ms);
+        let picked_node_only_strs: Vec<&str> =
+            picked_node_only.iter().map(SessionId::as_str).collect();
+        assert_eq!(picked_node_only_strs, vec!["ok-ssh-fast"]);
+    }
+
+    #[tokio::test]
+    async fn spawn_direct_session_rejects_disallowed_host() {
+        use crate::config::{AgentHostPolicy, NodeConfig, NodeKindConfig, StarfaneConfig};
+
+        let root = std::env::temp_dir().join(format!(
+            "starfane-spawn-policy-{}",
+            starfane_proto::id::new_id("T")
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+
+        let mut cfg = StarfaneConfig::default();
+        cfg.paths.tmux = "/usr/bin/false".into();
+        cfg.zellij.enabled = false;
+        cfg.nodes = vec![NodeConfig {
+            id: "vps-a".into(),
+            kind: NodeKindConfig::Ssh,
+            ssh_target: "root@vps-a".into(),
+            ..NodeConfig::default()
+        }];
+        cfg.agents.claude = AgentHostPolicy {
+            default_host: Some("vps-a".into()),
+            allowed_hosts: vec!["vps-a".into()],
+        };
+        cfg.agents.agy = AgentHostPolicy {
+            default_host: Some("local".into()),
+            allowed_hosts: vec!["local".into()],
+        };
+        cfg.validate().unwrap();
+
+        let core = Core::new(&crate::DaemonConfig {
+            state_dir: root.join("state"),
+            socket: root.join("state/starfaned.sock"),
+            config: cfg,
+            web_dir: None,
+            foreground: true,
+        })
+        .unwrap();
+
+        // Implicit local (`None`) is rejected when claude.allowed_hosts = ["vps-a"].
+        let err_local_none = core
+            .spawn_direct_session(AgentKind::Claude, None, None, None, None, None, None, None)
+            .await
+            .unwrap_err();
+        assert_eq!(err_local_none.code, ErrorCode::BadRequest);
+        assert_eq!(
+            err_local_none.message,
+            "spawning claude on host \"local\" is disabled by [agents.claude].allowed_hosts"
+        );
+
+        // Explicit `"local"` is also rejected.
+        let err_local_explicit = core
+            .spawn_direct_session(
+                AgentKind::Claude,
+                Some(HostId::new("local")),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err_local_explicit.code, ErrorCode::BadRequest);
+        assert!(err_local_explicit
+            .message
+            .contains("[agents.claude].allowed_hosts"));
+
+        // Remote `"vps-a"` is rejected when agy.allowed_hosts = ["local"].
+        let err_remote = core
+            .spawn_direct_session(
+                AgentKind::Agy,
+                Some(HostId::new("vps-a")),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err_remote.code, ErrorCode::BadRequest);
+        assert_eq!(
+            err_remote.message,
+            "spawning agy on host \"vps-a\" is disabled by [agents.agy].allowed_hosts"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

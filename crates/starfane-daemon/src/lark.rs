@@ -750,6 +750,93 @@ fn escape_feishu_font_text(s: &str) -> String {
     s.replace('<', "&lt;").replace('>', "&gt;")
 }
 
+/// Format validated Feishu Card 2.0 `<at ...></at>` mention syntax for `markdown` elements.
+/// Uses exact unquoted `id=` / `ids=` attributes per Card 2.0 markdown spec; never pass
+/// the returned tag through [`escape_feishu_font_text`].
+pub fn format_card_mentions(ids: &[String]) -> Option<String> {
+    let mut seen = HashSet::new();
+    let mut clean = Vec::new();
+    for raw in ids {
+        let id = raw.trim();
+        if !crate::config::is_valid_feishu_mention_id(id) {
+            continue;
+        }
+        if id.eq_ignore_ascii_case("all") {
+            return Some("<at id=all></at>".to_string());
+        }
+        if seen.insert(id) {
+            clean.push(id);
+        }
+    }
+    match clean.len() {
+        0 => None,
+        1 => Some(format!("<at id={}></at>", clean[0])),
+        _ => Some(format!("<at ids={}></at>", clean.join(","))),
+    }
+}
+
+/// Build a single-line Card 2.0 `config.summary.content` string (`<= 100` chars,
+/// collapsed whitespace) so Feishu thread lists and push previews show readable context
+/// instead of `[卡片消息]`.
+pub fn card_summary_text(title: &str, preview: Option<&str>) -> String {
+    const MAX_SUMMARY_CHARS: usize = 100;
+    let clean_title: String = title.split_whitespace().collect::<Vec<_>>().join(" ");
+    let clean_preview = preview
+        .map(|p| p.split_whitespace().collect::<Vec<_>>().join(" "))
+        .filter(|s| !s.is_empty());
+    let combined = match (clean_title.is_empty(), clean_preview) {
+        (false, Some(p)) if p != clean_title => format!("{clean_title} · {p}"),
+        (false, _) => clean_title,
+        (true, Some(p)) => p,
+        (true, None) => String::new(),
+    };
+    let mut it = combined.chars();
+    let head: String = it.by_ref().take(MAX_SUMMARY_CHARS).collect();
+    if it.next().is_none() {
+        head
+    } else {
+        let clipped: String = combined.chars().take(MAX_SUMMARY_CHARS - 1).collect();
+        format!("{clipped}…")
+    }
+}
+
+fn build_card_2_0(title: &str, template: &str, summary: &str, elements: Vec<Value>) -> Value {
+    let effective_summary = if summary.trim().is_empty() {
+        "Starfane 通知"
+    } else {
+        summary
+    };
+    json!({
+        "schema": "2.0",
+        "config": {
+            "update_multi": true,
+            "summary": { "content": effective_summary }
+        },
+        "header": {
+            "title": plain(title),
+            "template": template
+        },
+        "body": { "elements": elements }
+    })
+}
+
+fn push_card_head_markdown(
+    elements: &mut Vec<Value>,
+    compact_head: String,
+    mention_ids: &[String],
+) {
+    let mention_prefix = format_card_mentions(mention_ids);
+    if !compact_head.trim().is_empty() {
+        let content = match mention_prefix {
+            Some(at) => format!("{at} {compact_head}"),
+            None => compact_head,
+        };
+        elements.push(json!({ "tag": "markdown", "content": content }));
+    } else if let Some(at) = mention_prefix {
+        elements.push(json!({ "tag": "markdown", "content": at }));
+    }
+}
+
 struct SplitDetail {
     panel_label: &'static str,
     chunks: Vec<String>,
@@ -880,7 +967,8 @@ pub fn build_topic_test_card(text: &str, overflow_mode: OverflowMode, web_base_u
         reply_session: None,
         target_chat_override: None,
     };
-    build_topic_delivery_plan(&n, overflow_mode, web_base_url, None, &mut new_nonce).primary_card
+    build_topic_delivery_plan(&n, overflow_mode, web_base_url, None, &[], &mut new_nonce)
+        .primary_card
 }
 
 fn append_notice_meta_and_controls(
@@ -1010,10 +1098,11 @@ fn build_continuation_cards(notice: &Notice, chunks: &[String], total_parts: usi
     for (idx, chunk) in chunks.iter().enumerate() {
         let part = idx + 2;
         let mut cont_elements = Vec::new();
-        if let Some(preview) = first_line_preview(chunk, COLLAPSIBLE_PREVIEW_CHARS) {
+        let preview = first_line_preview(chunk, COLLAPSIBLE_PREVIEW_CHARS);
+        if let Some(ref p) = preview {
             cont_elements.push(json!({
                 "tag": "markdown",
-                "content": format!("<font color='grey'>续文摘要：{}</font>", escape_feishu_font_text(&preview))
+                "content": format!("<font color='grey'>续文摘要：{}</font>", escape_feishu_font_text(p))
             }));
         }
         cont_elements.push(build_collapsible_panel(
@@ -1026,27 +1115,26 @@ fn build_continuation_cards(notice: &Notice, chunks: &[String], total_parts: usi
                 "content": "<font color='grey'>引用回复任意卡片或 @机器人 均可发给 Agent</font>"
             }));
         }
-        cards.push(json!({
-            "schema": "2.0",
-            "config": { "update_multi": true },
-            "header": {
-                "title": plain(&format!("{}（续 {part}/{total_parts}）", notice.title)),
-                "template": header_template(notice.kind)
-            },
-            "body": { "elements": cont_elements }
-        }));
+        let card_title = format!("{}（续 {part}/{total_parts}）", notice.title);
+        let summary = card_summary_text(&card_title, preview.as_deref());
+        cards.push(build_card_2_0(
+            &card_title,
+            header_template(notice.kind),
+            &summary,
+            cont_elements,
+        ));
     }
     cards
 }
 
-/// Build one or more Card 2.0 interactive cards for a notice (`cards[0]` is primary;
-/// `cards[1..]` hold lossless continuation chunks when output exceeds single-card budget).
-pub fn build_notice_cards(notice: &Notice, nonce: &mut dyn FnMut() -> String) -> Vec<Value> {
+fn build_notice_cards_with_mentions(
+    notice: &Notice,
+    mention_ids: &[String],
+    nonce: &mut dyn FnMut() -> String,
+) -> Vec<Value> {
     let mut elements: Vec<Value> = Vec::new();
     let (compact_body, split_detail) = split_card_body(&notice.body_md);
-    if !compact_body.trim().is_empty() {
-        elements.push(json!({ "tag": "markdown", "content": compact_body }));
-    }
+    push_card_head_markdown(&mut elements, compact_body, mention_ids);
     let continuation_chunks: Vec<String>;
     let total_parts: usize;
     if let Some(detail) = split_detail {
@@ -1080,15 +1168,14 @@ pub fn build_notice_cards(notice: &Notice, nonce: &mut dyn FnMut() -> String) ->
         nonce,
     );
 
-    let primary = json!({
-        "schema": "2.0",
-        "config": { "update_multi": true },
-        "header": {
-            "title": plain(&notice.title),
-            "template": header_template(notice.kind)
-        },
-        "body": { "elements": elements }
-    });
+    let summary_hint = parsed_summary_hint(notice);
+    let summary = card_summary_text(&notice.title, summary_hint.as_deref());
+    let primary = build_card_2_0(
+        &notice.title,
+        header_template(notice.kind),
+        &summary,
+        elements,
+    );
     let mut cards = vec![primary];
     cards.extend(build_continuation_cards(
         notice,
@@ -1096,6 +1183,12 @@ pub fn build_notice_cards(notice: &Notice, nonce: &mut dyn FnMut() -> String) ->
         total_parts,
     ));
     cards
+}
+
+/// Build one or more Card 2.0 interactive cards for a notice (`cards[0]` is primary;
+/// `cards[1..]` hold lossless continuation chunks when output exceeds single-card budget).
+pub fn build_notice_cards(notice: &Notice, nonce: &mut dyn FnMut() -> String) -> Vec<Value> {
+    build_notice_cards_with_mentions(notice, &[], nonce)
 }
 
 /// Build the primary Card 2.0 interactive card for a notice.
@@ -1299,12 +1392,8 @@ pub fn build_pane_anchor_card(
         }));
     }
 
-    let card = json!({
-        "schema": "2.0",
-        "config": { "update_multi": true },
-        "header": { "title": plain(&title), "template": template },
-        "body": { "elements": elements }
-    });
+    let summary = card_summary_text(&title, clean_hint.or(Some(state_text)));
+    let card = build_card_2_0(&title, template, &summary, elements);
     let sig = format!(
         "{title}|{template}|{state_text}|{model_suffix}|{}|{}|{}",
         target.cwd.as_deref().unwrap_or(""),
@@ -1363,6 +1452,7 @@ fn build_topic_delivery_plan(
     overflow_mode: OverflowMode,
     web_base_url: &str,
     doc_url: Option<&str>,
+    mention_ids: &[String],
     nonce: &mut dyn FnMut() -> String,
 ) -> TopicDeliveryPlan {
     let mut elements: Vec<Value> = Vec::new();
@@ -1400,9 +1490,7 @@ fn build_topic_delivery_plan(
             )
         };
 
-    if !compact_head.trim().is_empty() {
-        elements.push(json!({ "tag": "markdown", "content": compact_head }));
-    }
+    push_card_head_markdown(&mut elements, compact_head, mention_ids);
 
     if let Some(detail) = detail_opt {
         let char_count = detail.chars().count();
@@ -1555,15 +1643,14 @@ fn build_topic_delivery_plan(
         "话题内 @机器人、引用回复或下方输入发给 Agent",
         nonce,
     );
-    let primary_card = json!({
-        "schema": "2.0",
-        "config": { "update_multi": true },
-        "header": {
-            "title": plain(&notice.title),
-            "template": header_template(notice.kind)
-        },
-        "body": { "elements": elements }
-    });
+    let summary_hint = parsed_summary_hint(notice);
+    let summary = card_summary_text(&notice.title, summary_hint.as_deref());
+    let primary_card = build_card_2_0(
+        &notice.title,
+        header_template(notice.kind),
+        &summary,
+        elements,
+    );
     TopicDeliveryPlan {
         primary_card,
         continuation_cards,
@@ -1583,10 +1670,11 @@ fn build_paged_output_card(
     let idx = page_num.checked_sub(1)?;
     let chunk = entry.chunks.get(idx)?;
     let mut elements = Vec::new();
-    if let Some(preview) = first_line_preview(chunk, COLLAPSIBLE_PREVIEW_CHARS) {
+    let preview = first_line_preview(chunk, COLLAPSIBLE_PREVIEW_CHARS);
+    if let Some(ref p) = preview {
         elements.push(json!({
             "tag": "markdown",
-            "content": format!("<font color='grey'>本页摘要：{}</font>", escape_feishu_font_text(&preview))
+            "content": format!("<font color='grey'>本页摘要：{}</font>", escape_feishu_font_text(p))
         }));
     }
     let mut panel = build_collapsible_panel(
@@ -1637,15 +1725,14 @@ fn build_paged_output_card(
             "columns": cols
         }));
     }
-    Some(json!({
-        "schema": "2.0",
-        "config": { "update_multi": true },
-        "header": {
-            "title": plain(&format!("{}（第 {page_num}/{total} 页）", entry.title)),
-            "template": header_template(entry.kind)
-        },
-        "body": { "elements": elements }
-    }))
+    let page_title = format!("{}（第 {page_num}/{total} 页）", entry.title);
+    let summary = card_summary_text(&page_title, preview.as_deref());
+    Some(build_card_2_0(
+        &page_title,
+        header_template(entry.kind),
+        &summary,
+        elements,
+    ))
 }
 
 // ---------------------------------------------------------------------------
@@ -3006,12 +3093,22 @@ fn format_unconfirmed_confirmation(
 }
 
 impl Adapter {
-    async fn resolve_delivery_plan(&mut self, notice: &Notice) -> TopicDeliveryPlan {
+    async fn resolve_delivery_plan(
+        &mut self,
+        notice: &Notice,
+        mention_in_card: bool,
+    ) -> TopicDeliveryPlan {
+        let mention_ids = if mention_in_card {
+            self.cfg.effective_topic_mention_ids()
+        } else {
+            Vec::new()
+        };
         let mut plan = build_topic_delivery_plan(
             notice,
             self.cfg.overflow_mode,
             &self.cfg.web_base_url,
             None,
+            &mention_ids,
             &mut new_nonce,
         );
         if let Some((doc_title, doc_md)) = plan.doc_request.take() {
@@ -3024,6 +3121,7 @@ impl Adapter {
                         OverflowMode::Doc,
                         &self.cfg.web_base_url,
                         Some(&doc_url),
+                        &mention_ids,
                         &mut new_nonce,
                     );
                 }
@@ -3037,6 +3135,7 @@ impl Adapter {
                         OverflowMode::Attachment,
                         &self.cfg.web_base_url,
                         None,
+                        &mention_ids,
                         &mut new_nonce,
                     );
                 }
@@ -3131,6 +3230,7 @@ impl Adapter {
                             OverflowMode::Cards,
                             &self.cfg.web_base_url,
                             None,
+                            &[],
                             &mut new_nonce,
                         );
                         continuation_cards = fallback_plan.continuation_cards;
@@ -3260,7 +3360,7 @@ impl Adapter {
             .filter(|s| !s.is_empty())
         {
             let override_chat = override_chat.to_string();
-            let plan = self.resolve_delivery_plan(&notice).await;
+            let plan = self.resolve_delivery_plan(&notice, false).await;
             match self
                 .lark
                 .send_card(&override_chat, &plan.primary_card, &key)
@@ -3326,7 +3426,7 @@ impl Adapter {
                         return;
                     }
                 };
-                let plan = self.resolve_delivery_plan(&notice).await;
+                let plan = self.resolve_delivery_plan(&notice, true).await;
                 let effective_anchor = match self
                     .lark
                     .reply_card(&anchor_mid, &plan.primary_card, &key)
@@ -3394,10 +3494,6 @@ impl Adapter {
         }
 
         // Branch C: Legacy pipeline threads or `topic_mode = false`.
-        let cards = build_notice_cards(&notice, &mut new_nonce);
-        let Some((primary_card, continuation_cards)) = cards.split_first() else {
-            return;
-        };
         let thread = notice
             .pipeline_id
             .as_ref()
@@ -3405,8 +3501,23 @@ impl Adapter {
         let mut replaced_pipeline_root = false;
         let mut thread_root: Option<String> = None;
         let mut thread_chat = thread.as_ref().map(|t| t.chat_id.clone());
+        let mut sent_continuation_cards: Option<Vec<Value>> = None;
 
         if let Some(t) = &thread {
+            let is_p2p_thread = self
+                .core
+                .feishu_p2p_fallback()
+                .is_some_and(|b| b.chat_id == t.chat_id);
+            let mention_ids = if is_p2p_thread {
+                Vec::new()
+            } else {
+                self.cfg.effective_topic_mention_ids()
+            };
+            let reply_cards =
+                build_notice_cards_with_mentions(&notice, &mention_ids, &mut new_nonce);
+            let Some((primary_card, continuation_cards)) = reply_cards.split_first() else {
+                return;
+            };
             match self
                 .lark
                 .reply_card(&t.root_message_id, primary_card, &key)
@@ -3420,6 +3531,7 @@ impl Adapter {
                             .record_feishu_session_message(&mid, target.clone());
                     }
                     thread_root = Some(t.root_message_id.clone());
+                    sent_continuation_cards = Some(continuation_cards.to_vec());
                 }
                 Err(e) if is_missing_root_error(&e) => {
                     log::warn!(
@@ -3439,6 +3551,12 @@ impl Adapter {
             }
         } else if let Some(target) = notice.reply_session.as_ref() {
             if let Some(root_om) = self.core.feishu_session_thread(&target.session_id) {
+                let mention_ids = self.cfg.effective_topic_mention_ids();
+                let reply_cards =
+                    build_notice_cards_with_mentions(&notice, &mention_ids, &mut new_nonce);
+                let Some((primary_card, continuation_cards)) = reply_cards.split_first() else {
+                    return;
+                };
                 match self.lark.reply_card(&root_om, primary_card, &key).await {
                     Ok(mid) => {
                         self.core
@@ -3447,6 +3565,7 @@ impl Adapter {
                         self.core
                             .record_feishu_session_message(&root_om, target.clone());
                         thread_root = Some(root_om);
+                        sent_continuation_cards = Some(continuation_cards.to_vec());
                     }
                     Err(e) if is_missing_root_error(&e) => log::warn!(
                         "feishu: session thread root {root_om} deleted for {}, sending new top-level card: {e}",
@@ -3471,6 +3590,10 @@ impl Adapter {
                 );
                 return;
             }
+            let cards = build_notice_cards(&notice, &mut new_nonce);
+            let Some((primary_card, continuation_cards)) = cards.split_first() else {
+                return;
+            };
             let chat = self.cfg.chat_id.trim().to_string();
             match self.lark.send_card(&chat, primary_card, &key).await {
                 Ok(mid) => {
@@ -3492,6 +3615,7 @@ impl Adapter {
                     }
                     thread_chat = Some(chat);
                     thread_root = Some(mid);
+                    sent_continuation_cards = Some(continuation_cards.to_vec());
                 }
                 Err(e) => {
                     log::warn!("feishu: failed to send notice {}: {e}", notice.key);
@@ -3504,7 +3628,8 @@ impl Adapter {
             let chat = thread_chat
                 .as_deref()
                 .unwrap_or_else(|| self.cfg.chat_id.trim());
-            self.send_continuation_cards(&root_mid, true, chat, &notice, continuation_cards)
+            let cont = sent_continuation_cards.as_deref().unwrap_or(&[]);
+            self.send_continuation_cards(&root_mid, true, chat, &notice, cont)
                 .await;
         }
     }
@@ -6032,6 +6157,7 @@ echo "{{\"data\":{{\"message_id\":\"om_t_${{n}}\"}}}}"
             OverflowMode::Web,
             "http://10.144.144.2:7878",
             None,
+            &[],
             &mut counter(),
         );
         let short_json = short_plan.primary_card.to_string();
@@ -6046,6 +6172,7 @@ echo "{{\"data\":{{\"message_id\":\"om_t_${{n}}\"}}}}"
             OverflowMode::Web,
             "http://10.144.144.2:7878",
             None,
+            &[],
             &mut counter(),
         );
         assert!(med_plan
@@ -6063,6 +6190,7 @@ echo "{{\"data\":{{\"message_id\":\"om_t_${{n}}\"}}}}"
             OverflowMode::Web,
             "http://10.144.144.2:7878",
             None,
+            &[],
             &mut counter(),
         );
         let web_json = web_plan.primary_card.to_string();
@@ -6072,6 +6200,13 @@ echo "{{\"data\":{{\"message_id\":\"om_t_${{n}}\"}}}}"
         let (pid, entry) = web_plan.paged_entry.expect("paged entry recorded");
         let page2 = build_paged_output_card(&entry, &pid, 2, &mut counter()).unwrap();
         assert!(page2.to_string().contains("\"expanded\":true"));
+        assert!(
+            !page2["config"]["summary"]["content"]
+                .as_str()
+                .unwrap_or("")
+                .is_empty(),
+            "paged card must include config.summary.content"
+        );
 
         // Attachment mode -> .md attachment payload produced cleanly.
         let att_plan = build_topic_delivery_plan(
@@ -6079,6 +6214,7 @@ echo "{{\"data\":{{\"message_id\":\"om_t_${{n}}\"}}}}"
             OverflowMode::Attachment,
             "",
             None,
+            &[],
             &mut counter(),
         );
         let (fname, md) = att_plan.attachment_md.expect("attachment planned");
@@ -6086,14 +6222,21 @@ echo "{{\"data\":{{\"message_id\":\"om_t_${{n}}\"}}}}"
         assert!(md.contains("长输出诊断记录"));
 
         // Doc mode -> requests doc creation first, then embeds `open_url` when URL exists.
-        let doc_req_plan =
-            build_topic_delivery_plan(&mk(&huge_text), OverflowMode::Doc, "", None, &mut counter());
+        let doc_req_plan = build_topic_delivery_plan(
+            &mk(&huge_text),
+            OverflowMode::Doc,
+            "",
+            None,
+            &[],
+            &mut counter(),
+        );
         assert!(doc_req_plan.doc_request.is_some());
         let doc_done_plan = build_topic_delivery_plan(
             &mk(&huge_text),
             OverflowMode::Doc,
             "",
             Some("https://feishu.cn/docx/xyz"),
+            &[],
             &mut counter(),
         );
         assert!(doc_done_plan
@@ -6294,5 +6437,316 @@ echo "{{\"data\":{{\"message_id\":\"om_t_${{n}}\"}}}}"
             "must not emit raw syntax error on unbound topic reply:\n{calls}"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn card_mentions_and_summaries_render_cleanly_across_card_builders() {
+        assert_eq!(format_card_mentions(&[]), None);
+        assert_eq!(
+            format_card_mentions(&["  ".into(), "ou bad".into(), "ou<evil>".into()]),
+            None
+        );
+        assert_eq!(
+            format_card_mentions(&[" ou_me ".into(), "ou_me".into()]),
+            Some("<at id=ou_me></at>".into())
+        );
+        assert_eq!(
+            format_card_mentions(&["ou_1".into(), "ou_2".into(), "ou_1".into()]),
+            Some("<at ids=ou_1,ou_2></at>".into())
+        );
+        assert_eq!(
+            format_card_mentions(&["ou_1".into(), "ALL".into()]),
+            Some("<at id=all></at>".into())
+        );
+
+        let long_summary = card_summary_text(
+            "  ✅   agy · main-dev (%51)\n\t本轮完成  ",
+            Some(&"详细检查通过 ".repeat(20)),
+        );
+        assert!(!long_summary.contains('\n'));
+        assert!(!long_summary.contains('\t'));
+        assert!(!long_summary.contains("  "));
+        assert!(long_summary.chars().count() <= 100, "{long_summary}");
+        assert!(long_summary.ends_with('…'), "{long_summary}");
+        assert_eq!(
+            card_summary_text("同标题", Some("同标题")),
+            "同标题".to_string()
+        );
+
+        let target = crate::notice::SessionReplyTarget::basic(
+            SessionId::new("sess-mention"),
+            Some(PaneId::new("%15")),
+            Some("main-dev".into()),
+            AgentKind::Agy,
+        );
+        let mk_notice = |body_md: String| Notice {
+            key: "n-mention".into(),
+            kind: NoticeKind::TurnComplete,
+            title: "✅ agy · main-dev (%15) 本轮完成".into(),
+            body_md,
+            pipeline_id: None,
+            session_id: Some(target.session_id.clone()),
+            review_id: None,
+            actions: vec![],
+            binding_form: vec![],
+            reply_session: Some(target.clone()),
+            target_chat_override: None,
+        };
+
+        // 1. Topic reply primary card with single ID (`<at id=ou_me></at>`), unescaped, with summary.
+        let notice_with_head = mk_notice(
+            "**窗口**：main-dev\n**状态**：回合结束\n\n**最后一轮输出**：\n已完成修复并验证通过"
+                .into(),
+        );
+        let plan_single = build_topic_delivery_plan(
+            &notice_with_head,
+            OverflowMode::Cards,
+            "http://10.144.144.2:7878",
+            None,
+            &["ou_me".into()],
+            &mut counter(),
+        );
+        let top_single = plan_single.primary_card["body"]["elements"][0]["content"]
+            .as_str()
+            .unwrap();
+        assert!(top_single.starts_with("<at id=ou_me></at> **窗口**：main-dev"));
+        assert!(!top_single.contains("&lt;at"));
+        let reply_summary = plan_single.primary_card["config"]["summary"]["content"]
+            .as_str()
+            .unwrap();
+        assert!(!reply_summary.is_empty());
+        assert!(
+            reply_summary.contains("已完成修复并验证通过"),
+            "{reply_summary}"
+        );
+
+        // 2. Multi-ID and `all` mentions, plus empty `compact_head` dedicated top markdown element.
+        let notice_no_head = mk_notice("简单通知内容".into());
+        let plan_multi = build_topic_delivery_plan(
+            &notice_no_head,
+            OverflowMode::Web,
+            "",
+            None,
+            &["ou_1".into(), "ou_2".into()],
+            &mut counter(),
+        );
+        assert_eq!(
+            plan_multi.primary_card["body"]["elements"][0]["content"].as_str(),
+            Some("<at ids=ou_1,ou_2></at>")
+        );
+        let plan_all = build_topic_delivery_plan(
+            &notice_no_head,
+            OverflowMode::Web,
+            "",
+            None,
+            &["ou_1".into(), "all".into()],
+            &mut counter(),
+        );
+        assert_eq!(
+            plan_all.primary_card["body"]["elements"][0]["content"].as_str(),
+            Some("<at id=all></at>")
+        );
+
+        // 3. Anchor card, continuation cards, and test cards carry `config.summary.content` and NO `<at ...>`.
+        let (anchor, _) = build_pane_anchor_card(
+            &target,
+            NoticeKind::TurnComplete,
+            Some("已完成修复"),
+            "http://10.144.144.2:7878",
+        );
+        assert!(!anchor.to_string().contains("<at "));
+        assert!(
+            !anchor["config"]["summary"]["content"]
+                .as_str()
+                .unwrap_or("")
+                .is_empty(),
+            "anchor card must set config.summary.content"
+        );
+
+        let huge_notice = mk_notice(format!(
+            "**窗口**：main-dev\n**状态**：回合结束\n\n**最后一轮输出**：\n{}",
+            "分段输出校验记录 Line 0123456789。\n".repeat(450)
+        ));
+        let cards_plan = build_topic_delivery_plan(
+            &huge_notice,
+            OverflowMode::Cards,
+            "",
+            None,
+            &["ou_me".into()],
+            &mut counter(),
+        );
+        assert!(cards_plan
+            .primary_card
+            .to_string()
+            .contains("<at id=ou_me></at>"));
+        assert!(!cards_plan.continuation_cards.is_empty());
+        for cont in &cards_plan.continuation_cards {
+            assert!(!cont.to_string().contains("<at "));
+            assert!(
+                !cont["config"]["summary"]["content"]
+                    .as_str()
+                    .unwrap_or("")
+                    .is_empty(),
+                "continuation card must set config.summary.content"
+            );
+        }
+
+        let test_card = build_test_card("测试 summary");
+        assert!(!test_card["config"]["summary"]["content"]
+            .as_str()
+            .unwrap_or("")
+            .is_empty());
+        assert!(!test_card.to_string().contains("<at "));
+
+        let topic_test = build_topic_test_card("测试 topic summary", OverflowMode::Web, "");
+        assert!(!topic_test["config"]["summary"]["content"]
+            .as_str()
+            .unwrap_or("")
+            .is_empty());
+        assert!(!topic_test.to_string().contains("<at "));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn topic_p2p_and_thread_replies_enforce_mention_and_summary_rules() {
+        let target = crate::notice::SessionReplyTarget::basic(
+            SessionId::new("sess-routing-1"),
+            Some(PaneId::new("%61")),
+            Some("main-dev".into()),
+            AgentKind::Agy,
+        );
+        let mk_notice = |key: &str, p2p_chat: Option<&str>| Notice {
+            key: key.into(),
+            kind: NoticeKind::TurnComplete,
+            title: "✅ agy · main-dev (%61) 本轮完成".into(),
+            body_md:
+                "**窗口**：main-dev\n**状态**：回合结束\n\n**最后一轮输出**：\n已跑通端到端测试"
+                    .into(),
+            pipeline_id: None,
+            session_id: Some(target.session_id.clone()),
+            review_id: None,
+            actions: vec![],
+            binding_form: vec![],
+            reply_session: Some(target.clone()),
+            target_chat_override: p2p_chat.map(str::to_string),
+        };
+
+        // 1. Branch B (topic_mode = true): anchor (`+messages-send`) has NO `<at`, reply (`+messages-reply`) HAS `<at id=ou_me></at>`, both have `summary`.
+        let (dir1, log1, _, _core1, mut adapter1) =
+            setup_mock_topic_adapter("mention-branch-b", |_| {});
+        adapter1.on_notice(mk_notice("b1", None)).await;
+        let calls1 = std::fs::read_to_string(&log1).unwrap();
+        let lines1: Vec<&str> = calls1.lines().collect();
+        assert_eq!(lines1.len(), 2, "calls:\n{calls1}");
+        assert!(lines1[0].contains("+messages-send"));
+        assert!(!lines1[0].contains("<at "));
+        assert!(lines1[0].contains("\"summary\":{\"content\":"));
+        assert!(lines1[1].contains("+messages-reply"));
+        assert!(lines1[1].contains("<at id=ou_me></at>"));
+        assert!(lines1[1].contains("\"summary\":{\"content\":"));
+        let _ = std::fs::remove_dir_all(&dir1);
+
+        // 2. Branch B with `mention_in_topic_replies = false`: neither anchor nor reply contains `<at`.
+        let (dir2, log2, _, _core2, mut adapter2) =
+            setup_mock_topic_adapter("mention-disabled", |c| {
+                c.mention_in_topic_replies = false;
+            });
+        adapter2.on_notice(mk_notice("b2", None)).await;
+        let calls2 = std::fs::read_to_string(&log2).unwrap();
+        assert!(
+            !calls2.contains("<at "),
+            "disabled mentions leaked:\n{calls2}"
+        );
+        let _ = std::fs::remove_dir_all(&dir2);
+
+        // 3. Branch A (P2P target_chat_override): NEVER injects `<at`.
+        let (dir3, log3, _, _core3, mut adapter3) = setup_mock_topic_adapter("mention-p2p", |c| {
+            c.mention_open_ids = vec!["ou_team_1".into()];
+        });
+        adapter3.on_notice(mk_notice("a1", Some("oc_p2p_1"))).await;
+        let calls3 = std::fs::read_to_string(&log3).unwrap();
+        assert!(calls3.contains("oc_p2p_1"));
+        assert!(
+            !calls3.contains("<at "),
+            "P2P override must not contain <at:\n{calls3}"
+        );
+        let _ = std::fs::remove_dir_all(&dir3);
+
+        // 4. Branch C (`topic_mode = false` session thread): top-level `send_card` has NO `<at`,
+        //    existing-thread `reply_card` injects `<at ids=ou_1,ou_2></at>` on primary only.
+        let (dir4, log4, _, _core4, mut adapter4) =
+            setup_mock_topic_adapter("mention-branch-c", |c| {
+                c.topic_mode = false;
+                c.mention_open_ids = vec!["ou_1".into(), "ou_2".into()];
+            });
+        adapter4.on_notice(mk_notice("c1", None)).await;
+        adapter4.on_notice(mk_notice("c2", None)).await;
+        let calls4 = std::fs::read_to_string(&log4).unwrap();
+        let lines4: Vec<&str> = calls4.lines().collect();
+        assert_eq!(lines4.len(), 2, "calls:\n{calls4}");
+        assert!(lines4[0].contains("+messages-send"));
+        assert!(!lines4[0].contains("<at "));
+        assert!(lines4[1].contains("+messages-reply"));
+        assert!(lines4[1].contains("<at ids=ou_1,ou_2></at>"));
+        let _ = std::fs::remove_dir_all(&dir4);
+
+        // 5. Branch C pipeline thread: initial top-level card has NO `<at`, reply under existing
+        //    group pipeline thread injects `<at id=ou_me></at>`.
+        let (dir5, log5, _, core5, mut adapter5) =
+            setup_mock_topic_adapter("mention-branch-c-pipe", |_| {});
+        let created = core5
+            .handle(DaemonCommand::CreatePipeline {
+                req: CreatePipelineReq {
+                    playbook: PlaybookKind::Feature,
+                    project_root: dir5.to_string_lossy().into_owned(),
+                    goal: "test pipeline thread mentions".into(),
+                    bindings: BTreeMap::new(),
+                    options: None,
+                    source: PipelineSource {
+                        via: Via::Feishu,
+                        utterance: None,
+                        operator: Some("ou_me".into()),
+                    },
+                },
+            })
+            .await
+            .unwrap();
+        let pid = PipelineId::new(created["id"].as_str().unwrap());
+        let mut pipe_notice = mk_notice("p1", None);
+        pipe_notice.pipeline_id = Some(pid);
+        pipe_notice.reply_session = None;
+        adapter5.on_notice(pipe_notice.clone()).await;
+        pipe_notice.key = "p2".into();
+        adapter5.on_notice(pipe_notice).await;
+        let calls5 = std::fs::read_to_string(&log5).unwrap();
+        let lines5: Vec<&str> = calls5.lines().collect();
+        assert_eq!(lines5.len(), 2, "calls:\n{calls5}");
+        assert!(lines5[0].contains("+messages-send"));
+        assert!(!lines5[0].contains("<at "));
+        assert!(lines5[1].contains("+messages-reply"));
+        assert!(lines5[1].contains("<at id=ou_me></at>"));
+        let _ = std::fs::remove_dir_all(&dir5);
+
+        // 6. Branch B Doc overflow mode retains `<at id=ou_me></at>` when rebuilding plan after doc creation.
+        let (dir6, log6, _, _core6, mut adapter6) =
+            setup_mock_topic_adapter("mention-doc-overflow", |c| {
+                c.overflow_mode = OverflowMode::Doc;
+            });
+        let mut doc_notice = mk_notice("d1", None);
+        doc_notice.body_md = format!(
+            "**窗口**：main-dev\n**状态**：回合结束\n\n**最后一轮输出**：\n{}",
+            "超长文档内容检查 Line 0123456789。\n".repeat(420)
+        );
+        adapter6.on_notice(doc_notice).await;
+        let calls6 = std::fs::read_to_string(&log6).unwrap();
+        let reply_line = calls6
+            .lines()
+            .find(|l| l.contains("+messages-reply"))
+            .expect("expected reply under topic anchor");
+        assert!(reply_line.contains("<at id=ou_me></at>"), "{reply_line}");
+        assert!(
+            reply_line.contains("https://feishu.cn/docx/docx_mock"),
+            "{reply_line}"
+        );
+        let _ = std::fs::remove_dir_all(&dir6);
     }
 }

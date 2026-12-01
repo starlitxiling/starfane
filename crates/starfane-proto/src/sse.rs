@@ -73,6 +73,10 @@ pub enum DaemonEvent {
         #[serde(default)]
         dirty: bool,
     },
+    Migration {
+        seq: u64,
+        job: serde_json::Value,
+    },
 }
 
 impl DaemonEvent {
@@ -87,7 +91,8 @@ impl DaemonEvent {
             | DaemonEvent::Attention { seq, .. }
             | DaemonEvent::Host { seq, .. }
             | DaemonEvent::Notifiers { seq, .. }
-            | DaemonEvent::Output { seq, .. } => *seq,
+            | DaemonEvent::Output { seq, .. }
+            | DaemonEvent::Migration { seq, .. } => *seq,
         }
     }
 
@@ -104,6 +109,7 @@ impl DaemonEvent {
             DaemonEvent::Host { .. } => "host",
             DaemonEvent::Notifiers { .. } => "notifiers",
             DaemonEvent::Output { .. } => "output",
+            DaemonEvent::Migration { .. } => "migration",
         }
     }
 

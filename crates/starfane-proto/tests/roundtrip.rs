@@ -487,3 +487,58 @@ fn suspended_session_and_usage_summary_roundtrip() {
         serde_json::from_str(&serde_json::to_string(&summary).unwrap()).unwrap();
     assert_eq!(back, summary);
 }
+
+#[test]
+fn migration_commands_and_sse_roundtrip() {
+    let preflight = DaemonCommand::MigratePreflight {
+        session_id: SessionId::new("s-1"),
+        target_host: HostId::new("gpu"),
+        target_dir: Some("/srv/work/proj".into()),
+        mode: Some("native".into()),
+        code_sync: Some("rsync".into()),
+    };
+    assert_eq!(preflight.name(), "migrate_preflight");
+    let preflight_json = serde_json::to_string(&preflight).unwrap();
+    let preflight_back: DaemonCommand = serde_json::from_str(&preflight_json).unwrap();
+    assert_eq!(preflight_back.name(), "migrate_preflight");
+
+    // Verify `suspend_source` defaults to `true` when omitted on JSON deserialize.
+    let migrate_raw = json!({
+        "cmd": "migrate_session",
+        "session_id": "s-1",
+        "target_host": "gpu"
+    });
+    let migrate_cmd: DaemonCommand = serde_json::from_value(migrate_raw).unwrap();
+    assert_eq!(migrate_cmd.name(), "migrate_session");
+    match &migrate_cmd {
+        DaemonCommand::MigrateSession { suspend_source, .. } => assert!(*suspend_source),
+        other => panic!("unexpected command variant: {other:?}"),
+    }
+
+    let get_job = DaemonCommand::GetMigrationJob {
+        job_id: "mig-01".into(),
+    };
+    assert_eq!(get_job.name(), "get_migration_job");
+    let get_job_back: DaemonCommand =
+        serde_json::from_str(&serde_json::to_string(&get_job).unwrap()).unwrap();
+    assert_eq!(get_job_back.name(), "get_migration_job");
+
+    let sse = DaemonEvent::Migration {
+        seq: 77,
+        job: json!({
+            "job_id": "mig-01",
+            "status": "running",
+            "current_stage": "sync_code"
+        }),
+    };
+    assert_eq!(sse.seq(), 77);
+    assert_eq!(sse.event_name(), "migration");
+    let frame = sse.to_sse_frame().unwrap();
+    assert!(
+        frame.starts_with("id: 77\nevent: migration\ndata: "),
+        "{frame}"
+    );
+    let sse_back: DaemonEvent =
+        serde_json::from_str(frame.lines().nth(2).unwrap().trim_start_matches("data: ")).unwrap();
+    assert_eq!(sse_back, sse);
+}

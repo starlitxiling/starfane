@@ -50,6 +50,7 @@ const REMOTE_IDLE_LONG_MS: u64 = 60_000;
 const REMOTE_BACKOFF_SLACK_MS: u64 = 25;
 const REMOTE_RETRY_MAX_SLEEP_MS: u64 = 65_000;
 const EVENT_CHANNEL: usize = 1024;
+const MIGRATION_HISTORY_LIMIT: usize = 64;
 const FEISHU_RATE_WINDOW_MS: u64 = 60_000;
 const MAX_FEISHU_NOTICES_PER_WINDOW: usize = 6;
 /// Maximum serialized byte size of inline `appended_messages` in `DaemonEvent::Output` (32 KiB).
@@ -138,6 +139,8 @@ pub(crate) struct Inner {
     pub discovery_cache: Mutex<discover::DiscoveryScanCache>,
     pub(crate) usage_ledger: Mutex<usage::UsageLedger>,
     pub(crate) quota: Arc<quota::QuotaManager>,
+    pub(crate) sync_client: crate::sync::MutagenClient,
+    pub(crate) migrations: Mutex<HashMap<String, crate::migrate::MigrateJobRecord>>,
 }
 
 /// Level-triggered shutdown waiter whose future is unconditionally `Send`
@@ -241,6 +244,18 @@ fn session_reply_target_from_state(
 /// keep serving with the inner data rather than taking the daemon down.
 pub(crate) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+fn map_sync_exec_err(msg: String) -> ApiError {
+    let lower = msg.to_ascii_lowercase();
+    if lower.contains("mutagen binary not found")
+        || lower.contains("failed to spawn mutagen")
+        || lower.contains("timed out")
+    {
+        ApiError::new(ErrorCode::Unavailable, msg)
+    } else {
+        ApiError::bad_request(msg)
+    }
 }
 
 impl Core {
@@ -405,6 +420,11 @@ impl Core {
                 sync_ms: None,
                 next_retry_ms: None,
                 retry_paused: false,
+                has_ssh_target: false,
+                auto_suspend_idle_mins: {
+                    let m = cfg.config.effective_auto_suspend_idle_mins(LOCAL_HOST_ID);
+                    (m > 0).then_some(m)
+                },
             },
         );
         for (hid, provider) in &remote_nodes {
@@ -413,12 +433,20 @@ impl Core {
                 .get(hid)
                 .cloned()
                 .unwrap_or_else(|| provider.default_display_name().to_string());
+            let kind = provider.kind();
+            let auto_suspend_idle_mins = match kind {
+                HostKind::Local | HostKind::Ssh => {
+                    let m = cfg.config.effective_auto_suspend_idle_mins(hid.as_str());
+                    (m > 0).then_some(m)
+                }
+                HostKind::Peer => None,
+            };
             state.hosts.insert(
                 hid.clone(),
                 HostRecord {
                     id: hid.clone(),
                     display_name: display,
-                    kind: provider.kind(),
+                    kind,
                     status: HostStatus::Offline,
                     active_endpoint: None,
                     last_seen_ms: None,
@@ -428,6 +456,8 @@ impl Core {
                     sync_ms: None,
                     next_retry_ms: None,
                     retry_paused: false,
+                    has_ssh_target: cfg.config.host_has_ssh_target(hid.as_str()),
+                    auto_suspend_idle_mins,
                 },
             );
         }
@@ -468,6 +498,8 @@ impl Core {
                 discovery_cache: Mutex::new(discover::DiscoveryScanCache::default()),
                 usage_ledger,
                 quota: Arc::new(quota::QuotaManager::new()),
+                sync_client: crate::sync::MutagenClient::new(cfg.config.effective_sync_config()),
+                migrations: Mutex::new(HashMap::new()),
             }),
         })
     }
@@ -1380,6 +1412,21 @@ impl Core {
         }))
     }
 
+    fn host_auto_suspend_mins(
+        &self,
+        host_id: &str,
+        kind: HostKind,
+        reported: Option<u64>,
+    ) -> Option<u64> {
+        match kind {
+            HostKind::Local | HostKind::Ssh => {
+                let m = self.inner.cfg.effective_auto_suspend_idle_mins(host_id);
+                (m > 0).then_some(m)
+            }
+            HostKind::Peer => reported.filter(|&m| m > 0),
+        }
+    }
+
     /// Return all known hosts (local + federated remote hosts) with live session counts.
     pub fn hosts(&self) -> Vec<HostRecord> {
         let st = lock(&self.inner.state);
@@ -1407,6 +1454,9 @@ impl Core {
                     .get(&HostId::new(&hid))
                     .cloned()
                     .unwrap_or_else(|| hid.clone());
+                let has_ssh_target = self.inner.cfg.host_has_ssh_target(&hid);
+                let auto_suspend_idle_mins =
+                    self.host_auto_suspend_mins(&hid, HostKind::Peer, None);
                 out.push(HostRecord {
                     id: HostId::new(hid),
                     display_name: display,
@@ -1420,6 +1470,8 @@ impl Core {
                     sync_ms: None,
                     next_retry_ms: None,
                     retry_paused: false,
+                    has_ssh_target,
+                    auto_suspend_idle_mins,
                 });
             }
         }
@@ -1474,18 +1526,16 @@ impl Core {
                         && s.effective_host_id() == host_id.as_str()
                 })
                 .count();
-            let mut rec = st
-                .hosts
-                .get(host_id)
-                .cloned()
-                .unwrap_or_else(|| HostRecord {
+            let mut rec = st.hosts.get(host_id).cloned().unwrap_or_else(|| {
+                let kind = if host_id.as_str() == LOCAL_HOST_ID {
+                    HostKind::Local
+                } else {
+                    HostKind::Peer
+                };
+                HostRecord {
                     id: host_id.clone(),
                     display_name: clean.to_string(),
-                    kind: if host_id.as_str() == LOCAL_HOST_ID {
-                        HostKind::Local
-                    } else {
-                        HostKind::Peer
-                    },
+                    kind,
                     status: HostStatus::Online,
                     active_endpoint: None,
                     last_seen_ms: Some(id::now_ms()),
@@ -1495,7 +1545,14 @@ impl Core {
                     sync_ms: None,
                     next_retry_ms: None,
                     retry_paused: false,
-                });
+                    has_ssh_target: self.inner.cfg.host_has_ssh_target(host_id.as_str()),
+                    auto_suspend_idle_mins: self.host_auto_suspend_mins(
+                        host_id.as_str(),
+                        kind,
+                        None,
+                    ),
+                }
+            });
             rec.session_count = count;
             (rec, updated_sessions)
         };
@@ -2080,7 +2137,8 @@ impl Core {
             | DaemonEvent::Pipeline { .. }
             | DaemonEvent::Artifact { .. }
             | DaemonEvent::Review { .. }
-            | DaemonEvent::Notifiers { .. } => {}
+            | DaemonEvent::Notifiers { .. }
+            | DaemonEvent::Migration { .. } => {}
         }
     }
 
@@ -2190,6 +2248,11 @@ impl Core {
                                     }
                                     s.suspended_at_ms = None;
                                     if s.session_id != susp_sid {
+                                        for sync_rec in st.syncs.values_mut() {
+                                            if sync_rec.session_id == susp_sid {
+                                                sync_rec.session_id = s.session_id.clone();
+                                            }
+                                        }
                                         if let Some(mut old) = st.sessions.remove(&susp_sid) {
                                             old.state = SessionState::Ended;
                                             old.state_since_ms = now_ms;
@@ -2349,6 +2412,10 @@ impl Core {
                     .or_else(|| prev_host.and_then(|p| p.sync_ms));
             }
             snap.host.retry_paused = provider.is_retry_paused();
+            snap.host.has_ssh_target =
+                self.inner.cfg.host_has_ssh_target(hid.as_str()) || snap.host.has_ssh_target;
+            snap.host.auto_suspend_idle_mins =
+                self.host_auto_suspend_mins(hid.as_str(), kind, snap.host.auto_suspend_idle_mins);
             let host_diff = force_publish_host
                 || prev_host.is_none_or(|p| {
                     p.status != snap.host.status
@@ -2360,6 +2427,8 @@ impl Core {
                         || p.sync_ms != snap.host.sync_ms
                         || p.next_retry_ms != snap.host.next_retry_ms
                         || p.retry_paused != snap.host.retry_paused
+                        || p.has_ssh_target != snap.host.has_ssh_target
+                        || p.auto_suspend_idle_mins != snap.host.auto_suspend_idle_mins
                 });
             updated_host = host_diff.then(|| snap.host.clone());
             st.hosts.insert(hid.clone(), snap.host);
@@ -2452,6 +2521,15 @@ impl Core {
                 sync_ms: sync_ms.or_else(|| prev.as_ref().and_then(|p| p.sync_ms)),
                 next_retry_ms,
                 retry_paused,
+                has_ssh_target: prev
+                    .as_ref()
+                    .map(|p| p.has_ssh_target)
+                    .unwrap_or_else(|| self.inner.cfg.host_has_ssh_target(hid.as_str())),
+                auto_suspend_idle_mins: self.host_auto_suspend_mins(
+                    hid.as_str(),
+                    kind,
+                    prev.as_ref().and_then(|p| p.auto_suspend_idle_mins),
+                ),
             };
             let diff = force_publish_host
                 || prev.as_ref().is_none_or(|p| {
@@ -2564,12 +2642,21 @@ impl Core {
                 status,
                 active_endpoint: prev.as_ref().and_then(|p| p.active_endpoint.clone()),
                 last_seen_ms: prev.as_ref().and_then(|p| p.last_seen_ms),
-                error: prev.and_then(|p| p.error),
+                error: prev.as_ref().and_then(|p| p.error.clone()),
                 session_count: count,
                 rtt_ms: provider.rtt_ms(),
                 sync_ms: provider.sync_ms(),
                 next_retry_ms: None,
                 retry_paused: true,
+                has_ssh_target: prev
+                    .as_ref()
+                    .map(|p| p.has_ssh_target)
+                    .unwrap_or_else(|| self.inner.cfg.host_has_ssh_target(hid.as_str())),
+                auto_suspend_idle_mins: self.host_auto_suspend_mins(
+                    hid.as_str(),
+                    provider.kind(),
+                    prev.as_ref().and_then(|p| p.auto_suspend_idle_mins),
+                ),
             };
             st.hosts.insert(hid.clone(), rec.clone());
             rec
@@ -2645,6 +2732,11 @@ impl Core {
                 "hosts".into(),
                 serde_json::to_value(&hosts).unwrap_or(serde_json::Value::Array(Vec::new())),
             );
+            obj.insert(
+                "agent_policies".into(),
+                serde_json::to_value(&self.inner.cfg.agents)
+                    .unwrap_or_else(|_| serde_json::json!({})),
+            );
             if !self.inner.cfg.web.terminal_font.trim().is_empty() {
                 obj.insert(
                     "terminal_font".into(),
@@ -2690,6 +2782,254 @@ impl Core {
 
     pub fn subscribe_shutdown(&self) -> watch::Receiver<bool> {
         self.inner.shutdown_tx.subscribe()
+    }
+
+    /// Snapshot live Mutagen sync overview merged with persisted Starfane sync metadata.
+    pub async fn sync_overview(&self) -> crate::sync::SyncOverview {
+        let managed: Vec<crate::sync::ManagedSyncRecord> =
+            lock(&self.inner.state).syncs.values().cloned().collect();
+        self.inner
+            .sync_client
+            .overview(&managed, id::now_ms())
+            .await
+    }
+
+    /// Create and persist a bidirectional Mutagen sync session bound to a remote Starfane session.
+    pub async fn create_sync_for_session(
+        &self,
+        session_id: &SessionId,
+        local_path: &str,
+        remote_path: Option<&str>,
+        extra_ignores: Vec<String>,
+    ) -> Result<crate::sync::SyncRuntimeSnapshot, ApiError> {
+        let local_trimmed = local_path.trim();
+        if local_trimmed.is_empty() {
+            return Err(ApiError::bad_request("local_path cannot be empty"));
+        }
+        let (host_id, eff_remote) = {
+            let st = lock(&self.inner.state);
+            let s = st
+                .sessions
+                .get(session_id)
+                .ok_or_else(|| ApiError::not_found(format!("session {session_id}")))?;
+            if s.is_subagent {
+                return Err(ApiError::bad_request(
+                    "cannot create mutagen sync for a subagent session",
+                ));
+            }
+            if s.state == SessionState::Ended {
+                return Err(ApiError::bad_request(
+                    "cannot create mutagen sync for an ended session",
+                ));
+            }
+            if st.syncs.values().any(|r| r.session_id == *session_id) {
+                return Err(ApiError::new(
+                    ErrorCode::Conflict,
+                    format!("session {session_id} already has an active sync; detach it first"),
+                ));
+            }
+            let host_id = HostId::new(s.effective_host_id());
+            if host_id.as_str() == LOCAL_HOST_ID {
+                return Err(ApiError::bad_request(
+                    "mutagen sync requires a remote session (local sessions cannot sync to themselves)",
+                ));
+            }
+            let eff_remote = remote_path
+                .map(str::trim)
+                .filter(|p| !p.is_empty())
+                .map(str::to_string)
+                .or_else(|| {
+                    s.cwd
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|p| !p.is_empty())
+                        .map(str::to_string)
+                })
+                .ok_or_else(|| {
+                    ApiError::bad_request("session has no working directory for remote_path")
+                })?;
+            (host_id, eff_remote)
+        };
+
+        let ssh_target = self
+            .inner
+            .cfg
+            .nodes
+            .iter()
+            .find(|n| n.id.trim() == host_id.as_str())
+            .map(|n| n.ssh_target.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                ApiError::bad_request(format!(
+                    "host {host_id} has no ssh_target configured; set nodes[].ssh_target for Mutagen sync"
+                ))
+            })?;
+
+        let req = crate::sync::CreateSyncRequest {
+            session_id: session_id.clone(),
+            host_id,
+            ssh_target,
+            local_path: local_trimmed.to_string(),
+            remote_path: eff_remote,
+            extra_ignores,
+        };
+        let rec = self
+            .inner
+            .sync_client
+            .create_sync(&req)
+            .await
+            .map_err(map_sync_exec_err)?;
+
+        lock(&self.inner.state)
+            .syncs
+            .insert(rec.id.clone(), rec.clone());
+        self.mark_dirty();
+        self.flush_snapshot_async().await;
+
+        Ok(self.snapshot_for_sync_record(&rec).await)
+    }
+
+    /// Pause a managed Mutagen sync session.
+    pub async fn pause_sync(
+        &self,
+        sync_id: &str,
+    ) -> Result<crate::sync::SyncRuntimeSnapshot, ApiError> {
+        let rec = self.find_managed_sync(sync_id)?;
+        self.inner
+            .sync_client
+            .pause_sync(&rec.id)
+            .await
+            .map_err(map_sync_exec_err)?;
+        Ok(self.snapshot_for_sync_record(&rec).await)
+    }
+
+    /// Resume a managed Mutagen sync session and clear any `paused_by_suspend` flag.
+    pub async fn resume_sync(
+        &self,
+        sync_id: &str,
+    ) -> Result<crate::sync::SyncRuntimeSnapshot, ApiError> {
+        let mut rec = self.find_managed_sync(sync_id)?;
+        self.inner
+            .sync_client
+            .resume_sync(&rec.id)
+            .await
+            .map_err(map_sync_exec_err)?;
+        let cleared = {
+            let mut st = lock(&self.inner.state);
+            if let Some(entry) = st.syncs.get_mut(&rec.id) {
+                if entry.paused_by_suspend {
+                    entry.paused_by_suspend = false;
+                    rec.paused_by_suspend = false;
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        };
+        if cleared {
+            self.mark_dirty();
+            self.flush_snapshot_async().await;
+        }
+        Ok(self.snapshot_for_sync_record(&rec).await)
+    }
+
+    /// Flush pending changes on a managed Mutagen sync session.
+    pub async fn flush_sync(
+        &self,
+        sync_id: &str,
+    ) -> Result<crate::sync::SyncRuntimeSnapshot, ApiError> {
+        let rec = self.find_managed_sync(sync_id)?;
+        self.inner
+            .sync_client
+            .flush_sync(&rec.id)
+            .await
+            .map_err(map_sync_exec_err)?;
+        Ok(self.snapshot_for_sync_record(&rec).await)
+    }
+
+    /// Delete a managed Mutagen sync record and terminate the underlying Mutagen session unless
+    /// another managed record shares its endpoint.
+    pub async fn delete_sync(&self, sync_id: &str) -> Result<serde_json::Value, ApiError> {
+        let key = sync_id.trim();
+        if key.is_empty() {
+            return Err(ApiError::bad_request("sync id cannot be empty"));
+        }
+        let (all, rec) = {
+            let mut st = lock(&self.inner.state);
+            let all: Vec<crate::sync::ManagedSyncRecord> = st.syncs.values().cloned().collect();
+            let rec = st
+                .syncs
+                .remove(key)
+                .ok_or_else(|| ApiError::not_found(format!("sync {key}")))?;
+            (all, rec)
+        };
+        self.mark_dirty();
+        self.flush_snapshot_async().await;
+
+        let terminated_mutagen = if !crate::sync::is_shared_sync_endpoint(&all, &rec) {
+            match self.inner.sync_client.terminate_sync(&rec.id).await {
+                Ok(()) => true,
+                Err(err) => {
+                    let lower = err.to_ascii_lowercase();
+                    if lower.contains("mutagen binary not found")
+                        || lower.contains("not found")
+                        || lower.contains("unable to locate")
+                        || lower.contains("does not exist")
+                        || lower.contains("no matching")
+                    {
+                        log::debug!(
+                            "delete_sync: ignoring missing mutagen session {}: {err}",
+                            rec.id
+                        );
+                    } else {
+                        log::warn!(
+                            "delete_sync: failed to terminate mutagen sync {}: {err}",
+                            rec.id
+                        );
+                    }
+                    false
+                }
+            }
+        } else {
+            false
+        };
+
+        Ok(serde_json::json!({
+            "deleted": true,
+            "id": rec.id,
+            "terminated_mutagen": terminated_mutagen,
+        }))
+    }
+
+    fn find_managed_sync(&self, sync_id: &str) -> Result<crate::sync::ManagedSyncRecord, ApiError> {
+        let key = sync_id.trim();
+        if key.is_empty() {
+            return Err(ApiError::bad_request("sync id cannot be empty"));
+        }
+        lock(&self.inner.state)
+            .syncs
+            .get(key)
+            .cloned()
+            .ok_or_else(|| ApiError::not_found(format!("sync {key}")))
+    }
+
+    async fn snapshot_for_sync_record(
+        &self,
+        rec: &crate::sync::ManagedSyncRecord,
+    ) -> crate::sync::SyncRuntimeSnapshot {
+        let overview = self.sync_overview().await;
+        overview
+            .syncs
+            .into_iter()
+            .find(|s| s.id == rec.id)
+            .unwrap_or_else(|| {
+                crate::sync::merge_snapshots(std::slice::from_ref(rec), &[], id::now_ms())
+                    .into_iter()
+                    .next()
+                    .expect("single managed record produces one snapshot")
+            })
     }
 
     pub fn is_shutting_down(&self) -> bool {
@@ -2761,6 +3101,186 @@ impl Core {
     pub(crate) fn publish_pipeline(&self, p: PipelineSpec) {
         self.persist_pipeline(&p);
         self.publish(|seq| DaemonEvent::Pipeline { seq, pipeline: p });
+    }
+
+    pub(crate) fn store_migration_job(&self, rec: &crate::migrate::MigrateJobRecord) {
+        let mut guard = lock(&self.inner.migrations);
+        guard.insert(rec.job_id.clone(), rec.clone());
+        while guard.len() > MIGRATION_HISTORY_LIMIT {
+            let victim = guard
+                .iter()
+                .filter(|(id, r)| {
+                    id.as_str() != rec.job_id.as_str()
+                        && matches!(
+                            r.status,
+                            crate::migrate::MigrateJobStatus::Done
+                                | crate::migrate::MigrateJobStatus::Failed
+                        )
+                })
+                .min_by_key(|(id, r)| (r.updated_ms, r.created_ms, (*id).clone()))
+                .map(|(id, _)| id.clone())
+                .or_else(|| {
+                    guard
+                        .iter()
+                        .filter(|(id, _)| id.as_str() != rec.job_id.as_str())
+                        .min_by_key(|(id, r)| (r.created_ms, r.updated_ms, (*id).clone()))
+                        .map(|(id, _)| id.clone())
+                });
+            match victim {
+                Some(id) => {
+                    guard.remove(&id);
+                }
+                None => break,
+            }
+        }
+    }
+
+    pub fn publish_migration(&self, job: crate::migrate::MigrateJobRecord) {
+        if let Ok(job_val) = serde_json::to_value(&job) {
+            self.publish(|seq| DaemonEvent::Migration { seq, job: job_val });
+        }
+    }
+
+    pub async fn migrate_preflight(
+        &self,
+        session_id: &SessionId,
+        req: crate::migrate::MigratePreflightReq,
+    ) -> Result<crate::migrate::MigratePreflightReport, ApiError> {
+        crate::migrate::run_preflight(self, session_id, &req).await
+    }
+
+    pub async fn start_session_migration(
+        &self,
+        session_id: &SessionId,
+        req: crate::migrate::MigrateSessionReq,
+    ) -> Result<crate::migrate::MigrateJobRecord, ApiError> {
+        validate_migrate_session_req(&req)?;
+        let target_host = HostId::new(req.target_host.as_str().trim());
+        if target_host.is_empty() {
+            return Err(ApiError::bad_request("target_host cannot be empty"));
+        }
+        if target_host.as_str() != LOCAL_HOST_ID {
+            let circuit_offline = self
+                .inner
+                .remote_nodes
+                .get(&target_host)
+                .is_some_and(|p| p.circuit_status() == HostStatus::Offline);
+            let record_offline = {
+                let st = lock(&self.inner.state);
+                st.hosts.get(&target_host).is_some_and(|h| {
+                    h.status == HostStatus::Offline
+                        && (h.last_seen_ms.is_some() || h.error.is_some() || h.retry_paused)
+                })
+            };
+            if circuit_offline || record_offline {
+                return Err(ApiError::new(
+                    ErrorCode::Unavailable,
+                    format!("target host {target_host} is offline"),
+                ));
+            }
+        }
+
+        let preflight_req = crate::migrate::MigratePreflightReq {
+            target_host: target_host.clone(),
+            target_dir: req.target_dir.clone(),
+            mode: req.mode,
+            code_sync: req.code_sync,
+        };
+        let report = crate::migrate::run_preflight(self, session_id, &preflight_req).await?;
+        if !report.agent_allowed_on_target {
+            return Err(ApiError::bad_request(format!(
+                "spawning {} on host {:?} is disabled by [agents.{}].allowed_hosts",
+                report.agent,
+                report.target_host.as_str(),
+                report.agent
+            )));
+        }
+
+        let mode = req.mode.unwrap_or(report.default_mode);
+        let code_sync = req.code_sync.unwrap_or(report.default_code_sync);
+        if mode == crate::migrate::MigrateMode::Native && !report.can_native {
+            return Err(ApiError::bad_request(
+                report
+                    .native_block_reason
+                    .clone()
+                    .unwrap_or_else(|| "native migration is unavailable for this target".into()),
+            ));
+        }
+        if code_sync == crate::migrate::CodeSyncMode::Rsync && !report.can_rsync {
+            return Err(ApiError::bad_request(
+                report
+                    .rsync_block_reason
+                    .clone()
+                    .unwrap_or_else(|| "rsync code sync is unavailable for this target".into()),
+            ));
+        }
+
+        let now = id::now_ms();
+        let initial = crate::migrate::MigrateJobRecord {
+            job_id: id::new_id("M"),
+            source_session_id: report.session_id.clone(),
+            source_host: report.source_host.clone(),
+            target_host: report.target_host.clone(),
+            target_dir: report.target_dir.clone(),
+            agent: report.agent,
+            mode,
+            code_sync,
+            status: crate::migrate::MigrateJobStatus::Queued,
+            current_stage: crate::migrate::MigrateStage::Preflight,
+            steps: Vec::new(),
+            target_session_id: None,
+            target_pane_id: None,
+            target_tmux_target: None,
+            resume_id: report.resume_id.clone(),
+            warnings: report.warnings.clone(),
+            error: None,
+            created_ms: now,
+            updated_ms: now,
+        };
+        self.store_migration_job(&initial);
+        self.publish_migration(initial.clone());
+
+        let effective_req = crate::migrate::MigrateSessionReq {
+            target_host,
+            target_dir: Some(report.target_dir.clone()),
+            mode: Some(mode),
+            code_sync: Some(code_sync),
+            ..req
+        };
+        let core_bg = self.clone();
+        let initial_bg = initial.clone();
+        tokio::spawn(async move {
+            let core_cb = core_bg.clone();
+            crate::migrate::run_migration_job(core_bg, initial_bg, effective_req, move |updated| {
+                core_cb.store_migration_job(&updated);
+                core_cb.publish_migration(updated);
+            })
+            .await;
+        });
+
+        Ok(initial)
+    }
+
+    pub fn get_migration_job(
+        &self,
+        job_id: &str,
+    ) -> Result<crate::migrate::MigrateJobRecord, ApiError> {
+        lock(&self.inner.migrations)
+            .get(job_id.trim())
+            .cloned()
+            .ok_or_else(|| ApiError::not_found(format!("migration job {job_id}")))
+    }
+
+    pub fn list_migration_jobs(&self) -> Vec<crate::migrate::MigrateJobRecord> {
+        let mut jobs: Vec<crate::migrate::MigrateJobRecord> =
+            lock(&self.inner.migrations).values().cloned().collect();
+        jobs.sort_by(|a, b| {
+            b.created_ms
+                .cmp(&a.created_ms)
+                .then_with(|| b.updated_ms.cmp(&a.updated_ms))
+                .then_with(|| b.job_id.cmp(&a.job_id))
+        });
+        jobs
     }
 
     /// Recompute attention; broadcast when it changed.
@@ -3158,6 +3678,71 @@ impl Core {
                 .await
                 .and_then(to_json),
             C::ListTmuxBackups => self.list_tmux_backups().await.and_then(to_json),
+            C::MigratePreflight {
+                session_id,
+                target_host,
+                target_dir,
+                mode,
+                code_sync,
+            } => {
+                match (
+                    parse_migrate_mode(mode.as_deref()),
+                    parse_code_sync_mode(code_sync.as_deref()),
+                ) {
+                    (Ok(mode), Ok(code_sync)) => self
+                        .migrate_preflight(
+                            &session_id,
+                            crate::migrate::MigratePreflightReq {
+                                target_host,
+                                target_dir,
+                                mode,
+                                code_sync,
+                            },
+                        )
+                        .await
+                        .and_then(to_json),
+                    (Err(e), _) | (_, Err(e)) => Err(e),
+                }
+            }
+            C::MigrateSession {
+                session_id,
+                target_host,
+                target_dir,
+                mode,
+                code_sync,
+                suspend_source,
+                tmux_session,
+                window_name,
+                extra_excludes,
+                model,
+                effort,
+            } => {
+                match (
+                    parse_migrate_mode(mode.as_deref()),
+                    parse_code_sync_mode(code_sync.as_deref()),
+                ) {
+                    (Ok(mode), Ok(code_sync)) => self
+                        .start_session_migration(
+                            &session_id,
+                            crate::migrate::MigrateSessionReq {
+                                target_host,
+                                target_dir,
+                                mode,
+                                code_sync,
+                                suspend_source,
+                                tmux_session,
+                                window_name,
+                                extra_excludes,
+                                model,
+                                effort,
+                            },
+                        )
+                        .await
+                        .and_then(to_json),
+                    (Err(e), _) | (_, Err(e)) => Err(e),
+                }
+            }
+            C::GetMigrationJob { job_id } => self.get_migration_job(&job_id).and_then(to_json),
             C::Shutdown => {
                 self.request_shutdown();
                 Ok(serde_json::json!({}))
@@ -3181,6 +3766,74 @@ impl Core {
         let id = sender.send_test(text).await?;
         Ok(serde_json::json!({"message_id": id}))
     }
+}
+
+fn parse_migrate_mode(raw: Option<&str>) -> Result<Option<crate::migrate::MigrateMode>, ApiError> {
+    match raw.map(str::trim).filter(|s| !s.is_empty()) {
+        None => Ok(None),
+        Some("native") => Ok(Some(crate::migrate::MigrateMode::Native)),
+        Some("handoff") => Ok(Some(crate::migrate::MigrateMode::Handoff)),
+        Some(other) => Err(ApiError::bad_request(format!(
+            "invalid migration mode {other:?} (expected 'native' or 'handoff')"
+        ))),
+    }
+}
+
+fn parse_code_sync_mode(
+    raw: Option<&str>,
+) -> Result<Option<crate::migrate::CodeSyncMode>, ApiError> {
+    match raw.map(str::trim).filter(|s| !s.is_empty()) {
+        None => Ok(None),
+        Some("rsync") => Ok(Some(crate::migrate::CodeSyncMode::Rsync)),
+        Some("none") => Ok(Some(crate::migrate::CodeSyncMode::None)),
+        Some(other) => Err(ApiError::bad_request(format!(
+            "invalid code_sync {other:?} (expected 'rsync' or 'none')"
+        ))),
+    }
+}
+
+fn validate_migrate_session_req(req: &crate::migrate::MigrateSessionReq) -> Result<(), ApiError> {
+    if let Some(sess) = req
+        .tmux_session
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if sess.contains([':', '.']) || sess.chars().any(char::is_control) {
+            return Err(ApiError::bad_request(format!(
+                "invalid tmux session name {sess:?}"
+            )));
+        }
+    }
+    if let Some(win) = req
+        .window_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if win.chars().any(char::is_control) {
+            return Err(ApiError::bad_request(
+                "window_name contains control characters",
+            ));
+        }
+    }
+    for ex in &req.extra_excludes {
+        let trimmed = ex.trim();
+        if trimmed.is_empty() {
+            return Err(ApiError::bad_request("exclude pattern cannot be empty"));
+        }
+        if ex.chars().any(char::is_control) {
+            return Err(ApiError::bad_request(
+                "exclude pattern cannot contain control characters",
+            ));
+        }
+        if trimmed.starts_with('-') {
+            return Err(ApiError::bad_request(format!(
+                "exclude pattern cannot start with '-': {trimmed:?}"
+            )));
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn collect_claimed_external_ids_for_host(
@@ -3477,7 +4130,10 @@ pub(crate) async fn run(cfg: DaemonConfig) -> Result<(), DaemonError> {
             loop {
                 tokio::select! {
                     _ = wait_shutdown(&mut shut) => return,
-                    _ = tick.tick() => c.sync_discovered_panes().await,
+                    _ = tick.tick() => {
+                        c.sync_discovered_panes().await;
+                        c.sweep_idle_auto_suspend().await;
+                    }
                 }
             }
         });
@@ -3672,6 +4328,8 @@ mod push_tests {
                         sync_ms: Some(42 + n as u64),
                         next_retry_ms: None,
                         retry_paused: false,
+                        has_ssh_target: self.kind == HostKind::Ssh,
+                        auto_suspend_idle_mins: None,
                     },
                     sessions: vec![
                         self.mk_session("tmux-%1", "%1", SessionState::Idle),
@@ -3707,6 +4365,8 @@ mod push_tests {
                         sync_ms: Some(18),
                         next_retry_ms: None,
                         retry_paused: false,
+                        has_ssh_target: self.kind == HostKind::Ssh,
+                        auto_suspend_idle_mins: None,
                     },
                     sessions: vec![self.mk_session("tmux-%1", "%1", SessionState::Working)],
                     live_pane_ids: HashSet::new(),
@@ -3842,6 +4502,8 @@ mod push_tests {
                 sync_ms: None,
                 next_retry_ms: None,
                 retry_paused: false,
+                has_ssh_target: true,
+                auto_suspend_idle_mins: None,
             },
         );
         let (events, _) = broadcast::channel(EVENT_CHANNEL);
@@ -3881,6 +4543,10 @@ mod push_tests {
                 discovery_cache: Mutex::new(discover::DiscoveryScanCache::default()),
                 usage_ledger: Mutex::new(usage::UsageLedger::load(&base.inner.state_dir)),
                 quota: Arc::new(quota::QuotaManager::new()),
+                sync_client: crate::sync::MutagenClient::new(
+                    base.inner.cfg.effective_sync_config(),
+                ),
+                migrations: Mutex::new(HashMap::new()),
             }),
         };
         (core, hid, wake)
@@ -4156,6 +4822,8 @@ mod push_tests {
                             sync_ms: Some(5),
                             next_retry_ms: None,
                             retry_paused: false,
+                            has_ssh_target: true,
+                            auto_suspend_idle_mins: None,
                         },
                         sessions: vec![self.mk_session("tmux-%1", "%1", SessionState::Working)],
                         live_pane_ids: HashSet::new(),
@@ -4205,6 +4873,8 @@ mod push_tests {
                             sync_ms: Some(5),
                             next_retry_ms: None,
                             retry_paused: false,
+                            has_ssh_target: true,
+                            auto_suspend_idle_mins: None,
                         },
                         sessions: vec![self.mk_session("tmux-%1", "%1", st)],
                         live_pane_ids: HashSet::new(),
@@ -4354,6 +5024,10 @@ mod push_tests {
                 discovery_cache: Mutex::new(discover::DiscoveryScanCache::default()),
                 usage_ledger: Mutex::new(usage::UsageLedger::load(&base.inner.state_dir)),
                 quota: Arc::new(quota::QuotaManager::new()),
+                sync_client: crate::sync::MutagenClient::new(
+                    base.inner.cfg.effective_sync_config(),
+                ),
+                migrations: Mutex::new(HashMap::new()),
             }),
         };
 
@@ -4458,6 +5132,8 @@ mod push_tests {
                                 sync_ms: Some(15),
                                 next_retry_ms: None,
                                 retry_paused: self.is_retry_paused(),
+                                has_ssh_target: true,
+                                auto_suspend_idle_mins: None,
                             },
                             sessions: Vec::new(),
                             live_pane_ids: HashSet::new(),
@@ -4634,6 +5310,8 @@ mod push_tests {
                 sync_ms: None,
                 next_retry_ms: None,
                 retry_paused: false,
+                has_ssh_target: true,
+                auto_suspend_idle_mins: None,
             },
         );
         let (events, _) = broadcast::channel(EVENT_CHANNEL);
@@ -4673,6 +5351,10 @@ mod push_tests {
                 discovery_cache: Mutex::new(discover::DiscoveryScanCache::default()),
                 usage_ledger: Mutex::new(usage::UsageLedger::load(&base.inner.state_dir)),
                 quota: Arc::new(quota::QuotaManager::new()),
+                sync_client: crate::sync::MutagenClient::new(
+                    base.inner.cfg.effective_sync_config(),
+                ),
+                migrations: Mutex::new(HashMap::new()),
             }),
         };
 
@@ -4782,6 +5464,8 @@ mod push_tests {
             sync_ms: Some(sync_ms),
             next_retry_ms: None,
             retry_paused: false,
+            has_ssh_target: true,
+            auto_suspend_idle_mins: None,
         };
 
         // 1. Stale pre-suspend in-flight sync (sync_started = 10_020 - 100 = 9_920 <= 10_000):

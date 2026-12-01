@@ -159,6 +159,9 @@ pub(crate) struct State {
     /// Persisted mutable host display names (`HostId -> display_name`).
     #[serde(default)]
     pub host_display_names: HashMap<HostId, String>,
+    /// Managed Mutagen sync sessions keyed by Mutagen sync name.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub syncs: BTreeMap<String, crate::sync::ManagedSyncRecord>,
     /// Live runtime status table for local + federated remote hosts.
     #[serde(skip)]
     pub hosts: HashMap<HostId, HostRecord>,
@@ -220,6 +223,8 @@ pub(crate) struct PersistentStateSnapshot {
     pub feishu_p2p_fallback: Option<FeishuP2pFallbackBinding>,
     pub unconfirmed: Vec<AttentionItem>,
     pub host_display_names: HashMap<HostId, String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub syncs: BTreeMap<String, crate::sync::ManagedSyncRecord>,
 }
 
 /// True when a subagent session is actively running or awaiting interaction (`Ended`/`Idle`/`Error` are inactive).
@@ -274,6 +279,7 @@ impl State {
             feishu_p2p_fallback: self.feishu_p2p_fallback.clone(),
             unconfirmed: self.unconfirmed.clone(),
             host_display_names: self.host_display_names.clone(),
+            syncs: self.syncs.clone(),
         }
     }
 
@@ -400,6 +406,11 @@ impl State {
         }
         self.migrate_session_feishu_thread(leg_id, real_id);
         self.reparent_children(leg_id, real_id);
+        for sync_rec in self.syncs.values_mut() {
+            if sync_rec.session_id == *leg_id {
+                sync_rec.session_id = real_id.clone();
+            }
+        }
         if let Some(real) = self.sessions.get_mut(real_id) {
             if real.pane.is_none() && legacy.pane.is_some() {
                 real.pane = legacy.pane;
@@ -911,5 +922,51 @@ mod tests {
         );
         // Second call has no cross-host merge left to do.
         assert!(!st.dedup_split_sessions());
+    }
+
+    #[test]
+    fn syncs_persist_across_snapshot_roundtrip_and_migrate_on_merge() {
+        let mut st = State::default();
+        let leg = mk_rec("vps-1:tmux-%8", AgentKind::Claude, Some("vps-1:%8"), true);
+        st.sessions.insert(leg.session_id.clone(), leg);
+        let real = mk_rec(
+            "vps-1:real-uuid",
+            AgentKind::Claude,
+            Some("vps-1:%8"),
+            false,
+        );
+        st.sessions.insert(real.session_id.clone(), real);
+
+        let rec = crate::sync::ManagedSyncRecord {
+            id: "sf-vps-1-tmux-8-12345678".into(),
+            session_id: SessionId::new("vps-1:tmux-%8"),
+            host_id: HostId::new("vps-1"),
+            ssh_target: "root@vps-1".into(),
+            local_path: "/tmp/local".into(),
+            remote_path: "/root/proj".into(),
+            created_ms: 42,
+            paused_by_suspend: false,
+        };
+        st.syncs.insert(rec.id.clone(), rec);
+
+        let snap_json = serde_json::to_string(&st.persistent_snapshot()).unwrap();
+        let loaded: State = serde_json::from_str(&snap_json).unwrap();
+        assert_eq!(loaded.syncs.len(), 1);
+        assert_eq!(
+            loaded.syncs["sf-vps-1-tmux-8-12345678"].session_id.as_str(),
+            "vps-1:tmux-%8"
+        );
+
+        let mut migrated = loaded;
+        assert!(migrated.merge_legacy_into_real(
+            &SessionId::new("vps-1:tmux-%8"),
+            &SessionId::new("vps-1:real-uuid"),
+        ));
+        assert_eq!(
+            migrated.syncs["sf-vps-1-tmux-8-12345678"]
+                .session_id
+                .as_str(),
+            "vps-1:real-uuid"
+        );
     }
 }

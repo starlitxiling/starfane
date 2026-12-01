@@ -281,6 +281,14 @@ pub struct FeishuConfig {
     pub p2p_fallback_cwd: String,
     /// Dedicated tmux session name for the P2P fallback session.
     pub p2p_fallback_tmux_session: String,
+    /// Automatically `@mention` configured users in Feishu topic/thread replies so Feishu
+    /// triggers push alerts and `@我` badges even when users have not followed the topic.
+    #[serde(default = "default_true")]
+    pub mention_in_topic_replies: bool,
+    /// Explicit Feishu `open_id`s (or `"all"`) to `@mention` in topic/thread replies;
+    /// when empty, falls back to `allow_open_ids`.
+    #[serde(default)]
+    pub mention_open_ids: Vec<String>,
 }
 impl Default for FeishuConfig {
     fn default() -> Self {
@@ -299,6 +307,58 @@ impl Default for FeishuConfig {
             p2p_fallback_agent: "agy".into(),
             p2p_fallback_cwd: String::new(),
             p2p_fallback_tmux_session: "starfane-p2p".into(),
+            mention_in_topic_replies: true,
+            mention_open_ids: Vec::new(),
+        }
+    }
+}
+
+/// Validate a single Feishu mention ID (`open_id` or `"all"`): non-empty ASCII alphanumeric,
+/// `.`, `_`, or `-` only (no whitespace, control chars, `<`, `>`, or quotes).
+pub fn is_valid_feishu_mention_id(id: &str) -> bool {
+    !id.is_empty()
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+}
+
+impl FeishuConfig {
+    /// Validate `[feishu]` configuration fields (`mention_open_ids`).
+    pub fn validate(&self) -> Result<(), String> {
+        for raw in &self.mention_open_ids {
+            let trimmed = raw.trim();
+            if !is_valid_feishu_mention_id(trimmed) {
+                return Err(format!(
+                    "invalid feishu.mention_open_ids entry {raw:?} (must be non-empty ASCII alphanumeric, '.', '_', or '-' only)"
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Effective Feishu `open_id`s (or `"all"`) to `@mention` in topic/thread replies.
+    /// Returns empty when `mention_in_topic_replies` is `false`; otherwise prefers non-empty
+    /// trimmed `mention_open_ids` and falls back to non-empty trimmed `allow_open_ids`.
+    pub fn effective_topic_mention_ids(&self) -> Vec<String> {
+        if !self.mention_in_topic_replies {
+            return Vec::new();
+        }
+        let clean = |list: &[String]| -> Vec<String> {
+            let mut seen = std::collections::HashSet::new();
+            let mut out = Vec::new();
+            for raw in list {
+                let trimmed = raw.trim();
+                if !trimmed.is_empty() && seen.insert(trimmed.to_string()) {
+                    out.push(trimmed.to_string());
+                }
+            }
+            out
+        };
+        let explicit = clean(&self.mention_open_ids);
+        if !explicit.is_empty() {
+            explicit
+        } else {
+            clean(&self.allow_open_ids)
         }
     }
 }
@@ -311,6 +371,7 @@ pub struct PathsConfig {
     pub agy: String,
     pub tmux: String,
     pub zellij: String,
+    pub mutagen: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1018,6 +1079,10 @@ pub struct NodeConfig {
     pub token_env: String,
     /// Defaults to `hub` for `ssh` and `node_local` (Split Ownership) for `peer`.
     pub notify_ownership: Option<NotifyOwnership>,
+    /// Per-node idle auto-suspend threshold override in minutes:
+    /// `None` inherits `discovery.auto_suspend_idle_mins`, `Some(0)` disables on this node,
+    /// `Some(n)` overrides to `n` minutes.
+    pub auto_suspend_idle_mins: Option<u64>,
 }
 
 impl Default for NodeConfig {
@@ -1043,6 +1108,7 @@ impl Default for NodeConfig {
             token: String::new(),
             token_env: String::new(),
             notify_ownership: None,
+            auto_suspend_idle_mins: None,
         }
     }
 }
@@ -1184,11 +1250,58 @@ pub struct TmuxConfig {
     pub backup: TmuxBackupConfig,
 }
 
+/// Opt-in host affinity and spawn allowlist policy for a coding agent (`[agents.<kind>]`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AgentHostPolicy {
+    pub default_host: Option<String>,
+    pub allowed_hosts: Vec<String>,
+}
+
+/// Per-agent host affinity & optional allowed-host restrictions (`[agents]`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AgentsConfig {
+    pub claude: AgentHostPolicy,
+    pub codex: AgentHostPolicy,
+    pub agy: AgentHostPolicy,
+}
+
+impl AgentsConfig {
+    pub fn policy_for(&self, agent: starfane_proto::AgentKind) -> Option<&AgentHostPolicy> {
+        match agent {
+            starfane_proto::AgentKind::Claude => Some(&self.claude),
+            starfane_proto::AgentKind::Codex => Some(&self.codex),
+            starfane_proto::AgentKind::Agy => Some(&self.agy),
+            starfane_proto::AgentKind::Shell => None,
+        }
+    }
+
+    /// True when spawning `agent` on `host_id` is allowed (empty `allowed_hosts` is unrestricted).
+    pub fn is_host_allowed(&self, agent: starfane_proto::AgentKind, host_id: &str) -> bool {
+        let Some(policy) = self.policy_for(agent) else {
+            return true;
+        };
+        if policy.allowed_hosts.is_empty() {
+            return true;
+        }
+        let target = host_id.trim();
+        let target = if target.is_empty() {
+            starfane_proto::LOCAL_HOST_ID
+        } else {
+            target
+        };
+        policy.allowed_hosts.iter().any(|h| h.trim() == target)
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DiscoveryConfig {
     /// Also surface non-agent tmux panes (plain shells, training scripts) as `AgentKind::Shell`.
     pub include_shell_panes: bool,
+    /// Opt-in idle auto-suspend threshold in minutes (`0` = disabled).
+    pub auto_suspend_idle_mins: u64,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -1199,9 +1312,12 @@ pub struct StarfaneConfig {
     pub gate: GateSection,
     pub feishu: FeishuConfig,
     pub paths: PathsConfig,
+    #[serde(default)]
+    pub sync: crate::sync::SyncConfig,
     pub tmux: TmuxConfig,
     pub zellij: ZellijConfig,
     pub discovery: DiscoveryConfig,
+    pub agents: AgentsConfig,
     pub notifiers: Vec<NotifierConfig>,
     pub notify_routes: Vec<NotifyRouteConfig>,
     pub node: LocalNodeConfig,
@@ -1226,6 +1342,9 @@ impl StarfaneConfig {
 
     pub fn validate(&self) -> Result<(), String> {
         self.web.validate()?;
+        self.feishu.validate()?;
+        self.sync.validate()?;
+        self.effective_sync_config().validate()?;
         self.tmux.backup.validate()?;
         let mut seen_notifiers = std::collections::HashSet::new();
         for n in &self.notifiers {
@@ -1242,7 +1361,66 @@ impl StarfaneConfig {
                 return Err(format!("duplicate nodes[].id {:?}", node.id));
             }
         }
+        let is_known_host = |h: &str| h == starfane_proto::LOCAL_HOST_ID || seen_nodes.contains(h);
+        for (kind_name, policy) in [
+            ("claude", &self.agents.claude),
+            ("codex", &self.agents.codex),
+            ("agy", &self.agents.agy),
+        ] {
+            for raw in &policy.allowed_hosts {
+                let host = raw.trim();
+                if !is_known_host(host) {
+                    return Err(format!(
+                        "invalid [agents.{kind_name}].allowed_hosts entry {raw:?}: must be \"local\" or a configured nodes[].id"
+                    ));
+                }
+            }
+            if let Some(raw_def) = policy.default_host.as_deref() {
+                let def = raw_def.trim();
+                if !def.is_empty() {
+                    if !is_known_host(def) {
+                        return Err(format!(
+                            "invalid [agents.{kind_name}].default_host {raw_def:?}: must be \"local\" or a configured nodes[].id"
+                        ));
+                    }
+                    if !policy.allowed_hosts.is_empty()
+                        && !policy.allowed_hosts.iter().any(|h| h.trim() == def)
+                    {
+                        return Err(format!(
+                            "[agents.{kind_name}].default_host {def:?} must be listed in [agents.{kind_name}].allowed_hosts"
+                        ));
+                    }
+                }
+            }
+        }
         Ok(())
+    }
+
+    /// Effective idle auto-suspend threshold in minutes for `host_id` (`0` = disabled).
+    pub fn effective_auto_suspend_idle_mins(&self, host_id: &str) -> u64 {
+        let trimmed = host_id.trim();
+        if trimmed.is_empty() || trimmed == starfane_proto::LOCAL_HOST_ID {
+            return self.discovery.auto_suspend_idle_mins;
+        }
+        if let Some(node) = self.nodes.iter().find(|n| n.id.trim() == trimmed) {
+            return node
+                .auto_suspend_idle_mins
+                .unwrap_or(self.discovery.auto_suspend_idle_mins);
+        }
+        self.discovery.auto_suspend_idle_mins
+    }
+
+    /// True for configured `ssh` nodes and for `peer` nodes with a non-empty `ssh_target`;
+    /// always false for the local host.
+    pub fn host_has_ssh_target(&self, host_id: &str) -> bool {
+        let trimmed = host_id.trim();
+        if trimmed.is_empty() || trimmed == starfane_proto::LOCAL_HOST_ID {
+            return false;
+        }
+        self.nodes
+            .iter()
+            .find(|n| n.id.trim() == trimmed)
+            .is_some_and(|n| n.kind == NodeKindConfig::Ssh || !n.ssh_target.trim().is_empty())
     }
 
     pub fn tmux_socket(&self) -> Option<String> {
@@ -1256,6 +1434,19 @@ impl StarfaneConfig {
 
     pub fn zellij_bin(&self) -> String {
         non_empty(&self.paths.zellij).unwrap_or_else(|| "zellij".into())
+    }
+
+    /// Effective Mutagen sync configuration, falling back to `[paths].mutagen` when `[sync].mutagen_bin` is empty.
+    pub fn effective_sync_config(&self) -> crate::sync::SyncConfig {
+        let mut cfg = self.sync.clone();
+        if cfg.mutagen_bin.trim().is_empty() && !self.paths.mutagen.trim().is_empty() {
+            cfg.mutagen_bin = self.paths.mutagen.trim().to_string();
+        }
+        cfg
+    }
+
+    pub fn mutagen_bin(&self) -> String {
+        self.effective_sync_config().effective_bin().to_string()
     }
 
     pub fn agent_bin(&self, agent: starfane_proto::AgentKind) -> String {
@@ -2150,5 +2341,340 @@ connect_timeout_secs = 0
         assert!(!detected.eq_ignore_ascii_case("local"));
         assert!(!detected.eq_ignore_ascii_case("localhost"));
         assert_eq!(LocalNodeConfig::default().display_name, "");
+    }
+
+    #[test]
+    fn agents_policy_validation_and_allowlist() {
+        use starfane_proto::AgentKind;
+
+        // Default config is completely unrestricted for all coding agents and Shell.
+        let def = StarfaneConfig::default();
+        def.validate().unwrap();
+        assert_eq!(def.paths.mutagen, "");
+        assert_eq!(def.mutagen_bin(), "mutagen");
+        for agent in [
+            AgentKind::Claude,
+            AgentKind::Codex,
+            AgentKind::Agy,
+            AgentKind::Shell,
+        ] {
+            assert!(def.agents.is_host_allowed(agent, "local"));
+            assert!(def.agents.is_host_allowed(agent, "vps-1"));
+        }
+        assert!(def.agents.policy_for(AgentKind::Claude).is_some());
+        assert!(def.agents.policy_for(AgentKind::Codex).is_some());
+        assert!(def.agents.policy_for(AgentKind::Agy).is_some());
+        assert!(def.agents.policy_for(AgentKind::Shell).is_none());
+
+        // Valid configured policies referencing `"local"` and configured `nodes[].id`.
+        let ok: StarfaneConfig = toml::from_str(
+            r#"
+[paths]
+mutagen = "/opt/homebrew/bin/mutagen"
+
+[[nodes]]
+id = "vps-a"
+kind = "ssh"
+ssh_target = "root@vps-a"
+
+[[nodes]]
+id = "mac-b"
+kind = "peer"
+endpoints = ["http://10.0.0.2:7878"]
+
+[agents.claude]
+default_host = "vps-a"
+allowed_hosts = ["vps-a", "local"]
+
+[agents.codex]
+default_host = "mac-b"
+
+[agents.agy]
+default_host = "local"
+allowed_hosts = ["local"]
+"#,
+        )
+        .unwrap();
+        ok.validate().unwrap();
+        assert_eq!(ok.mutagen_bin(), "/opt/homebrew/bin/mutagen");
+        assert!(ok.agents.is_host_allowed(AgentKind::Claude, "vps-a"));
+        assert!(ok.agents.is_host_allowed(AgentKind::Claude, "local"));
+        assert!(ok.agents.is_host_allowed(AgentKind::Claude, ""));
+        assert!(!ok.agents.is_host_allowed(AgentKind::Claude, "mac-b"));
+        // Empty allowed_hosts remains unrestricted even when default_host is set.
+        assert!(ok.agents.is_host_allowed(AgentKind::Codex, "local"));
+        assert!(ok.agents.is_host_allowed(AgentKind::Codex, "vps-a"));
+        assert!(ok.agents.is_host_allowed(AgentKind::Codex, "mac-b"));
+        // Restricted agy allows only local.
+        assert!(ok.agents.is_host_allowed(AgentKind::Agy, "local"));
+        assert!(!ok.agents.is_host_allowed(AgentKind::Agy, "vps-a"));
+
+        // Invalid: unknown default_host.
+        let bad_def: StarfaneConfig = toml::from_str(
+            r#"
+[agents.claude]
+default_host = "missing-host"
+"#,
+        )
+        .unwrap();
+        let err = bad_def.validate().unwrap_err();
+        assert!(err.contains("default_host"), "{err}");
+
+        // Invalid: unknown entry in allowed_hosts.
+        let bad_allow: StarfaneConfig = toml::from_str(
+            r#"
+[agents.codex]
+allowed_hosts = ["local", "ghost"]
+"#,
+        )
+        .unwrap();
+        let err = bad_allow.validate().unwrap_err();
+        assert!(err.contains("allowed_hosts"), "{err}");
+
+        // Invalid: empty entry in allowed_hosts.
+        let bad_empty: StarfaneConfig = toml::from_str(
+            r#"
+[agents.agy]
+allowed_hosts = ["  "]
+"#,
+        )
+        .unwrap();
+        assert!(bad_empty.validate().is_err());
+
+        // Invalid: default_host not present in non-empty allowed_hosts.
+        let bad_mismatch: StarfaneConfig = toml::from_str(
+            r#"
+[[nodes]]
+id = "vps-a"
+kind = "ssh"
+ssh_target = "root@vps-a"
+
+[agents.claude]
+default_host = "local"
+allowed_hosts = ["vps-a"]
+"#,
+        )
+        .unwrap();
+        let err = bad_mismatch.validate().unwrap_err();
+        assert!(
+            err.contains("default_host") && err.contains("allowed_hosts"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn effective_auto_suspend_idle_mins_precedence_and_ssh_target() {
+        // Default: disabled (0) everywhere.
+        let def = StarfaneConfig::default();
+        assert_eq!(def.discovery.auto_suspend_idle_mins, 0);
+        assert_eq!(def.effective_auto_suspend_idle_mins("local"), 0);
+        assert_eq!(def.effective_auto_suspend_idle_mins("any-host"), 0);
+        assert!(!def.host_has_ssh_target("local"));
+
+        // Global = 30m, inherit vs opt-out Some(0) vs override Some(10).
+        let cfg: StarfaneConfig = toml::from_str(
+            r#"
+[discovery]
+auto_suspend_idle_mins = 30
+
+[[nodes]]
+id = "vps-inherit"
+kind = "ssh"
+ssh_target = "root@vps-inherit"
+
+[[nodes]]
+id = "vps-optout"
+kind = "ssh"
+ssh_target = "root@vps-optout"
+auto_suspend_idle_mins = 0
+
+[[nodes]]
+id = "vps-fast"
+kind = "ssh"
+ssh_target = "root@vps-fast"
+auto_suspend_idle_mins = 10
+
+[[nodes]]
+id = "peer-tunnel"
+kind = "peer"
+ssh_target = "mac-tun"
+endpoints = ["http://127.0.0.1:7878"]
+
+[[nodes]]
+id = "peer-http-only"
+kind = "peer"
+endpoints = ["http://10.0.0.5:7878"]
+"#,
+        )
+        .unwrap();
+        cfg.validate().unwrap();
+        assert_eq!(cfg.effective_auto_suspend_idle_mins("local"), 30);
+        assert_eq!(cfg.effective_auto_suspend_idle_mins(""), 30);
+        assert_eq!(cfg.effective_auto_suspend_idle_mins("vps-inherit"), 30);
+        assert_eq!(cfg.effective_auto_suspend_idle_mins("vps-optout"), 0);
+        assert_eq!(cfg.effective_auto_suspend_idle_mins("vps-fast"), 10);
+
+        // `has_ssh_target`: false for local, true for ssh nodes, true for peer with ssh_target,
+        // false for HTTP-only peer.
+        assert!(!cfg.host_has_ssh_target("local"));
+        assert!(cfg.host_has_ssh_target("vps-inherit"));
+        assert!(cfg.host_has_ssh_target("vps-optout"));
+        assert!(cfg.host_has_ssh_target("peer-tunnel"));
+        assert!(!cfg.host_has_ssh_target("peer-http-only"));
+
+        // Global = 0 (disabled), single node opts in with Some(15).
+        let node_only: StarfaneConfig = toml::from_str(
+            r#"
+[[nodes]]
+id = "low-ram-vps"
+kind = "ssh"
+ssh_target = "root@vps"
+auto_suspend_idle_mins = 15
+"#,
+        )
+        .unwrap();
+        node_only.validate().unwrap();
+        assert_eq!(node_only.effective_auto_suspend_idle_mins("local"), 0);
+        assert_eq!(
+            node_only.effective_auto_suspend_idle_mins("low-ram-vps"),
+            15
+        );
+    }
+
+    #[test]
+    fn effective_sync_config_supports_paths_and_sync_sections_and_validates() {
+        let def = StarfaneConfig::default();
+        def.validate().unwrap();
+        assert_eq!(def.sync, crate::sync::SyncConfig::default());
+        assert_eq!(def.effective_sync_config().effective_bin(), "mutagen");
+
+        // `[paths].mutagen` fallback when `[sync].mutagen_bin` is empty.
+        let via_paths: StarfaneConfig = toml::from_str(
+            r#"
+[paths]
+mutagen = "  /opt/homebrew/bin/mutagen  "
+"#,
+        )
+        .unwrap();
+        via_paths.validate().unwrap();
+        assert_eq!(
+            via_paths.effective_sync_config().mutagen_bin,
+            "/opt/homebrew/bin/mutagen"
+        );
+        assert_eq!(via_paths.mutagen_bin(), "/opt/homebrew/bin/mutagen");
+
+        // `[sync].mutagen_bin` takes precedence over `[paths].mutagen`.
+        let via_sync: StarfaneConfig = toml::from_str(
+            r#"
+[paths]
+mutagen = "/opt/homebrew/bin/mutagen"
+
+[sync]
+mutagen_bin = "/usr/local/bin/mutagen"
+sync_mode = "two-way-safe"
+default_ignores = [".git", "target"]
+timeout_secs = 45
+"#,
+        )
+        .unwrap();
+        via_sync.validate().unwrap();
+        let eff = via_sync.effective_sync_config();
+        assert_eq!(eff.mutagen_bin, "/usr/local/bin/mutagen");
+        assert_eq!(eff.effective_bin(), "/usr/local/bin/mutagen");
+        assert_eq!(eff.effective_sync_mode(), "two-way-safe");
+        assert_eq!(eff.timeout_secs, 45);
+        assert_eq!(eff.default_ignores, vec![".git", "target"]);
+        assert_eq!(via_sync.mutagen_bin(), "/usr/local/bin/mutagen");
+
+        // Validation catches invalid `[sync]` and invalid `[paths].mutagen` fallback.
+        let bad_sync: StarfaneConfig = toml::from_str(
+            r#"
+[sync]
+mutagen_bin = "--flag"
+"#,
+        )
+        .unwrap();
+        assert!(bad_sync.validate().is_err());
+
+        let bad_paths_mutagen: StarfaneConfig = toml::from_str(
+            r#"
+[paths]
+mutagen = "-evil"
+"#,
+        )
+        .unwrap();
+        assert!(bad_paths_mutagen.validate().is_err());
+    }
+
+    #[test]
+    fn feishu_topic_mention_config_defaults_fallback_and_validation() {
+        let def = StarfaneConfig::default();
+        assert!(def.feishu.mention_in_topic_replies);
+        assert!(def.feishu.mention_open_ids.is_empty());
+        assert!(def.feishu.effective_topic_mention_ids().is_empty());
+        def.validate().unwrap();
+
+        // Fallback to `allow_open_ids` (trimmed, deduplicated, non-empty) when `mention_open_ids` is empty.
+        let fallback_cfg: StarfaneConfig = toml::from_str(
+            r#"
+[feishu]
+allow_open_ids = ["  ou_me ", "", "ou_me", "ou_other"]
+"#,
+        )
+        .unwrap();
+        fallback_cfg.validate().unwrap();
+        assert!(fallback_cfg.feishu.mention_in_topic_replies);
+        assert_eq!(
+            fallback_cfg.feishu.effective_topic_mention_ids(),
+            vec!["ou_me".to_string(), "ou_other".to_string()]
+        );
+
+        // Explicit `mention_open_ids` overrides `allow_open_ids` fallback.
+        let override_cfg: StarfaneConfig = toml::from_str(
+            r#"
+[feishu]
+allow_open_ids = ["ou_me"]
+mention_open_ids = [" ou_team.lead-1 ", "ou_2_a"]
+"#,
+        )
+        .unwrap();
+        override_cfg.validate().unwrap();
+        assert_eq!(
+            override_cfg.feishu.effective_topic_mention_ids(),
+            vec!["ou_team.lead-1".to_string(), "ou_2_a".to_string()]
+        );
+
+        // `mention_in_topic_replies = false` suppresses mentions completely.
+        let disabled_cfg: StarfaneConfig = toml::from_str(
+            r#"
+[feishu]
+allow_open_ids = ["ou_me"]
+mention_open_ids = ["ou_lead"]
+mention_in_topic_replies = false
+"#,
+        )
+        .unwrap();
+        disabled_cfg.validate().unwrap();
+        assert!(disabled_cfg.feishu.effective_topic_mention_ids().is_empty());
+
+        // Invalid `mention_open_ids` entries fail `validate()`.
+        for bad_entry in [
+            "\"\"",
+            "\"   \"",
+            "\"ou_bad<tag>\"",
+            "\"ou_bad>tag\"",
+            "\"ou bad\"",
+            "\"ou\\\"quote\"",
+            "\"ou'quote\"",
+            "\"ou\\u0007ctrl\"",
+        ] {
+            let src = format!("[feishu]\nmention_open_ids = [{bad_entry}]\n");
+            let parsed: StarfaneConfig = toml::from_str(&src).unwrap();
+            let err = parsed.validate().unwrap_err();
+            assert!(
+                err.contains("mention_open_ids"),
+                "expected mention_open_ids error for {bad_entry}: {err}"
+            );
+        }
     }
 }

@@ -49,6 +49,12 @@ pub struct HostRecord {
     pub next_retry_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub retry_paused: bool,
+    /// True for `ssh` nodes and for `peer` nodes with a configured `ssh_target`; false for local host.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub has_ssh_target: bool,
+    /// Effective configured idle auto-suspend threshold in minutes (omitted when disabled / 0).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_suspend_idle_mins: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -345,17 +351,23 @@ mod tests {
         assert_eq!(legacy.sync_ms, None);
         assert_eq!(legacy.next_retry_ms, None);
         assert!(!legacy.retry_paused);
+        assert!(!legacy.has_ssh_target);
+        assert_eq!(legacy.auto_suspend_idle_mins, None);
         let ser_legacy = serde_json::to_value(&legacy).unwrap();
         assert!(ser_legacy.get("rtt_ms").is_none());
         assert!(ser_legacy.get("sync_ms").is_none());
         assert!(ser_legacy.get("next_retry_ms").is_none());
         assert!(ser_legacy.get("retry_paused").is_none());
+        assert!(ser_legacy.get("has_ssh_target").is_none());
+        assert!(ser_legacy.get("auto_suspend_idle_mins").is_none());
 
         let with_net = HostRecord {
             rtt_ms: Some(142),
             sync_ms: Some(48),
             next_retry_ms: Some(1_700_000_015_000),
             retry_paused: true,
+            has_ssh_target: true,
+            auto_suspend_idle_mins: Some(30),
             ..legacy
         };
         let ser = serde_json::to_value(&with_net).unwrap();
@@ -363,6 +375,8 @@ mod tests {
         assert_eq!(ser["sync_ms"], 48);
         assert_eq!(ser["next_retry_ms"], 1_700_000_015_000u64);
         assert_eq!(ser["retry_paused"], true);
+        assert_eq!(ser["has_ssh_target"], true);
+        assert_eq!(ser["auto_suspend_idle_mins"], 30);
         let back: HostRecord = serde_json::from_value(ser).unwrap();
         assert_eq!(back, with_net);
     }

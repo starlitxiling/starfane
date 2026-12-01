@@ -15,7 +15,7 @@ use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{delete, get, post};
 use axum::Router;
 use serde::de::DeserializeOwned;
 use serde::Deserialize;
@@ -212,6 +212,18 @@ pub fn router(core: Core) -> Router {
         .route("/api/notifiers", get(list_notifiers))
         .route("/api/notifiers/mute", post(notifiers_mute))
         .route("/api/notifiers/{id}/test", post(test_notifier))
+        .route("/api/sync", get(list_syncs).post(create_sync))
+        .route("/api/sync/{id}/pause", post(pause_sync))
+        .route("/api/sync/{id}/resume", post(resume_sync))
+        .route("/api/sync/{id}/flush", post(flush_sync))
+        .route("/api/sync/{id}", delete(delete_sync))
+        .route(
+            "/api/sessions/{id}/migrate/preflight",
+            post(migrate_session_preflight),
+        )
+        .route("/api/sessions/{id}/migrate", post(migrate_session))
+        .route("/api/migrations", get(list_migrations))
+        .route("/api/migrations/{job_id}", get(get_migration_job))
         .layer(middleware::from_fn_with_state(core.clone(), auth));
     Router::new()
         .route("/", get(index))
@@ -1002,6 +1014,8 @@ struct SpawnSessionBody {
     name: Option<String>,
     #[serde(default)]
     create_dir: bool,
+    #[serde(default)]
+    sync_local_dir: Option<String>,
 }
 
 async fn spawn_session(State(core): State<Core>, body: Bytes) -> Response {
@@ -1020,18 +1034,60 @@ async fn spawn_session(State(core): State<Core>, body: Bytes) -> Response {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(HostId::new);
-        core.spawn_direct_session_with_create_dir(
-            b.agent,
-            host_id,
-            b.project_root,
-            b.tmux_session,
-            b.model,
-            effort,
-            b.prompt,
-            b.name,
-            b.create_dir,
-        )
-        .await
+        let project_root_hint = b.project_root.clone();
+        let sync_local_dir = b
+            .sync_local_dir
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let mut resp = core
+            .spawn_direct_session_with_create_dir(
+                b.agent,
+                host_id,
+                b.project_root,
+                b.tmux_session,
+                b.model,
+                effort,
+                b.prompt,
+                b.name,
+                b.create_dir,
+            )
+            .await?;
+        if let Some(dir) = sync_local_dir {
+            if let Some(sid) = resp
+                .get("session_id")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(SessionId::new)
+            {
+                let remote_hint = project_root_hint
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                match core
+                    .create_sync_for_session(&sid, &dir, remote_hint, Vec::new())
+                    .await
+                {
+                    Ok(snap) => {
+                        if let Some(obj) = resp.as_object_mut() {
+                            obj.insert(
+                                "sync".into(),
+                                serde_json::to_value(snap)
+                                    .map_err(|e| ApiError::internal(e.to_string()))?,
+                            );
+                        }
+                    }
+                    Err(e) => {
+                        if let Some(obj) = resp.as_object_mut() {
+                            obj.insert("sync_error".into(), serde_json::Value::String(e.message));
+                        }
+                    }
+                }
+            }
+        }
+        Ok(resp)
     };
     respond(r.await)
 }
@@ -1609,6 +1665,109 @@ async fn pause_host_retry(State(core): State<Core>, Path(id): Path<String>) -> R
 
 async fn list_notifiers(State(core): State<Core>) -> Response {
     respond(Ok(core.notifiers_status_json()))
+}
+
+#[derive(Deserialize)]
+struct CreateSyncBody {
+    session_id: String,
+    local_path: String,
+    #[serde(default)]
+    remote_path: Option<String>,
+    #[serde(default)]
+    extra_ignores: Vec<String>,
+}
+
+async fn list_syncs(State(core): State<Core>) -> Response {
+    let ov = core.sync_overview().await;
+    respond(serde_json::to_value(ov).map_err(|e| ApiError::internal(e.to_string())))
+}
+
+async fn create_sync(State(core): State<Core>, body: Bytes) -> Response {
+    let r = async {
+        let b: CreateSyncBody = parse_body(&body)?;
+        let sid = b.session_id.trim();
+        if sid.is_empty() {
+            return Err(ApiError::bad_request("session_id cannot be empty"));
+        }
+        let snap = core
+            .create_sync_for_session(
+                &SessionId::new(sid),
+                &b.local_path,
+                b.remote_path.as_deref(),
+                b.extra_ignores,
+            )
+            .await?;
+        serde_json::to_value(snap).map_err(|e| ApiError::internal(e.to_string()))
+    };
+    respond(r.await)
+}
+
+async fn pause_sync(State(core): State<Core>, Path(id): Path<String>) -> Response {
+    let r = core
+        .pause_sync(&id)
+        .await
+        .and_then(|s| serde_json::to_value(s).map_err(|e| ApiError::internal(e.to_string())));
+    respond(r)
+}
+
+async fn resume_sync(State(core): State<Core>, Path(id): Path<String>) -> Response {
+    let r = core
+        .resume_sync(&id)
+        .await
+        .and_then(|s| serde_json::to_value(s).map_err(|e| ApiError::internal(e.to_string())));
+    respond(r)
+}
+
+async fn flush_sync(State(core): State<Core>, Path(id): Path<String>) -> Response {
+    let r = core
+        .flush_sync(&id)
+        .await
+        .and_then(|s| serde_json::to_value(s).map_err(|e| ApiError::internal(e.to_string())));
+    respond(r)
+}
+
+async fn delete_sync(State(core): State<Core>, Path(id): Path<String>) -> Response {
+    respond(core.delete_sync(&id).await)
+}
+
+async fn migrate_session_preflight(
+    State(core): State<Core>,
+    Path(id): Path<String>,
+    body: Bytes,
+) -> Response {
+    let r = async {
+        let req: crate::migrate::MigratePreflightReq = parse_body(&body)?;
+        let report = core.migrate_preflight(&SessionId::new(id), req).await?;
+        serde_json::to_value(report).map_err(|e| ApiError::internal(e.to_string()))
+    };
+    respond(r.await)
+}
+
+async fn migrate_session(
+    State(core): State<Core>,
+    Path(id): Path<String>,
+    body: Bytes,
+) -> Response {
+    let r = async {
+        let req: crate::migrate::MigrateSessionReq = parse_body(&body)?;
+        let rec = core
+            .start_session_migration(&SessionId::new(id), req)
+            .await?;
+        serde_json::to_value(rec).map_err(|e| ApiError::internal(e.to_string()))
+    };
+    respond(r.await)
+}
+
+async fn list_migrations(State(core): State<Core>) -> Response {
+    let jobs = core.list_migration_jobs();
+    respond(serde_json::to_value(jobs).map_err(|e| ApiError::internal(e.to_string())))
+}
+
+async fn get_migration_job(State(core): State<Core>, Path(job_id): Path<String>) -> Response {
+    let r = core
+        .get_migration_job(&job_id)
+        .and_then(|j| serde_json::to_value(j).map_err(|e| ApiError::internal(e.to_string())));
+    respond(r)
 }
 
 async fn test_notifier(State(core): State<Core>, Path(id): Path<String>, body: Bytes) -> Response {
@@ -2467,6 +2626,835 @@ mod tests {
         )
         .await;
         assert_eq!(st_post_bad_host, 404);
+
+        server.abort();
+        let _ = tokio::fs::remove_dir_all(&root).await;
+    }
+
+    #[tokio::test]
+    async fn state_exposes_agent_policies_and_host_metadata_and_spawn_enforces_allowlist() {
+        use crate::config::{AgentHostPolicy, NodeConfig, NodeKindConfig, StarfaneConfig};
+
+        let root = std::env::temp_dir().join(format!("starfane-web-policy-{}", id::new_id("T")));
+        let mut cfg = StarfaneConfig::default();
+        cfg.paths.tmux = "/usr/bin/false".into();
+        cfg.zellij.enabled = false;
+        cfg.web.auth_enabled = false;
+        cfg.discovery.auto_suspend_idle_mins = 30;
+        cfg.nodes = vec![
+            NodeConfig {
+                id: "vps-ssh".into(),
+                kind: NodeKindConfig::Ssh,
+                ssh_target: "root@vps-ssh".into(),
+                auto_suspend_idle_mins: Some(15),
+                ..NodeConfig::default()
+            },
+            NodeConfig {
+                id: "peer-tun".into(),
+                kind: NodeKindConfig::Peer,
+                ssh_target: "mac-tun".into(),
+                endpoints: vec!["http://127.0.0.1:1".into()],
+                ..NodeConfig::default()
+            },
+            NodeConfig {
+                id: "peer-http".into(),
+                kind: NodeKindConfig::Peer,
+                endpoints: vec!["http://127.0.0.1:2".into()],
+                ..NodeConfig::default()
+            },
+        ];
+        cfg.agents.claude = AgentHostPolicy {
+            default_host: Some("vps-ssh".into()),
+            allowed_hosts: vec!["vps-ssh".into()],
+        };
+        cfg.agents.codex = AgentHostPolicy {
+            default_host: Some("local".into()),
+            allowed_hosts: Vec::new(),
+        };
+        cfg.validate().unwrap();
+
+        let core = Core::new(&crate::DaemonConfig {
+            state_dir: root.join("state"),
+            socket: root.join("state/starfaned.sock"),
+            config: cfg,
+            web_dir: None,
+            foreground: true,
+        })
+        .unwrap();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv_core = core.clone();
+        let server = tokio::spawn(async move { serve_with_listener(srv_core, listener).await });
+        let host_hdr = format!("127.0.0.1:{}", core.config().web.port);
+
+        let (st, resp) = send_test_http(addr, &host_hdr, "GET", "/api/state", None).await;
+        assert_eq!(st, 200);
+        assert_eq!(resp["ok"], true);
+        let data = &resp["data"];
+        assert_eq!(data["agent_policies"]["claude"]["default_host"], "vps-ssh");
+        assert_eq!(
+            data["agent_policies"]["claude"]["allowed_hosts"],
+            serde_json::json!(["vps-ssh"])
+        );
+        assert_eq!(data["agent_policies"]["codex"]["default_host"], "local");
+        assert_eq!(
+            data["agent_policies"]["codex"]["allowed_hosts"],
+            serde_json::json!([])
+        );
+        assert!(data["agent_policies"]["agy"]["default_host"].is_null());
+
+        let hosts = data["hosts"].as_array().unwrap();
+        let find_host = |id: &str| {
+            hosts
+                .iter()
+                .find(|h| h["id"].as_str() == Some(id))
+                .expect(id)
+        };
+        let local_h = find_host("local");
+        assert!(local_h.get("has_ssh_target").is_none());
+        assert_eq!(local_h["auto_suspend_idle_mins"], 30);
+
+        let ssh_h = find_host("vps-ssh");
+        assert_eq!(ssh_h["has_ssh_target"], true);
+        assert_eq!(ssh_h["auto_suspend_idle_mins"], 15);
+
+        let peer_tun_h = find_host("peer-tun");
+        assert_eq!(peer_tun_h["has_ssh_target"], true);
+        assert!(peer_tun_h.get("auto_suspend_idle_mins").is_none());
+
+        let peer_http_h = find_host("peer-http");
+        assert!(peer_http_h.get("has_ssh_target").is_none());
+        assert!(peer_http_h.get("auto_suspend_idle_mins").is_none());
+
+        // POST /api/sessions/spawn rejects disallowed host with 400 BadRequest.
+        let (st_spawn, spawn_resp) = send_test_http(
+            addr,
+            &host_hdr,
+            "POST",
+            "/api/sessions/spawn",
+            Some(r#"{"agent":"claude","host_id":"local"}"#),
+        )
+        .await;
+        assert_eq!(st_spawn, 400);
+        assert_eq!(spawn_resp["ok"], false);
+        assert!(spawn_resp["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("[agents.claude].allowed_hosts"));
+
+        server.abort();
+        let _ = tokio::fs::remove_dir_all(&root).await;
+    }
+
+    fn mk_sync_test_session(
+        id: &str,
+        host_id: Option<&str>,
+        cwd: &str,
+        state: SessionState,
+        is_subagent: bool,
+    ) -> SessionRecord {
+        SessionRecord {
+            session_id: SessionId::new(id),
+            agent: AgentKind::Claude,
+            pane: Some(PaneId::new(match host_id {
+                Some(h) => format!("{h}:%1"),
+                None => "%1".to_string(),
+            })),
+            pane_resolution: PaneResolution::Env,
+            cwd: Some(cwd.to_string()),
+            git_root: None,
+            model: None,
+            effort: None,
+            state,
+            state_since_ms: 1_000,
+            last_event_id: None,
+            last_event_ms: 1_000,
+            last_message: None,
+            last_error: None,
+            parent_session_id: is_subagent.then(|| SessionId::new("parent")),
+            is_subagent,
+            subagent_count: 0,
+            active_subagents: 0,
+            stage: None,
+            unread_inbox: 0,
+            confidence: Confidence::Exact,
+            tmux_target: Some("agent:0.0".into()),
+            tmux_label: Some("agent-0".into()),
+            discovered_only: false,
+            transcript_path: None,
+            metrics: None,
+            host_id: host_id.map(HostId::new),
+            host_display_name: None,
+            mux_kind: Some("tmux".into()),
+            resume_id: Some("res-1".into()),
+            suspended_at_ms: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn sync_routes_validate_and_degrade_gracefully_without_mutagen() {
+        use crate::config::{NodeConfig, NodeKindConfig, StarfaneConfig};
+
+        let root =
+            std::env::temp_dir().join(format!("starfane-web-sync-missing-{}", id::new_id("T")));
+        let local_proj = root.join("local-proj");
+        std::fs::create_dir_all(&local_proj).unwrap();
+
+        let mut cfg = StarfaneConfig::default();
+        cfg.paths.tmux = "/usr/bin/false".into();
+        cfg.paths.mutagen = "/nonexistent-mutagen-cli-for-test".into();
+        cfg.zellij.enabled = false;
+        cfg.web.auth_enabled = false;
+        cfg.nodes = vec![
+            NodeConfig {
+                id: "vps-ssh".into(),
+                kind: NodeKindConfig::Ssh,
+                ssh_target: "root@vps-ssh".into(),
+                ..NodeConfig::default()
+            },
+            NodeConfig {
+                id: "peer-http".into(),
+                kind: NodeKindConfig::Peer,
+                endpoints: vec!["http://127.0.0.1:2".into()],
+                ..NodeConfig::default()
+            },
+        ];
+        cfg.validate().unwrap();
+
+        let core = Core::new(&crate::DaemonConfig {
+            state_dir: root.join("state"),
+            socket: root.join("state/starfaned.sock"),
+            config: cfg,
+            web_dir: None,
+            foreground: true,
+        })
+        .unwrap();
+
+        {
+            let mut st = crate::core::lock(&core.inner.state);
+            st.sessions.insert(
+                SessionId::new("local-s"),
+                mk_sync_test_session("local-s", None, "/tmp/local", SessionState::Idle, false),
+            );
+            st.sessions.insert(
+                SessionId::new("peer-http:s1"),
+                mk_sync_test_session(
+                    "peer-http:s1",
+                    Some("peer-http"),
+                    "/remote/p",
+                    SessionState::Idle,
+                    false,
+                ),
+            );
+            st.sessions.insert(
+                SessionId::new("vps-ssh:sub"),
+                mk_sync_test_session(
+                    "vps-ssh:sub",
+                    Some("vps-ssh"),
+                    "/remote/p",
+                    SessionState::Idle,
+                    true,
+                ),
+            );
+            st.sessions.insert(
+                SessionId::new("vps-ssh:ended"),
+                mk_sync_test_session(
+                    "vps-ssh:ended",
+                    Some("vps-ssh"),
+                    "/remote/p",
+                    SessionState::Ended,
+                    false,
+                ),
+            );
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv_core = core.clone();
+        let server = tokio::spawn(async move { serve_with_listener(srv_core, listener).await });
+        let host_hdr = format!("127.0.0.1:{}", core.config().web.port);
+
+        let (st_get, ov) = send_test_http(addr, &host_hdr, "GET", "/api/sync", None).await;
+        assert_eq!(st_get, 200);
+        assert_eq!(ov["ok"], true);
+        assert_eq!(ov["data"]["available"], false);
+        assert!(ov["data"]["version"].is_null());
+        assert_eq!(ov["data"]["syncs"], serde_json::json!([]));
+
+        let local_str = local_proj.to_string_lossy().into_owned();
+        let (st_404, _) = send_test_http(
+            addr,
+            &host_hdr,
+            "POST",
+            "/api/sync",
+            Some(&format!(
+                r#"{{"session_id":"missing","local_path":"{local_str}"}}"#
+            )),
+        )
+        .await;
+        assert_eq!(st_404, 404);
+
+        let (st_local, _) = send_test_http(
+            addr,
+            &host_hdr,
+            "POST",
+            "/api/sync",
+            Some(&format!(
+                r#"{{"session_id":"local-s","local_path":"{local_str}"}}"#
+            )),
+        )
+        .await;
+        assert_eq!(st_local, 400);
+
+        let (st_peer, peer_err) = send_test_http(
+            addr,
+            &host_hdr,
+            "POST",
+            "/api/sync",
+            Some(&format!(
+                r#"{{"session_id":"peer-http:s1","local_path":"{local_str}"}}"#
+            )),
+        )
+        .await;
+        assert_eq!(st_peer, 400);
+        assert!(peer_err["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("ssh_target"));
+
+        let (st_sub, _) = send_test_http(
+            addr,
+            &host_hdr,
+            "POST",
+            "/api/sync",
+            Some(&format!(
+                r#"{{"session_id":"vps-ssh:sub","local_path":"{local_str}"}}"#
+            )),
+        )
+        .await;
+        assert_eq!(st_sub, 400);
+
+        let (st_end, _) = send_test_http(
+            addr,
+            &host_hdr,
+            "POST",
+            "/api/sync",
+            Some(&format!(
+                r#"{{"session_id":"vps-ssh:ended","local_path":"{local_str}"}}"#
+            )),
+        )
+        .await;
+        assert_eq!(st_end, 400);
+
+        let (st_p404, _) =
+            send_test_http(addr, &host_hdr, "POST", "/api/sync/nope/pause", Some("{}")).await;
+        assert_eq!(st_p404, 404);
+        let (st_d404, _) = send_test_http(addr, &host_hdr, "DELETE", "/api/sync/nope", None).await;
+        assert_eq!(st_d404, 404);
+
+        server.abort();
+        let _ = tokio::fs::remove_dir_all(&root).await;
+    }
+
+    #[tokio::test]
+    async fn sync_routes_lifecycle_and_shared_endpoint_guards() {
+        use crate::config::{NodeConfig, NodeKindConfig, StarfaneConfig};
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = std::env::temp_dir().join(format!("starfane-web-sync-live-{}", id::new_id("T")));
+        let local_proj = root.join("proj");
+        std::fs::create_dir_all(&local_proj).unwrap();
+        let log_file = root.join("mutagen.log");
+        let list_file = root.join("mutagen-list.json");
+        std::fs::write(&list_file, "[]").unwrap();
+
+        // Fake mutagen CLI supporting `version`, `sync create`, `sync list`, `sync pause`,
+        // `sync resume`, `sync flush`, and `sync terminate`.
+        let fake_mutagen = root.join("mutagen-fake.sh");
+        let script = format!(
+            r#"#!/bin/sh
+echo "$@" >> "{log}"
+case "$1" in
+  version)
+    echo "0.18.1"
+    exit 0
+    ;;
+  sync)
+    sub="$2"
+    case "$sub" in
+      list)
+        cat "{list}"
+        exit 0
+        ;;
+      create|pause|resume|flush|terminate)
+        exit 0
+        ;;
+    esac
+    ;;
+esac
+exit 1
+"#,
+            log = log_file.display(),
+            list = list_file.display(),
+        );
+        std::fs::write(&fake_mutagen, script).unwrap();
+        std::fs::set_permissions(&fake_mutagen, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut cfg = StarfaneConfig::default();
+        cfg.paths.tmux = "/usr/bin/false".into();
+        cfg.paths.mutagen = fake_mutagen.to_string_lossy().into_owned();
+        cfg.zellij.enabled = false;
+        cfg.web.auth_enabled = false;
+        cfg.nodes = vec![NodeConfig {
+            id: "vps-ssh".into(),
+            kind: NodeKindConfig::Ssh,
+            ssh_target: "root@vps-ssh".into(),
+            ..NodeConfig::default()
+        }];
+        cfg.validate().unwrap();
+
+        let core = Core::new(&crate::DaemonConfig {
+            state_dir: root.join("state"),
+            socket: root.join("state/starfaned.sock"),
+            config: cfg,
+            web_dir: None,
+            foreground: true,
+        })
+        .unwrap();
+
+        let s1 = SessionId::new("vps-ssh:tmux-%1");
+        let s2 = SessionId::new("vps-ssh:tmux-%2");
+        {
+            let mut st = crate::core::lock(&core.inner.state);
+            st.sessions.insert(
+                s1.clone(),
+                mk_sync_test_session(
+                    s1.as_str(),
+                    Some("vps-ssh"),
+                    "/root/repo",
+                    SessionState::Idle,
+                    false,
+                ),
+            );
+            st.sessions.insert(
+                s2.clone(),
+                mk_sync_test_session(
+                    s2.as_str(),
+                    Some("vps-ssh"),
+                    "/root/repo",
+                    SessionState::Idle,
+                    false,
+                ),
+            );
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv_core = core.clone();
+        let server = tokio::spawn(async move { serve_with_listener(srv_core, listener).await });
+        let host_hdr = format!("127.0.0.1:{}", core.config().web.port);
+
+        let local_str = local_proj.to_string_lossy().into_owned();
+        let id1 = crate::sync::normalize_sync_name(s1.as_str());
+        let id2 = crate::sync::normalize_sync_name(s2.as_str());
+        std::fs::write(
+            &list_file,
+            serde_json::json!([
+                {
+                    "identifier": "mut-1",
+                    "name": id1,
+                    "status": "watching",
+                    "paused": false,
+                    "alpha": { "path": local_str },
+                    "beta": { "path": "/root/repo", "host": "root@vps-ssh", "protocol": "ssh" }
+                }
+            ])
+            .to_string(),
+        )
+        .unwrap();
+
+        let (st_create, created) = send_test_http(
+            addr,
+            &host_hdr,
+            "POST",
+            "/api/sync",
+            Some(&format!(
+                r#"{{"session_id":"{}","local_path":"{}"}}"#,
+                s1.as_str(),
+                local_str
+            )),
+        )
+        .await;
+        assert_eq!(st_create, 200);
+        assert_eq!(created["data"]["id"], id1);
+        assert_eq!(created["data"]["status"], "synced");
+
+        // Duplicate sync for the same session returns 409 Conflict.
+        let (st_dup, _) = send_test_http(
+            addr,
+            &host_hdr,
+            "POST",
+            "/api/sync",
+            Some(&format!(
+                r#"{{"session_id":"{}","local_path":"{}"}}"#,
+                s1.as_str(),
+                local_str
+            )),
+        )
+        .await;
+        assert_eq!(st_dup, 409);
+
+        // GET /api/sync returns available + version + 1 sync.
+        let (st_ov, ov) = send_test_http(addr, &host_hdr, "GET", "/api/sync", None).await;
+        assert_eq!(st_ov, 200);
+        assert_eq!(ov["data"]["available"], true);
+        assert_eq!(ov["data"]["version"], "0.18.1");
+        assert_eq!(ov["data"]["syncs"].as_array().unwrap().len(), 1);
+
+        // Pause / Resume / Flush routes.
+        std::fs::write(
+            &list_file,
+            serde_json::json!([
+                {
+                    "identifier": "mut-1",
+                    "name": id1,
+                    "status": "paused",
+                    "paused": true,
+                    "alpha": { "path": local_str },
+                    "beta": { "path": "/root/repo", "host": "root@vps-ssh", "protocol": "ssh" }
+                }
+            ])
+            .to_string(),
+        )
+        .unwrap();
+        let (st_pause, p_resp) = send_test_http(
+            addr,
+            &host_hdr,
+            "POST",
+            &format!("/api/sync/{id1}/pause"),
+            Some("{}"),
+        )
+        .await;
+        assert_eq!(st_pause, 200);
+        assert_eq!(p_resp["data"]["paused"], true);
+        assert_eq!(p_resp["data"]["status"], "paused");
+
+        // Simulate paused_by_suspend flag and verify manual resume clears it.
+        crate::core::lock(&core.inner.state)
+            .syncs
+            .get_mut(&id1)
+            .unwrap()
+            .paused_by_suspend = true;
+        std::fs::write(
+            &list_file,
+            serde_json::json!([
+                {
+                    "identifier": "mut-1",
+                    "name": id1,
+                    "status": "watching",
+                    "paused": false,
+                    "alpha": { "path": local_str },
+                    "beta": { "path": "/root/repo", "host": "root@vps-ssh", "protocol": "ssh" }
+                }
+            ])
+            .to_string(),
+        )
+        .unwrap();
+        let (st_res, r_resp) = send_test_http(
+            addr,
+            &host_hdr,
+            "POST",
+            &format!("/api/sync/{id1}/resume"),
+            Some("{}"),
+        )
+        .await;
+        assert_eq!(st_res, 200);
+        assert_eq!(r_resp["data"]["paused_by_suspend"], false);
+        assert!(!crate::core::lock(&core.inner.state).syncs[&id1].paused_by_suspend);
+
+        let (st_flush, f_resp) = send_test_http(
+            addr,
+            &host_hdr,
+            "POST",
+            &format!("/api/sync/{id1}/flush"),
+            Some("{}"),
+        )
+        .await;
+        assert_eq!(st_flush, 200);
+        assert_eq!(f_resp["data"]["id"], id1);
+
+        // Bind second live session `s2` to the SAME local+remote directory.
+        let (st_create2, _) = send_test_http(
+            addr,
+            &host_hdr,
+            "POST",
+            "/api/sync",
+            Some(&format!(
+                r#"{{"session_id":"{}","local_path":"{}"}}"#,
+                s2.as_str(),
+                local_str
+            )),
+        )
+        .await;
+        assert_eq!(st_create2, 200);
+
+        // Shared-endpoint suspend guard: suspending `s1` MUST NOT pause while `s2` is Idle!
+        std::fs::write(&log_file, "").unwrap();
+        core.pause_session_syncs_on_suspend(&s1).await;
+        let log_shared_susp = std::fs::read_to_string(&log_file).unwrap();
+        assert!(
+            !log_shared_susp.contains("sync pause"),
+            "shared live session must block pause: {log_shared_susp}"
+        );
+        assert!(!crate::core::lock(&core.inner.state).syncs[&id1].paused_by_suspend);
+
+        // Once `s2` is Suspended, suspending `s1` DOES pause `id1` and sets `paused_by_suspend`.
+        crate::core::lock(&core.inner.state)
+            .sessions
+            .get_mut(&s2)
+            .unwrap()
+            .state = SessionState::Suspended;
+        core.pause_session_syncs_on_suspend(&s1).await;
+        let log_sole_susp = std::fs::read_to_string(&log_file).unwrap();
+        assert!(log_sole_susp.contains(&format!("sync pause {id1}")));
+        assert!(crate::core::lock(&core.inner.state).syncs[&id1].paused_by_suspend);
+
+        // Shared-endpoint delete/close guard: deleting `id1` while `id2` exists must NOT terminate Mutagen!
+        std::fs::write(&log_file, "").unwrap();
+        let (st_del1, del1) =
+            send_test_http(addr, &host_hdr, "DELETE", &format!("/api/sync/{id1}"), None).await;
+        assert_eq!(st_del1, 200);
+        assert_eq!(del1["data"]["deleted"], true);
+        assert_eq!(del1["data"]["terminated_mutagen"], false);
+        assert!(!std::fs::read_to_string(&log_file)
+            .unwrap()
+            .contains("sync terminate"));
+
+        // Deleting the last sync `id2` DOES terminate Mutagen!
+        let (st_del2, del2) =
+            send_test_http(addr, &host_hdr, "DELETE", &format!("/api/sync/{id2}"), None).await;
+        assert_eq!(st_del2, 200);
+        assert_eq!(del2["data"]["deleted"], true);
+        assert_eq!(del2["data"]["terminated_mutagen"], true);
+        assert!(std::fs::read_to_string(&log_file)
+            .unwrap()
+            .contains(&format!("sync terminate {id2}")));
+
+        server.abort();
+        let _ = tokio::fs::remove_dir_all(&root).await;
+    }
+
+    #[tokio::test]
+    async fn migration_routes_preflight_validation_and_job_lookup() {
+        let root = std::env::temp_dir().join(format!(
+            "starfane-web-mig-{}",
+            starfane_proto::id::new_id("T")
+        ));
+        let proj = root.join("proj");
+        std::fs::create_dir_all(&proj).unwrap();
+        let proj_str = proj.to_string_lossy().into_owned();
+
+        let mut cfg = crate::StarfaneConfig::default();
+        cfg.paths.tmux = "/usr/bin/false".into();
+        cfg.zellij.enabled = false;
+        cfg.web.auth_enabled = false;
+        cfg.agents.claude.allowed_hosts = vec!["local".into(), "peer-http".into()];
+        cfg.nodes = vec![
+            crate::config::NodeConfig {
+                id: "peer-http".into(),
+                kind: crate::config::NodeKindConfig::Peer,
+                endpoints: vec!["http://127.0.0.1:9".into()],
+                ..crate::config::NodeConfig::default()
+            },
+            crate::config::NodeConfig {
+                id: "peer-blocked".into(),
+                kind: crate::config::NodeKindConfig::Peer,
+                endpoints: vec!["http://127.0.0.1:9".into()],
+                ..crate::config::NodeConfig::default()
+            },
+        ];
+        cfg.validate().unwrap();
+
+        let core = Core::new(&crate::DaemonConfig {
+            state_dir: root.join("state"),
+            socket: root.join("state/starfaned.sock"),
+            config: cfg,
+            web_dir: None,
+            foreground: true,
+        })
+        .unwrap();
+
+        let s_ok = SessionId::new("s-claude-ok");
+        let s_shell = SessionId::new("s-shell-bad");
+        let s_sub = SessionId::new("s-sub-bad");
+        {
+            let mut st = crate::core::lock(&core.inner.state);
+            st.sessions.insert(
+                s_ok.clone(),
+                mk_sync_test_session(s_ok.as_str(), None, &proj_str, SessionState::Idle, false),
+            );
+            let mut shell_rec =
+                mk_sync_test_session(s_shell.as_str(), None, &proj_str, SessionState::Idle, false);
+            shell_rec.agent = AgentKind::Shell;
+            st.sessions.insert(s_shell.clone(), shell_rec);
+            st.sessions.insert(
+                s_sub.clone(),
+                mk_sync_test_session(s_sub.as_str(), None, &proj_str, SessionState::Idle, true),
+            );
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let host_hdr = format!("127.0.0.1:{}", core.config().web.port);
+        let app = router(core.clone());
+        let server = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+            )
+            .await
+            .unwrap();
+        });
+
+        // 404 unknown session
+        let (st_missing, _) = send_test_http(
+            addr,
+            &host_hdr,
+            "POST",
+            "/api/sessions/does-not-exist/migrate/preflight",
+            Some(r#"{"target_host":"peer-http"}"#),
+        )
+        .await;
+        assert_eq!(st_missing, 404);
+
+        // 400 shell session
+        let (st_shell, _) = send_test_http(
+            addr,
+            &host_hdr,
+            "POST",
+            &format!("/api/sessions/{}/migrate/preflight", s_shell.as_str()),
+            Some(r#"{"target_host":"peer-http"}"#),
+        )
+        .await;
+        assert_eq!(st_shell, 400);
+
+        // 400 subagent session
+        let (st_sub, _) = send_test_http(
+            addr,
+            &host_hdr,
+            "POST",
+            &format!("/api/sessions/{}/migrate/preflight", s_sub.as_str()),
+            Some(r#"{"target_host":"peer-http"}"#),
+        )
+        .await;
+        assert_eq!(st_sub, 400);
+
+        // 200 valid preflight to allowed HTTP peer host
+        let (st_ok, pf_ok) = send_test_http(
+            addr,
+            &host_hdr,
+            "POST",
+            &format!("/api/sessions/{}/migrate/preflight", s_ok.as_str()),
+            Some(r#"{"target_host":"peer-http"}"#),
+        )
+        .await;
+        assert_eq!(st_ok, 200);
+        assert_eq!(pf_ok["ok"], true);
+        assert_eq!(pf_ok["data"]["agent_allowed_on_target"], true);
+        assert_eq!(pf_ok["data"]["can_native"], false);
+        assert_eq!(pf_ok["data"]["default_mode"], "handoff");
+
+        // Disallowed host: preflight reports agent_allowed_on_target=false, POST /migrate returns 400.
+        let (st_pf_blk, pf_blk) = send_test_http(
+            addr,
+            &host_hdr,
+            "POST",
+            &format!("/api/sessions/{}/migrate/preflight", s_ok.as_str()),
+            Some(r#"{"target_host":"peer-blocked"}"#),
+        )
+        .await;
+        assert_eq!(st_pf_blk, 200);
+        assert_eq!(pf_blk["data"]["agent_allowed_on_target"], false);
+
+        let (st_mig_blk, mig_blk) = send_test_http(
+            addr,
+            &host_hdr,
+            "POST",
+            &format!("/api/sessions/{}/migrate", s_ok.as_str()),
+            Some(r#"{"target_host":"peer-blocked","mode":"handoff","code_sync":"none"}"#),
+        )
+        .await;
+        assert_eq!(st_mig_blk, 400);
+        assert!(mig_blk["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("allowed_hosts"));
+
+        // Offline host rejection before spawning job.
+        {
+            let mut st = crate::core::lock(&core.inner.state);
+            if let Some(h) = st.hosts.get_mut(&HostId::new("peer-http")) {
+                h.status = HostStatus::Offline;
+                h.error = Some("connection refused".into());
+            }
+        }
+        let (st_offline, _) = send_test_http(
+            addr,
+            &host_hdr,
+            "POST",
+            &format!("/api/sessions/{}/migrate", s_ok.as_str()),
+            Some(r#"{"target_host":"peer-http","mode":"handoff","code_sync":"none"}"#),
+        )
+        .await;
+        assert_eq!(st_offline, 503);
+
+        // GET /api/migrations + GET /api/migrations/{id} + eviction cap (64).
+        let (st_empty, empty_list) =
+            send_test_http(addr, &host_hdr, "GET", "/api/migrations", None).await;
+        assert_eq!(st_empty, 200);
+        assert_eq!(empty_list["data"].as_array().unwrap().len(), 0);
+
+        let (st_missing_job, _) =
+            send_test_http(addr, &host_hdr, "GET", "/api/migrations/missing-job", None).await;
+        assert_eq!(st_missing_job, 404);
+
+        for i in 0..70u64 {
+            let rec = crate::migrate::MigrateJobRecord {
+                job_id: format!("M-{i:03}"),
+                source_session_id: s_ok.clone(),
+                source_host: HostId::new(LOCAL_HOST_ID),
+                target_host: HostId::new("peer-http"),
+                target_dir: proj_str.clone(),
+                agent: AgentKind::Claude,
+                mode: crate::migrate::MigrateMode::Handoff,
+                code_sync: crate::migrate::CodeSyncMode::None,
+                status: crate::migrate::MigrateJobStatus::Done,
+                current_stage: crate::migrate::MigrateStage::VerifyTarget,
+                steps: Vec::new(),
+                target_session_id: None,
+                target_pane_id: None,
+                target_tmux_target: None,
+                resume_id: None,
+                warnings: Vec::new(),
+                error: None,
+                created_ms: 1_000 + i,
+                updated_ms: 2_000 + i,
+            };
+            core.store_migration_job(&rec);
+        }
+
+        let (st_list, list_resp) =
+            send_test_http(addr, &host_hdr, "GET", "/api/migrations", None).await;
+        assert_eq!(st_list, 200);
+        let jobs = list_resp["data"].as_array().unwrap();
+        assert_eq!(jobs.len(), 64);
+        assert_eq!(jobs[0]["job_id"], "M-069");
+
+        let (st_one, one_resp) =
+            send_test_http(addr, &host_hdr, "GET", "/api/migrations/M-069", None).await;
+        assert_eq!(st_one, 200);
+        assert_eq!(one_resp["data"]["job_id"], "M-069");
 
         server.abort();
         let _ = tokio::fs::remove_dir_all(&root).await;

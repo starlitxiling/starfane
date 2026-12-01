@@ -86,6 +86,38 @@ enum Cmd {
         #[command(subcommand)]
         cmd: TmuxCmd,
     },
+    /// Migrate a live or suspended session to another host (Native state rewrite or Handoff).
+    Migrate(MigrateArgs),
+}
+
+#[derive(Debug, Args)]
+struct MigrateArgs {
+    /// Source session selector (%pane, s:<id>, <session_id>, or unique agent name).
+    session: String,
+    /// Target host id (e.g. local, gpu, peer-1).
+    #[arg(long)]
+    to: String,
+    /// Target working directory (defaults to mirrored path on target host).
+    #[arg(long)]
+    dir: Option<String>,
+    /// Migration mode: native | handoff.
+    #[arg(long, value_parser = ["native", "handoff"])]
+    mode: Option<String>,
+    /// Workspace sync mode: rsync | none.
+    #[arg(long, value_parser = ["rsync", "none"])]
+    sync: Option<String>,
+    /// Keep the source session running instead of suspending it before handoff.
+    #[arg(long)]
+    no_suspend: bool,
+    /// Target tmux session name.
+    #[arg(long)]
+    tmux_session: Option<String>,
+    /// Target tmux window name.
+    #[arg(long)]
+    name: Option<String>,
+    /// Run preflight checks only without modifying source or target.
+    #[arg(long)]
+    dry_run: bool,
 }
 
 #[derive(Debug, Subcommand)]
@@ -300,6 +332,7 @@ pub fn run() -> i32 {
         Cmd::Review { cmd } => review(&ctx, cmd),
         Cmd::Web { print_url, no_open } => web(&ctx, print_url, no_open),
         Cmd::Tmux { cmd } => tmux_cmd(&ctx, cmd),
+        Cmd::Migrate(a) => migrate(&ctx, a),
     };
     match result {
         Ok(()) => 0,
@@ -1553,5 +1586,253 @@ fn print_restore_report(rep: &starfane_tmux::RestoreReport) {
     }
     for w in &rep.warnings {
         println!("  ⚠ {w}");
+    }
+}
+
+fn resolve_session_id_or_fallback(c: &mut DaemonClient, sel: &str) -> R<SessionId> {
+    let trimmed = sel.trim();
+    match resolve_selector(c, trimmed).and_then(|t| session_of(c, &t)) {
+        Ok(id) => Ok(id),
+        Err(orig_err) => {
+            let sessions: Vec<SessionRecord> = c.call_as(DaemonCommand::ListSessions {
+                project: None,
+                include_subagents: false,
+                include_ended: false,
+            })?;
+            sessions
+                .iter()
+                .filter(|s| {
+                    !s.is_subagent
+                        && s.state != SessionState::Ended
+                        && (s.session_id.as_str() == trimmed
+                            || s.pane.as_ref().is_some_and(|p| p.as_str() == trimmed))
+                })
+                .max_by_key(|s| s.last_event_ms)
+                .map(|s| s.session_id.clone())
+                .ok_or(orig_err)
+        }
+    }
+}
+
+fn migrate_mode_name(m: starfane_daemon::migrate::MigrateMode) -> &'static str {
+    match m {
+        starfane_daemon::migrate::MigrateMode::Native => "native",
+        starfane_daemon::migrate::MigrateMode::Handoff => "handoff",
+    }
+}
+
+fn code_sync_name(s: starfane_daemon::migrate::CodeSyncMode) -> &'static str {
+    match s {
+        starfane_daemon::migrate::CodeSyncMode::Rsync => "rsync",
+        starfane_daemon::migrate::CodeSyncMode::None => "none",
+    }
+}
+
+fn migrate_stage_name(st: starfane_daemon::migrate::MigrateStage) -> &'static str {
+    match st {
+        starfane_daemon::migrate::MigrateStage::Preflight => "preflight",
+        starfane_daemon::migrate::MigrateStage::SuspendSource => "suspend_source",
+        starfane_daemon::migrate::MigrateStage::SyncCode => "sync_code",
+        starfane_daemon::migrate::MigrateStage::TransferState => "transfer_state",
+        starfane_daemon::migrate::MigrateStage::LaunchTarget => "launch_target",
+        starfane_daemon::migrate::MigrateStage::VerifyTarget => "verify_target",
+    }
+}
+
+fn format_bytes_cli(bytes: u64) -> String {
+    if bytes < 1024 {
+        return format!("{bytes} B");
+    }
+    if bytes < 1024 * 1024 {
+        return format!("{:.1} KB", bytes as f64 / 1024.0);
+    }
+    if bytes < 1024 * 1024 * 1024 {
+        return format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0));
+    }
+    format!("{:.2} GB", bytes as f64 / (1024.0 * 1024.0 * 1024.0))
+}
+
+fn migrate(ctx: &Ctx, a: MigrateArgs) -> R<()> {
+    let target_host = a.to.trim();
+    if target_host.is_empty() {
+        return Err(err("--to <host> cannot be empty"));
+    }
+
+    let mut c = client(ctx)?;
+    let session_id = resolve_session_id_or_fallback(&mut c, &a.session)?;
+
+    if a.dry_run {
+        let rep: starfane_daemon::migrate::MigratePreflightReport =
+            c.call_as(DaemonCommand::MigratePreflight {
+                session_id,
+                target_host: HostId::new(target_host),
+                target_dir: a.dir,
+                mode: a.mode,
+                code_sync: a.sync,
+            })?;
+        if ctx.json {
+            print_json(&serde_json::to_value(&rep).unwrap_or_default());
+            return Ok(());
+        }
+        println!(
+            "[dry-run] migration preflight: {} ({}) {} -> {}",
+            rep.session_id, rep.agent, rep.source_host, rep.target_host
+        );
+        println!("  source_cwd:       {}", rep.source_cwd);
+        println!("  target_dir:       {}", rep.target_dir);
+        println!(
+            "  target_dir_state: exists={}, has_files={}",
+            rep.target_dir_exists, rep.target_dir_has_files
+        );
+        if let Some(bytes) = rep.estimated_code_bytes {
+            println!("  estimated_code:   {}", format_bytes_cli(bytes));
+        }
+        if let Some(ref rid) = rep.resume_id {
+            println!("  resume_id:        {rid}");
+        }
+        println!(
+            "  allowed_on_host:  {}",
+            if rep.agent_allowed_on_target {
+                "yes"
+            } else {
+                "NO (blocked by allowed_hosts policy)"
+            }
+        );
+        println!(
+            "  native:           {}",
+            if rep.can_native {
+                "available".to_string()
+            } else {
+                format!(
+                    "unavailable ({})",
+                    rep.native_block_reason.as_deref().unwrap_or("blocked")
+                )
+            }
+        );
+        println!(
+            "  rsync:            {}",
+            if rep.can_rsync {
+                "available".to_string()
+            } else {
+                format!(
+                    "unavailable ({})",
+                    rep.rsync_block_reason.as_deref().unwrap_or("blocked")
+                )
+            }
+        );
+        println!(
+            "  defaults:         mode={}, sync={}",
+            migrate_mode_name(rep.default_mode),
+            code_sync_name(rep.default_code_sync)
+        );
+        for w in &rep.warnings {
+            println!("  ⚠ {w}");
+        }
+        return Ok(());
+    }
+
+    let mut job: starfane_daemon::migrate::MigrateJobRecord =
+        c.call_as(DaemonCommand::MigrateSession {
+            session_id,
+            target_host: HostId::new(target_host),
+            target_dir: a.dir,
+            mode: a.mode,
+            code_sync: a.sync,
+            suspend_source: !a.no_suspend,
+            tmux_session: a.tmux_session,
+            window_name: a.name,
+            extra_excludes: Vec::new(),
+            model: None,
+            effort: None,
+        })?;
+
+    if !ctx.json {
+        println!(
+            "Migrating {} ({}) {} -> {} [job {}, mode={}, sync={}]",
+            job.source_session_id,
+            job.agent,
+            job.source_host,
+            job.target_host,
+            job.job_id,
+            migrate_mode_name(job.mode),
+            code_sync_name(job.code_sync)
+        );
+    }
+
+    let mut seen_states: Vec<(String, String)> = Vec::new();
+    let print_new_steps = |j: &starfane_daemon::migrate::MigrateJobRecord,
+                           seen: &mut Vec<(String, String)>| {
+        if ctx.json {
+            return;
+        }
+        for (idx, step) in j.steps.iter().enumerate() {
+            let cur = (step.status.clone(), step.message.clone());
+            let changed = seen.get(idx) != Some(&cur);
+            if !changed {
+                continue;
+            }
+            if idx < seen.len() {
+                seen[idx] = cur;
+            } else {
+                while seen.len() < idx {
+                    seen.push((String::new(), String::new()));
+                }
+                seen.push(cur);
+            }
+            let icon = match step.status.as_str() {
+                "done" => "✓",
+                "skipped" => "-",
+                "failed" => "✕",
+                _ => "⏳",
+            };
+            println!(
+                "  {icon} [{}] {} ({})",
+                migrate_stage_name(step.stage),
+                step.message,
+                step.status
+            );
+        }
+    };
+
+    loop {
+        print_new_steps(&job, &mut seen_states);
+        match job.status {
+            starfane_daemon::migrate::MigrateJobStatus::Done => {
+                if ctx.json {
+                    print_json(&serde_json::to_value(&job).unwrap_or_default());
+                    return Ok(());
+                }
+                println!("Migration complete:");
+                if let Some(ref sid) = job.target_session_id {
+                    println!("  target_session: {sid}");
+                }
+                if let Some(ref pane) = job.target_pane_id {
+                    println!("  target_pane:    {pane}");
+                }
+                if let Some(ref tmux) = job.target_tmux_target {
+                    println!("  tmux_target:    {tmux}");
+                }
+                println!("  target_dir:     {}", job.target_dir);
+                for w in &job.warnings {
+                    println!("  ⚠ {w}");
+                }
+                return Ok(());
+            }
+            starfane_daemon::migrate::MigrateJobStatus::Failed => {
+                if ctx.json {
+                    print_json(&serde_json::to_value(&job).unwrap_or_default());
+                }
+                return Err(err(job
+                    .error
+                    .unwrap_or_else(|| "migration job failed".into())));
+            }
+            starfane_daemon::migrate::MigrateJobStatus::Queued
+            | starfane_daemon::migrate::MigrateJobStatus::Running => {
+                std::thread::sleep(std::time::Duration::from_millis(500));
+                job = c.call_as(DaemonCommand::GetMigrationJob {
+                    job_id: job.job_id.clone(),
+                })?;
+            }
+        }
     }
 }

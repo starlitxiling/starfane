@@ -219,6 +219,42 @@ pub enum DaemonCommand {
     },
     /// -> `Vec<SnapshotSummary>`
     ListTmuxBackups,
+    /// -> `MigratePreflightReport`
+    MigratePreflight {
+        session_id: SessionId,
+        target_host: HostId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target_dir: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mode: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        code_sync: Option<String>,
+    },
+    /// -> `MigrateJobRecord`
+    MigrateSession {
+        session_id: SessionId,
+        target_host: HostId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target_dir: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mode: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        code_sync: Option<String>,
+        #[serde(default = "default_true")]
+        suspend_source: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tmux_session: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        window_name: Option<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        extra_excludes: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        effort: Option<String>,
+    },
+    /// -> `MigrateJobRecord`
+    GetMigrationJob { job_id: String },
     /// -> `{}`
     Shutdown,
 }
@@ -257,6 +293,9 @@ impl DaemonCommand {
             DaemonCommand::TmuxBackup { .. } => "tmux_backup",
             DaemonCommand::TmuxRestore { .. } => "tmux_restore",
             DaemonCommand::ListTmuxBackups => "list_tmux_backups",
+            DaemonCommand::MigratePreflight { .. } => "migrate_preflight",
+            DaemonCommand::MigrateSession { .. } => "migrate_session",
+            DaemonCommand::GetMigrationJob { .. } => "get_migration_job",
             DaemonCommand::Shutdown => "shutdown",
         }
     }

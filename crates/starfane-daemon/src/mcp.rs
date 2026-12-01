@@ -98,6 +98,8 @@ fn is_idempotent_read(cmd: &DaemonCommand) -> bool {
             | DaemonCommand::ListReviews { .. }
             | DaemonCommand::GetPrecision { .. }
             | DaemonCommand::ListTmuxBackups
+            | DaemonCommand::MigratePreflight { .. }
+            | DaemonCommand::GetMigrationJob { .. }
     )
 }
 

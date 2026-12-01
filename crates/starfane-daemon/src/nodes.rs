@@ -40,12 +40,12 @@ use starfane_tmux::{
     adaptive_paste_settle_ms, cap_page_bytes, classify_panes_with_git_lookup,
     detect_blocking_startup_prompt, detect_codex_update_prompt, detect_folder_trust_prompt,
     detect_interactive_permission_prompt, detect_interactive_question_prompt,
-    is_paste_stuck_in_prompt, parse_panes, parse_zellij_pane_id, qualify_host_pane,
-    qualify_host_session, shell_single_quote, trim_and_cap_tail, validate_interactive_key,
-    validate_interactive_text, CaptureRequest, ClientInfo, ConduitLane, DiscoverOptions,
-    DiscoveredPane, ExecTransport, FocusOutcome, GateConfig, PaneInfo, PanePreview, PaneStatus,
-    SshConduitPool, SshExec, TerminalMux, Tmux, TmuxError, ZellijMux, MAX_CAPTURE_BYTES,
-    MAX_CAPTURE_LINES, MAX_FULL_CAPTURE_BYTES, MAX_FULL_CAPTURE_LINES,
+    is_paste_stuck_in_prompt, is_user_watching, parse_clients, parse_panes, parse_zellij_pane_id,
+    qualify_host_pane, qualify_host_session, shell_single_quote, trim_and_cap_tail,
+    validate_interactive_key, validate_interactive_text, CaptureRequest, ClientInfo, ConduitLane,
+    DiscoverOptions, DiscoveredPane, ExecTransport, FocusOutcome, GateConfig, PaneInfo,
+    PanePreview, PaneStatus, SshConduitPool, SshExec, TerminalMux, Tmux, TmuxError, ZellijMux,
+    MAX_CAPTURE_BYTES, MAX_CAPTURE_LINES, MAX_FULL_CAPTURE_BYTES, MAX_FULL_CAPTURE_LINES,
 };
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::{Hash, Hasher};
@@ -768,6 +768,17 @@ pub trait NodeProvider: Send + Sync {
     ) -> BoxFuture<'a, Result<crate::core::quota::AgentQuotaReport, ApiError>> {
         let hid = self.host_id().to_string();
         Box::pin(async move { Ok(crate::core::quota::not_implemented_report(agent, &hid)) })
+    }
+
+    /// Fail-closed check whether a human client is currently watching `local_pane`
+    /// within `inactive_secs`. Returns `true` on error or unknown state.
+    fn is_pane_user_watching<'a>(
+        &'a self,
+        local_pane: &'a PaneId,
+        inactive_secs: u64,
+    ) -> BoxFuture<'a, bool> {
+        let _ = (local_pane, inactive_secs);
+        Box::pin(async { true })
     }
 }
 
@@ -3070,6 +3081,7 @@ pub struct SshMuxNodeProvider {
     ownership: NotifyOwnership,
     include_shell_panes: bool,
     push_watch: bool,
+    auto_suspend_idle_mins: Option<u64>,
     #[allow(dead_code)]
     tmux: Tmux,
     transport: Arc<SshExec>,
@@ -3192,6 +3204,7 @@ impl SshMuxNodeProvider {
             ownership: cfg.effective_ownership(),
             include_shell_panes: cfg.include_shell_panes,
             push_watch: cfg.push_watch,
+            auto_suspend_idle_mins: cfg.auto_suspend_idle_mins.filter(|&m| m > 0),
             tmux,
             transport,
             conduit_pool,
@@ -4821,6 +4834,8 @@ printf 'POST_META:%s\n__SF_POST__\n%s\n__SF_POST_END__\n' "$POST_META" "$POST"
                 sync_ms: Some(elapsed_sync_ms),
                 next_retry_ms: None,
                 retry_paused: false,
+                has_ssh_target: true,
+                auto_suspend_idle_mins: self.auto_suspend_idle_mins,
             },
             sessions,
             live_pane_ids,
@@ -5150,6 +5165,8 @@ fi
                     sync_ms: self.sync_ms(),
                     next_retry_ms: None,
                     retry_paused: false,
+                    has_ssh_target: true,
+                    auto_suspend_idle_mins: self.auto_suspend_idle_mins,
                 },
                 sessions,
                 live_pane_ids: HashSet::new(),
@@ -5582,6 +5599,8 @@ fi
                 sync_ms: Some(elapsed_ms),
                 next_retry_ms: None,
                 retry_paused: false,
+                has_ssh_target: true,
+                auto_suspend_idle_mins: self.auto_suspend_idle_mins,
             },
             sessions,
             live_pane_ids,
@@ -8769,6 +8788,134 @@ printf 'STATUS:OK\n'
             Ok(rep)
         })
     }
+
+    fn is_pane_user_watching<'a>(
+        &'a self,
+        local_pane: &'a PaneId,
+        inactive_secs: u64,
+    ) -> BoxFuture<'a, bool> {
+        Box::pin(async move {
+            if validate_tmux_pane_id(local_pane).is_err() {
+                return true;
+            }
+            {
+                let cb = self.circuit.lock().unwrap_or_else(|p| p.into_inner());
+                if cb
+                    .fast_fail_if_offline(&self.host_id, id::now_ms())
+                    .is_err()
+                {
+                    return true;
+                }
+            }
+            let Ok(_permit) = self.io_sem.clone().acquire_owned().await else {
+                return true;
+            };
+            let pane_fmt = shell_single_quote(starfane_tmux::PANE_FORMAT);
+            let client_fmt = shell_single_quote(SSH_TMUX_CLIENT_FORMAT);
+            let script = format!(
+                concat!(
+                    "{bootstrap}",
+                    "printf '__SF_WATCH_NOW_BEGIN__\\n'\n",
+                    "date +%s\n",
+                    "printf '__SF_WATCH_NOW_END__\\n'\n",
+                    "printf '__SF_WATCH_PANE_BEGIN__\\n'\n",
+                    "{tmux} list-panes -a -F {pane_fmt} 2>/dev/null\n",
+                    "PANE_RC=$?\n",
+                    "printf '__SF_WATCH_PANE_END__\\n'\n",
+                    "printf '__SF_WATCH_PANE_RC__%d\\n' \"$PANE_RC\"\n",
+                    "printf '__SF_WATCH_CLIENTS_BEGIN__\\n'\n",
+                    "{tmux} list-clients -F {client_fmt} 2>/dev/null\n",
+                    "CLIENTS_RC=$?\n",
+                    "printf '__SF_WATCH_CLIENTS_END__\\n'\n",
+                    "printf '__SF_WATCH_CLIENTS_RC__%d\\n' \"$CLIENTS_RC\"\n",
+                ),
+                bootstrap = REMOTE_PATH_BOOTSTRAP,
+                tmux = self.tmux_cmd_prefix(),
+                pane_fmt = pane_fmt,
+                client_fmt = client_fmt,
+            );
+            let out = match self
+                .exec_conduit_idempotent(
+                    ConduitLane::Background,
+                    &script,
+                    None,
+                    self.transport.timeout(),
+                )
+                .await
+            {
+                Ok(o) => o.into_utf8_lossy(),
+                Err(e) => {
+                    log::debug!(
+                        "ssh {} is_pane_user_watching({local_pane}) conduit error (fail-closed): {e}",
+                        self.host_id
+                    );
+                    return true;
+                }
+            };
+            if !out.success {
+                log::debug!(
+                    "ssh {} is_pane_user_watching({local_pane}) exit={:?} (fail-closed)",
+                    self.host_id,
+                    out.code
+                );
+                return true;
+            }
+            parse_ssh_watch_probe(&out.stdout, local_pane, inactive_secs)
+        })
+    }
+}
+
+const SSH_TMUX_CLIENT_FORMAT: &str =
+    "#{client_tty}\t#{client_session}\t#{client_activity}\t#{client_flags}\t#{session_group}\t#{window_id}";
+
+/// Parse output of the lightweight SSH tmux pane+client watch probe.
+/// Fail-closed: returns `true` whenever output is incomplete, errored, or pane cannot be verified.
+fn parse_ssh_watch_probe(stdout: &str, expected_pane: &PaneId, inactive_secs: u64) -> bool {
+    use crate::core::quota::extract_delimited_section;
+
+    let Some(now_sec) =
+        extract_delimited_section(stdout, "__SF_WATCH_NOW_BEGIN__", "__SF_WATCH_NOW_END__")
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .filter(|&v| v > 0)
+    else {
+        return true;
+    };
+    let pane_rc = stdout
+        .lines()
+        .find_map(|l| l.strip_prefix("__SF_WATCH_PANE_RC__"))
+        .and_then(|s| s.trim().parse::<i32>().ok());
+    if pane_rc != Some(0) {
+        return true;
+    }
+    let Some(panes_raw) =
+        extract_delimited_section(stdout, "__SF_WATCH_PANE_BEGIN__", "__SF_WATCH_PANE_END__")
+    else {
+        return true;
+    };
+    let Ok(panes) = parse_panes(panes_raw) else {
+        return true;
+    };
+    let Some(pane) = panes.into_iter().find(|p| &p.pane_id == expected_pane) else {
+        return true;
+    };
+    let clients_rc = stdout
+        .lines()
+        .find_map(|l| l.strip_prefix("__SF_WATCH_CLIENTS_RC__"))
+        .and_then(|s| s.trim().parse::<i32>().ok());
+    if clients_rc != Some(0) {
+        return true;
+    }
+    let Some(clients_raw) = extract_delimited_section(
+        stdout,
+        "__SF_WATCH_CLIENTS_BEGIN__",
+        "__SF_WATCH_CLIENTS_END__",
+    ) else {
+        return true;
+    };
+    let Ok(clients) = parse_clients(clients_raw) else {
+        return true;
+    };
+    is_user_watching(&pane, &clients, now_sec, inactive_secs)
 }
 
 // ---------------------------------------------------------------------------
@@ -9099,6 +9246,16 @@ impl PeerDaemonNodeProvider {
             .filter(|s| s.state != SessionState::Ended)
             .filter_map(|s| s.pane.clone())
             .collect();
+        let peer_auto_suspend = data
+            .get("hosts")
+            .and_then(|v| v.as_array())
+            .and_then(|arr| {
+                arr.iter()
+                    .find(|h| h.get("id").and_then(|x| x.as_str()) == Some(LOCAL_HOST_ID))
+            })
+            .and_then(|h| h.get("auto_suspend_idle_mins"))
+            .and_then(|v| v.as_u64())
+            .filter(|&m| m > 0);
         Ok(NodeSnapshot {
             host: HostRecord {
                 id: self.host_id.clone(),
@@ -9113,6 +9270,8 @@ impl PeerDaemonNodeProvider {
                 sync_ms: Some(elapsed_sync_ms),
                 next_retry_ms: None,
                 retry_paused: false,
+                has_ssh_target: self.tunnel.is_some(),
+                auto_suspend_idle_mins: peer_auto_suspend,
             },
             sessions: qualified,
             live_pane_ids,
@@ -12180,5 +12339,52 @@ EOF
         assert!(res.sessions.is_empty());
         assert!(res.live_pane_ids.contains(&qualify_host_pane(&hid, &p43)));
         assert!(res.live_pane_ids.contains(&qualify_host_pane(&hid, &p44)));
+    }
+
+    #[test]
+    fn parse_ssh_watch_probe_reuses_is_user_watching_and_fails_closed() {
+        let mk_pane_line = |pane_id: &str, pane_active: u8, win_active: u8, attached: u32| {
+            format!(
+                "{pane_id}\twork\t@1\t0\t0\t1234\tclaude\t/repo\t{pane_active}\t{win_active}\t{attached}\t0\t0\t0\t0\t0\t0\tmain\t\t10\t24"
+            )
+        };
+        let mk_out =
+            |now_s: u64, pane_body: &str, pane_rc: i32, clients_body: &str, cli_rc: i32| {
+                format!(
+                    "__SF_WATCH_NOW_BEGIN__\n{now_s}\n__SF_WATCH_NOW_END__\n\
+                 __SF_WATCH_PANE_BEGIN__\n{pane_body}\n__SF_WATCH_PANE_END__\n\
+                 __SF_WATCH_PANE_RC__{pane_rc}\n\
+                 __SF_WATCH_CLIENTS_BEGIN__\n{clients_body}\n__SF_WATCH_CLIENTS_END__\n\
+                 __SF_WATCH_CLIENTS_RC__{cli_rc}\n"
+                )
+            };
+        let target = PaneId::new("%1");
+
+        // Detached session -> definitely NOT watched.
+        let detached = mk_out(1000, &mk_pane_line("%1", 1, 1, 0), 0, "", 0);
+        assert!(!parse_ssh_watch_probe(&detached, &target, 15));
+
+        // Attached & visible with recent client activity (5s ago < 15s) -> watching!
+        let active_client = "/dev/pts/1\twork\t995\tattached\t\t@1";
+        let watching = mk_out(1000, &mk_pane_line("%1", 1, 1, 1), 0, active_client, 0);
+        assert!(parse_ssh_watch_probe(&watching, &target, 15));
+
+        // Attached & visible with stale client activity (60s ago >= 15s) -> NOT watching.
+        let stale_client = "/dev/pts/1\twork\t940\tattached\t\t@1";
+        let stale = mk_out(1000, &mk_pane_line("%1", 1, 1, 1), 0, stale_client, 0);
+        assert!(!parse_ssh_watch_probe(&stale, &target, 15));
+
+        // Attached & visible with empty clients output -> conservative fail-closed (true).
+        let empty_clients = mk_out(1000, &mk_pane_line("%1", 1, 1, 1), 0, "", 0);
+        assert!(parse_ssh_watch_probe(&empty_clients, &target, 15));
+
+        // Nonzero rc / missing pane / malformed output -> fail-closed (true).
+        let pane_err = mk_out(1000, &mk_pane_line("%1", 1, 1, 0), 1, "", 0);
+        assert!(parse_ssh_watch_probe(&pane_err, &target, 15));
+        let cli_err = mk_out(1000, &mk_pane_line("%1", 1, 1, 0), 0, "", 1);
+        assert!(parse_ssh_watch_probe(&cli_err, &target, 15));
+        let wrong_pane = mk_out(1000, &mk_pane_line("%2", 1, 1, 0), 0, "", 0);
+        assert!(parse_ssh_watch_probe(&wrong_pane, &target, 15));
+        assert!(parse_ssh_watch_probe("garbage", &target, 15));
     }
 }
