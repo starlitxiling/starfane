@@ -139,9 +139,9 @@ Agent 会先**只读体检本机环境**，再像安装向导一样逐项**给�
 - **零 Headless · BYO-`tmux` 与 `zellij`（0.44+）**：通过统一的 `TerminalMux` 抽象同时支持 `tmux` 与 `zellij >= 0.44`（检测到自动启用），保留你长期运行的交互式 `claude`、`codex` 与 `agy` 窗格；启用 `[discovery] include_shell_panes = true` 后可一并纳管普通终端/训练/监控窗格（`shell`）；新建交互会话默认工作目录 `~/.agent_session`（指定目录时尊重用户目录）。
 - **亚 10ms Hook 热路径**：`starfane emit` 仅依赖 Rust 标准库（无异步运行时冷启动开销），通过本地 UDS（`starfaned.sock`）上报事件，守护进程重启期间自动落盘 spool 补传。
 - **全量历史浏览、双语部署与零乱码内嵌 Web 控制台**：前端拆分为零构建原生 ES Modules（`web/app.js` + `web/js/*.js`）并支持零拷贝 ETag `304` 缓存；支持部署期指定界面语言（`[web] lang = "zh" | "en"` 或 `starfane daemon --lang zh|en`，默认中文 `"zh"`，不在网页内混杂切换按钮）；支持游标分页全量对话记录（`加载全部` / 加载更早历史）与全量终端滚动历史（`tmux capture-pane -S -` / `zellij dump-screen --full`，按 200 行分块配合 `content-visibility: auto` 流畅渲染 50,000+ 行）；内置离屏 `<canvas>` Nerd Font 探测与 Powerline/P10k/Starship PUA 私有图标兼容映射（右上角支持 `图标: 兼容 / 原始` 切换，亦支持 `[web] terminal_font` 或 `~/.config/starfane/fonts/terminal.woff2` / `.ttf` 自定义字体），彻底消除终端字体方块乱码。
-- **多机联邦纳管（`[[nodes]]`）**：支持在同一台 Hub 上混搭 **SSH ControlMaster 免安装节点**（`kind = "ssh"`，适合云主机/GPU 容器）与 **对等 `starfaned` 联邦节点**（`kind = "peer"`，支持多候选出站 `endpoints` 自动故障切换与对话记录代理）；侧边栏按主机分组展示，并支持在页面中实时重命名主机展示名（`POST /api/hosts/{id}/rename` 持久化）。
-- **按需启用多渠道通知路由与 Split Ownership**：全新安装默认零通知通道且保持静默，100% 向后兼容原有 `[feishu]` 飞书双向卡片（自动映射为 `feishu-default`）；支持按需配置 `[[notifiers]]`（多套 `feishu` profile、`telegram` 含论坛话题 `thread_id`、`discord` 富文本 Embed、`slack` Incoming Webhook 与 Bot API Block Kit、`wecom` 企业微信群机器人、`qq` OneBot v11 / Webhook 网关、`webhook`、`macos` 原生通知）与 `[[notify_routes]]` 差异化路由，仓库内 `.starfane/team.toml` `[notify]` 仅允许引用逻辑 ID（解析阶段拒绝任何密钥/URL）。基于 **Split Ownership（`node_local` / `hub`）**，Peer 节点默认本地自发通知、凭证完全隔离不重复推送，SSH 免安装节点默认由 Hub 代发。
-- **原生 `tmux` 定期快照与重启自动恢复**：内置 `[tmux.backup]` 支持定期保存去重后的 `tmux` 会话、窗口与分屏布局，支持守护进程启动时在空 `tmux` 环境下自动重建现场（`auto_restore_on_start = true`）并按需恢复 `claude --resume` / `codex resume` 会话（`starfane tmux backup | restore | backups`）。
+- **多机联邦纳管（`[[nodes]]`）**：支持在同一台 Hub 上混搭 **SSH ControlMaster 免安装节点**（`kind = "ssh"`，支持零额外 RTT 发现与全量控制远端 `zellij >= 0.44`，可通过 `zellij_enabled` / `zellij_bin` 开关或指定路径，适合云主机/GPU 容器）与 **对等 `starfaned` 联邦节点**（`kind = "peer"`，支持多候选出站 `endpoints` 自动故障切换与对话记录代理）；侧边栏按主机分组展示，并支持在页面中实时重命名主机展示名（`POST /api/hosts/{id}/rename` 持久化）。
+- **按需启用多渠道通知路由与 Split Ownership**：全新安装默认零通知通道且保持静默，100% 向后兼容原有 `[feishu]` 飞书双向卡片（自动映射为 `feishu-default`，已内置 Card 2.0 审批/多选/Write-in 回调、话题快捷指令 `/snap`/`/stop`/`/suspend`/`/wake`/`/quota`/`/spawn` 与锚点快捷按钮、图片/文件暂存转发及 Web 控制台诊断面板）；支持按需配置 `[[notifiers]]`（多套 `feishu` profile、`telegram` 含论坛话题 `thread_id`、`discord` 富文本 Embed、`slack` Incoming Webhook 与 Bot API Block Kit、`wecom` 企业微信群机器人、`qq` OneBot v11 / Webhook 网关、`webhook`、`macos` 原生通知）与 `[[notify_routes]]` 差异化路由，仓库内 `.starfane/team.toml` `[notify]` 仅允许引用逻辑 ID（解析阶段拒绝任何密钥/URL）。基于 **Split Ownership（`node_local` / `hub`）**，Peer 节点默认本地自发通知、凭证完全隔离不重复推送，SSH 免安装节点默认由 Hub 代发。
+- **原生 `tmux` 与 `Zellij` 定期快照与重启自动恢复**：内置 `[tmux.backup]` 支持定期保存去重后的 `tmux` 会话/窗口/分屏布局与本机 `Zellij` KDL 布局快照，支持守护进程启动时在空环境下自动重建现场（`auto_restore_on_start = true`）并按需恢复 `claude --resume` / `codex resume` 会话（`starfane tmux backup | restore | backups`）。
 - **Swarm 子会话可观测与防误报证据门禁**：自动折叠父子会话与 Swarm Worker，实时展示上下文占比与生成速度（`tok/s`）；内置 **新功能协作（Feature Pipeline）** 与 **两速查错（Two-Speed Debug）**，支持自然语言阶段模型绑定与确定性 G1/G2/G3 证据核验。
 - **组网无关通用访问门禁（`AccessGate`）**：启动期预编译 IPv4/IPv6 `allowed_cidrs`、精确与 `*.suffix` 通配 `allowed_hosts`（适配反向代理 80/443/自定义端口）、具名 `presets`（`easytier` / `tailscale`）以及 `[[web.scoped_tokens]]`（支持 `read_only` 只读观察令牌或联邦令牌），在网关层严格拦截未授权局域网与公网访问（`403`）。
 
@@ -401,6 +401,8 @@ display_name = "Local"          # 运行期可通过 Web 弹窗或 POST /api/hos
 # display_name = "GPU 服务器"
 # kind = "ssh"
 # ssh_target = "ubuntu@gpu-box" # user@host 或 ~/.ssh/config 别名
+# zellij_enabled = true         # 默认 true：零额外 RTT 发现并控制远端 Zellij（>= 0.44）
+# zellij_bin = "zellij"         # 可选远端 zellij 可执行路径（默认 "zellij"）
 # include_shell_panes = true
 # notify_ownership = "hub"      # SSH 节点默认由 Hub 代发通知
 #
@@ -429,9 +431,9 @@ display_name = "Local"          # 运行期可通过 Web 弹窗或 POST /api/hos
 | `starfane daemon [--detach \| --foreground]` | 启动 `starfaned` 守护进程（支持 `--port`、`--lang zh\|en`、`--web-dir` 前端热重载） |
 | `starfane web [--print-url] [--no-open]` | 打开或打印当前 Web 控制台地址 |
 | `starfane ls [--all] [--project P]` | 列出活跃 tmux/zellij/远程会话、状态、模型、上下文占比、TPS 与流水线 |
-| `starfane tmux backup [--force]` | 手动备份一次 tmux 布局与 Agent 会话 ID（守护进程离线亦可用） |
-| `starfane tmux restore [--file P] [--no-agents] [--dry-run]` | 从最近或指定快照恢复缺失的 tmux 会话/窗口/分屏，并可恢复 claude/codex |
-| `starfane tmux backups` | 查看已保存的 tmux 快照清单 |
+| `starfane tmux backup [--force]` | 手动备份一次 `tmux` 与本机 `Zellij` KDL 布局及 Agent 会话 ID（守护进程离线亦可用） |
+| `starfane tmux restore [--file P] [--no-agents] [--dry-run]` | 从最近或指定快照恢复缺失的 `tmux` 与 `Zellij` 会话/布局，并可恢复 claude/codex |
+| `starfane tmux backups` | 查看已保存的 `tmux` / `Zellij` 布局快照清单 |
 | `starfane migrate <session> --to <host> [--dir P] [--mode native\|handoff] [--sync rsync\|none] [--no-suspend] [--dry-run]` | 将活跃或休眠中的会话跨主机转移（支持 Native 原生无损续聊或 Handoff 交接 + `rsync` 代码同步） |
 | `starfane handoff --from A --to B` | 在两个会话之间投递结构化上下文交接包 |
 | `starfane pipeline new "<说明>"` | 解析自然语言阶段/模型绑定并拉起 Feature 工作流 |
@@ -498,13 +500,14 @@ cargo test -p starfane-tmux -- --include-ignored
 - [x] **飞书话题群「1 窗格 = 1 话题」控制面**：锚点状态卡原地 `patch` 更新（`/clear` 或重启续用原话题）、三档渐进式输出（短内联 / 中折叠 / 超长支持 `web` 翻页与直达 / `doc` 云文档 / `.md` 附件 / `cards` 分卡），以及单聊独立兜底助手与 `@机器人`/卡片输入回复
 
 ### v0.3 Phase 2 — 移动审批深度闭环与 6 平台统一话题演进 *(当前主线)*
-- [ ] **飞书交互审批、快捷控制与富媒体** — 权限确认/多选题/Write-in 卡片直答、线程快捷控盘（`/quota`/中断/休眠/唤醒/派发）、截图附件转发与 Web 通道可观测性
+- [x] **飞书交互审批、快捷控制与富媒体** — Card 2.0 权限确认/多选题/Write-in 回调、话题快捷指令（`/snap`、`/stop`、`/suspend`、`/wake`、`/quota`、`/spawn`）与锚点快捷按钮、图片/文件跨机暂存转发及 Web 控制台 `lark-cli` 通道诊断
 - [ ] **全平台统一话题与超长策略对齐** — 将「锚点卡 + 三档输出 + 原地分页/附件」模型扩展到 **QQ（OneBot 引用/合并转发/群文件）**、**企业微信**、**Telegram（Forum Topics）**、**Discord（Threads）** 与 **Slack（Channel Threads）**
 
-### v0.4 – v0.5+ — 跨机转移、额度补全与生态扩展 *(部分已交付 / 规划中)*
+### v0.4 – v0.5+ — 跨机转移、远程 Zellij 与生态扩展 *(部分已交付 / 规划中)*
 - [x] **跨主机对话转移（Session Migration）** — 支持结构化 Handoff 续聊与基于 Protobuf Wire Format 的路径无损重编码迁移（支持 `starfane migrate` CLI 与 Web「会话详情 -> 转移主机」向导）
+- [x] **远程 SSH `Zellij (0.44+)` 纳管与 KDL 布局备份** — 零额外 RTT 发现并控制远端 SSH `Zellij`（`[[nodes]]` `zellij_enabled` / `zellij_bin`）及本机 `Zellij` KDL 布局快照恢复（`starfane tmux backup | restore`）
 - [ ] **Claude & Codex 额度查询接入** — 复用已预留的 `QuotaProvider` 后端接口与统一看板
-- [ ] **Web Diff 批注 / `@file` 补全 / 全局检索** 与移动端扫码配对、远程 SSH `Zellij` 及预编译包分发（详情见 [docs/roadmap.md](docs/roadmap.md)）
+- [ ] **Web Diff 批注 / `@file` 补全 / 全局检索** 与移动端扫码配对及预编译包分发（详情见 [docs/roadmap.md](docs/roadmap.md)）
 
 ---
 

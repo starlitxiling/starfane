@@ -140,9 +140,9 @@ Most coding-agent orchestrators wrap providers in one-shot headless `exec` / `-p
 - **Zero Headless, BYO-`tmux` & `zellij` (0.44+)**: Keep your real, long-lived interactive `claude`, `codex`, and `agy` panes running in `tmux` or `zellij >= 0.44` via a unified `TerminalMux` abstraction—plus opt-in plain `shell` panes (monitors, scripts, dev terminals) via `[discovery] include_shell_panes = true`. `starfane` attaches unobtrusively via official hooks and stdio MCP, and spawns new interactive panes cleanly inside `~/.agent_session` (or any path you specify).
 - **Sub-10ms Hook Hot Path**: `starfane emit` is pure `std` Rust with zero async runtime startup overhead, posting events over a local Unix socket (`starfaned.sock`) and falling back to an on-disk spool if the daemon is restarting.
 - **Full History, Bilingual UI & Glyph-Safe Embedded Web Console**: Zero-build native ES Modules (`web/app.js` + `web/js/*.js`) with ETag `304` static serving, deployment-time UI language selection (`[web] lang = "zh" | "en"` or `starfane daemon --lang zh|en`, defaulting to `"zh"` with no in-UI switch clutter), cursor-paginated full conversation transcript (load earlier pages / load all), full terminal scrollback capture (`tmux capture-pane -S -` / `zellij dump-screen --full`) rendered in 200-line `content-visibility: auto` chunks, Prompt TOC, image paste dispatch, slash-command autocomplete, and automatic offscreen `<canvas>` Nerd Font probing + PUA compatibility glyph mapping (plus custom `[web] terminal_font` or `~/.config/starfane/fonts/terminal.woff2` / `.ttf` loading) to eliminate missing-glyph tofu boxes.
-- **Multi-Host Federation (`[[nodes]]`)**: Mix zero-install **SSH ControlMaster** hosts (`kind = "ssh"`) for remote servers/GPU containers with full **Peer `starfaned`** federation (`kind = "peer"`, multi-candidate outbound `endpoints` failover & transcript proxying) in one host-grouped sidebar with runtime host renaming (`POST /api/hosts/{id}/rename`).
-- **Opt-In Pluggable Notification Routing & Split Ownership**: Silent by default on fresh installs, 100% compatible with two-way `[feishu]` Card 2.0 via `lark-cli`, and extensible via `[[notifiers]]` (`feishu` multi-profile, `telegram` with forum topics, `discord` rich embeds, `slack` Incoming Webhook & Bot API Block Kit, `wecom` Group Robot, `qq` OneBot v11 / webhook gateway, `webhook`, `macos`) and `[[notify_routes]]` (plus secret-free project routing in `.starfane/team.toml`). **Split Ownership** (`node_local` vs `hub`) keeps work credentials isolated on local/peer hosts and prevents duplicate alerts.
-- **Native `tmux` Backup & Reboot Restore**: Built-in `[tmux.backup]` periodically saves deduplicated `tmux` session/window/split-layout snapshots, can auto-restore missing sessions on daemon start (`auto_restore_on_start = true`), and optionally re-launches `claude --resume` / `codex resume` sessions (`starfane tmux backup | restore | backups`).
+- **Multi-Host Federation (`[[nodes]]`)**: Mix zero-install **SSH ControlMaster** hosts (`kind = "ssh"`, including zero-extra-RTT remote `zellij >= 0.44` discovery & control via `zellij_enabled` / `zellij_bin`) with full **Peer `starfaned`** federation (`kind = "peer"`, multi-candidate outbound `endpoints` failover & transcript proxying) in one host-grouped sidebar with runtime host renaming (`POST /api/hosts/{id}/rename`).
+- **Opt-In Pluggable Notification Routing & Split Ownership**: Silent by default on fresh installs, 100% compatible with two-way `[feishu]` Card 2.0 via `lark-cli` (including interactive permission/multi-choice/Write-in approval cards, topic shortcut commands `/snap`/`/stop`/`/suspend`/`/wake`/`/quota`/`/spawn` + anchor quick actions, inbound `image`/`file`/`post`-image staging, and Web console consumer diagnostics), and extensible via `[[notifiers]]` (`feishu` multi-profile, `telegram` with forum topics, `discord` rich embeds, `slack` Incoming Webhook & Bot API Block Kit, `wecom` Group Robot, `qq` OneBot v11 / webhook gateway, `webhook`, `macos`) and `[[notify_routes]]` (plus secret-free project routing in `.starfane/team.toml`). **Split Ownership** (`node_local` vs `hub`) keeps work credentials isolated on local/peer hosts and prevents duplicate alerts.
+- **Native `tmux` & `Zellij` Backup & Reboot Restore**: Built-in `[tmux.backup]` periodically saves deduplicated `tmux` session/window/split-layout and local `Zellij` KDL layout snapshots, can auto-restore missing sessions on daemon start (`auto_restore_on_start = true`), and optionally re-launches `claude --resume` / `codex resume` sessions (`starfane tmux backup | restore | backups`).
 - **Swarm, Subagents & Evidence-Gated Playbooks**: Automatically folds native subagents and Swarm workers under parent sessions, surfaces live context-window utilization and generation throughput (`tok/s`), and provides **Feature Pipeline** (`Plan → Implement → Test & Review → Report`) and **Two-Speed Debug** (`Triage → Deep RCA`) with deterministic G1/G2/G3 verification.
 - **Network-Agnostic `AccessGate`**: Precompiled IPv4/IPv6 `allowed_cidrs`, exact & `*.suffix` wildcard `allowed_hosts` (reverse-proxy friendly), named `presets` (`easytier`, `tailscale`), and `[[web.scoped_tokens]]` (`read_only` viewer or peer federation tokens) while strictly rejecting untrusted LAN and public traffic with `403 Forbidden`.
 
@@ -404,6 +404,8 @@ display_name = "Local"          # Mutable at runtime via POST /api/hosts/{id}/re
 # display_name = "GPU Server"
 # kind = "ssh"
 # ssh_target = "ubuntu@gpu-box" # user@host or ~/.ssh/config alias
+# zellij_enabled = true         # Default true: zero-extra-RTT remote Zellij (>= 0.44) discovery/control
+# zellij_bin = "zellij"         # Optional remote zellij binary override (default: "zellij")
 # include_shell_panes = true
 # notify_ownership = "hub"      # Default for SSH nodes
 #
@@ -470,9 +472,9 @@ timeout_secs = 20
 | `starfane daemon [--detach \| --foreground]` | Run the `starfaned` control-plane daemon (`--port`, `--lang zh\|en`, `--web-dir` for UI hot-reload) |
 | `starfane web [--print-url] [--no-open]` | Open or print the Web console URL |
 | `starfane ls [--all] [--project P]` | List active tmux/zellij/remote sessions, models, context usage, throughput, and pipelines |
-| `starfane tmux backup [--force]` | Capture a tmux layout snapshot (`latest.json` + rolling archive, online or offline) |
-| `starfane tmux restore [--file P] [--no-agents] [--dry-run]` | Recreate missing tmux sessions/windows/splits and resume saved agent sessions |
-| `starfane tmux backups` | List saved tmux layout snapshots |
+| `starfane tmux backup [--force]` | Capture a `tmux` + local `Zellij` KDL layout snapshot (`latest.json` + rolling archive, online or offline) |
+| `starfane tmux restore [--file P] [--no-agents] [--dry-run]` | Recreate missing `tmux` & `Zellij` sessions/layouts and resume saved agent sessions |
+| `starfane tmux backups` | List saved `tmux` / `Zellij` layout snapshots |
 | `starfane migrate <session> --to <host> [--dir P] [--mode native\|handoff] [--sync rsync\|none] [--no-suspend] [--dry-run]` | Migrate a live or suspended session across hosts (Native state rewrite or Handoff + optional `rsync`) |
 | `starfane handoff --from A --to B` | Hand off a compact structured context packet between sessions |
 | `starfane pipeline new "<utterance>"` | Parse natural-language stage/model bindings and launch a `feature` pipeline |
@@ -540,13 +542,14 @@ See [docs/roadmap.md](docs/roadmap.md) for the full milestone breakdown. The cur
 - [x] **Feishu Topic-Per-Pane Console (`1 pane = 1 topic`)**: in-place `patch` anchor status card (reused across `/clear` or restarts), 3-tier progressive output (short inline / medium collapsed / oversized configurable `web` pagination + console deep-link, `doc` cloud document, `.md` attachment, or `cards`), plus dedicated P2P fallback assistant & topic `@bot`/card-form replies
 
 ### v0.3 Phase 2 — Interactive Mobile Approvals & 6-Platform Thread Parity *(Current Main Track)*
-- [ ] **Interactive Feishu Approvals, Controls & Rich Media** — Permission/multi-choice/Write-in cards, thread controls (`/quota`, interrupt, suspend/wake, spawn), screenshot/file roundtrip, and channel observability
+- [x] **Interactive Feishu Approvals, Controls & Rich Media** — Card 2.0 permission/multi-choice/Write-in callbacks, topic controls (`/snap`, `/stop`, `/suspend`, `/wake`, `/quota`, `/spawn`) + anchor quick actions, inbound `image`/`file`/`post` staging across local/SSH/Peer hosts, and Web console `lark-cli` consumer & delivery diagnostics
 - [ ] **Unified Thread & Overflow Model Across 6 Platforms** — Bring the same anchor + 3-tier + pagination/attachment model to **QQ (OneBot quote/forward-msg/file)**, **WeCom**, **Telegram (Forum Topics)**, **Discord (Forum/Text Threads)**, and **Slack (Channel Threads)**
 
-### v0.4 – v0.5+ — Cross-Host Migration, Multi-Agent Quotas & Ecosystem *(In Progress / Planned)*
+### v0.4 – v0.5+ — Cross-Host Migration, Remote Zellij & Ecosystem *(In Progress / Planned)*
 - [x] **Cross-Host Session Migration** — Clean Handoff resume plus lossless Protobuf wire-format path re-encoding for native session transfer across machines (`starfane migrate` + Web UI Session Details -> Migrate wizard)
+- [x] **Remote SSH `Zellij (0.44+)` & KDL Layout Backup** — Zero-extra-RTT SSH `Zellij` discovery/control (`[[nodes]]` `zellij_enabled` / `zellij_bin`) and local `Zellij` KDL layout snapshot & reboot restore (`starfane tmux backup | restore`)
 - [ ] **Claude & Codex On-Demand Quota Providers** — Wire account quota fetchers into the existing `QuotaProvider` interface
-- [ ] **Web Git Diff Review, `@file` Autocomplete, Cross-Host Search**, QR pairing, remote SSH `Zellij`, and pre-built binaries (see [docs/roadmap.md](docs/roadmap.md))
+- [ ] **Web Git Diff Review, `@file` Autocomplete, Cross-Host Search**, QR pairing, and pre-built binaries (see [docs/roadmap.md](docs/roadmap.md))
 
 ---
 
