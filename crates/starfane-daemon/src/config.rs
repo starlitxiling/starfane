@@ -1037,6 +1037,10 @@ fn default_true() -> bool {
     true
 }
 
+fn default_zellij_bin() -> String {
+    "zellij".into()
+}
+
 pub const DEFAULT_SSH_CONNECT_TIMEOUT_SECS: u64 = 5;
 
 /// Remote federated host entry (`[[nodes]]`) supporting mixed zero-install SSH and peer `starfaned`.
@@ -1065,6 +1069,12 @@ pub struct NodeConfig {
     pub push_watch: bool,
     pub tmux_bin: String,
     pub tmux_socket: String,
+    /// Enable remote Zellij session discovery and control over SSH (default `true`).
+    #[serde(default = "default_true")]
+    pub zellij_enabled: bool,
+    /// Remote `zellij` binary override for SSH nodes (default `"zellij"`).
+    #[serde(default = "default_zellij_bin")]
+    pub zellij_bin: String,
     /// Optional remote `claude` binary override for SSH spawns (empty defaults to `"claude"`).
     pub claude_bin: String,
     /// Optional remote `codex` binary override for SSH spawns (empty defaults to `"codex"`).
@@ -1100,6 +1110,8 @@ impl Default for NodeConfig {
             push_watch: true,
             tmux_bin: "tmux".into(),
             tmux_socket: String::new(),
+            zellij_enabled: true,
+            zellij_bin: default_zellij_bin(),
             claude_bin: String::new(),
             codex_bin: String::new(),
             agy_bin: String::new(),
@@ -1162,6 +1174,10 @@ impl NodeConfig {
                     return Err(format!("ssh node {id:?} connect_timeout_secs must be >= 1"));
                 }
                 validate_no_control_chars(&format!("ssh node {id:?} ssh_bin"), &self.ssh_bin)?;
+                validate_no_control_chars(
+                    &format!("ssh node {id:?} zellij_bin"),
+                    &self.zellij_bin,
+                )?;
                 validate_no_control_chars(
                     &format!("ssh node {id:?} claude_bin"),
                     &self.claude_bin,
@@ -2267,6 +2283,8 @@ ssh_target = "ubuntu@gpu-a"
         assert_eq!(node.connect_timeout_secs, DEFAULT_SSH_CONNECT_TIMEOUT_SECS);
         assert!(node.compression);
         assert!(node.push_watch);
+        assert!(node.zellij_enabled);
+        assert_eq!(node.zellij_bin, "zellij");
         assert!(!node.include_shell_panes);
         assert_eq!(node.agent_bin(starfane_proto::AgentKind::Claude), "claude");
         assert_eq!(node.agent_bin(starfane_proto::AgentKind::Codex), "codex");
@@ -2676,5 +2694,50 @@ mention_in_topic_replies = false
                 "expected mention_open_ids error for {bad_entry}: {err}"
             );
         }
+    }
+
+    #[test]
+    fn ssh_node_zellij_config_defaults_and_overrides() {
+        let def_node = NodeConfig::default();
+        assert!(def_node.zellij_enabled);
+        assert_eq!(def_node.zellij_bin, "zellij");
+
+        let cfg: StarfaneConfig = toml::from_str(
+            r#"
+[[nodes]]
+id = "gpu-default"
+kind = "ssh"
+ssh_target = "ubuntu@gpu-default"
+
+[[nodes]]
+id = "gpu-custom"
+kind = "ssh"
+ssh_target = "ubuntu@gpu-custom"
+zellij_enabled = false
+zellij_bin = "/opt/homebrew/bin/zellij"
+"#,
+        )
+        .unwrap();
+        cfg.validate().unwrap();
+
+        let n0 = &cfg.nodes[0];
+        assert!(n0.zellij_enabled);
+        assert_eq!(n0.zellij_bin, "zellij");
+
+        let n1 = &cfg.nodes[1];
+        assert!(!n1.zellij_enabled);
+        assert_eq!(n1.zellij_bin, "/opt/homebrew/bin/zellij");
+
+        let bad: StarfaneConfig = toml::from_str(
+            r#"
+[[nodes]]
+id = "gpu-bad-zj"
+kind = "ssh"
+ssh_target = "ubuntu@gpu-bad-zj"
+zellij_bin = "zellij\nbad"
+"#,
+        )
+        .unwrap();
+        assert!(bad.validate().is_err());
     }
 }

@@ -30,7 +30,10 @@ use crate::{FocusOutcome, SpawnWindow, DEFAULT_DETACHED_SESSION};
 use serde::Deserialize;
 use starfane_proto::PaneId;
 use std::collections::HashMap;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -38,6 +41,100 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 pub const MIN_ZELLIJ_VERSION: (u32, u32) = (0, 44);
 const SESSION_INIT_WAIT: Duration = Duration::from_secs(3);
 const SESSION_INIT_POLL: Duration = Duration::from_millis(50);
+static LAYOUT_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Validate a Zellij session name: non-empty, no leading `-`, no path/prefix delimiters or whitespace.
+fn validate_zellij_session_name(session: &str) -> Result<(), TmuxError> {
+    if session.is_empty()
+        || session.starts_with('-')
+        || session
+            .chars()
+            .any(|c| matches!(c, '/' | ':' | '\\') || c.is_whitespace() || c.is_control())
+    {
+        return Err(TmuxError::InvalidRequest(format!(
+            "bad zellij session name {session:?}"
+        )));
+    }
+    Ok(())
+}
+
+/// Drop-cleaned private (`0o600`) temporary KDL layout file under `std::env::temp_dir()`.
+struct TempLayoutFile {
+    path: PathBuf,
+}
+
+impl TempLayoutFile {
+    fn create(layout_kdl: &str) -> Result<Self, TmuxError> {
+        let dir = std::env::temp_dir();
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let pid = std::process::id();
+        for _ in 0..16 {
+            let seq = LAYOUT_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let path = dir.join(format!("starfane-zj-layout-{pid}-{nanos:x}-{seq}.kdl"));
+            let open_res = {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::OpenOptionsExt;
+                    OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .mode(0o600)
+                        .open(&path)
+                }
+                #[cfg(not(unix))]
+                {
+                    OpenOptions::new().write(true).create_new(true).open(&path)
+                }
+            };
+            match open_res {
+                Ok(mut file) => {
+                    if let Err(source) = file
+                        .write_all(layout_kdl.as_bytes())
+                        .and_then(|_| file.sync_all())
+                    {
+                        let _ = fs::remove_file(&path);
+                        return Err(TmuxError::Io {
+                            what: format!("write temp zellij layout {}", path.display()),
+                            source,
+                        });
+                    }
+                    return Ok(Self { path });
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(source) => {
+                    return Err(TmuxError::Io {
+                        what: format!("create temp zellij layout {}", path.display()),
+                        source,
+                    });
+                }
+            }
+        }
+        Err(TmuxError::Io {
+            what: "create unique temp zellij layout file".into(),
+            source: std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                "exhausted unique temp layout file attempts",
+            ),
+        })
+    }
+}
+
+impl Drop for TempLayoutFile {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ZellijPaneSnapshot {
+    pub pane_id: String,
+    pub title: String,
+    pub cwd: Option<String>,
+    pub command: Option<String>,
+}
 
 #[derive(Debug, Clone)]
 pub struct ZellijMux {
@@ -104,13 +201,7 @@ impl ZellijMux {
         })
     }
 
-    fn ensure_session(&self, session: &str) -> Result<(), TmuxError> {
-        let existing = self.list_sessions().unwrap_or_default();
-        if existing.iter().any(|s| s == session) {
-            return Ok(());
-        }
-        let args = vec!["attach".to_string(), "-b".to_string(), session.to_string()];
-        self.run_raw(&args, None)?;
+    fn wait_for_session_ready(&self, session: &str) {
         let deadline = Instant::now() + SESSION_INIT_WAIT;
         let probe_args = vec![
             "list-panes".to_string(),
@@ -119,13 +210,100 @@ impl ZellijMux {
         ];
         while Instant::now() < deadline {
             if let Ok(out) = self.run_session_action(session, &probe_args) {
-                if !out.trim().is_empty() {
-                    return Ok(());
+                let t = out.trim();
+                if !t.is_empty() && t != "[]" {
+                    return;
                 }
             }
             thread::sleep(SESSION_INIT_POLL);
         }
+    }
+
+    fn ensure_session(&self, session: &str) -> Result<(), TmuxError> {
+        let existing = self.list_sessions().unwrap_or_default();
+        if existing.iter().any(|s| s == session) {
+            return Ok(());
+        }
+        let args = vec!["attach".to_string(), "-b".to_string(), session.to_string()];
+        self.run_raw(&args, None)?;
+        self.wait_for_session_ready(session);
         Ok(())
+    }
+
+    /// Dump the active KDL layout of `session` via `zellij --session <session> action dump-layout`.
+    pub fn dump_layout(&self, session: &str) -> Result<String, TmuxError> {
+        validate_zellij_session_name(session)?;
+        self.run_raw(
+            &[
+                "--session".to_string(),
+                session.to_string(),
+                "action".to_string(),
+                "dump-layout".to_string(),
+            ],
+            None,
+        )
+    }
+
+    /// Create a detached Zellij session named `session` from `layout_kdl` without blocking
+    /// on an interactive TTY.
+    ///
+    /// Writes `layout_kdl` to a unique private (`0o600`) temporary file under
+    /// `std::env::temp_dir()` guarded by a drop-cleanup guard, invokes
+    /// `zellij --new-session-with-layout <file> attach -b <session>` on local transports (or
+    /// `zellij --layout-string <kdl> attach -b <session>` on remote SSH transports), and waits
+    /// until the background session initializes before releasing the temp file guard.
+    pub fn restore_session_with_layout(
+        &self,
+        session: &str,
+        layout_kdl: &str,
+    ) -> Result<(), TmuxError> {
+        validate_zellij_session_name(session)?;
+        if layout_kdl.trim().is_empty() {
+            return Err(TmuxError::InvalidRequest(
+                "zellij layout_kdl cannot be empty".into(),
+            ));
+        }
+        let tmp_guard = TempLayoutFile::create(layout_kdl)?;
+        let args = if self.transport.is_local() {
+            vec![
+                "--new-session-with-layout".to_string(),
+                tmp_guard.path.to_string_lossy().into_owned(),
+                "attach".to_string(),
+                "-b".to_string(),
+                session.to_string(),
+            ]
+        } else {
+            vec![
+                "--layout-string".to_string(),
+                layout_kdl.to_string(),
+                "attach".to_string(),
+                "-b".to_string(),
+                session.to_string(),
+            ]
+        };
+        self.run_raw(&args, None)?;
+        // Keep the temp layout file alive until the detached background server finishes
+        // spawning panes from it (preventing silent fallback to Zellij's default layout).
+        self.wait_for_session_ready(session);
+        drop(tmp_guard);
+        Ok(())
+    }
+
+    /// Capture non-plugin, live pane snapshots for a single Zellij session (`list-panes --all --json`).
+    pub(crate) fn list_session_pane_snapshots(
+        &self,
+        session: &str,
+    ) -> Result<Vec<ZellijPaneSnapshot>, TmuxError> {
+        validate_zellij_session_name(session)?;
+        let raw = self.run_session_action(
+            session,
+            &[
+                "list-panes".to_string(),
+                "--all".to_string(),
+                "--json".to_string(),
+            ],
+        )?;
+        parse_zellij_pane_snapshots(session, &raw)
     }
 
     /// Kill and delete a session (intended for sandbox tests).
@@ -409,11 +587,7 @@ impl TerminalMux for ZellijMux {
             .target_session
             .clone()
             .unwrap_or_else(|| DEFAULT_DETACHED_SESSION.to_string());
-        if session.is_empty() || session.contains(['/', ':']) {
-            return Err(TmuxError::InvalidRequest(format!(
-                "bad zellij session name {session:?}"
-            )));
-        }
+        validate_zellij_session_name(&session)?;
         let may_create = req.create_session || req.target_session.is_none();
         if may_create {
             self.ensure_session(&session)?;
@@ -566,7 +740,7 @@ impl TerminalMux for ZellijMux {
     }
 
     fn dump_layout(&self, session: &str) -> Result<String, TmuxError> {
-        self.run_session_action(session, &["dump-layout".to_string()])
+        ZellijMux::dump_layout(self, session)
     }
 }
 
@@ -692,6 +866,63 @@ struct RawZellijPane {
     tab_name: String,
 }
 
+impl RawZellijPane {
+    fn extract_command(&self) -> Option<String> {
+        self.pane_command
+            .as_ref()
+            .filter(|s| !s.trim().is_empty())
+            .cloned()
+            .or_else(|| {
+                self.command_state
+                    .as_ref()
+                    .and_then(|cs| cs.running.as_ref())
+                    .and_then(|r| r.command.as_ref())
+                    .map(|c| c.text.clone())
+                    .filter(|s| !s.trim().is_empty())
+            })
+            .or_else(|| {
+                self.terminal_command
+                    .as_ref()
+                    .filter(|s| !s.trim().is_empty())
+                    .cloned()
+            })
+    }
+
+    fn extract_cwd(&self) -> Option<String> {
+        self.pane_cwd
+            .as_ref()
+            .filter(|s| !s.trim().is_empty())
+            .cloned()
+            .or_else(|| {
+                self.command_state
+                    .as_ref()
+                    .and_then(|cs| cs.cwd.clone())
+                    .filter(|s| !s.trim().is_empty())
+            })
+    }
+}
+
+pub(crate) fn parse_zellij_pane_snapshots(
+    session_name: &str,
+    raw: &str,
+) -> Result<Vec<ZellijPaneSnapshot>, TmuxError> {
+    if raw.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+    let items: Vec<RawZellijPane> = serde_json::from_str(raw)
+        .map_err(|e| TmuxError::Parse(format!("zellij panes json: {e}")))?;
+    Ok(items
+        .into_iter()
+        .filter(|p| !p.is_plugin && !p.exited)
+        .map(|p| ZellijPaneSnapshot {
+            pane_id: format!("zj:{session_name}/{}", p.id),
+            title: p.title.clone(),
+            cwd: p.extract_cwd(),
+            command: p.extract_command(),
+        })
+        .collect())
+}
+
 pub fn parse_zellij_tabs_json(raw: &str) -> Result<HashMap<u32, ZellijTabInfo>, TmuxError> {
     if raw.trim().is_empty() {
         return Ok(HashMap::new());
@@ -726,29 +957,8 @@ pub fn parse_zellij_panes_json(
             *slot += 1;
             cur
         };
-        let current_command = p
-            .pane_command
-            .filter(|s| !s.trim().is_empty())
-            .or_else(|| {
-                p.command_state
-                    .as_ref()
-                    .and_then(|cs| cs.running.as_ref())
-                    .and_then(|r| r.command.as_ref())
-                    .map(|c| c.text.clone())
-                    .filter(|s| !s.trim().is_empty())
-            })
-            .or_else(|| p.terminal_command.filter(|s| !s.trim().is_empty()))
-            .unwrap_or_default();
-        let current_path = p
-            .pane_cwd
-            .filter(|s| !s.trim().is_empty())
-            .or_else(|| {
-                p.command_state
-                    .as_ref()
-                    .and_then(|cs| cs.cwd.clone())
-                    .filter(|s| !s.trim().is_empty())
-            })
-            .unwrap_or_default();
+        let current_command = p.extract_command().unwrap_or_default();
+        let current_path = p.extract_cwd().unwrap_or_default();
         let (cursor_x, cursor_y) = p
             .cursor_coordinates_in_pane
             .map(|[x, y]| (x, y))
@@ -1562,6 +1772,172 @@ mod tests {
         let layout = zj.dump_layout(&sess).expect("dump_layout");
         assert!(!layout.trim().is_empty());
 
+        let custom_layout =
+            "layout {\n  tab name=\"restored-tab\" {\n    pane name=\"restored-pane\"\n  }\n}\n";
+        let restored_sess = format!("sf-zj-restored-{}", std::process::id());
+        let _ = zj.delete_session(&restored_sess);
+        zj.restore_session_with_layout(&restored_sess, custom_layout)
+            .expect("restore_session_with_layout");
+        let restored_layout = zj
+            .dump_layout(&restored_sess)
+            .expect("dump restored layout");
+        assert!(
+            restored_layout.contains("restored-tab"),
+            "restored layout missing custom tab: {restored_layout:?}"
+        );
+        let _ = zj.delete_session(&restored_sess);
+
         let _ = zj.delete_session(&sess);
+    }
+
+    #[test]
+    fn dump_layout_and_restore_session_with_layout_validate_and_clean_up_temp_file() {
+        use crate::exec::ExecOutput;
+        use std::path::Path;
+        use std::sync::Mutex;
+
+        #[derive(Debug)]
+        struct LayoutExec {
+            is_local_flag: bool,
+            calls: Mutex<Vec<Vec<String>>>,
+            observed_tmp_path: Mutex<Option<PathBuf>>,
+            observed_mode: Mutex<Option<u32>>,
+            observed_content: Mutex<Option<String>>,
+            dump_reply: String,
+        }
+        impl ExecTransport for LayoutExec {
+            fn run(
+                &self,
+                _bin: &Path,
+                args: &[String],
+                _stdin: Option<&[u8]>,
+            ) -> Result<ExecOutput, TmuxError> {
+                self.calls.lock().unwrap().push(args.to_vec());
+                if args.first().map(String::as_str) == Some("--new-session-with-layout") {
+                    let path = PathBuf::from(&args[1]);
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+                        *self.observed_mode.lock().unwrap() = Some(mode);
+                    }
+                    *self.observed_content.lock().unwrap() =
+                        Some(std::fs::read_to_string(&path).unwrap());
+                    *self.observed_tmp_path.lock().unwrap() = Some(path);
+                }
+                let stdout = if args.contains(&"dump-layout".to_string()) {
+                    self.dump_reply.clone()
+                } else if args.contains(&"list-panes".to_string()) {
+                    r#"[{"id":0,"is_plugin":false}]"#.to_string()
+                } else {
+                    String::new()
+                };
+                Ok(ExecOutput {
+                    stdout,
+                    stderr: String::new(),
+                    success: true,
+                    code: Some(0),
+                })
+            }
+            fn run_shell(&self, _script: &str) -> Result<ExecOutput, TmuxError> {
+                unreachable!()
+            }
+            fn run_shell_bytes(
+                &self,
+                _script: &str,
+                _stdin: Option<&[u8]>,
+                _timeout: Duration,
+            ) -> Result<crate::exec::ExecBytesOutput, TmuxError> {
+                unreachable!()
+            }
+            fn is_local(&self) -> bool {
+                self.is_local_flag
+            }
+        }
+
+        let kdl = "layout {\n  tab name=\"main\" {\n    pane\n  }\n}\n";
+        let exec = Arc::new(LayoutExec {
+            is_local_flag: true,
+            calls: Mutex::new(Vec::new()),
+            observed_tmp_path: Mutex::new(None),
+            observed_mode: Mutex::new(None),
+            observed_content: Mutex::new(None),
+            dump_reply: kdl.into(),
+        });
+        let zj = ZellijMux::with_transport(PathBuf::from("zellij"), exec.clone());
+
+        // Validation guards on both dump_layout and restore_session_with_layout.
+        for bad_sess in ["", "-leading", "a/b", "a:b", "has space", "a\\b"] {
+            assert!(matches!(
+                zj.dump_layout(bad_sess),
+                Err(TmuxError::InvalidRequest(_))
+            ));
+            assert!(matches!(
+                zj.restore_session_with_layout(bad_sess, kdl),
+                Err(TmuxError::InvalidRequest(_))
+            ));
+        }
+        assert!(matches!(
+            zj.restore_session_with_layout("work", "   \n "),
+            Err(TmuxError::InvalidRequest(_))
+        ));
+        assert!(exec.calls.lock().unwrap().is_empty());
+
+        // dump_layout passes `--session <S> action dump-layout`.
+        let dumped = zj.dump_layout("work").unwrap();
+        assert_eq!(dumped, kdl);
+
+        // Local restore writes 0o600 temp file under temp_dir(), uses `--new-session-with-layout <file> attach -b <S>`,
+        // and cleans up the temp file via Drop.
+        zj.restore_session_with_layout("work", kdl).unwrap();
+        let tmp_path = exec
+            .observed_tmp_path
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("temp layout path observed");
+        assert!(tmp_path.starts_with(std::env::temp_dir()));
+        assert!(
+            !tmp_path.exists(),
+            "Drop guard must delete temp layout file {}",
+            tmp_path.display()
+        );
+        #[cfg(unix)]
+        assert_eq!(*exec.observed_mode.lock().unwrap(), Some(0o600));
+        assert_eq!(exec.observed_content.lock().unwrap().as_deref(), Some(kdl));
+
+        let calls = exec.calls.lock().unwrap();
+        assert_eq!(calls[0], vec!["--session", "work", "action", "dump-layout"]);
+        assert_eq!(
+            calls[1],
+            vec![
+                "--new-session-with-layout",
+                &tmp_path.to_string_lossy(),
+                "attach",
+                "-b",
+                "work"
+            ]
+        );
+        assert_eq!(
+            calls[2],
+            vec!["-s", "work", "action", "list-panes", "--all", "--json"]
+        );
+
+        // Remote transport passes `--layout-string <kdl> attach -b <S>` directly.
+        let remote_exec = Arc::new(LayoutExec {
+            is_local_flag: false,
+            calls: Mutex::new(Vec::new()),
+            observed_tmp_path: Mutex::new(None),
+            observed_mode: Mutex::new(None),
+            observed_content: Mutex::new(None),
+            dump_reply: String::new(),
+        });
+        let zj_remote = ZellijMux::with_transport(PathBuf::from("zellij"), remote_exec.clone());
+        zj_remote.restore_session_with_layout("work", kdl).unwrap();
+        let rcalls = remote_exec.calls.lock().unwrap();
+        assert_eq!(
+            rcalls[0],
+            vec!["--layout-string", kdl, "attach", "-b", "work"]
+        );
     }
 }

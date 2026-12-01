@@ -3,7 +3,8 @@
 
 use crate::error::TmuxError;
 use crate::model::{ClientInfo, PaneInfo, WindowInfo};
-use crate::Tmux;
+use crate::mux::TerminalMux;
+use crate::{Tmux, ZellijMux};
 use serde::{Deserialize, Serialize};
 use starfane_proto::{AgentKind, PaneId};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -28,6 +29,34 @@ pub struct TmuxBackupSnapshot {
     pub active_session: Option<String>,
     #[serde(default)]
     pub sessions: Vec<SavedSession>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub zellij_sessions: Vec<SavedZellijSession>,
+}
+
+/// Optional per-pane metadata captured alongside a Zellij session layout snapshot.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavedZellijPaneHint {
+    pub pane_id: String,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<AgentKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
+}
+
+/// Captured Zellij session layout (KDL) plus live pane/agent metadata.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavedZellijSession {
+    pub name: String,
+    pub layout_kdl: String,
+    #[serde(default)]
+    pub pane_count: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub panes: Vec<SavedZellijPaneHint>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -87,6 +116,8 @@ pub struct BackupSaveOutcome {
     pub window_count: usize,
     pub pane_count: usize,
     pub resumable_agent_count: usize,
+    #[serde(default)]
+    pub zellij_session_count: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -98,6 +129,8 @@ pub struct SnapshotSummary {
     pub window_count: usize,
     pub pane_count: usize,
     pub resumable_agent_count: usize,
+    #[serde(default)]
+    pub zellij_session_count: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -136,6 +169,12 @@ pub struct RestoreReport {
     pub resumed_agents: Vec<ResumedAgentInfo>,
     #[serde(default)]
     pub warnings: Vec<String>,
+    #[serde(default)]
+    pub restored_zellij_sessions: Vec<String>,
+    #[serde(default)]
+    pub skipped_zellij_sessions: Vec<String>,
+    #[serde(default)]
+    pub zellij_warnings: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -150,11 +189,12 @@ pub struct ResumedAgentInfo {
 }
 
 impl TmuxBackupSnapshot {
-    /// True when layout, directories, active flags, and agent/resume metadata match `other`.
+    /// True when layout, directories, active flags, Zellij layouts, and agent/resume metadata match `other`.
     pub fn same_topology(&self, other: &Self) -> bool {
         self.v == other.v
             && self.active_session == other.active_session
             && self.sessions == other.sessions
+            && self.zellij_sessions == other.zellij_sessions
     }
 
     pub fn window_count(&self) -> usize {
@@ -170,7 +210,8 @@ impl TmuxBackupSnapshot {
     }
 
     pub fn resumable_agent_count(&self) -> usize {
-        self.sessions
+        let tmux_agents = self
+            .sessions
             .iter()
             .flat_map(|s| s.windows.iter())
             .flat_map(|w| w.panes.iter())
@@ -179,7 +220,18 @@ impl TmuxBackupSnapshot {
                     .is_some_and(|a| matches!(a, AgentKind::Claude | AgentKind::Codex))
                     && p.resume_id.as_deref().is_some_and(validate_resume_id)
             })
-            .count()
+            .count();
+        let zellij_agents = self
+            .zellij_sessions
+            .iter()
+            .flat_map(|s| s.panes.iter())
+            .filter(|p| {
+                p.agent
+                    .is_some_and(|a| matches!(a, AgentKind::Claude | AgentKind::Codex))
+                    && p.resume_id.as_deref().is_some_and(validate_resume_id)
+            })
+            .count();
+        tmux_agents + zellij_agents
     }
 }
 
@@ -370,6 +422,7 @@ pub fn build_snapshot(
         created_ms: now_ms,
         active_session,
         sessions,
+        zellij_sessions: Vec::new(),
     }
 }
 
@@ -432,12 +485,13 @@ fn summarize_snapshot(path: &Path, snap: &TmuxBackupSnapshot) -> SnapshotSummary
         window_count: snap.window_count(),
         pane_count: snap.pane_count(),
         resumable_agent_count: snap.resumable_agent_count(),
+        zellij_session_count: snap.zellij_sessions.len(),
     }
 }
 
 /// Save `snap` atomically into `dir`, updating `latest.json` and pruning old `snapshot-*.json` files.
-/// Refuses to overwrite `latest.json` with an empty snapshot (`sessions.is_empty()`), and skips
-/// identical topologies unless `force` is true.
+/// Refuses to overwrite `latest.json` with an empty snapshot (`sessions.is_empty() && zellij_sessions.is_empty()`),
+/// and skips identical topologies unless `force` is true.
 pub fn save_snapshot_to_dir(
     dir: &Path,
     snap: &TmuxBackupSnapshot,
@@ -449,8 +503,9 @@ pub fn save_snapshot_to_dir(
     let window_count = snap.window_count();
     let pane_count = snap.pane_count();
     let resumable_agent_count = snap.resumable_agent_count();
+    let zellij_session_count = snap.zellij_sessions.len();
 
-    if snap.sessions.is_empty() {
+    if snap.sessions.is_empty() && snap.zellij_sessions.is_empty() {
         return Ok(BackupSaveOutcome {
             saved: false,
             skipped_reason: Some("empty_tmux".to_string()),
@@ -460,6 +515,7 @@ pub fn save_snapshot_to_dir(
             window_count,
             pane_count,
             resumable_agent_count,
+            zellij_session_count,
         });
     }
 
@@ -475,6 +531,7 @@ pub fn save_snapshot_to_dir(
                     window_count,
                     pane_count,
                     resumable_agent_count,
+                    zellij_session_count,
                 });
             }
         }
@@ -502,6 +559,7 @@ pub fn save_snapshot_to_dir(
         window_count,
         pane_count,
         resumable_agent_count,
+        zellij_session_count,
     })
 }
 
@@ -598,6 +656,9 @@ impl Tmux {
             restored_panes: 0,
             resumed_agents: Vec::new(),
             warnings: Vec::new(),
+            restored_zellij_sessions: Vec::new(),
+            skipped_zellij_sessions: Vec::new(),
+            zellij_warnings: Vec::new(),
         };
         let mut pending_resumes: Vec<PendingResume> = Vec::new();
 
@@ -784,6 +845,130 @@ impl Tmux {
     }
 }
 
+fn stderr_means_zellij_session_gone(stderr: &str) -> bool {
+    let lower = stderr.to_ascii_lowercase();
+    lower.contains("no session")
+        || lower.contains("not found")
+        || lower.contains("does not exist")
+        || lower.contains("no active zellij sessions")
+}
+
+/// Capture active Zellij sessions' KDL layouts and pane/agent hints for backup snapshots.
+pub fn capture_zellij_backup_sessions(
+    zellij: &ZellijMux,
+    hints: &HashMap<PaneId, PaneAgentHint>,
+) -> Result<Vec<SavedZellijSession>, TmuxError> {
+    let mut session_names = zellij.list_sessions()?;
+    session_names.sort();
+    session_names.dedup();
+    let mut saved = Vec::with_capacity(session_names.len());
+    for name in session_names {
+        let layout_kdl = match zellij.dump_layout(&name) {
+            Ok(kdl) => kdl,
+            Err(TmuxError::Command { ref stderr, .. })
+                if stderr_means_zellij_session_gone(stderr) =>
+            {
+                continue;
+            }
+            Err(e) => return Err(e),
+        };
+        if layout_kdl.trim().is_empty() {
+            continue;
+        }
+        let mut pane_snaps = zellij
+            .list_session_pane_snapshots(&name)
+            .unwrap_or_default();
+        pane_snaps.sort_by(|a, b| a.pane_id.cmp(&b.pane_id));
+        let panes: Vec<SavedZellijPaneHint> = pane_snaps
+            .into_iter()
+            .map(|p| {
+                let hint = hints.get(&PaneId::new(&p.pane_id));
+                let resume_id = hint
+                    .and_then(|h| h.resume_id.as_deref())
+                    .map(str::trim)
+                    .filter(|id| validate_resume_id(id))
+                    .map(str::to_string);
+                SavedZellijPaneHint {
+                    pane_id: p.pane_id,
+                    title: p.title,
+                    cwd: p.cwd,
+                    agent: hint.map(|h| h.agent),
+                    resume_id,
+                    command: p.command,
+                }
+            })
+            .collect();
+        let pane_count = panes.len();
+        saved.push(SavedZellijSession {
+            name,
+            layout_kdl,
+            pane_count,
+            panes,
+        });
+    }
+    Ok(saved)
+}
+
+/// Restore saved Zellij sessions non-destructively using their captured KDL layouts.
+///
+/// Respects `opts.dry_run`, skips sessions that are already live, and never kills existing
+/// sessions. Returns `(restored_zellij_sessions, skipped_zellij_sessions, zellij_warnings)`.
+pub fn restore_zellij_sessions(
+    zellij: &ZellijMux,
+    saved: &[SavedZellijSession],
+    opts: &RestoreOptions,
+) -> (Vec<String>, Vec<String>, Vec<String>) {
+    if saved.is_empty() {
+        return (Vec::new(), Vec::new(), Vec::new());
+    }
+    let mut restored = Vec::new();
+    let mut skipped = Vec::new();
+    let mut warnings = Vec::new();
+
+    let mut live: HashSet<String> = match zellij.list_sessions() {
+        Ok(list) => list.into_iter().collect(),
+        Err(e) => {
+            warnings.push(format!("zellij list-sessions failed: {e}"));
+            if !opts.dry_run {
+                return (restored, skipped, warnings);
+            }
+            HashSet::new()
+        }
+    };
+
+    for sess in saved {
+        let name = sess.name.trim();
+        if name.is_empty() {
+            warnings.push("skipped saved zellij session with empty name".to_string());
+            continue;
+        }
+        if live.contains(name) {
+            skipped.push(name.to_string());
+            continue;
+        }
+        if sess.layout_kdl.trim().is_empty() {
+            warnings.push(format!("skipped zellij session {name:?}: empty layout_kdl"));
+            continue;
+        }
+        if opts.dry_run {
+            restored.push(name.to_string());
+            live.insert(name.to_string());
+            continue;
+        }
+        match zellij.restore_session_with_layout(name, &sess.layout_kdl) {
+            Ok(()) => {
+                restored.push(name.to_string());
+                live.insert(name.to_string());
+            }
+            Err(e) => {
+                warnings.push(format!("failed to restore zellij session {name:?}: {e}"));
+            }
+        }
+    }
+
+    (restored, skipped, warnings)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -907,6 +1092,7 @@ mod tests {
                     }],
                 }],
             }],
+            zellij_sessions: Vec::new(),
         };
         let out1 = save_snapshot_to_dir(&dir, &s1, 2, false).unwrap();
         assert!(out1.saved);
@@ -917,6 +1103,7 @@ mod tests {
             created_ms: 2000,
             active_session: None,
             sessions: Vec::new(),
+            zellij_sessions: Vec::new(),
         };
         let out_empty = save_snapshot_to_dir(&dir, &empty, 2, true).unwrap();
         assert!(!out_empty.saved);
@@ -971,5 +1158,268 @@ mod tests {
         );
         assert!(build_resume_command(AgentKind::Codex, "uuid;evil", &opts).is_none());
         assert!(build_resume_command(AgentKind::Agy, "uuid-456", &opts).is_none());
+    }
+
+    #[test]
+    fn legacy_snapshot_json_deserializes_and_same_topology_tracks_zellij() {
+        let legacy_snap_json = r#"{
+            "v": 1,
+            "created_ms": 123456,
+            "active_session": "work",
+            "sessions": [{
+                "name": "work",
+                "active_window_index": 0,
+                "windows": [{
+                    "index": 0,
+                    "name": "main",
+                    "layout": "",
+                    "active": true,
+                    "panes": [{ "index": 0, "cwd": "/tmp", "command": "zsh", "active": true }]
+                }]
+            }]
+        }"#;
+        let snap: TmuxBackupSnapshot = serde_json::from_str(legacy_snap_json).unwrap();
+        assert!(snap.zellij_sessions.is_empty());
+
+        let legacy_summary_json = r#"{
+            "file_name": "snapshot-1.json",
+            "path": "/tmp/snapshot-1.json",
+            "created_ms": 1,
+            "session_count": 1,
+            "window_count": 1,
+            "pane_count": 1,
+            "resumable_agent_count": 0
+        }"#;
+        let summary: SnapshotSummary = serde_json::from_str(legacy_summary_json).unwrap();
+        assert_eq!(summary.zellij_session_count, 0);
+
+        let legacy_outcome_json = r#"{
+            "saved": true,
+            "latest_path": "/tmp/latest.json",
+            "session_count": 1,
+            "window_count": 1,
+            "pane_count": 1,
+            "resumable_agent_count": 0
+        }"#;
+        let outcome: BackupSaveOutcome = serde_json::from_str(legacy_outcome_json).unwrap();
+        assert_eq!(outcome.zellij_session_count, 0);
+
+        let legacy_report_json = r#"{
+            "dry_run": false,
+            "restored_sessions": ["work"],
+            "skipped_sessions": [],
+            "restored_windows": 1,
+            "restored_panes": 1
+        }"#;
+        let report: RestoreReport = serde_json::from_str(legacy_report_json).unwrap();
+        assert!(report.restored_zellij_sessions.is_empty());
+        assert!(report.skipped_zellij_sessions.is_empty());
+        assert!(report.zellij_warnings.is_empty());
+
+        let zj_sess = SavedZellijSession {
+            name: "zj-work".into(),
+            layout_kdl: "layout { tab { pane } }\n".into(),
+            pane_count: 1,
+            panes: vec![SavedZellijPaneHint {
+                pane_id: "zj:zj-work/0".into(),
+                title: "claude".into(),
+                cwd: Some("/repo".into()),
+                agent: Some(AgentKind::Claude),
+                resume_id: Some("sess-abc-123".into()),
+                command: Some("claude".into()),
+            }],
+        };
+        let mut with_zj_1 = snap.clone();
+        with_zj_1.zellij_sessions.push(zj_sess.clone());
+        assert!(!snap.same_topology(&with_zj_1));
+        assert_eq!(with_zj_1.resumable_agent_count(), 1);
+
+        let mut with_zj_2 = with_zj_1.clone();
+        with_zj_2.created_ms = 999_999;
+        assert!(with_zj_1.same_topology(&with_zj_2));
+
+        with_zj_2.zellij_sessions[0].layout_kdl = "layout { tab name=\"other\" { pane } }\n".into();
+        assert!(!with_zj_1.same_topology(&with_zj_2));
+    }
+
+    #[test]
+    fn capture_and_restore_zellij_sessions_with_mock_transport() {
+        use crate::exec::{ExecOutput, ExecTransport};
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Debug)]
+        struct MockZellijExec {
+            calls: Mutex<Vec<Vec<String>>>,
+            live_sessions_out: String,
+            fail_restore_for: Option<String>,
+        }
+        impl ExecTransport for MockZellijExec {
+            fn run(
+                &self,
+                _bin: &Path,
+                args: &[String],
+                _stdin: Option<&[u8]>,
+            ) -> Result<ExecOutput, TmuxError> {
+                self.calls.lock().unwrap().push(args.to_vec());
+                let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+                match arg_refs.as_slice() {
+                    ["list-sessions", "-n"] => Ok(ExecOutput {
+                        stdout: self.live_sessions_out.clone(),
+                        stderr: String::new(),
+                        success: true,
+                        code: Some(0),
+                    }),
+                    ["--session", sess, "action", "dump-layout"] => Ok(ExecOutput {
+                        stdout: format!(
+                            "layout {{\n  tab name=\"{sess}\" {{\n    pane\n  }}\n}}\n"
+                        ),
+                        stderr: String::new(),
+                        success: true,
+                        code: Some(0),
+                    }),
+                    ["-s", sess, "action", "list-panes", "--all", "--json"] => {
+                        let stdout = if *sess == "alpha" {
+                            r#"[
+                                {"id":9,"is_plugin":true,"title":"tab-bar"},
+                                {"id":0,"is_plugin":false,"title":"claude-main","exited":false,"pane_command":"claude","pane_cwd":"/repo/a"},
+                                {"id":1,"is_plugin":false,"title":"old","exited":true,"pane_command":"zsh","pane_cwd":"/tmp"}
+                            ]"#
+                        } else {
+                            r#"[{"id":2,"is_plugin":false,"title":"shell","exited":false,"pane_command":"zsh","pane_cwd":"/repo/b"}]"#
+                        };
+                        Ok(ExecOutput {
+                            stdout: stdout.to_string(),
+                            stderr: String::new(),
+                            success: true,
+                            code: Some(0),
+                        })
+                    }
+                    ["--new-session-with-layout", _tmp, "attach", "-b", sess] => {
+                        if self.fail_restore_for.as_deref() == Some(*sess) {
+                            Ok(ExecOutput {
+                                stdout: String::new(),
+                                stderr: format!("failed creating {sess}"),
+                                success: false,
+                                code: Some(1),
+                            })
+                        } else {
+                            Ok(ExecOutput {
+                                stdout: String::new(),
+                                stderr: String::new(),
+                                success: true,
+                                code: Some(0),
+                            })
+                        }
+                    }
+                    _ => Ok(ExecOutput {
+                        stdout: String::new(),
+                        stderr: format!("unexpected args: {args:?}"),
+                        success: false,
+                        code: Some(1),
+                    }),
+                }
+            }
+            fn run_shell(&self, _script: &str) -> Result<ExecOutput, TmuxError> {
+                unreachable!()
+            }
+            fn run_shell_bytes(
+                &self,
+                _script: &str,
+                _stdin: Option<&[u8]>,
+                _timeout: Duration,
+            ) -> Result<crate::exec::ExecBytesOutput, TmuxError> {
+                unreachable!()
+            }
+            fn is_local(&self) -> bool {
+                true
+            }
+        }
+
+        // 1. Capture active Zellij sessions + attach PaneAgentHint metadata.
+        let cap_exec = Arc::new(MockZellijExec {
+            calls: Mutex::new(Vec::new()),
+            live_sessions_out: "beta [Created 2m ago]\nexited-old [Created 1h ago] (EXITED - attach to resurrect)\nalpha [Created 5m ago]\n".into(),
+            fail_restore_for: None,
+        });
+        let zj_cap = ZellijMux::with_transport(PathBuf::from("zellij"), cap_exec);
+        let mut hints = HashMap::new();
+        hints.insert(
+            PaneId::new("zj:alpha/0"),
+            PaneAgentHint {
+                agent: AgentKind::Claude,
+                resume_id: Some("valid-resume-123".into()),
+                model: Some("opus".into()),
+            },
+        );
+        let captured = capture_zellij_backup_sessions(&zj_cap, &hints).unwrap();
+        assert_eq!(captured.len(), 2);
+        assert_eq!(captured[0].name, "alpha");
+        assert_eq!(captured[0].pane_count, 1);
+        assert_eq!(captured[0].panes[0].pane_id, "zj:alpha/0");
+        assert_eq!(captured[0].panes[0].title, "claude-main");
+        assert_eq!(captured[0].panes[0].cwd.as_deref(), Some("/repo/a"));
+        assert_eq!(captured[0].panes[0].agent, Some(AgentKind::Claude));
+        assert_eq!(
+            captured[0].panes[0].resume_id.as_deref(),
+            Some("valid-resume-123")
+        );
+        assert_eq!(captured[0].panes[0].command.as_deref(), Some("claude"));
+        assert_eq!(captured[1].name, "beta");
+        assert_eq!(captured[1].pane_count, 1);
+        assert_eq!(captured[1].panes[0].agent, None);
+
+        // 2. Dry-run skips already-live `alpha` and previews restoring `beta`, without invoking attach.
+        let dry_exec = Arc::new(MockZellijExec {
+            calls: Mutex::new(Vec::new()),
+            live_sessions_out: "alpha [Created 1m ago]\n".into(),
+            fail_restore_for: None,
+        });
+        let zj_dry = ZellijMux::with_transport(PathBuf::from("zellij"), dry_exec.clone());
+        let dry_opts = RestoreOptions {
+            dry_run: true,
+            ..RestoreOptions::default()
+        };
+        let (dry_restored, dry_skipped, dry_warn) =
+            restore_zellij_sessions(&zj_dry, &captured, &dry_opts);
+        assert_eq!(dry_restored, vec!["beta"]);
+        assert_eq!(dry_skipped, vec!["alpha"]);
+        assert!(dry_warn.is_empty());
+        assert_eq!(
+            *dry_exec.calls.lock().unwrap(),
+            vec![vec!["list-sessions", "-n"]],
+            "dry_run must not invoke attach or kill/delete"
+        );
+
+        // 3. Real restore skips live `alpha`, restores `beta`, never kills existing sessions,
+        //    and turns per-session errors into warnings cleanly.
+        let mut with_extra = captured.clone();
+        with_extra.push(SavedZellijSession {
+            name: "gamma".into(),
+            layout_kdl: "layout { tab { pane } }\n".into(),
+            pane_count: 0,
+            panes: Vec::new(),
+        });
+        let real_exec = Arc::new(MockZellijExec {
+            calls: Mutex::new(Vec::new()),
+            live_sessions_out: "alpha [Created 1m ago]\n".into(),
+            fail_restore_for: Some("gamma".into()),
+        });
+        let zj_real = ZellijMux::with_transport(PathBuf::from("zellij"), real_exec.clone());
+        let real_opts = RestoreOptions::default();
+        let (restored, skipped, warnings) =
+            restore_zellij_sessions(&zj_real, &with_extra, &real_opts);
+        assert_eq!(restored, vec!["beta"]);
+        assert_eq!(skipped, vec!["alpha"]);
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("gamma"), "{warnings:?}");
+
+        let calls = real_exec.calls.lock().unwrap();
+        assert!(calls.iter().all(|c| {
+            !c.contains(&"kill-session".to_string()) && !c.contains(&"delete-session".to_string())
+        }));
+        assert!(calls.iter().any(|c| {
+            c.first().map(String::as_str) == Some("--new-session-with-layout")
+                && c.last().map(String::as_str) == Some("beta")
+        }));
     }
 }

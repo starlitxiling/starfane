@@ -17,10 +17,11 @@ mod resolve;
 mod zellij;
 
 pub use backup::{
-    build_resume_command, build_snapshot, list_snapshots, load_latest_snapshot, load_snapshot_file,
-    save_snapshot_to_dir, shell_single_quote, validate_resume_id, BackupSaveOutcome, PaneAgentHint,
-    RestoreOptions, RestoreReport, ResumedAgentInfo, SavedPane, SavedSession, SavedWindow,
-    SnapshotSummary, TmuxBackupSnapshot, BACKUP_VERSION,
+    build_resume_command, build_snapshot, capture_zellij_backup_sessions, list_snapshots,
+    load_latest_snapshot, load_snapshot_file, restore_zellij_sessions, save_snapshot_to_dir,
+    shell_single_quote, validate_resume_id, BackupSaveOutcome, PaneAgentHint, RestoreOptions,
+    RestoreReport, ResumedAgentInfo, SavedPane, SavedSession, SavedWindow, SavedZellijPaneHint,
+    SavedZellijSession, SnapshotSummary, TmuxBackupSnapshot, BACKUP_VERSION,
 };
 pub use conduit::{
     ConduitLane, ConduitMeta, PersistentSshConduit, RemoteStatMode, SshConduitPool,
@@ -52,9 +53,9 @@ pub use model::{
     PANE_FORMAT, TMUX_FIELD_SEP,
 };
 pub use mux::{
-    is_tmux_pane_id, pane_mux_kind, parse_zellij_pane_id, qualify_host_pane, qualify_host_session,
-    split_host_prefix, validate_interactive_key, GateProbe, MuxCapabilities, MuxKind,
-    SuspendPaneReq, TerminalMux, WakePaneReq,
+    is_tmux_pane_id, is_zellij_pane_id, pane_mux_kind, parse_zellij_pane_id, qualify_host_pane,
+    qualify_host_session, split_host_prefix, validate_interactive_key, GateProbe, MuxCapabilities,
+    MuxKind, SuspendPaneReq, TerminalMux, WakePaneReq,
 };
 pub use resolve::{pid_ancestors, resolve_pane, PaneHint};
 pub use zellij::{

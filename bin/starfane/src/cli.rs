@@ -1363,6 +1363,15 @@ fn offline_tmux(cfg: &StarfaneConfig) -> starfane_tmux::Tmux {
     starfane_tmux::Tmux::new(PathBuf::from(cfg.tmux_bin()), cfg.tmux_socket())
 }
 
+fn offline_zellij(cfg: &StarfaneConfig) -> Option<starfane_tmux::ZellijMux> {
+    if !cfg.zellij.enabled {
+        return None;
+    }
+    let zj = starfane_tmux::ZellijMux::new(PathBuf::from(cfg.zellij_bin()));
+    use starfane_tmux::TerminalMux;
+    zj.available().then_some(zj)
+}
+
 fn tmux_cmd(ctx: &Ctx, cmd: TmuxCmd) -> R<()> {
     match cmd {
         TmuxCmd::Backup { force } => {
@@ -1379,15 +1388,27 @@ fn tmux_cmd(ctx: &Ctx, cmd: TmuxCmd) -> R<()> {
             }
             let cfg = load_config()?;
             let tmux = offline_tmux(&cfg);
-            let windows = tmux.list_windows().map_err(|e| err(e.to_string()))?;
-            let panes = tmux.list_panes().map_err(|e| err(e.to_string()))?;
-            let clients = tmux.list_clients().map_err(|e| err(e.to_string()))?;
-            let discovered = tmux.discover_panes_from(
-                &panes,
-                starfane_tmux::DiscoverOptions {
-                    include_shell_panes: false,
-                },
-            );
+            let zellij = offline_zellij(&cfg);
+            let (windows, panes, clients, tmux_ok) =
+                match (tmux.list_windows(), tmux.list_panes(), tmux.list_clients()) {
+                    (Ok(w), Ok(p), Ok(c)) => (w, p, c, true),
+                    (Err(_), _, _) | (_, Err(_), _) | (_, _, Err(_)) if zellij.is_some() => {
+                        (Vec::new(), Vec::new(), Vec::new(), false)
+                    }
+                    (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => {
+                        return Err(err(e.to_string()));
+                    }
+                };
+            let discovered = if panes.is_empty() {
+                Vec::new()
+            } else {
+                tmux.discover_panes_from(
+                    &panes,
+                    starfane_tmux::DiscoverOptions {
+                        include_shell_panes: false,
+                    },
+                )
+            };
             let mut hints = std::collections::HashMap::new();
             for dp in discovered {
                 if !dp.pane_dead && !dp.agent.is_shell() {
@@ -1401,7 +1422,28 @@ fn tmux_cmd(ctx: &Ctx, cmd: TmuxCmd) -> R<()> {
                     );
                 }
             }
-            let snap = starfane_tmux::build_snapshot(
+            if let Some(ref zj) = zellij {
+                use starfane_tmux::TerminalMux;
+                if let Ok(zj_panes) = zj.list_panes() {
+                    for dp in zj.discover_panes_from(
+                        &zj_panes,
+                        starfane_tmux::DiscoverOptions {
+                            include_shell_panes: false,
+                        },
+                    ) {
+                        if !dp.pane_dead && !dp.agent.is_shell() {
+                            hints
+                                .entry(dp.pane_id)
+                                .or_insert(starfane_tmux::PaneAgentHint {
+                                    agent: dp.agent,
+                                    resume_id: dp.codex_resume_id,
+                                    model: dp.model,
+                                });
+                        }
+                    }
+                }
+            }
+            let mut snap = starfane_tmux::build_snapshot(
                 &windows,
                 &panes,
                 &clients,
@@ -1409,6 +1451,22 @@ fn tmux_cmd(ctx: &Ctx, cmd: TmuxCmd) -> R<()> {
                 &cfg.tmux.backup.exclude_sessions,
                 now_ms_cli(),
             );
+            if let Some(ref zj) = zellij {
+                match starfane_tmux::capture_zellij_backup_sessions(zj, &hints) {
+                    Ok(mut zj_sessions) => {
+                        zj_sessions.retain(|s| {
+                            !cfg.tmux
+                                .backup
+                                .exclude_sessions
+                                .iter()
+                                .any(|ex| ex == &s.name)
+                        });
+                        snap.zellij_sessions = zj_sessions;
+                    }
+                    Err(e) if !tmux_ok => return Err(err(format!("backup zellij: {e}"))),
+                    Err(e) => eprintln!("warning: zellij backup skipped: {e}"),
+                }
+            }
             let dir = paths::tmux_backups_dir();
             let out = starfane_tmux::save_snapshot_to_dir(
                 &dir,
@@ -1470,6 +1528,7 @@ fn tmux_cmd(ctx: &Ctx, cmd: TmuxCmd) -> R<()> {
                     })?,
             };
             let tmux = offline_tmux(&cfg);
+            let zellij = offline_zellij(&cfg);
             let opts = starfane_tmux::RestoreOptions {
                 restore_agents: restore_agents_override.unwrap_or(cfg.tmux.backup.restore_agents),
                 restore_bypass_permissions: cfg.tmux.backup.restore_bypass_permissions,
@@ -1477,9 +1536,42 @@ fn tmux_cmd(ctx: &Ctx, cmd: TmuxCmd) -> R<()> {
                 claude_bin: cfg.agent_bin(AgentKind::Claude),
                 codex_bin: cfg.agent_bin(AgentKind::Codex),
             };
-            let mut rep = tmux
-                .restore_snapshot(&snap, &opts)
-                .map_err(|e| err(format!("restore tmux: {e}")))?;
+            let mut rep = if snap.sessions.is_empty() && !snap.zellij_sessions.is_empty() {
+                match tmux.restore_snapshot(&snap, &opts) {
+                    Ok(r) => r,
+                    Err(_) if zellij.is_some() => starfane_tmux::RestoreReport {
+                        dry_run,
+                        snapshot_path: None,
+                        restored_sessions: Vec::new(),
+                        skipped_sessions: Vec::new(),
+                        restored_windows: 0,
+                        restored_panes: 0,
+                        resumed_agents: Vec::new(),
+                        warnings: Vec::new(),
+                        restored_zellij_sessions: Vec::new(),
+                        skipped_zellij_sessions: Vec::new(),
+                        zellij_warnings: Vec::new(),
+                    },
+                    Err(e) => return Err(err(format!("restore tmux: {e}"))),
+                }
+            } else {
+                tmux.restore_snapshot(&snap, &opts)
+                    .map_err(|e| err(format!("restore tmux: {e}")))?
+            };
+            if !snap.zellij_sessions.is_empty() {
+                if let Some(ref zj) = zellij {
+                    let (restored, skipped, warnings) =
+                        starfane_tmux::restore_zellij_sessions(zj, &snap.zellij_sessions, &opts);
+                    rep.restored_zellij_sessions = restored;
+                    rep.skipped_zellij_sessions = skipped;
+                    rep.zellij_warnings = warnings;
+                } else {
+                    rep.zellij_warnings.push(format!(
+                        "skipped {} zellij session(s): local zellij mux is disabled or unavailable",
+                        snap.zellij_sessions.len()
+                    ));
+                }
+            }
             rep.snapshot_path = Some(snap_path);
             if ctx.json {
                 print_json(&serde_json::to_value(&rep).unwrap_or_default());
@@ -1500,20 +1592,8 @@ fn tmux_cmd(ctx: &Ctx, cmd: TmuxCmd) -> R<()> {
                 println!("no tmux snapshots under {}", dir.display());
                 return Ok(());
             }
-            println!(
-                "{:<28} {:<15} {:<8} {:<8} {:<6} RESUMABLE",
-                "FILE", "CREATED_MS", "SESS", "WIN", "PANE"
-            );
-            for item in list {
-                println!(
-                    "{:<28} {:<15} {:<8} {:<8} {:<6} {}",
-                    item.file_name,
-                    item.created_ms,
-                    item.session_count,
-                    item.window_count,
-                    item.pane_count,
-                    item.resumable_agent_count
-                );
+            for line in format_backups_table(&list) {
+                println!("{line}");
             }
             Ok(())
         }
@@ -1527,10 +1607,55 @@ fn now_ms_cli() -> u64 {
         .unwrap_or(0)
 }
 
-fn print_backup_outcome(out: &starfane_tmux::BackupSaveOutcome) {
+fn format_backups_table(list: &[starfane_tmux::SnapshotSummary]) -> Vec<String> {
+    let show_zellij = list.iter().any(|item| item.zellij_session_count > 0);
+    let mut lines = Vec::with_capacity(list.len() + 1);
+    if show_zellij {
+        lines.push(format!(
+            "{:<28} {:<15} {:<8} {:<8} {:<6} {:<10} ZJ_SESS",
+            "FILE", "CREATED_MS", "SESS", "WIN", "PANE", "RESUMABLE"
+        ));
+        for item in list {
+            lines.push(format!(
+                "{:<28} {:<15} {:<8} {:<8} {:<6} {:<10} {}",
+                item.file_name,
+                item.created_ms,
+                item.session_count,
+                item.window_count,
+                item.pane_count,
+                item.resumable_agent_count,
+                item.zellij_session_count
+            ));
+        }
+    } else {
+        lines.push(format!(
+            "{:<28} {:<15} {:<8} {:<8} {:<6} RESUMABLE",
+            "FILE", "CREATED_MS", "SESS", "WIN", "PANE"
+        ));
+        for item in list {
+            lines.push(format!(
+                "{:<28} {:<15} {:<8} {:<8} {:<6} {}",
+                item.file_name,
+                item.created_ms,
+                item.session_count,
+                item.window_count,
+                item.pane_count,
+                item.resumable_agent_count
+            ));
+        }
+    }
+    lines
+}
+
+fn format_backup_outcome(out: &starfane_tmux::BackupSaveOutcome) -> String {
+    let zj_suffix = if out.zellij_session_count > 0 {
+        format!(", zellij_sessions={}", out.zellij_session_count)
+    } else {
+        String::new()
+    };
     if out.saved {
-        println!(
-            "saved snapshot {} (sessions={}, windows={}, panes={}, resumable_agents={})",
+        format!(
+            "saved snapshot {} (sessions={}, windows={}, panes={}, resumable_agents={}{})",
             out.path
                 .as_ref()
                 .map(|p| p.display().to_string())
@@ -1538,54 +1663,86 @@ fn print_backup_outcome(out: &starfane_tmux::BackupSaveOutcome) {
             out.session_count,
             out.window_count,
             out.pane_count,
-            out.resumable_agent_count
-        );
+            out.resumable_agent_count,
+            zj_suffix,
+        )
     } else {
-        println!(
-            "skipped snapshot ({}): sessions={}, windows={}, panes={}, resumable_agents={}",
+        format!(
+            "skipped snapshot ({}): sessions={}, windows={}, panes={}, resumable_agents={}{}",
             out.skipped_reason.as_deref().unwrap_or("skipped"),
             out.session_count,
             out.window_count,
             out.pane_count,
-            out.resumable_agent_count
-        );
+            out.resumable_agent_count,
+            zj_suffix,
+        )
     }
 }
 
-fn print_restore_report(rep: &starfane_tmux::RestoreReport) {
-    println!(
+fn print_backup_outcome(out: &starfane_tmux::BackupSaveOutcome) {
+    println!("{}", format_backup_outcome(out));
+}
+
+fn format_restore_report_lines(rep: &starfane_tmux::RestoreReport) -> Vec<String> {
+    let mut lines = Vec::new();
+    lines.push(format!(
         "{}restore from {}:",
         if rep.dry_run { "[dry-run] " } else { "" },
         rep.snapshot_path
             .as_ref()
             .map(|p| p.display().to_string())
             .unwrap_or_else(|| "latest.json".into())
-    );
-    println!(
+    ));
+    lines.push(format!(
         "  restored_sessions: {}",
         if rep.restored_sessions.is_empty() {
             "-".into()
         } else {
             rep.restored_sessions.join(", ")
         }
-    );
+    ));
     if !rep.skipped_sessions.is_empty() {
-        println!("  skipped_sessions:  {}", rep.skipped_sessions.join(", "));
+        lines.push(format!(
+            "  skipped_sessions:  {}",
+            rep.skipped_sessions.join(", ")
+        ));
     }
-    println!(
+    lines.push(format!(
         "  windows={}, panes={}, resumed_agents={}",
         rep.restored_windows,
         rep.restored_panes,
         rep.resumed_agents.len()
-    );
+    ));
     for a in &rep.resumed_agents {
-        println!(
+        lines.push(format!(
             "    - {}:{} ({}) -> {}",
             a.session_name, a.window_name, a.agent, a.command
-        );
+        ));
+    }
+    if !rep.restored_zellij_sessions.is_empty() {
+        lines.push(format!(
+            "  restored_zellij_sessions: {}",
+            rep.restored_zellij_sessions.join(", ")
+        ));
+    }
+    if !rep.skipped_zellij_sessions.is_empty() {
+        lines.push(format!(
+            "  skipped_zellij_sessions:  {}",
+            rep.skipped_zellij_sessions.join(", ")
+        ));
     }
     for w in &rep.warnings {
-        println!("  ⚠ {w}");
+        lines.push(format!("  ⚠ {w}"));
+    }
+    for w in &rep.zellij_warnings {
+        lines.push(format!("  ⚠ [zellij] {w}"));
+    }
+    lines
+}
+
+fn print_restore_report(rep: &starfane_tmux::RestoreReport) {
+    for line in format_restore_report_lines(rep) {
+        println!("{line}");
     }
 }
 
@@ -1834,5 +1991,74 @@ fn migrate(ctx: &Ctx, a: MigrateArgs) -> R<()> {
                 })?;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn backup_restore_and_list_formatting_includes_zellij_when_nonzero() {
+        let mut out = starfane_tmux::BackupSaveOutcome {
+            saved: true,
+            skipped_reason: None,
+            path: Some(PathBuf::from("/tmp/snapshot-1.json")),
+            latest_path: PathBuf::from("/tmp/latest.json"),
+            session_count: 1,
+            window_count: 2,
+            pane_count: 3,
+            resumable_agent_count: 1,
+            zellij_session_count: 0,
+        };
+        let plain = format_backup_outcome(&out);
+        assert!(!plain.contains("zellij_sessions"));
+
+        out.zellij_session_count = 2;
+        let with_zj = format_backup_outcome(&out);
+        assert!(with_zj.contains("zellij_sessions=2"), "{with_zj}");
+
+        out.saved = false;
+        out.skipped_reason = Some("unchanged".into());
+        let skipped_zj = format_backup_outcome(&out);
+        assert!(skipped_zj.contains("zellij_sessions=2"), "{skipped_zj}");
+
+        let rep = starfane_tmux::RestoreReport {
+            dry_run: false,
+            snapshot_path: Some(PathBuf::from("/tmp/latest.json")),
+            restored_sessions: vec!["main".into()],
+            skipped_sessions: Vec::new(),
+            restored_windows: 1,
+            restored_panes: 1,
+            resumed_agents: Vec::new(),
+            warnings: Vec::new(),
+            restored_zellij_sessions: vec!["work".into()],
+            skipped_zellij_sessions: vec!["dev".into()],
+            zellij_warnings: vec!["minor zj warn".into()],
+        };
+        let rep_lines = format_restore_report_lines(&rep);
+        assert!(rep_lines
+            .iter()
+            .any(|l| l.contains("restored_zellij_sessions: work")));
+        assert!(rep_lines
+            .iter()
+            .any(|l| l.contains("skipped_zellij_sessions:  dev")));
+        assert!(rep_lines
+            .iter()
+            .any(|l| l.contains("⚠ [zellij] minor zj warn")));
+
+        let sum = starfane_tmux::SnapshotSummary {
+            file_name: "snapshot-1.json".into(),
+            path: PathBuf::from("/tmp/snapshot-1.json"),
+            created_ms: 1_760_000_000_000,
+            session_count: 1,
+            window_count: 2,
+            pane_count: 3,
+            resumable_agent_count: 1,
+            zellij_session_count: 2,
+        };
+        let tbl = format_backups_table(&[sum]);
+        assert!(tbl[0].contains("ZJ_SESS"));
+        assert!(tbl[1].ends_with(" 2"));
     }
 }

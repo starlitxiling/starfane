@@ -159,6 +159,11 @@ pub fn is_tmux_pane_id(id: &str) -> bool {
     id.len() > 1 && id.starts_with('%') && id[1..].bytes().all(|b| b.is_ascii_digit())
 }
 
+/// True if `id` is a local Zellij pane id like `"zj:work/3"`.
+pub fn is_zellij_pane_id(id: &str) -> bool {
+    parse_zellij_pane_id(id).is_some()
+}
+
 /// Parse a Zellij canonical pane id `"zj:<session>/<numeric_id>"` -> `(session, numeric_id)`.
 pub fn parse_zellij_pane_id(id: &str) -> Option<(&str, &str)> {
     let rest = id.strip_prefix("zj:")?;
@@ -176,7 +181,7 @@ pub fn parse_zellij_pane_id(id: &str) -> Option<(&str, &str)> {
 /// Detect the mux kind for a raw (unprefixed) or host-prefixed pane id.
 pub fn pane_mux_kind(id: &str) -> MuxKind {
     let (_, local) = split_host_prefix(id);
-    if parse_zellij_pane_id(local).is_some() {
+    if is_zellij_pane_id(local) {
         MuxKind::Zellij
     } else {
         MuxKind::Tmux
@@ -187,14 +192,11 @@ pub fn pane_mux_kind(id: &str) -> MuxKind {
 /// `"mac-xiling:zj:work/1"` -> `(Some("mac-xiling"), "zj:work/1")`, `"%12"` -> `(None, "%12")`,
 /// `"zj:work/1"` -> `(None, "zj:work/1")`).
 pub fn split_host_prefix(id: &str) -> (Option<&str>, &str) {
-    if is_tmux_pane_id(id) || parse_zellij_pane_id(id).is_some() {
+    if is_tmux_pane_id(id) || is_zellij_pane_id(id) {
         return (None, id);
     }
     if let Some((host, rest)) = id.split_once(':') {
-        if !host.is_empty()
-            && host != "zj"
-            && (is_tmux_pane_id(rest) || parse_zellij_pane_id(rest).is_some())
-        {
+        if !host.is_empty() && host != "zj" && (is_tmux_pane_id(rest) || is_zellij_pane_id(rest)) {
             return (Some(host), rest);
         }
     }
@@ -229,6 +231,11 @@ mod tests {
         assert!(is_tmux_pane_id("%123"));
         assert!(!is_tmux_pane_id("zj:work/1"));
 
+        assert!(is_zellij_pane_id("zj:work/3"));
+        assert!(is_zellij_pane_id("zj:my-sess/terminal_12"));
+        assert!(!is_zellij_pane_id("%12"));
+        assert!(!is_zellij_pane_id("sg-vps:zj:work/3"));
+
         assert_eq!(parse_zellij_pane_id("zj:work/4"), Some(("work", "4")));
         assert_eq!(
             parse_zellij_pane_id("zj:my-sess/terminal_12"),
@@ -244,6 +251,11 @@ mod tests {
             split_host_prefix("mac-xiling:zj:dev/3"),
             (Some("mac-xiling"), "zj:dev/3")
         );
+        assert_eq!(
+            split_host_prefix("sg-vps:zj:work/3"),
+            (Some("sg-vps"), "zj:work/3")
+        );
+        assert_eq!(pane_mux_kind("sg-vps:zj:work/3"), MuxKind::Zellij);
         assert_eq!(pane_mux_kind("mac-xiling:zj:dev/3"), MuxKind::Zellij);
         assert_eq!(pane_mux_kind("tencent:%12"), MuxKind::Tmux);
     }

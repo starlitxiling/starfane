@@ -40,12 +40,14 @@ use starfane_tmux::{
     adaptive_paste_settle_ms, cap_page_bytes, classify_panes_with_git_lookup,
     detect_blocking_startup_prompt, detect_codex_update_prompt, detect_folder_trust_prompt,
     detect_interactive_permission_prompt, detect_interactive_question_prompt,
-    is_paste_stuck_in_prompt, is_user_watching, parse_clients, parse_panes, parse_zellij_pane_id,
-    qualify_host_pane, qualify_host_session, shell_single_quote, trim_and_cap_tail,
-    validate_interactive_key, validate_interactive_text, CaptureRequest, ClientInfo, ConduitLane,
-    DiscoverOptions, DiscoveredPane, ExecTransport, FocusOutcome, GateConfig, PaneInfo,
-    PanePreview, PaneStatus, SshConduitPool, SshExec, TerminalMux, Tmux, TmuxError, ZellijMux,
-    MAX_CAPTURE_BYTES, MAX_CAPTURE_LINES, MAX_FULL_CAPTURE_BYTES, MAX_FULL_CAPTURE_LINES,
+    is_paste_stuck_in_prompt, is_user_watching, is_zellij_pane_id, parse_clients, parse_panes,
+    parse_zellij_clients_text, parse_zellij_pane_id, parse_zellij_panes_json,
+    parse_zellij_tabs_json, qualify_host_pane, qualify_host_session, shell_single_quote,
+    trim_and_cap_tail, validate_interactive_key, validate_interactive_text, CaptureRequest,
+    ClientInfo, ConduitLane, DiscoverOptions, DiscoveredPane, ExecTransport, FocusOutcome,
+    GateConfig, PaneInfo, PanePreview, PaneStatus, SshConduitPool, SshExec, SuspendPaneReq,
+    TerminalMux, Tmux, TmuxError, WakePaneReq, ZellijMux, MAX_CAPTURE_BYTES, MAX_CAPTURE_LINES,
+    MAX_FULL_CAPTURE_BYTES, MAX_FULL_CAPTURE_LINES,
 };
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::{Hash, Hasher};
@@ -66,6 +68,7 @@ const SEC_TAILS: &str = "__SF_SEC_TAILS__";
 const SEC_RESOLVE: &str = "__SF_SEC_RESOLVE__";
 const SEC_TR_STATS: &str = "__SF_SEC_TR_STATS__";
 const SEC_HOT_DELTAS: &str = "__SF_SEC_HOT_DELTAS__";
+const SEC_ZELLIJ: &str = "__SF_SEC_ZELLIJ__";
 
 const PF_META: &str = "__SF_PF_META__";
 const PF_WINDOWS: &str = "__SF_PF_WINDOWS__";
@@ -1204,6 +1207,15 @@ pub struct InlineHotDelta {
     pub bytes: Vec<u8>,
 }
 
+/// Raw per-session Zellij discovery payload emitted in `__SF_SEC_ZELLIJ__`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ParsedZellijSessionData {
+    pub session_name: String,
+    pub tabs_json: String,
+    pub panes_json: String,
+    pub clients_text: String,
+}
+
 /// Parsed structured output of `compound_discover_script_v2` / `compound_discover_script_v3`.
 #[derive(Debug, Default)]
 pub struct ParsedSshDiscoveryV2 {
@@ -1225,6 +1237,9 @@ pub struct ParsedSshDiscoveryV2 {
     codex_rollouts: Vec<RemoteCodexRolloutCandidate>,
     pub tr_stats: HashMap<String, RemoteFileStat>,
     pub hot_deltas: HashMap<String, InlineHotDelta>,
+    pub zellij_sessions: Vec<ParsedZellijSessionData>,
+    pub zellij_panes: Vec<PaneInfo>,
+    pub zellij_clients: Vec<ClientInfo>,
 }
 
 /// Parse `LC_ALL=C ps -eo pid=,ppid=,etime=,args=` into:
@@ -1418,11 +1433,17 @@ pub fn parse_ssh_compound_v2_output(
     // Parse `__SF_SEC_RESOLVE__`.
     parse_resolve_section(resolve_sec, &mut out);
 
+    // Optional `__SF_SEC_ZELLIJ__` trailing section (emitted by `compound_discover_script_v3`).
+    let (tr_and_hot_sec, zellij_sec) = match split_marker_line_last(tr_stats_sec, SEC_ZELLIJ) {
+        Some((before, zj_part)) => (before, zj_part),
+        None => (tr_stats_sec, ""),
+    };
+
     // Optional `__SF_SEC_HOT_DELTAS__` section (emitted by `compound_discover_script_v3`).
     let (real_tr_stats_sec, hot_deltas_sec) =
-        match split_marker_line_last(tr_stats_sec, SEC_HOT_DELTAS) {
+        match split_marker_line_last(tr_and_hot_sec, SEC_HOT_DELTAS) {
             Some((stats_part, deltas_part)) => (stats_part, deltas_part),
-            None => (tr_stats_sec, ""),
+            None => (tr_and_hot_sec, ""),
         };
 
     // Parse `__SF_SEC_TR_STATS__`.
@@ -1435,6 +1456,17 @@ pub fn parse_ssh_compound_v2_output(
     // Parse `__SF_SEC_HOT_DELTAS__` (`__SF_HOT_DELTA__ <ino> <size> <mtime_s> <base_off> <delta_len> <path>\n<b64>`).
     parse_hot_deltas_section(hot_deltas_sec, &mut out.hot_deltas);
 
+    // Parse `__SF_SEC_ZELLIJ__`.
+    if !zellij_sec.trim().is_empty() {
+        parse_zellij_section(zellij_sec, &mut out);
+        let (zj_panes, zj_clients) = parse_zellij_sessions_into_panes_and_clients(
+            &out.zellij_sessions,
+            out.remote_now_ms / 1_000,
+        );
+        out.zellij_panes = zj_panes;
+        out.zellij_clients = zj_clients;
+    }
+
     Ok(out)
 }
 
@@ -1444,6 +1476,150 @@ pub fn parse_ssh_compound_v3_output(
     fallback_now_ms: u64,
 ) -> Result<ParsedSshDiscoveryV2, String> {
     parse_ssh_compound_v2_output(stdout, fallback_now_ms)
+}
+
+fn extract_zellij_pane_tab_map_from_json(raw: &str) -> Option<HashMap<String, String>> {
+    if raw.trim().is_empty() {
+        return None;
+    }
+    let items = serde_json::from_str::<Vec<Value>>(raw).ok()?;
+    let mut map = HashMap::with_capacity(items.len());
+    for item in items {
+        if let (Some(id), Some(tab_id)) = (
+            item.get("id").and_then(Value::as_u64),
+            item.get("tab_id").and_then(Value::as_u64),
+        ) {
+            let is_plugin = item
+                .get("is_plugin")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let prefix = if is_plugin { "plugin" } else { "terminal" };
+            map.insert(format!("{prefix}_{id}"), format!("tab_{tab_id}"));
+        }
+    }
+    Some(map)
+}
+
+fn parse_zellij_sessions_into_panes_and_clients(
+    sessions: &[ParsedZellijSessionData],
+    now_s: u64,
+) -> (Vec<PaneInfo>, Vec<ClientInfo>) {
+    let mut panes = Vec::new();
+    let mut clients = Vec::new();
+    for sess in sessions {
+        if sess.session_name.is_empty() {
+            continue;
+        }
+        let tabs = parse_zellij_tabs_json(&sess.tabs_json).unwrap_or_default();
+        let pane_to_tab = extract_zellij_pane_tab_map_from_json(&sess.panes_json);
+        let sess_clients = parse_zellij_clients_text(
+            &sess.session_name,
+            &sess.clients_text,
+            now_s,
+            pane_to_tab.as_ref(),
+        );
+        let attached_count = sess_clients.len() as u32;
+        clients.extend(sess_clients);
+        if let Ok(mut parsed_panes) =
+            parse_zellij_panes_json(&sess.session_name, &sess.panes_json, &tabs, attached_count)
+        {
+            panes.append(&mut parsed_panes);
+        }
+    }
+    (panes, clients)
+}
+
+fn parse_zellij_section(sec: &str, out: &mut ParsedSshDiscoveryV2) {
+    let mut sess_idx: HashMap<String, usize> = HashMap::new();
+    let mut ensure_sess = |sessions: &mut Vec<ParsedZellijSessionData>, name: &str| -> usize {
+        if let Some(&idx) = sess_idx.get(name) {
+            return idx;
+        }
+        let idx = sessions.len();
+        sessions.push(ParsedZellijSessionData {
+            session_name: name.to_string(),
+            ..Default::default()
+        });
+        sess_idx.insert(name.to_string(), idx);
+        idx
+    };
+
+    let mut cur_tail_pane: Option<PaneId> = None;
+    let mut cur_tail_buf = String::new();
+    for line in sec.lines() {
+        if let Some(pid_raw) = line.strip_prefix("__SF_TAIL_BEGIN__ ") {
+            let trimmed = pid_raw.trim();
+            if is_zellij_pane_id(trimmed) {
+                cur_tail_pane = Some(PaneId::new(trimmed));
+                cur_tail_buf.clear();
+            }
+            continue;
+        }
+        if let Some(pid_raw) = line.strip_prefix("__SF_TAIL_END__ ") {
+            if let Some(p) = cur_tail_pane.take() {
+                if p.as_str() == pid_raw.trim() {
+                    out.captured_tails
+                        .insert(p, trim_and_cap_tail(&cur_tail_buf, 36, MAX_CAPTURE_BYTES));
+                }
+            }
+            cur_tail_buf.clear();
+            continue;
+        }
+        if cur_tail_pane.is_some() {
+            if !cur_tail_buf.is_empty() {
+                cur_tail_buf.push('\n');
+            }
+            cur_tail_buf.push_str(line);
+            continue;
+        }
+
+        if let Some(name) = line.strip_prefix("ZJ_SESS:") {
+            let clean = name.trim();
+            if !clean.is_empty() {
+                ensure_sess(&mut out.zellij_sessions, clean);
+            }
+        } else if let Some(rest) = line.strip_prefix("ZJ_TABS:") {
+            if let Some((sess, json)) = rest.split_once('\t') {
+                let clean = sess.trim();
+                if !clean.is_empty() {
+                    let idx = ensure_sess(&mut out.zellij_sessions, clean);
+                    out.zellij_sessions[idx].tabs_json = json.trim().to_string();
+                }
+            }
+        } else if let Some(rest) = line.strip_prefix("ZJ_PANES:") {
+            if let Some((sess, json)) = rest.split_once('\t') {
+                let clean = sess.trim();
+                if !clean.is_empty() {
+                    let idx = ensure_sess(&mut out.zellij_sessions, clean);
+                    out.zellij_sessions[idx].panes_json = json.trim().to_string();
+                }
+            }
+        } else if let Some(rest) = line.strip_prefix("ZJ_CLIENTS:") {
+            if let Some((sess, b64)) = rest.split_once('\t') {
+                let clean = sess.trim();
+                if !clean.is_empty() {
+                    let idx = ensure_sess(&mut out.zellij_sessions, clean);
+                    if let Ok(bytes) = decode_base64(b64.trim()) {
+                        out.zellij_sessions[idx].clients_text =
+                            String::from_utf8_lossy(&bytes).into_owned();
+                    }
+                }
+            }
+        } else if let Some(rest) = line.strip_prefix("ZJ_TAIL:") {
+            if let Some((pane_raw, b64)) = rest.split_once('\t') {
+                let pane_trim = pane_raw.trim();
+                if is_zellij_pane_id(pane_trim) {
+                    if let Ok(bytes) = decode_base64(b64.trim()) {
+                        let txt = String::from_utf8_lossy(&bytes);
+                        out.captured_tails.insert(
+                            PaneId::new(pane_trim),
+                            trim_and_cap_tail(&txt, 36, MAX_CAPTURE_BYTES),
+                        );
+                    }
+                }
+            }
+        }
+    }
 }
 
 fn parse_hot_deltas_section(sec: &str, out: &mut HashMap<String, InlineHotDelta>) {
@@ -1965,11 +2141,47 @@ struct SshReconcileResult {
 /// Reconcile a parsed `compound_discover_script_v2` snapshot against `SshDiscoveryState`
 /// using strictly remote-host clock birth-time math, dead-PID pruning, PID-restart scrubbing,
 /// `LEGACY_SPAWN_GRACE_MS` protection, and strict `claimed_external_ids` + `unique_in_cwd` isolation.
+#[allow(dead_code)]
 fn reconcile_ssh_discovery_v2(
     state: &mut SshDiscoveryState,
     host_id: &HostId,
     display_name: &str,
     parsed: ParsedSshDiscoveryV2,
+    include_shell_panes: bool,
+    claimed_external_ids: &HashSet<String>,
+    now_hub_ms: u64,
+) -> SshReconcileResult {
+    let zj_discovered = if parsed.zellij_panes.is_empty() {
+        Vec::new()
+    } else {
+        classify_panes_with_git_lookup(
+            &parsed.zellij_panes,
+            "",
+            DiscoverOptions {
+                include_shell_panes,
+            },
+            false,
+        )
+    };
+    reconcile_ssh_discovery_inner(
+        state,
+        host_id,
+        display_name,
+        parsed,
+        zj_discovered,
+        include_shell_panes,
+        claimed_external_ids,
+        now_hub_ms,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn reconcile_ssh_discovery_inner(
+    state: &mut SshDiscoveryState,
+    host_id: &HostId,
+    display_name: &str,
+    parsed: ParsedSshDiscoveryV2,
+    zj_discovered: Vec<DiscoveredPane>,
     include_shell_panes: bool,
     claimed_external_ids: &HashSet<String>,
     now_hub_ms: u64,
@@ -2043,6 +2255,7 @@ fn reconcile_ssh_discovery_v2(
     let live_panes: HashMap<PaneId, &PaneInfo> = parsed
         .panes
         .iter()
+        .chain(parsed.zellij_panes.iter())
         .filter(|p| !p.dead && !state.recently_closed_panes.contains_key(&p.pane_id))
         .map(|p| (p.pane_id.clone(), p))
         .collect();
@@ -2075,6 +2288,7 @@ fn reconcile_ssh_discovery_v2(
         false,
     )
     .into_iter()
+    .chain(zj_discovered)
     .filter(|dp| !state.recently_closed_panes.contains_key(&dp.pane_id))
     .collect();
 
@@ -2711,6 +2925,7 @@ fn reconcile_ssh_discovery_v2(
             sess_state
         };
 
+        let is_zj = is_zellij_pane_id(dp.pane_id.as_str());
         sessions.push(SessionRecord {
             session_id: qualified_sid,
             agent: dp.agent,
@@ -2736,14 +2951,22 @@ fn reconcile_ssh_discovery_v2(
             stage: None,
             unread_inbox: 0,
             confidence: Confidence::Heuristic,
-            tmux_target: Some(dp.tmux_target.clone()),
+            tmux_target: Some(if is_zj {
+                dp.pane_id.as_str().to_string()
+            } else {
+                dp.tmux_target.clone()
+            }),
             tmux_label: Some(dp.tmux_label.clone()),
             discovered_only: true,
             transcript_path: tr_path,
             metrics,
             host_id: Some(host_id.clone()),
             host_display_name: Some(display_name.to_string()),
-            mux_kind: Some("tmux".to_string()),
+            mux_kind: Some(if is_zj {
+                "zellij".to_string()
+            } else {
+                "tmux".to_string()
+            }),
             resume_id: None,
             suspended_at_ms: None,
         });
@@ -2763,6 +2986,7 @@ fn reconcile_ssh_discovery_v2(
         }
         let qualified_pane = qualify_host_pane(host_id, local_pane);
         let qualified_sid = qualify_host_session(host_id, &legacy_session_id(local_pane));
+        let is_zj = is_zellij_pane_id(local_pane.as_str());
         sessions.push(SessionRecord {
             session_id: qualified_sid,
             agent: meta.agent,
@@ -2785,14 +3009,22 @@ fn reconcile_ssh_discovery_v2(
             stage: None,
             unread_inbox: 0,
             confidence: Confidence::Heuristic,
-            tmux_target: Some(meta.tmux_target.clone()),
+            tmux_target: Some(if is_zj {
+                local_pane.as_str().to_string()
+            } else {
+                meta.tmux_target.clone()
+            }),
             tmux_label: Some(meta.tmux_label.clone()),
             discovered_only: true,
             transcript_path: None,
             metrics: None,
             host_id: Some(host_id.clone()),
             host_display_name: Some(display_name.to_string()),
-            mux_kind: Some("tmux".to_string()),
+            mux_kind: Some(if is_zj {
+                "zellij".to_string()
+            } else {
+                "tmux".to_string()
+            }),
             resume_id: None,
             suspended_at_ms: None,
         });
@@ -3088,6 +3320,9 @@ pub struct SshMuxNodeProvider {
     conduit_pool: Arc<SshConduitPool>,
     tmux_bin: String,
     tmux_socket: Option<String>,
+    zellij_enabled: bool,
+    zellij_bin: String,
+    zellij: ZellijMux,
     claude_bin: String,
     codex_bin: String,
     agy_bin: String,
@@ -3196,6 +3431,15 @@ impl SshMuxNodeProvider {
             tmux_socket.clone(),
             transport.clone(),
         );
+        let zellij_bin = {
+            let z = cfg.zellij_bin.trim();
+            if z.is_empty() {
+                "zellij".to_string()
+            } else {
+                z.to_string()
+            }
+        };
+        let zellij = ZellijMux::with_transport(PathBuf::from(&zellij_bin), transport.clone());
         Self {
             circuit: Arc::new(Mutex::new(HostCircuitBreaker::new(host_id.as_str()))),
             host_id,
@@ -3210,6 +3454,9 @@ impl SshMuxNodeProvider {
             conduit_pool,
             tmux_bin,
             tmux_socket,
+            zellij_enabled: cfg.zellij_enabled,
+            zellij_bin,
+            zellij,
             claude_bin: cfg.agent_bin(AgentKind::Claude),
             codex_bin: cfg.agent_bin(AgentKind::Codex),
             agy_bin: cfg.agent_bin(AgentKind::Agy),
@@ -3227,6 +3474,12 @@ impl SshMuxNodeProvider {
 
     pub fn conduit_pool(&self) -> &Arc<SshConduitPool> {
         &self.conduit_pool
+    }
+
+    #[cfg(test)]
+    fn with_zellij_transport(mut self, transport: Arc<dyn ExecTransport>) -> Self {
+        self.zellij = ZellijMux::with_transport(PathBuf::from(&self.zellij_bin), transport);
+        self
     }
 
     async fn exec_conduit_idempotent(
@@ -3311,6 +3564,77 @@ impl SshMuxNodeProvider {
         }
     }
 
+    fn ensure_zellij_enabled(&self) -> Result<(), ApiError> {
+        if self.zellij_enabled {
+            Ok(())
+        } else {
+            Err(ApiError::bad_request(format!(
+                "zellij is disabled on ssh node {}",
+                self.host_id
+            )))
+        }
+    }
+
+    fn map_zellij_error(&self, op: &str, err: TmuxError) -> ApiError {
+        match err {
+            TmuxError::InvalidRequest(m) | TmuxError::InvalidText(m) => ApiError::bad_request(m),
+            TmuxError::Command {
+                code, ref stderr, ..
+            } if code != Some(255) && stderr_means_zellij_not_found(stderr) => ApiError::not_found(
+                format!("ssh {} zellij {op}: {}", self.host_id, stderr.trim()),
+            ),
+            other => ApiError::new(
+                ErrorCode::Unavailable,
+                format!("ssh {} zellij {op}: {other}", self.host_id),
+            ),
+        }
+    }
+
+    async fn run_zellij_blocking<T, F>(
+        &self,
+        sem: &Arc<Semaphore>,
+        op: &str,
+        check_circuit: bool,
+        f: F,
+    ) -> Result<T, ApiError>
+    where
+        T: Send + 'static,
+        F: FnOnce(ZellijMux) -> Result<T, TmuxError> + Send + 'static,
+    {
+        self.ensure_zellij_enabled()?;
+        if check_circuit {
+            let cb = self.circuit.lock().unwrap_or_else(|p| p.into_inner());
+            cb.fast_fail_if_offline(&self.host_id, id::now_ms())?;
+        }
+        let _permit = sem
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| ApiError::internal("ssh semaphore closed"))?;
+        let zj = self.zellij.clone();
+        let res = tokio::task::spawn_blocking(move || f(zj))
+            .await
+            .map_err(|e| ApiError::internal(format!("ssh zellij {op} join: {e}")))?;
+        match res {
+            Ok(val) => {
+                self.circuit
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .record_success();
+                Ok(val)
+            }
+            Err(err) => {
+                if is_ssh_transport_tmux_error(&err) {
+                    self.circuit
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .record_failure(id::now_ms(), err.to_string());
+                }
+                Err(self.map_zellij_error(op, err))
+            }
+        }
+    }
+
     /// Build the ultra-lean single-RTT POSIX `/bin/sh` v3 compound discovery script
     /// (`360ms / 322KB -> ~35–55ms / <6KB`):
     /// 1. Single-pass wrap-safe fixed-point `awk` process-tree filter seeded with tmux pane PIDs
@@ -3338,6 +3662,8 @@ impl SshMuxNodeProvider {
         let prev_agy = shell_single_quote(prev_agy_db_sig.unwrap_or(""));
         let prev_cx = shell_single_quote(prev_codex_db_sig.unwrap_or(""));
         let include_shells_flag = if self.include_shell_panes { "1" } else { "0" };
+        let zj_enabled_flag = if self.zellij_enabled { "1" } else { "0" };
+        let zj_bin_q = shell_single_quote(&self.zellij_bin);
         let extra_bins_q = shell_single_quote(&self.extra_agent_bin_names());
 
         let skip_agy_str = resolved_agy_pids
@@ -3349,7 +3675,11 @@ impl SshMuxNodeProvider {
 
         let force_panes_str = force_capture_panes
             .iter()
-            .filter(|p| p.starts_with('%') && p[1..].bytes().all(|b| b.is_ascii_digit()))
+            .filter(|p| {
+                (p.starts_with('%') && p[1..].bytes().all(|b| b.is_ascii_digit()))
+                    || (is_zellij_pane_id(p)
+                        && !p.chars().any(|c| c.is_whitespace() || c.is_control()))
+            })
             .cloned()
             .collect::<Vec<_>>()
             .join(" ");
@@ -3384,6 +3714,8 @@ impl SshMuxNodeProvider {
 SF_TAB=$(printf '\t')
 SF_US=$(printf '\037')
 SF_INCLUDE_SHELLS={include_shells}
+ZJ_ENABLED={zj_enabled}
+ZJ_BIN={zj_bin}
 SF_FORCE_PANES={force_panes}
 SF_SKIP_AGY={skip_agy}
 SF_EXTRA_BINS={extra_bins}
@@ -3833,10 +4165,96 @@ __SF_TR_EOF__
 fi
 
 printf '\n{sec_hot_deltas}\n'
-{hot_delta_lines}"#,
+{hot_delta_lines}
+printf '\n{sec_zellij}\n'
+if [ "$ZJ_ENABLED" = "1" ] && command -v "$ZJ_BIN" >/dev/null 2>&1; then
+  sf_zj_run() {{
+    if command -v timeout >/dev/null 2>&1; then
+      timeout 2 "$ZJ_BIN" "$@" 2>/dev/null
+    else
+      "$ZJ_BIN" "$@" 2>/dev/null
+    fi
+  }}
+  _zj_ls=$(sf_zj_run list-sessions -n || true)
+  if [ -n "$_zj_ls" ]; then
+    printf '%s\n' "$_zj_ls" | while IFS= read -r _zj_line; do
+      case "$_zj_line" in
+        ""|*EXITED*|"No active zellij"*|"No sessions"*) continue ;;
+      esac
+      set -f
+      set -- $_zj_line
+      set +f
+      _zj_sess="$1"
+      case "$_zj_sess" in
+        ""|-*|*/*|*:*|*\\*) continue ;;
+      esac
+      printf 'ZJ_SESS:%s\n' "$_zj_sess"
+      _zj_tabs=$(sf_zj_run -s "$_zj_sess" action list-tabs --all --json | tr '\r\n' '  ' || true)
+      [ -n "$_zj_tabs" ] && printf 'ZJ_TABS:%s\t%s\n' "$_zj_sess" "$_zj_tabs"
+      _zj_panes=$(sf_zj_run -s "$_zj_sess" action list-panes --all --json | tr '\r\n' '  ' || true)
+      [ -n "$_zj_panes" ] && printf 'ZJ_PANES:%s\t%s\n' "$_zj_sess" "$_zj_panes"
+      _zj_cli_b64=$(sf_zj_run -s "$_zj_sess" action list-clients | base64 2>/dev/null | tr -d '\r\n' || true)
+      [ -n "$_zj_cli_b64" ] && printf 'ZJ_CLIENTS:%s\t%s\n' "$_zj_sess" "$_zj_cli_b64"
+      if [ -n "$_zj_panes" ]; then
+        _zj_want_ids=$(printf '%s\n' "$_zj_panes" | LC_ALL=C awk -v INC="$SF_INCLUDE_SHELLS" -v EXTRA="$SF_EXTRA_BINS" -v FORCE="$SF_FORCE_PANES" -v SESS="$_zj_sess" '
+        BEGIN {{
+          ne = split(EXTRA, eb, /[ \t]+/)
+          for (i = 1; i <= ne; i++) if (eb[i] != "") extra[tolower(eb[i])] = 1
+        }}
+        function check_obj(obj,    pid, sub_id, ll, k) {{
+          if (obj ~ /"is_plugin"[ \t]*:[ \t]*true/) return
+          if (obj ~ /"exited"[ \t]*:[ \t]*true/) return
+          if (!match(obj, /[{{, \t]"id"[ \t]*:[ \t]*[0-9]+/)) return
+          sub_id = substr(obj, RSTART, RLENGTH)
+          sub(/^.*:[ \t]*/, "", sub_id)
+          pid = sub_id
+          if (INC == "1" || index(FORCE, " zj:" SESS "/" pid " ") > 0) {{
+            print pid
+            return
+          }}
+          ll = tolower(obj)
+          if (ll ~ /claude|codex|agy|node/ || obj ~ /"[0-9]+\.[0-9]+\.[0-9]+([ \t"]|$)/ || obj ~ /\/[0-9]+\.[0-9]+\.[0-9]+([ \t"]|$)/) {{
+            print pid
+            return
+          }}
+          for (k in extra) {{
+            if (index(ll, k) > 0) {{ print pid; return }}
+          }}
+        }}
+        {{
+          s = $0; n = length(s); depth = 0; in_str = 0; esc = 0; start = 0;
+          for (i = 1; i <= n; i++) {{
+            c = substr(s, i, 1)
+            if (in_str) {{
+              if (esc) {{ esc = 0 }}
+              else if (c == "\\") {{ esc = 1 }}
+              else if (c == "\"") {{ in_str = 0 }}
+              continue
+            }}
+            if (c == "\"") {{ in_str = 1; continue }}
+            if (c == "{{") {{ if (depth == 0) start = i; depth++ }}
+            else if (c == "}}") {{
+              depth--
+              if (depth == 0 && start > 0) {{ check_obj(substr(s, start, i - start + 1)); start = 0 }}
+            }}
+          }}
+        }}')
+        for _zj_pid in $_zj_want_ids; do
+          case "$_zj_pid" in ''|*[!0-9]*) continue ;; esac
+          _zj_tail_b64=$(sf_zj_run -s "$_zj_sess" action dump-screen --pane-id "terminal_${{_zj_pid}}" | tail -n 200 | tail -c 262144 | base64 2>/dev/null | tr -d '\r\n' || true)
+          if [ -n "$_zj_tail_b64" ]; then
+            printf 'ZJ_TAIL:zj:%s/%s\t%s\n' "$_zj_sess" "$_zj_pid" "$_zj_tail_b64"
+          fi
+        done
+      fi
+    done
+  fi
+fi"#,
             bootstrap = REMOTE_PATH_BOOTSTRAP,
             sf_stat = REMOTE_SF_STAT_FN,
             include_shells = include_shells_flag,
+            zj_enabled = zj_enabled_flag,
+            zj_bin = zj_bin_q,
             force_panes = force_panes_q,
             skip_agy = skip_agy_q,
             extra_bins = extra_bins_q,
@@ -3849,6 +4267,7 @@ printf '\n{sec_hot_deltas}\n'
             sec_resolve = SEC_RESOLVE,
             sec_tr_stats = SEC_TR_STATS,
             sec_hot_deltas = SEC_HOT_DELTAS,
+            sec_zellij = SEC_ZELLIJ,
             tmux = tmux_cmd,
             pane_fmt = pane_fmt,
             prev_agy = prev_agy,
@@ -4480,13 +4899,34 @@ printf 'POST_META:%s\n__SF_POST__\n%s\n__SF_POST_END__\n' "$POST_META" "$POST"
             .unwrap_or_else(|p| p.into_inner())
             .record_success();
 
+        let zj_discovered = if self.zellij_enabled && !parsed.zellij_sessions.is_empty() {
+            let (zj_panes, zj_clients) = parse_zellij_sessions_into_panes_and_clients(
+                &parsed.zellij_sessions,
+                parsed.remote_now_ms / 1_000,
+            );
+            parsed.zellij_panes = zj_panes;
+            parsed.zellij_clients = zj_clients;
+            self.zellij.discover_panes_from(
+                &parsed.zellij_panes,
+                DiscoverOptions {
+                    include_shell_panes: self.include_shell_panes,
+                },
+            )
+        } else {
+            parsed.zellij_sessions.clear();
+            parsed.zellij_panes.clear();
+            parsed.zellij_clients.clear();
+            Vec::new()
+        };
+
         let (mut sessions, live_pane_ids, events, need_mirror, remote_home, tail_map) = {
             let mut ds = self.discovery.lock().unwrap_or_else(|p| p.into_inner());
-            let rec = reconcile_ssh_discovery_v2(
+            let rec = reconcile_ssh_discovery_inner(
                 &mut ds,
                 &self.host_id,
                 display_name,
                 parsed,
+                zj_discovered,
                 self.include_shell_panes,
                 claimed_external_ids,
                 now_hub,
@@ -5104,6 +5544,11 @@ fi
             let mut unknown = false;
             let mut tgts: Vec<DirtyPaneTarget> = Vec::new();
             for p in dirty_panes {
+                if is_zellij_pane_id(p.as_str()) {
+                    // Zellij dirty refresh uses full single-RTT discovery.
+                    unknown = true;
+                    break;
+                }
                 if validate_tmux_pane_id(p).is_err() || !seen.insert(p.clone()) {
                     continue;
                 }
@@ -6781,6 +7226,48 @@ fn parse_post_meta(meta: &str) -> Option<(bool, bool, u32)> {
     Some((dead, in_mode, cursor_y))
 }
 
+fn is_ssh_transport_tmux_error(err: &TmuxError) -> bool {
+    matches!(
+        err,
+        TmuxError::Timeout { .. }
+            | TmuxError::Io { .. }
+            | TmuxError::Command {
+                code: Some(255),
+                ..
+            }
+    )
+}
+
+fn stderr_means_zellij_not_found(stderr: &str) -> bool {
+    let lower = stderr.to_ascii_lowercase();
+    lower.contains("not found")
+        || lower.contains("no such pane")
+        || lower.contains("no active zellij sessions")
+        || lower.contains("no session named")
+        || lower.contains("does not exist")
+}
+
+fn zellij_suspend_resume_argv(waiter_script: &str) -> Vec<String> {
+    let trimmed = waiter_script.trim();
+    if let Some((_, tail)) = trimmed.split_once("*) exec ") {
+        if let Some(cmd) = tail.strip_suffix(";; esac; done") {
+            let cmd = cmd.trim();
+            if !cmd.is_empty() {
+                return vec![
+                    "/bin/sh".to_string(),
+                    "-lc".to_string(),
+                    format!("exec {cmd}"),
+                ];
+            }
+        }
+    }
+    vec![
+        "/bin/sh".to_string(),
+        "-lc".to_string(),
+        trimmed.to_string(),
+    ]
+}
+
 fn validate_tmux_pane_id(pane: &PaneId) -> Result<(), ApiError> {
     let s = pane.as_str();
     if s.len() > 1 && s.starts_with('%') && s[1..].bytes().all(|b| b.is_ascii_digit()) {
@@ -7526,6 +8013,17 @@ printf 'STAGED:%s\n' "$DST"
         req: &'a CaptureRequest,
     ) -> BoxFuture<'a, Result<PanePreview, ApiError>> {
         Box::pin(async move {
+            if is_zellij_pane_id(local_pane.as_str()) {
+                let pane = local_pane.clone();
+                let req_owned = req.clone();
+                let mut preview = self
+                    .run_zellij_blocking(&self.io_sem, "capture", true, move |zj| {
+                        zj.capture_pane(&pane, &req_owned)
+                    })
+                    .await?;
+                preview.pane_id = qualify_host_pane(&self.host_id, &preview.pane_id);
+                return Ok(preview);
+            }
             validate_tmux_pane_id(local_pane)?;
             {
                 let cb = self.circuit.lock().unwrap_or_else(|p| p.into_inner());
@@ -7698,6 +8196,118 @@ printf 'STAGED:%s\n' "$DST"
         settle_ms: u64,
     ) -> BoxFuture<'a, Result<DeliveryReport, ApiError>> {
         Box::pin(async move {
+            if is_zellij_pane_id(local_pane.as_str()) {
+                self.ensure_zellij_enabled()?;
+                let clean_text = text.replace('\r', "");
+                validate_interactive_text(&clean_text)
+                    .map_err(|e| ApiError::bad_request(e.to_string()))?;
+                let qualified = qualify_host_pane(&self.host_id, local_pane);
+                let (effective_settle, _) = fast_ssh_dispatch_timings(settle_ms, &clean_text);
+
+                let _permit = self
+                    .interactive_sem
+                    .clone()
+                    .acquire_owned()
+                    .await
+                    .map_err(|_| ApiError::internal("ssh interactive semaphore closed"))?;
+
+                let pane_check = local_pane.clone();
+                let zj_list = self.zellij.clone();
+                let panes = tokio::task::spawn_blocking(move || zj_list.list_panes())
+                    .await
+                    .map_err(|e| ApiError::internal(format!("ssh zellij dispatch join: {e}")))?
+                    .map_err(|err| {
+                        if is_ssh_transport_tmux_error(&err) {
+                            self.circuit
+                                .lock()
+                                .unwrap_or_else(|p| p.into_inner())
+                                .record_failure(id::now_ms(), err.to_string());
+                        }
+                        self.map_zellij_error("dispatch", err)
+                    })?;
+                self.circuit
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .record_success();
+
+                let Some(pane_info) = panes.into_iter().find(|p| p.pane_id == pane_check) else {
+                    return Ok(DeliveryReport {
+                        level: DeliveryLevel::L2Inject,
+                        status: DeliveryStatus::Failed,
+                        gate: Some(GateReport::from_checks(
+                            vec![(GateCheck::PaneAlive, false)],
+                            Some(format!("pane {qualified} not found")),
+                        )),
+                        pane: Some(qualified),
+                        ack: None,
+                    });
+                };
+                let gate = starfane_tmux::check_interactive_gate(&pane_info);
+                if !gate.passed {
+                    return Ok(DeliveryReport {
+                        level: DeliveryLevel::L2Inject,
+                        status: DeliveryStatus::Failed,
+                        gate: Some(gate),
+                        pane: Some(qualified),
+                        ack: None,
+                    });
+                }
+
+                let pane_paste = local_pane.clone();
+                let paste_payload = clean_text.clone();
+                let zj_paste = self.zellij.clone();
+                tokio::task::spawn_blocking(move || {
+                    zj_paste.paste_interactive_text(&pane_paste, &paste_payload)
+                })
+                .await
+                .map_err(|e| ApiError::internal(format!("ssh zellij paste join: {e}")))?
+                .map_err(|err| {
+                    if is_ssh_transport_tmux_error(&err) {
+                        self.circuit
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .record_failure(id::now_ms(), err.to_string());
+                    }
+                    self.map_zellij_error("dispatch paste", err)
+                })?;
+
+                if effective_settle > 0 {
+                    tokio::time::sleep(Duration::from_millis(effective_settle)).await;
+                }
+
+                let pane_enter = local_pane.clone();
+                let zj_enter = self.zellij.clone();
+                tokio::task::spawn_blocking(move || zj_enter.submit_enter(&pane_enter))
+                    .await
+                    .map_err(|e| ApiError::internal(format!("ssh zellij enter join: {e}")))?
+                    .map_err(|err| {
+                        if is_ssh_transport_tmux_error(&err) {
+                            self.circuit
+                                .lock()
+                                .unwrap_or_else(|p| p.into_inner())
+                                .record_failure(id::now_ms(), err.to_string());
+                        }
+                        self.map_zellij_error("dispatch submit", err)
+                    })?;
+
+                self.circuit
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .record_success();
+                self.discovery
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .tail_cache
+                    .remove(local_pane);
+
+                return Ok(DeliveryReport {
+                    level: DeliveryLevel::L2Inject,
+                    status: DeliveryStatus::Delivered,
+                    gate: Some(gate),
+                    pane: Some(qualified),
+                    ack: Some(format!("ssh:{}:confirmed", self.host_id)),
+                });
+            }
             validate_tmux_pane_id(local_pane)?;
             let clean_text = text.replace('\r', "");
             validate_interactive_text(&clean_text)
@@ -8031,6 +8641,30 @@ printf 'STAGED:%s\n' "$DST"
         local_pane: &'a PaneId,
     ) -> BoxFuture<'a, Result<serde_json::Value, ApiError>> {
         Box::pin(async move {
+            if is_zellij_pane_id(local_pane.as_str()) {
+                let pane = local_pane.clone();
+                let outcome = self
+                    .run_zellij_blocking(&self.interactive_sem, "focus", false, move |zj| {
+                        zj.focus_pane(&pane)
+                    })
+                    .await?;
+                let remote_attach = format!(
+                    "{} attach {}",
+                    shell_single_quote(&self.zellij_bin),
+                    shell_single_quote(&outcome.session_name)
+                );
+                let attach_cmd = format!(
+                    "ssh -t {} {}",
+                    shell_single_quote(self.transport.target()),
+                    shell_single_quote(&remote_attach)
+                );
+                return Ok(serde_json::json!({
+                    "focused": true,
+                    "session_name": outcome.session_name,
+                    "tmux_target": outcome.tmux_target,
+                    "attach_command": attach_cmd,
+                }));
+            }
             validate_tmux_pane_id(local_pane)?;
             let _permit = self
                 .interactive_sem
@@ -8121,6 +8755,23 @@ printf '%s\n' "$META"
         local_pane: &'a PaneId,
     ) -> BoxFuture<'a, Result<serde_json::Value, ApiError>> {
         Box::pin(async move {
+            if is_zellij_pane_id(local_pane.as_str()) {
+                let pane = local_pane.clone();
+                self.run_zellij_blocking(&self.interactive_sem, "close", false, move |zj| {
+                    zj.kill_pane(&pane)
+                })
+                .await?;
+                let now_hub = id::now_ms();
+                self.discovery
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .evict_pane(local_pane, now_hub);
+                return Ok(serde_json::json!({
+                    "closed": true,
+                    "session_id": remote_session,
+                    "pane": local_pane,
+                }));
+            }
             validate_tmux_pane_id(local_pane)?;
             let _permit = self
                 .interactive_sem
@@ -8200,12 +8851,45 @@ printf '%s\n' "$META"
         _allow_fresh: bool,
     ) -> BoxFuture<'a, Result<PaneId, ApiError>> {
         Box::pin(async move {
-            validate_tmux_pane_id(local_pane)?;
             if waiter_script.trim().is_empty() {
                 return Err(ApiError::bad_request(
                     "suspend waiter script cannot be empty",
                 ));
             }
+            if is_zellij_pane_id(local_pane.as_str()) {
+                let qualified = qualify_host_pane(&self.host_id, local_pane);
+                let pane_name = {
+                    let ds = self.discovery.lock().unwrap_or_else(|p| p.into_inner());
+                    ds.last_sessions
+                        .iter()
+                        .find(|s| s.pane.as_ref() == Some(&qualified))
+                        .and_then(|s| s.tmux_label.clone().or_else(|| s.tmux_target.clone()))
+                };
+                let req = SuspendPaneReq {
+                    pane: local_pane.clone(),
+                    cwd: cwd
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string),
+                    pane_name,
+                    waiter_script: waiter_script.to_string(),
+                    resume_argv: zellij_suspend_resume_argv(waiter_script),
+                };
+                let new_pane = self
+                    .run_zellij_blocking(&self.interactive_sem, "suspend", false, move |zj| {
+                        zj.suspend_pane(&req)
+                    })
+                    .await?;
+                {
+                    let mut ds = self.discovery.lock().unwrap_or_else(|p| p.into_inner());
+                    ds.clear_pane_cache(local_pane);
+                    if &new_pane != local_pane {
+                        ds.clear_pane_cache(&new_pane);
+                    }
+                }
+                return Ok(new_pane);
+            }
+            validate_tmux_pane_id(local_pane)?;
             let _permit = self
                 .interactive_sem
                 .clone()
@@ -8280,6 +8964,24 @@ printf '%s\n' "$META"
         local_pane: &'a PaneId,
     ) -> BoxFuture<'a, Result<PaneId, ApiError>> {
         Box::pin(async move {
+            if is_zellij_pane_id(local_pane.as_str()) {
+                let req = WakePaneReq {
+                    pane: local_pane.clone(),
+                    cwd: None,
+                    pane_name: None,
+                    resume_argv: Vec::new(),
+                };
+                let woke = self
+                    .run_zellij_blocking(&self.interactive_sem, "wake", false, move |zj| {
+                        zj.wake_suspended_pane(&req)
+                    })
+                    .await?;
+                self.discovery
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .clear_pane_cache(&woke);
+                return Ok(woke);
+            }
             self.send_key(remote_session, local_pane, "Enter").await?;
             self.discovery
                 .lock()
@@ -8315,7 +9017,6 @@ printf '%s\n' "$META"
             .map(|raw| raw.replace('\r', ""))
             .filter(|t| !t.is_empty());
         Box::pin(async move {
-            validate_tmux_pane_id(local_pane)?;
             if keys_owned.len() > 16 {
                 return Err(ApiError::bad_request(format!(
                     "too many interactive keys in batch ({}); max is 16",
@@ -8327,6 +9028,49 @@ printf '%s\n' "$META"
                     "interactive key request requires at least one key or non-empty text",
                 ));
             }
+            for k in &keys_owned {
+                validate_interactive_key(k).map_err(|e| ApiError::bad_request(e.to_string()))?;
+            }
+            if let Some(ref t) = text_owned {
+                validate_interactive_text(t).map_err(|e| ApiError::bad_request(e.to_string()))?;
+                if t.chars().count() > 2000 {
+                    return Err(ApiError::bad_request(
+                        "interactive Write-in text exceeds 2000 chars",
+                    ));
+                }
+            }
+            if is_zellij_pane_id(local_pane.as_str()) {
+                let pane = local_pane.clone();
+                let keys_for_zj = keys_owned;
+                let text_for_zj = text_owned;
+                self.run_zellij_blocking(&self.interactive_sem, "send_key", false, move |zj| {
+                    for (idx, k) in keys_for_zj.iter().enumerate() {
+                        zj.send_key(&pane, k)?;
+                        if idx + 1 < keys_for_zj.len() {
+                            std::thread::sleep(Duration::from_millis(35));
+                        }
+                    }
+                    if let Some(ref t) = text_for_zj {
+                        if !keys_for_zj.is_empty() {
+                            std::thread::sleep(Duration::from_millis(90));
+                        }
+                        zj.paste_interactive_text(&pane, t)?;
+                        if submit_text {
+                            std::thread::sleep(Duration::from_millis(120));
+                            zj.submit_enter(&pane)?;
+                        }
+                    }
+                    Ok(())
+                })
+                .await?;
+                self.discovery
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .tail_cache
+                    .remove(local_pane);
+                return Ok(());
+            }
+            validate_tmux_pane_id(local_pane)?;
             let mut key_cmds = String::new();
             for (idx, k) in keys_owned.iter().enumerate() {
                 let tmux_key = validate_interactive_key(k)
@@ -8344,13 +9088,7 @@ printf '%s\n' "$META"
                     key_cmds.push_str("sleep 0.035 </dev/null 2>/dev/null || true\n");
                 }
             }
-            if let Some(ref t) = text_owned {
-                validate_interactive_text(t).map_err(|e| ApiError::bad_request(e.to_string()))?;
-                if t.chars().count() > 2000 {
-                    return Err(ApiError::bad_request(
-                        "interactive Write-in text exceeds 2000 chars",
-                    ));
-                }
+            if let Some(ref _t) = text_owned {
                 if !keys_owned.is_empty() {
                     key_cmds.push_str("sleep 0.090 </dev/null 2>/dev/null || true\n");
                 }
@@ -8795,6 +9533,29 @@ printf 'STATUS:OK\n'
         inactive_secs: u64,
     ) -> BoxFuture<'a, bool> {
         Box::pin(async move {
+            if is_zellij_pane_id(local_pane.as_str()) {
+                if !self.zellij_enabled {
+                    return true;
+                }
+                let pane_target = local_pane.clone();
+                let res = self
+                    .run_zellij_blocking(&self.io_sem, "watch_probe", true, move |zj| {
+                        let panes = zj.list_panes()?;
+                        let Some(pane) = panes.into_iter().find(|p| p.pane_id == pane_target)
+                        else {
+                            return Ok(true);
+                        };
+                        let clients = zj.list_clients()?;
+                        Ok(is_user_watching(
+                            &pane,
+                            &clients,
+                            id::now_ms() / 1_000,
+                            inactive_secs,
+                        ))
+                    })
+                    .await;
+                return res.unwrap_or(true);
+            }
             if validate_tmux_pane_id(local_pane).is_err() {
                 return true;
             }
@@ -12386,5 +13147,516 @@ EOF
         let wrong_pane = mk_out(1000, &mk_pane_line("%2", 1, 1, 0), 0, "", 0);
         assert!(parse_ssh_watch_probe(&wrong_pane, &target, 15));
         assert!(parse_ssh_watch_probe("garbage", &target, 15));
+    }
+
+    #[test]
+    fn ssh_compound_v3_zellij_discovery_parses_clients_tails_heuristics_and_no_tmux_host() {
+        let host = HostId::new("sg-vps");
+        let tabs_json = r#"[{"tab_id":0,"position":0,"name":"Main","active":true,"is_sync_panes_active":false},{"tab_id":1,"position":1,"name":"Review","active":false,"is_sync_panes_active":false}]"#;
+        let panes_json = r#"[{"id":2,"is_plugin":true,"title":"tab-bar","tab_id":0,"tab_position":0,"tab_name":"Main"},{"id":3,"is_plugin":false,"is_focused":true,"title":"cl","exited":false,"pane_content_rows":40,"cursor_coordinates_in_pane":[1,10],"pane_command":"claude --model opus","pane_cwd":"/srv/app","tab_id":0,"tab_position":0,"tab_name":"Main"},{"id":4,"is_plugin":false,"is_focused":false,"title":"cx","exited":false,"pane_content_rows":40,"cursor_coordinates_in_pane":[0,5],"pane_command":"codex -m gpt-6.2-sol","pane_cwd":"/srv/other","tab_id":1,"tab_position":1,"tab_name":"Review"},{"id":5,"is_plugin":false,"is_focused":false,"title":"sh","exited":false,"pane_content_rows":40,"pane_command":"/bin/zsh","pane_cwd":"/srv/app","tab_id":1,"tab_position":1,"tab_name":"Review"}]"#;
+        let clients_raw = "CLIENT_ID ZELLIJ_PANE_ID RUNNING_COMMAND\n1 terminal_3 claude\n";
+        let clients_b64 = encode_base64(clients_raw.as_bytes());
+        let tail_perm_b64 = encode_base64(
+            b"Do you trust the files in this folder?\n1. Yes, proceed\n2. No, exit\n",
+        );
+        let tail_work_b64 = encode_base64(b"Working on refactoring...\n__SF_SEC_TR_STATS__\n");
+
+        // Zero tmux panes (Zellij-only host)!
+        let raw = format!(
+            "{SEC_META}\nREMOTE_NOW_S=1760000200\nREMOTE_HOME=/home/dev\n\
+\n{SEC_PANES}\n\
+\n{SEC_PS}\n\
+\n{SEC_TAILS}\n\
+\n{SEC_RESOLVE}\n\
+\n{SEC_TR_STATS}\n\
+\n{SEC_HOT_DELTAS}\n\
+\n{SEC_ZELLIJ}\n\
+ZJ_SESS:work\n\
+ZJ_TABS:work\t{tabs_json}\n\
+ZJ_PANES:work\t{panes_json}\n\
+ZJ_CLIENTS:work\t{clients_b64}\n\
+ZJ_TAIL:zj:work/3\t{tail_perm_b64}\n\
+ZJ_TAIL:zj:work/4\t{tail_work_b64}\n"
+        );
+
+        let parsed = parse_ssh_compound_v3_output(&raw, 1_760_000_200_000).unwrap();
+        assert!(parsed.panes.is_empty(), "host has zero tmux panes");
+        assert_eq!(parsed.zellij_sessions.len(), 1);
+        assert_eq!(parsed.zellij_panes.len(), 3, "plugin pane must be excluded");
+        assert_eq!(parsed.zellij_clients.len(), 1);
+        assert_eq!(parsed.zellij_clients[0].window_id, "tab_0");
+        assert_eq!(parsed.zellij_panes[0].session_attached, 1);
+        assert!(is_user_watching(
+            &parsed.zellij_panes[0],
+            &parsed.zellij_clients,
+            1_760_000_200,
+            30
+        ));
+        assert!(!is_user_watching(
+            &parsed.zellij_panes[1],
+            &parsed.zellij_clients,
+            1_760_000_200,
+            30
+        ));
+        assert!(parsed
+            .captured_tails
+            .contains_key(&PaneId::new("zj:work/3")));
+        assert!(parsed
+            .captured_tails
+            .get(&PaneId::new("zj:work/4"))
+            .unwrap()
+            .contains("__SF_SEC_TR_STATS__"));
+
+        let mut ds = SshDiscoveryState::default();
+        let rec = reconcile_ssh_discovery_v2(
+            &mut ds,
+            &host,
+            "SG VPS",
+            parsed,
+            false,
+            &HashSet::new(),
+            500_000,
+        );
+        // Shell pane zj:work/5 excluded when include_shell_panes == false.
+        assert_eq!(rec.sessions.len(), 2);
+        let cl = rec
+            .sessions
+            .iter()
+            .find(|s| s.session_id.as_str() == "sg-vps:zj:work/3")
+            .unwrap();
+        assert_eq!(cl.pane.as_ref().unwrap().as_str(), "sg-vps:zj:work/3");
+        assert_eq!(cl.agent, AgentKind::Claude);
+        assert_eq!(cl.model.as_deref(), Some("opus"));
+        assert_eq!(cl.mux_kind.as_deref(), Some("zellij"));
+        assert_eq!(cl.tmux_target.as_deref(), Some("zj:work/3"));
+        assert_eq!(cl.state, SessionState::NeedsPermission);
+        assert!(rec.live_pane_ids.contains(&PaneId::new("sg-vps:zj:work/3")));
+        assert!(rec
+            .events
+            .iter()
+            .any(|e| e.session_id.as_str() == "sg-vps:zj:work/3"
+                && e.kind == EventKind::NeedsPermission));
+
+        // Second tick where zj:work/4 tail advances triggers Working state.
+        let tail_work_2 = encode_base64(b"Still working step 2\n");
+        let raw2 = format!(
+            "{SEC_META}\nREMOTE_NOW_S=1760000203\nREMOTE_HOME=/home/dev\n\
+\n{SEC_PANES}\n\
+\n{SEC_PS}\n\
+\n{SEC_TAILS}\n\
+\n{SEC_RESOLVE}\n\
+\n{SEC_TR_STATS}\n\
+\n{SEC_HOT_DELTAS}\n\
+\n{SEC_ZELLIJ}\n\
+ZJ_SESS:work\n\
+ZJ_TABS:work\t{tabs_json}\n\
+ZJ_PANES:work\t{panes_json}\n\
+ZJ_CLIENTS:work\t{clients_b64}\n\
+ZJ_TAIL:zj:work/4\t{tail_work_2}\n"
+        );
+        let parsed2 = parse_ssh_compound_v3_output(&raw2, 1_760_000_203_000).unwrap();
+        let rec2 = reconcile_ssh_discovery_v2(
+            &mut ds,
+            &host,
+            "SG VPS",
+            parsed2,
+            false,
+            &HashSet::new(),
+            503_000,
+        );
+        let cx2 = rec2
+            .sessions
+            .iter()
+            .find(|s| s.session_id.as_str() == "sg-vps:zj:work/4")
+            .unwrap();
+        assert_eq!(cx2.state, SessionState::Working);
+        assert_eq!(cx2.mux_kind.as_deref(), Some("zellij"));
+
+        // Graceful no-zellij / absent __SF_SEC_ZELLIJ__ section parses cleanly.
+        let no_zj_raw = format!(
+            "{SEC_META}\nREMOTE_NOW_S=1760000205\nREMOTE_HOME=/home/dev\n\
+\n{SEC_PANES}\n\n{SEC_PS}\n\n{SEC_TAILS}\n\n{SEC_RESOLVE}\n\n{SEC_TR_STATS}\n"
+        );
+        let no_zj = parse_ssh_compound_v3_output(&no_zj_raw, 1_760_000_205_000).unwrap();
+        assert!(no_zj.zellij_sessions.is_empty());
+        assert!(no_zj.zellij_panes.is_empty());
+    }
+
+    #[test]
+    fn compound_v3_script_executes_zellij_section_and_strips_exited_and_shells() {
+        let root = std::env::temp_dir().join(format!("sf-v3-zj-script-{}", id::new_id("T")));
+        let shim_bin = root.join("bin");
+        std::fs::create_dir_all(&shim_bin).unwrap();
+        let dump_log = root.join("zj_dumps.log");
+
+        let fake_tmux = shim_bin.join("missing-tmux");
+        let fake_zj = shim_bin.join("fake-zellij");
+        std::fs::write(
+            &fake_zj,
+            format!(
+                r#"#!/bin/sh
+if [ "$1" = "list-sessions" ]; then
+  printf 'work [Created 1m ago]\ndead-sess [Created 2h ago] (EXITED - attach to resurrect)\n'
+  exit 0
+fi
+if [ "$1" = "-s" ] && [ "$2" = "work" ] && [ "$3" = "action" ]; then
+  case "$4" in
+    list-tabs)
+      printf '[{{"tab_id":0,"position":0,"name":"Main","active":true,"is_sync_panes_active":false}}]\n'
+      ;;
+    list-panes)
+      printf '[{{"id":2,"is_plugin":true,"tab_id":0}},{{"id":3,"is_plugin":false,"exited":false,"pane_command":"claude --model sonnet","pane_cwd":"/srv/app","tab_id":0}},{{"id":4,"is_plugin":false,"exited":false,"pane_command":"/bin/zsh","pane_cwd":"/srv/app","tab_id":0}}]\n'
+      ;;
+    list-clients)
+      printf 'CLIENT_ID ZELLIJ_PANE_ID RUNNING_COMMAND\n1 terminal_3 claude\n'
+      ;;
+    dump-screen)
+      printf '%s\n' "$6" >> "{dump_log}"
+      printf 'Claude Code ready\n\n\n'
+      ;;
+  esac
+  exit 0
+fi
+exit 1
+"#,
+                dump_log = dump_log.display(),
+            ),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&fake_zj, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        let cfg = NodeConfig {
+            id: "zj-host".into(),
+            kind: NodeKindConfig::Ssh,
+            enabled: true,
+            ssh_target: "dev@zj-host".into(),
+            tmux_bin: fake_tmux.to_string_lossy().into_owned(),
+            zellij_enabled: true,
+            zellij_bin: fake_zj.to_string_lossy().into_owned(),
+            include_shell_panes: false,
+            ..NodeConfig::default()
+        };
+        let provider = SshMuxNodeProvider::new(&cfg, &root.join("ssh-cm"));
+        let script = provider.compound_discover_script_v3(&[], None, None, &[], &[], &[], &[]);
+        let out = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg(&script)
+            .env("HOME", &root)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "v3 script failed when tmux missing & zellij active: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let parsed = parse_ssh_compound_v3_output(&stdout, id::now_ms()).unwrap();
+        assert_eq!(parsed.zellij_sessions.len(), 1);
+        assert_eq!(parsed.zellij_sessions[0].session_name, "work");
+        assert_eq!(parsed.zellij_panes.len(), 2);
+        assert_eq!(parsed.zellij_clients.len(), 1);
+        assert_eq!(
+            parsed
+                .captured_tails
+                .get(&PaneId::new("zj:work/3"))
+                .map(String::as_str),
+            Some("Claude Code ready")
+        );
+        let dumped = std::fs::read_to_string(&dump_log).unwrap_or_default();
+        assert_eq!(dumped.lines().collect::<Vec<_>>(), vec!["terminal_3"]);
+
+        // When zellij_enabled == false, script skips Zellij completely without invoking fake-zellij.
+        let _ = std::fs::remove_file(&dump_log);
+        let disabled_cfg = NodeConfig {
+            zellij_enabled: false,
+            ..cfg
+        };
+        let disabled_provider = SshMuxNodeProvider::new(&disabled_cfg, &root.join("ssh-cm"));
+        let disabled_script =
+            disabled_provider.compound_discover_script_v3(&[], None, None, &[], &[], &[], &[]);
+        let out_dis = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg(&disabled_script)
+            .env("HOME", &root)
+            .output()
+            .unwrap();
+        assert!(out_dis.status.success());
+        let parsed_dis =
+            parse_ssh_compound_v3_output(&String::from_utf8_lossy(&out_dis.stdout), id::now_ms())
+                .unwrap();
+        assert!(parsed_dis.zellij_sessions.is_empty());
+        assert!(!dump_log.exists());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn ssh_provider_routes_zellij_actions_via_mock_transport_and_validates_tmux_ids() {
+        #[derive(Debug, Default)]
+        struct MockZjTransport {
+            calls: Mutex<Vec<(String, Vec<String>)>>,
+            suspended: AtomicBool,
+            fail_transport: AtomicBool,
+        }
+
+        impl ExecTransport for MockZjTransport {
+            fn run(
+                &self,
+                bin: &Path,
+                args: &[String],
+                _stdin: Option<&[u8]>,
+            ) -> Result<starfane_tmux::ExecOutput, TmuxError> {
+                self.calls
+                    .lock()
+                    .unwrap()
+                    .push((bin.to_string_lossy().into_owned(), args.to_vec()));
+                if self.fail_transport.load(Ordering::Acquire) {
+                    return Err(TmuxError::Command {
+                        args: args.join(" "),
+                        code: Some(255),
+                        stderr: "ssh mux connection reset".into(),
+                    });
+                }
+                let stdout = if args.first().map(String::as_str) == Some("list-sessions") {
+                    "work [Created 1m ago]\n".to_string()
+                } else {
+                    match args.get(3).map(String::as_str).unwrap_or("") {
+                        "list-tabs" => {
+                            r#"[{"tab_id":0,"position":0,"name":"Main","active":true,"is_sync_panes_active":false}]"#
+                                .to_string()
+                        }
+                        "new-pane" => {
+                            self.suspended.store(true, Ordering::Release);
+                            String::new()
+                        }
+                        "list-panes" => {
+                            if self.suspended.load(Ordering::Acquire) {
+                                r#"[{"id":9,"is_plugin":false,"is_focused":false,"title":"cl","exited":false,"pane_command":null,"pane_cwd":"/srv/app","tab_id":0,"tab_position":0,"tab_name":"Main"}]"#.to_string()
+                            } else {
+                                r#"[{"id":3,"is_plugin":false,"is_focused":true,"title":"cl","exited":false,"pane_command":"claude","pane_cwd":"/srv/app","tab_id":0,"tab_position":0,"tab_name":"Main"}]"#.to_string()
+                            }
+                        }
+                        "list-clients" => {
+                            "CLIENT_ID ZELLIJ_PANE_ID RUNNING_COMMAND\n1 terminal_3 claude\n"
+                                .to_string()
+                        }
+                        "dump-screen" => "line-a\nline-b\n".to_string(),
+                        _ => String::new(),
+                    }
+                };
+                Ok(starfane_tmux::ExecOutput {
+                    stdout,
+                    stderr: String::new(),
+                    success: true,
+                    code: Some(0),
+                })
+            }
+
+            fn run_shell(&self, _script: &str) -> Result<starfane_tmux::ExecOutput, TmuxError> {
+                unreachable!()
+            }
+
+            fn run_shell_bytes(
+                &self,
+                _script: &str,
+                _stdin: Option<&[u8]>,
+                _timeout: Duration,
+            ) -> Result<starfane_tmux::ExecBytesOutput, TmuxError> {
+                unreachable!()
+            }
+
+            fn is_local(&self) -> bool {
+                false
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("starfane-ssh-zj-act-{}", id::new_id("T")));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mock = Arc::new(MockZjTransport::default());
+        let cfg = NodeConfig {
+            id: "sg-vps".into(),
+            kind: NodeKindConfig::Ssh,
+            enabled: true,
+            ssh_target: "dev@sg-vps".into(),
+            zellij_enabled: true,
+            zellij_bin: "/opt/homebrew/bin/zellij".into(),
+            ..NodeConfig::default()
+        };
+        let provider = SshMuxNodeProvider::with_shared_caches(
+            &cfg,
+            &dir,
+            Arc::new(RemoteTranscriptMirror::new(dir.clone())),
+            Arc::new(Mutex::new(TranscriptIndexCache::default())),
+        )
+        .with_zellij_transport(mock.clone());
+
+        let zj_pane = PaneId::new("zj:work/3");
+        let sid = SessionId::new("zj:work/3");
+
+        // Rejects invalid pane ids that are neither %N nor zj:<sess>/<num>.
+        assert_eq!(
+            provider
+                .capture_pane(&PaneId::new("bad-pane"), &CaptureRequest::tail(10))
+                .await
+                .unwrap_err()
+                .code,
+            ErrorCode::BadRequest
+        );
+        assert_eq!(
+            provider
+                .send_key(&sid, &PaneId::new("bad-pane"), "Enter")
+                .await
+                .unwrap_err()
+                .code,
+            ErrorCode::BadRequest
+        );
+
+        // 1. capture_pane returns host-qualified PanePreview.
+        let prev = provider
+            .capture_pane(&zj_pane, &CaptureRequest::tail(10))
+            .await
+            .unwrap();
+        assert_eq!(prev.pane_id.as_str(), "sg-vps:zj:work/3");
+        assert_eq!(prev.text, "line-a\nline-b");
+
+        // 2. dispatch_interactive verifies pane, pastes, settles, sends Enter -> Delivered.
+        let rep = provider
+            .dispatch_interactive(Some(&sid), &zj_pane, "hello zellij", 0)
+            .await
+            .unwrap();
+        assert_eq!(rep.status, DeliveryStatus::Delivered);
+        assert_eq!(rep.pane.as_ref().unwrap().as_str(), "sg-vps:zj:work/3");
+
+        // 3. send_key & send_keys_and_text route to ZellijMux.
+        provider.send_key(&sid, &zj_pane, "Escape").await.unwrap();
+        provider
+            .send_keys_and_text(&sid, &zj_pane, &["Down".into()], Some("hi"), true)
+            .await
+            .unwrap();
+
+        // 4. focus_pane builds SSH attach command with configured zellij_bin.
+        let focus = provider.focus_pane(&sid, &zj_pane).await.unwrap();
+        assert_eq!(focus["focused"], true);
+        assert_eq!(focus["session_name"], "work");
+        assert_eq!(focus["tmux_target"], "zj:work/3");
+        let expected_attach = format!(
+            "ssh -t {} {}",
+            shell_single_quote("dev@sg-vps"),
+            shell_single_quote("'/opt/homebrew/bin/zellij' attach 'work'")
+        );
+        assert_eq!(
+            focus["attach_command"].as_str(),
+            Some(expected_attach.as_str())
+        );
+
+        // 5. is_pane_user_watching checks Zellij panes + clients.
+        assert!(provider.is_pane_user_watching(&zj_pane, 30).await);
+
+        // 6. suspend_pane & wake_suspended_pane route through ZellijMux and unwrap waiter_script.
+        let waiter = starfane_adapters::build_tmux_suspend_waiter_script(
+            AgentKind::Claude,
+            "cl-123",
+            &["claude".into(), "--resume".into(), "cl-123".into()],
+        );
+        let suspended = provider
+            .suspend_pane(&sid, &zj_pane, Some("/srv/app"), &waiter, false)
+            .await
+            .unwrap();
+        assert_eq!(suspended, PaneId::new("zj:work/9"));
+        let woke = provider
+            .wake_suspended_pane(&sid, &suspended)
+            .await
+            .unwrap();
+        assert_eq!(woke, PaneId::new("zj:work/9"));
+
+        // 7. close_pane calls kill_pane and records close tombstone.
+        let closed = provider.close_pane(&sid, &zj_pane).await.unwrap();
+        assert_eq!(closed["closed"], true);
+        assert!(provider
+            .discovery
+            .lock()
+            .unwrap()
+            .recently_closed_panes
+            .contains_key(&zj_pane));
+
+        {
+            let calls = mock.calls.lock().unwrap();
+            assert!(calls.iter().any(|(bin, args)| {
+                bin == "/opt/homebrew/bin/zellij"
+                    && args
+                        == &[
+                            "-s",
+                            "work",
+                            "action",
+                            "dump-screen",
+                            "--pane-id",
+                            "terminal_3",
+                        ]
+            }));
+            assert!(calls.iter().any(|(_, args)| {
+                args == &[
+                    "-s",
+                    "work",
+                    "action",
+                    "paste",
+                    "-p",
+                    "terminal_3",
+                    "--",
+                    "hello zellij",
+                ]
+            }));
+            assert!(calls.iter().any(|(_, args)| {
+                args == &[
+                    "-s",
+                    "work",
+                    "action",
+                    "send-keys",
+                    "-p",
+                    "terminal_3",
+                    "Esc",
+                ]
+            }));
+            assert!(calls.iter().any(|(_, args)| {
+                args == &[
+                    "-s",
+                    "work",
+                    "action",
+                    "close-pane",
+                    "--pane-id",
+                    "terminal_3",
+                ]
+            }));
+            assert!(calls.iter().any(|(_, args)| {
+                args.starts_with(&[
+                    "-s".into(),
+                    "work".into(),
+                    "action".into(),
+                    "new-pane".into(),
+                    "--in-place".into(),
+                    "--close-replaced-pane".into(),
+                    "--pane-id".into(),
+                    "terminal_3".into(),
+                ]) && args.contains(&"--start-suspended".into())
+                    && args
+                        .windows(2)
+                        .any(|w| w[0] == "-lc" && w[1].starts_with("exec 'claude'"))
+            }));
+        }
+
+        // 8. Transport error (exit 255) records circuit failure and is_pane_user_watching fails closed.
+        mock.fail_transport.store(true, Ordering::Release);
+        let err = provider
+            .capture_pane(&zj_pane, &CaptureRequest::tail(10))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::Unavailable);
+        assert_eq!(provider.circuit_status(), HostStatus::Degraded);
+        assert!(provider.is_pane_user_watching(&zj_pane, 30).await);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
