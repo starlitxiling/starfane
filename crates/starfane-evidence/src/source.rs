@@ -131,13 +131,22 @@ impl GitSource {
         }
     }
 
+    /// Build a locale-invariant `git -C <repo_dir>` command so stderr parsing stays English.
+    fn git_cmd(&self) -> Command {
+        let mut cmd = Command::new("git");
+        cmd.arg("-C")
+            .arg(&self.repo_dir)
+            .env("LC_ALL", "C")
+            .env("LANGUAGE", "C");
+        cmd
+    }
+
     /// Verify that `repo_dir` is a git repo and `commit` resolves to an existing commit.
     pub fn verify_commit(&self, commit: &str) -> Result<(), EvidenceError> {
         let commit = validate_commit_ref(commit)?;
         let spec = format!("{commit}^{{commit}}");
-        let output = Command::new("git")
-            .arg("-C")
-            .arg(&self.repo_dir)
+        let output = self
+            .git_cmd()
             .args(["rev-parse", "--verify", "--quiet", &spec])
             .output()
             .map_err(|e| EvidenceError::Io {
@@ -174,15 +183,14 @@ impl SourceProvider for GitSource {
         let clean_path = validate_repo_path(path)?;
         let spec = format!("{commit}:{clean_path}");
 
-        let output = Command::new("git")
-            .arg("-C")
-            .arg(&self.repo_dir)
-            .args(["show", &spec])
-            .output()
-            .map_err(|e| EvidenceError::Io {
-                context: format!("git show {spec}"),
-                message: e.to_string(),
-            })?;
+        let output =
+            self.git_cmd()
+                .args(["show", &spec])
+                .output()
+                .map_err(|e| EvidenceError::Io {
+                    context: format!("git show {spec}"),
+                    message: e.to_string(),
+                })?;
 
         if output.status.success() {
             return Ok(Some(String::from_utf8_lossy(&output.stdout).into_owned()));

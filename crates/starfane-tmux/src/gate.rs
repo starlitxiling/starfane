@@ -1312,9 +1312,10 @@ pub fn parse_interactive_prompt(agent: AgentKind, text: &str) -> Option<ParsedIn
     let dialog = parse_interactive_dialog(&trimmed_non_empty)?;
     let is_perm = is_permission_dialog(&dialog);
     let active_writein_guard = !is_perm && dialog_has_active_question_writein(&dialog);
-    if !is_perm
-        && !((dialog.option_count >= 2 && dialog.has_cursor_or_checkbox) || active_writein_guard)
-    {
+    let has_interactive_body = is_perm
+        || active_writein_guard
+        || (dialog.option_count >= 2 && dialog.has_cursor_or_checkbox);
+    if !has_interactive_body {
         return None;
     }
 

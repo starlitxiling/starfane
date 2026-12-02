@@ -1,37 +1,45 @@
 # Starfane Workspace Engineering & Fast Iteration Rules
 
-本仓库为 `starfane` Rust/Web 控制面项目。日常开发与验证遵循以下分级构建与测试约定，避免无效的全量 LTO 编译和重型集成测试等待。
+本仓库为 `starfane` Rust/Web 控制面项目。日常开发与验证遵循以下分级构建与测试约定，避免本地无谓消耗 CPU / 磁盘（本机保留零 `target/` 或仅作离线备用）。
 
-## 1. 构建与本地重启策略
+## 1. 构建、部署与存储策略
 
-- **日常开发与功能迭代**：优先使用 `[profile.release-fast]`（增量编译、并行 codegen、无 LTO）：
+- **纯前端（`web/`）调试与视觉微调（零编译、零磁盘占用）**：直接使用 `--web-dir web` 从磁盘加载静态资源，改完刷新浏览器即可验收：
+  ```bash
+  ~/.local/bin/starfane daemon --detach --restart --web-dir web
+  ```
+  > 前端定稿交付前，仍需执行一次 Rust release 构建以刷新内嵌前端资产并通过 `embedded_assets_present` 检查。
+- **日常 Rust 迭代与全量验证（默认首选：`mac-xiling` 远程编译）**：通过 SSH + `rsync` 把未提交代码同步到局域网 Apple Silicon 主机 `mac-xiling` 完成增量编译与测试，并把独立二进制原子安装到 `~/.local/bin/starfane`（替代指向 `target/` 的软链）：
+  ```bash
+  ./scripts/remote-build.sh deploy-fast   # 远程 release-fast 增量编包 + 安装 + 重启 LaunchAgent/daemon
+  ./scripts/remote-build.sh deploy        # 远程 release (LTO) 编包 + 安装 + 重启 LaunchAgent/daemon
+  ./scripts/remote-build.sh check         # 远程 node --check + cargo fmt + cargo clippy
+  ./scripts/remote-build.sh verify        # 远程 check + 全量 cargo test --workspace
+  ./scripts/remote-build.sh clean-local   # 安全清空本机 target/（确认 ~/.local/bin/starfane 非软链后执行）
+  ```
+- **提交与云端 CI 出包（`.github/workflows/ci.yml` + `scripts/install-from-ci.sh`）**：`git push` 到 `main` 或发起 PR 后，GitHub Actions 自动在 `ubuntu-24.04` 跑 `node --check` / `fmt` / `clippy` / `cargo test --workspace --locked`，并在 `macos-15` 编译 `aarch64-apple-darwin` release 产物。可直接从最新 CI 拉取校验后安装到 `~/.local/bin/starfane`：
+  ```bash
+  ./scripts/install-from-ci.sh --wait
+  ```
+- **本地 Cargo 构建（离线备用）**：仅在断网或无法连通 `mac-xiling` / GitHub 时在本机执行；`Cargo.toml` 已将 `[profile.dev]` / `[profile.test]` 的 `debug = 0` 以避免 macOS `.rcgu.o` 体积膨胀，本地跑完测试后建议执行 `cargo clean --profile dev` 释放空间：
   ```bash
   cargo build --profile release-fast --bin starfane
-  ./target/release-fast/starfane daemon --detach --restart
+  install -m 755 ./target/release-fast/starfane ~/.local/bin/starfane
+  ~/.local/bin/starfane service install   # 若已安装 LaunchAgent；否则用 daemon --detach --restart
   ```
-- **纯前端（`web/`）调试与视觉微调**：优先使用 `--web-dir web` 直接从磁盘加载静态资源，改完刷新浏览器即可验收，无需每次改动都重新编译内嵌资产：
-  ```bash
-  ./target/release-fast/starfane daemon --detach --restart --web-dir web
-  ```
-  > 前端定稿交付前，仍需执行一次 Rust 构建以刷新内嵌前端资源并通过 `embedded_assets_present` 检查。
-- **正式发布 / 同步 `~/.local/bin/starfane`**：由于本机 `~/.local/bin/starfane` 软链指向 `target/release/starfane`，仅在最终交付需要更新正式二进制、发版打包或用户明确要求时执行：
+  正式本地 release 兜底：
   ```bash
   cargo build --release --bin starfane
-  ./target/release/starfane daemon --detach --restart
+  install -m 755 ./target/release/starfane ~/.local/bin/starfane
+  ~/.local/bin/starfane service install
   ```
 
 ## 2. 分层测试策略
 
 - **常规业务 / API / UI 改动**：
   1. 若改动了前端 JS，先执行语法检查：`for f in web/js/*.js web/app.js; do node --check "$f"; done`
-  2. 执行格式、Lint 与快速单元测试（~5–6s）：
-     ```bash
-     cargo fmt --all -- --check
-     cargo clippy --workspace --all-targets -- -D warnings
-     cargo test -p starfane-daemon --lib
-     ```
-  3. 针对改动模块可先跑定向用例（如 `cargo test -p starfane-daemon --lib <module>`）。
-- **何时必须跑全量 `cargo test --workspace`**：
+  2. 执行格式、Lint 与快速单元测试（推荐用 `./scripts/remote-build.sh test -p starfane-daemon --lib` 或 `check` 在远端执行）。
+- **何时必须跑全量 `cargo test --workspace`**（可通过 `./scripts/remote-build.sh verify` 或 GitHub CI 执行）：
   - 修改了 `nodes.rs`、SSH 通道/熔断、tmux/zellij 探测、发现与同步链路、或 `crates/starfane-proto` / `crates/starfane-adapters` / `crates/starfane-tmux`；
   - 准备 `git push` 或发布新版本之前。
 

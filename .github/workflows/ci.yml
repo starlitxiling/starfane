@@ -1,0 +1,107 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch: {}
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  check-and-test:
+    name: Check & Test (ubuntu-24.04)
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install tmux
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends tmux
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Restore Cargo cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: ubuntu-check-test
+
+      - name: Web JS syntax check
+        run: |
+          for f in web/js/*.js web/app.js; do
+            node --check "$f" || exit 1
+          done
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Run Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Run workspace tests
+        env:
+          LANG: C.UTF-8
+          LC_ALL: C.UTF-8
+        run: cargo test --workspace --locked
+
+  build-macos-arm64:
+    name: Build macOS arm64 Binary
+    runs-on: macos-15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin
+
+      - name: Restore Cargo cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: macos-arm64-release
+
+      - name: Build release binary
+        shell: bash
+        run: cargo build --release --locked --target aarch64-apple-darwin --bin starfane
+
+      - name: Package archive and checksum
+        shell: bash
+        run: |
+          set -euo pipefail
+          STAGE="$(mktemp -d)"
+          trap 'rm -rf "$STAGE"' EXIT
+          mkdir -p dist
+          cp "target/aarch64-apple-darwin/release/starfane" "${STAGE}/starfane"
+          chmod +x "${STAGE}/starfane"
+          cat > "${STAGE}/commit.txt" <<EOF
+          sha=${GITHUB_SHA}
+          ref=${GITHUB_REF}
+          built_at_utc=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+          EOF
+          ARCHIVE="starfane-aarch64-apple-darwin.tar.gz"
+          tar -C "${STAGE}" -czf "dist/${ARCHIVE}" starfane commit.txt
+          (cd dist && shasum -a 256 "${ARCHIVE}" > "${ARCHIVE}.sha256")
+          ls -lh dist/
+          cat "dist/${ARCHIVE}.sha256"
+
+      - name: Upload macOS arm64 artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: starfane-aarch64-apple-darwin
+          path: dist/*
+          retention-days: 14
+          if-no-files-found: error
