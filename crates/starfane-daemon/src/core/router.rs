@@ -202,6 +202,59 @@ impl Core {
         }
     }
 
+    /// Notify human (Feishu / configured notifiers) about a transient-error recovery schedule,
+    /// non-retryable auth/quota failure, or circuit-breaker escalation.
+    pub(crate) async fn notify_recovery_alert(
+        &self,
+        session: &SessionRecord,
+        ev: &NormalizedEvent,
+        detail_note: Option<&str>,
+        bypass_cooldown: bool,
+    ) {
+        if !bypass_cooldown && self.in_cooldown(&session.session_id, EventKind::Error) {
+            return;
+        }
+        if !bypass_cooldown
+            && !self.is_p2p_fallback_session(session)
+            && self.is_turn_web_seen(&session.session_id, session.state_since_ms)
+        {
+            return;
+        }
+        let last_output = self.resolve_last_output_for_notice(session, ev).await;
+        let mut notice =
+            build_notice_with_output(NoticeKind::Error, session, ev, last_output.as_deref());
+        if let Some(note) = detail_note.map(str::trim).filter(|s| !s.is_empty()) {
+            let line = format!("**容错策略**：{}\n", util::sanitize_line(note, 200));
+            if let Some(pos) = notice.body_md.find("\n**最后一轮输出**：\n") {
+                notice.body_md.insert_str(pos + 1, &line);
+            } else {
+                notice.body_md.push_str(&line);
+            }
+        }
+        if let Some(ref mut rt) = notice.reply_session {
+            if let Some(hid) = rt.host_id.as_deref() {
+                rt.host_display_name = Some(self.host_display_name_for(hid));
+            }
+        }
+        if self.is_p2p_fallback_session(session) {
+            if let Some(binding) = self.feishu_p2p_fallback() {
+                notice.target_chat_override = Some(binding.chat_id);
+                self.mark_notified(&session.session_id, EventKind::Error);
+                self.notify(notice);
+                return;
+            }
+        }
+        if !bypass_cooldown && self.user_watching(session).await {
+            let delay = self.inner.cfg.notify.escalate_after_secs;
+            self.schedule_if_unchanged(session.clone(), notice, delay);
+            return;
+        }
+        self.mark_notified(&session.session_id, EventKind::Error);
+        if bypass_cooldown || self.claim_notice_content_slot(session, &notice, id::now_ms()) {
+            self.notify(notice);
+        }
+    }
+
     fn in_cooldown(&self, session: &SessionId, kind: EventKind) -> bool {
         let cooldown_ms = self.inner.cfg.notify.cooldown_secs * 1000;
         let st = lock(&self.inner.state);
@@ -1181,6 +1234,7 @@ mod tests {
             mux_kind: None,
             resume_id: None,
             suspended_at_ms: None,
+            recovery: None,
         }
     }
 

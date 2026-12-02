@@ -4538,6 +4538,7 @@ async fn launch_native_target(
                 mux_kind: Some("tmux".to_string()),
                 resume_id: Some(resume_id.to_string()),
                 suspended_at_ms: None,
+                recovery: None,
             };
             lock(&core.inner.state)
                 .sessions
@@ -4758,6 +4759,7 @@ printf 'SPAWN_OUT=%s\n' "$OUT"
                 mux_kind: Some("tmux".to_string()),
                 resume_id: Some(resume_id.to_string()),
                 suspended_at_ms: None,
+                recovery: None,
             };
 
             lock(&core.inner.state)
@@ -5626,6 +5628,7 @@ mod tests {
                     mux_kind: Some("tmux".into()),
                     resume_id: Some("cl-src-1".into()),
                     suspended_at_ms: None,
+                    recovery: None,
                 },
             );
         }

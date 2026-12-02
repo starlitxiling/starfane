@@ -2095,7 +2095,9 @@ fn apply_ssh_pane_tail_watch(
         if matches!(
             entry.state,
             SessionState::NeedsPermission | SessionState::NeedsInput
-        ) {
+        ) || (entry.state == SessionState::Error
+            && starfane_tmux::is_heuristic_transient_error_reason(entry.last_error.as_deref()))
+        {
             entry.last_error = None;
         }
         if entry.state != SessionState::Working {
@@ -2109,6 +2111,48 @@ fn apply_ssh_pane_tail_watch(
             entry.last_event_ms,
             entry.last_error.clone(),
             None,
+        );
+    }
+
+    if let Some(detected) = starfane_tmux::detect_tail_transient_error(agent, tail) {
+        entry.stable_ticks = 0;
+        let summary = detected.summary;
+        let changed =
+            entry.state != SessionState::Error || entry.last_error.as_deref() != Some(&summary);
+        let ev = if changed {
+            entry.state = SessionState::Error;
+            entry.last_error = Some(summary.clone());
+            entry.state_since_ms = now_ms;
+            entry.last_event_ms = now_ms;
+            Some(NormalizedEvent {
+                v: PROTO_VERSION,
+                id: EventId::new(id::new_id(id::prefix::EVENT)),
+                ts_ms: now_ms,
+                agent,
+                kind: EventKind::Error,
+                confidence: Confidence::Heuristic,
+                session_id: qualified_sid.clone(),
+                subagent_id: None,
+                pane: Some(qualified_pane.clone()),
+                cwd: cwd.map(str::to_string),
+                model: model.map(str::to_string),
+                native_event: "tmux_transient_error_heuristic".into(),
+                transcript_path: None,
+                bind_token: None,
+                detail: EventDetail {
+                    error: Some(summary),
+                    ..EventDetail::default()
+                },
+            })
+        } else {
+            None
+        };
+        return (
+            entry.state,
+            entry.state_since_ms,
+            entry.last_event_ms,
+            entry.last_error.clone(),
+            ev,
         );
     }
 
@@ -2141,7 +2185,9 @@ fn apply_ssh_pane_tail_watch(
         } else if matches!(
             entry.state,
             SessionState::Starting | SessionState::NeedsPermission | SessionState::NeedsInput
-        ) {
+        ) || (entry.state == SessionState::Error
+            && starfane_tmux::is_heuristic_transient_error_reason(entry.last_error.as_deref()))
+        {
             entry.state = SessionState::Idle;
             entry.last_error = None;
             entry.state_since_ms = now_ms;
@@ -2923,6 +2969,7 @@ fn reconcile_ssh_discovery_inner(
                         mux_kind: None,
                         resume_id: None,
                         suspended_at_ms: None,
+                        recovery: None,
                     });
                 }
             }
@@ -2995,6 +3042,7 @@ fn reconcile_ssh_discovery_inner(
             }),
             resume_id: None,
             suspended_at_ms: None,
+            recovery: None,
         });
     }
 
@@ -3053,6 +3101,7 @@ fn reconcile_ssh_discovery_inner(
             }),
             resume_id: None,
             suspended_at_ms: None,
+            recovery: None,
         });
     }
 
@@ -6794,6 +6843,7 @@ pub fn parse_ssh_compound_output(
             mux_kind: Some("tmux".to_string()),
             resume_id: None,
             suspended_at_ms: None,
+            recovery: None,
         });
     }
     Ok(sessions)
@@ -7796,6 +7846,7 @@ impl NodeProvider for SshMuxNodeProvider {
                 mux_kind: Some("tmux".to_string()),
                 resume_id: None,
                 suspended_at_ms: None,
+                recovery: None,
             };
             let response = serde_json::json!({
                 "session_id": qualified_sid,
@@ -10463,6 +10514,7 @@ impl NodeProvider for PeerDaemonNodeProvider {
                 mux_kind: Some("tmux".to_string()),
                 resume_id: None,
                 suspended_at_ms: None,
+                recovery: None,
             };
             Ok(RemoteSpawnOutcome {
                 session,
@@ -12845,6 +12897,7 @@ EOF
                     mux_kind: None,
                     resume_id: None,
                     suspended_at_ms: None,
+                    recovery: None,
                 },
             };
             let frames = format!(

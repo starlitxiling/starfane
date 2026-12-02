@@ -3020,6 +3020,7 @@ not valid json at all
             mux_kind: None,
             resume_id: None,
             suspended_at_ms: None,
+            recovery: None,
         };
         assert_eq!(resolve_transcript_path_in(&home, &cl_rec), Some(cl_sub));
 
@@ -3329,6 +3330,7 @@ not valid json at all
             mux_kind: None,
             resume_id: None,
             suspended_at_ms: None,
+            recovery: None,
         };
 
         let partial = load_session_transcript(&rec, 2);

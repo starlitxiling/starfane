@@ -16,6 +16,7 @@ import {
   modelTag,
   pct,
   plainList,
+  recoveryStatusRow,
   selectField,
   shorthand,
   skeleton,
@@ -33,6 +34,8 @@ import {
   loadPreview,
   loadReviews,
   markSessionSeenApi,
+  recoveryCancelApi,
+  recoveryContinueApi,
   refreshReview,
   sendSessionKeyApi,
   sendSessionKeysApi,
@@ -778,11 +781,15 @@ function inboxCard(it) {
     ];
   } else if (s) {
     const isInteractive = interactivePromptStateFor(s).show;
+    const canContinue = s.agent !== 'shell' && Boolean(s.pane) && s.state !== 'ended';
     body = [
       isInteractive ? renderInteractivePromptBar(s, { variant: 'inbox', autoFetchPreview: true }) : null,
       !isInteractive && s.last_error ? h('div', { class: 'callout err' }, span(null, s.last_error)) : null,
+      !isInteractive && s.recovery ? recoveryStatusRow(s.recovery) : null,
       s.last_message ? h('div', { class: 'callout' }, renderMarkdown(s.last_message)) : null,
-      h('div', { class: 'row' },
+      h('div', { class: 'row recovery-actions' },
+        !isInteractive && canContinue ? btn(L('▶ 立即继续', '▶ Continue'), { cls: 'primary sm', busyKey: `rec-cont:${s.session_id}`, onclick: () => recoveryContinueApi(s.session_id) }) : null,
+        !isInteractive && s.recovery?.status === 'scheduled' ? btn(L('取消自动重试', 'Cancel auto-retry'), { cls: 'sm', busyKey: `rec-cancel:${s.session_id}`, onclick: () => recoveryCancelApi(s.session_id) }) : null,
         btn(L('在会话对话中打开', 'Open in Workspace'), { cls: 'sm', onclick: () => APP.openSession(s.session_id) }),
         s.pane ? focusBtn(s.session_id) : null,
         (s.state === 'error' || s.last_error) ? btn(L('清除异常状态', 'Clear error state'), { cls: 'sm danger', busyKey: `ack:${s.session_id}`, onclick: () => APP.ackSessionError(s) }) : null),

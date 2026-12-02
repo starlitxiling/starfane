@@ -474,6 +474,9 @@ impl Core {
             prepare_dispatch_payload_detailed(&self.inner.state_dir, &text, &attachments)?;
 
         if interactive {
+            if let Ok((Some(sid), _, _, _)) = self.resolve_interactive_target(&target) {
+                self.on_user_input_recovery(&sid);
+            }
             let report = self
                 .dispatch_interactive(
                     &target,
@@ -493,6 +496,7 @@ impl Core {
         let text = prepared.text;
 
         let session_id = self.resolve_dispatch_target(&target)?;
+        self.on_user_input_recovery(&session_id);
         let allow = if allow.is_empty() {
             DeliveryLevel::DEFAULT_ALLOW.to_vec()
         } else {
@@ -884,7 +888,7 @@ impl Core {
         }
     }
 
-    async fn verify_and_retry_interactive_submit(
+    pub(crate) async fn verify_and_retry_interactive_submit(
         &self,
         pane: &PaneId,
         agent: AgentKind,
@@ -1587,7 +1591,7 @@ fn rewrite_staged_paths(input: &str, mappings: &[(String, String)]) -> String {
     out
 }
 
-enum InteractiveVerify {
+pub(crate) enum InteractiveVerify {
     Confirmed,
     Proceed,
     Failed(String),

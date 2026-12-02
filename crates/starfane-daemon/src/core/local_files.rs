@@ -1,0 +1,1230 @@
+//! Safe local file reference parsing, allowlist validation, installed app discovery,
+//! whitelisted desktop open/reveal actions, and safe new-tab file/directory preview.
+
+use super::{lock, Core};
+use serde::Serialize;
+use starfane_proto::{ApiError, ErrorCode, SessionId, SessionRecord};
+use std::io::{Read, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+pub const MAX_PREVIEW_TEXT_BYTES: usize = 2 * 1024 * 1024;
+pub const MAX_DIRECT_MEDIA_BYTES: u64 = 64 * 1024 * 1024;
+pub const MAX_RANGE_SLICE_BYTES: u64 = 4 * 1024 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedLocalFileRef {
+    pub path: PathBuf,
+    pub line_start: Option<u32>,
+    pub line_end: Option<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct LocalOpenOption {
+    pub id: String,
+    pub label: String,
+    pub category: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct LocalFileOptionsResponse {
+    pub is_remote: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_display_name: Option<String>,
+    pub path: String,
+    pub name: String,
+    pub is_dir: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line_start: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line_end: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview_kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub view_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub download_url: Option<String>,
+    #[serde(default)]
+    pub options: Vec<LocalOpenOption>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FileCategory {
+    Dir,
+    Image,
+    Video,
+    Audio,
+    Pdf,
+    Markdown,
+    CodeOrText,
+    Binary,
+}
+
+impl FileCategory {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            FileCategory::Dir => "dir",
+            FileCategory::Image => "image",
+            FileCategory::Video => "video",
+            FileCategory::Audio => "audio",
+            FileCategory::Pdf => "pdf",
+            FileCategory::Markdown => "markdown",
+            FileCategory::CodeOrText => "text",
+            FileCategory::Binary => "binary",
+        }
+    }
+
+    pub fn supports_new_tab_preview(&self) -> bool {
+        !matches!(self, FileCategory::Binary)
+    }
+}
+
+/// Parse a local `file:///...#L10-L20` URL or an absolute POSIX path (`/...`) cleanly.
+pub fn parse_local_file_ref(raw: &str) -> Result<ParsedLocalFileRef, ApiError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(ApiError::bad_request("path is empty"));
+    }
+    if trimmed.chars().any(|c| c == '\0' || c.is_control()) {
+        return Err(ApiError::bad_request("path contains control characters"));
+    }
+
+    let (without_frag, frag) = match trimmed.split_once('#') {
+        Some((p, f)) => (p, Some(f)),
+        None => (trimmed, None),
+    };
+    let (line_start, line_end) = parse_line_fragment(frag);
+
+    let (raw_path_part, had_scheme) = if let Some(rest) = without_frag.strip_prefix("file://") {
+        let rest = if let Some(local) = rest.strip_prefix("localhost/") {
+            format!("/{local}")
+        } else if rest.starts_with('/') {
+            rest.to_string()
+        } else {
+            return Err(ApiError::bad_request(
+                "only local file:/// paths are supported",
+            ));
+        };
+        (rest, true)
+    } else if without_frag.contains("://") {
+        return Err(ApiError::bad_request("unsupported URL scheme"));
+    } else {
+        (without_frag.to_string(), false)
+    };
+
+    let without_query = raw_path_part
+        .split_once('?')
+        .map(|(p, _)| p)
+        .unwrap_or(&raw_path_part);
+    let decoded = if had_scheme || without_query.contains('%') {
+        percent_decode_utf8(without_query)?
+    } else {
+        without_query.to_string()
+    };
+
+    if decoded.chars().any(|c| c == '\0' || c.is_control()) {
+        return Err(ApiError::bad_request(
+            "decoded path contains control characters",
+        ));
+    }
+    if !decoded.starts_with('/') {
+        return Err(ApiError::bad_request("path must be absolute"));
+    }
+
+    Ok(ParsedLocalFileRef {
+        path: PathBuf::from(decoded),
+        line_start,
+        line_end,
+    })
+}
+
+fn parse_line_fragment(frag: Option<&str>) -> (Option<u32>, Option<u32>) {
+    let Some(f) = frag.map(str::trim).filter(|s| !s.is_empty()) else {
+        return (None, None);
+    };
+    let f = f
+        .strip_prefix('L')
+        .or_else(|| f.strip_prefix('l'))
+        .unwrap_or(f);
+    if let Some((a, b)) = f.split_once('-') {
+        let b_clean = b
+            .strip_prefix('L')
+            .or_else(|| b.strip_prefix('l'))
+            .unwrap_or(b);
+        let start = a.parse::<u32>().ok().filter(|&n| n > 0);
+        let end = b_clean.parse::<u32>().ok().filter(|&n| n > 0);
+        match (start, end) {
+            (Some(s), Some(e)) => (Some(s.min(e)), Some(s.max(e))),
+            (Some(s), None) => (Some(s), None),
+            _ => (None, None),
+        }
+    } else {
+        let start = f.parse::<u32>().ok().filter(|&n| n > 0);
+        (start, start)
+    }
+}
+
+fn percent_decode_utf8(input: &str) -> Result<String, ApiError> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return Err(ApiError::bad_request("invalid percent-encoding in path"));
+            }
+            let hi = hex_val(bytes[i + 1])
+                .ok_or_else(|| ApiError::bad_request("invalid percent-encoding in path"))?;
+            let lo = hex_val(bytes[i + 2])
+                .ok_or_else(|| ApiError::bad_request("invalid percent-encoding in path"))?;
+            out.push((hi << 4) | lo);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).map_err(|_| ApiError::bad_request("path is not valid UTF-8"))
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Resolve and boundary-check a local path against allowed workspace/user roots.
+pub fn resolve_allowed_local_path(
+    raw: &str,
+    session: Option<&SessionRecord>,
+    extra_roots: &[PathBuf],
+) -> Result<(PathBuf, Option<u32>, Option<u32>), ApiError> {
+    let parsed = parse_local_file_ref(raw)?;
+    let canon = std::fs::canonicalize(&parsed.path).map_err(|e| match e.kind() {
+        std::io::ErrorKind::NotFound => {
+            ApiError::not_found(format!("local path not found: {}", parsed.path.display()))
+        }
+        std::io::ErrorKind::PermissionDenied => ApiError::new(
+            ErrorCode::GateRejected,
+            format!("permission denied: {}", parsed.path.display()),
+        ),
+        _ => ApiError::internal(format!("resolve path {}: {e}", parsed.path.display())),
+    })?;
+
+    let mut allowed: Vec<PathBuf> = Vec::new();
+    let mut push_root = |p: &Path| {
+        if let Ok(c) = std::fs::canonicalize(p) {
+            if !allowed.iter().any(|existing| existing == &c) {
+                allowed.push(c);
+            }
+        }
+    };
+    if let Some(s) = session {
+        if let Some(ref cwd) = s.cwd {
+            push_root(Path::new(cwd));
+        }
+        if let Some(ref root) = s.git_root {
+            push_root(Path::new(root));
+        }
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        push_root(Path::new(&home));
+    }
+    push_root(&std::env::temp_dir());
+    push_root(Path::new("/tmp"));
+    push_root(Path::new("/private/tmp"));
+    push_root(Path::new("/Volumes"));
+    for root in extra_roots {
+        push_root(root);
+    }
+
+    if !allowed.iter().any(|root| canon.starts_with(root)) {
+        return Err(ApiError::new(
+            ErrorCode::GateRejected,
+            format!(
+                "path {} is outside allowed user/workspace directories",
+                canon.display()
+            ),
+        ));
+    }
+
+    Ok((canon, parsed.line_start, parsed.line_end))
+}
+
+pub fn classify_path(path: &Path, is_dir: bool) -> (FileCategory, &'static str) {
+    if is_dir {
+        return (FileCategory::Dir, "text/html; charset=utf-8");
+    }
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+    match ext.as_str() {
+        "png" => (FileCategory::Image, "image/png"),
+        "jpg" | "jpeg" => (FileCategory::Image, "image/jpeg"),
+        "gif" => (FileCategory::Image, "image/gif"),
+        "webp" => (FileCategory::Image, "image/webp"),
+        "bmp" => (FileCategory::Image, "image/bmp"),
+        "ico" => (FileCategory::Image, "image/x-icon"),
+        "mp4" | "m4v" => (FileCategory::Video, "video/mp4"),
+        "mov" => (FileCategory::Video, "video/quicktime"),
+        "webm" => (FileCategory::Video, "video/webm"),
+        "mp3" => (FileCategory::Audio, "audio/mpeg"),
+        "wav" => (FileCategory::Audio, "audio/wav"),
+        "m4a" => (FileCategory::Audio, "audio/mp4"),
+        "ogg" => (FileCategory::Audio, "audio/ogg"),
+        "flac" => (FileCategory::Audio, "audio/flac"),
+        "pdf" => (FileCategory::Pdf, "application/pdf"),
+        "md" | "markdown" | "mdx" => (FileCategory::Markdown, "text/html; charset=utf-8"),
+        "txt" | "log" | "rs" | "js" | "mjs" | "cjs" | "ts" | "tsx" | "jsx" | "py" | "go"
+        | "java" | "kt" | "swift" | "c" | "cc" | "cpp" | "h" | "hpp" | "json" | "jsonl"
+        | "toml" | "yaml" | "yml" | "xml" | "html" | "htm" | "svg" | "css" | "scss" | "sql"
+        | "sh" | "bash" | "zsh" | "fish" | "env" | "ini" | "conf" | "cfg" | "csv" | "tsv"
+        | "diff" | "patch" | "lock" | "gitignore" | "gitattributes" | "editorconfig" => {
+            (FileCategory::CodeOrText, "text/html; charset=utf-8")
+        }
+        "" => {
+            let name = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if matches!(
+                name.as_str(),
+                "readme"
+                    | "license"
+                    | "changelog"
+                    | "makefile"
+                    | "dockerfile"
+                    | ".gitignore"
+                    | ".env"
+                    | ".dockerignore"
+            ) || looks_like_utf8_text(path)
+            {
+                (FileCategory::CodeOrText, "text/html; charset=utf-8")
+            } else {
+                (FileCategory::Binary, "application/octet-stream")
+            }
+        }
+        _ => {
+            if looks_like_utf8_text(path) {
+                (FileCategory::CodeOrText, "text/html; charset=utf-8")
+            } else {
+                (FileCategory::Binary, "application/octet-stream")
+            }
+        }
+    }
+}
+
+fn looks_like_utf8_text(path: &Path) -> bool {
+    let Ok(mut f) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut buf = [0u8; 2048];
+    let Ok(n) = f.read(&mut buf) else {
+        return false;
+    };
+    if n == 0 {
+        return true;
+    }
+    let slice = &buf[..n];
+    if slice.contains(&0) {
+        return false;
+    }
+    std::str::from_utf8(slice).is_ok()
+}
+
+struct AppCandidate {
+    id: &'static str,
+    label: &'static str,
+    category: &'static str,
+    bundles: &'static [&'static str],
+    cli_name: Option<&'static str>,
+}
+
+const APP_WHITELIST: &[AppCandidate] = &[
+    AppCandidate {
+        id: "vscode",
+        label: "Visual Studio Code",
+        category: "editor",
+        bundles: &[
+            "/Applications/Visual Studio Code.app",
+            "Visual Studio Code.app",
+        ],
+        cli_name: Some("code"),
+    },
+    AppCandidate {
+        id: "cursor",
+        label: "Cursor",
+        category: "editor",
+        bundles: &["/Applications/Cursor.app", "Cursor.app"],
+        cli_name: Some("cursor"),
+    },
+    AppCandidate {
+        id: "antigravity",
+        label: "Antigravity",
+        category: "editor",
+        bundles: &["/Applications/Antigravity.app", "Antigravity.app"],
+        cli_name: None,
+    },
+    AppCandidate {
+        id: "zed",
+        label: "Zed",
+        category: "editor",
+        bundles: &["/Applications/Zed.app", "Zed.app"],
+        cli_name: Some("zed"),
+    },
+    AppCandidate {
+        id: "xcode",
+        label: "Xcode",
+        category: "editor",
+        bundles: &["/Applications/Xcode.app", "Xcode.app"],
+        cli_name: None,
+    },
+    AppCandidate {
+        id: "obsidian",
+        label: "Obsidian",
+        category: "doc",
+        bundles: &["/Applications/Obsidian.app", "Obsidian.app"],
+        cli_name: None,
+    },
+    AppCandidate {
+        id: "typora",
+        label: "Typora",
+        category: "doc",
+        bundles: &["/Applications/Typora.app", "Typora.app"],
+        cli_name: None,
+    },
+    AppCandidate {
+        id: "wps",
+        label: "WPS Office",
+        category: "doc",
+        bundles: &["/Applications/wpsoffice.app", "wpsoffice.app"],
+        cli_name: None,
+    },
+    AppCandidate {
+        id: "preview",
+        label: "Preview（预览）",
+        category: "media",
+        bundles: &[
+            "/System/Applications/Preview.app",
+            "/Applications/Preview.app",
+        ],
+        cli_name: None,
+    },
+    AppCandidate {
+        id: "quicktime",
+        label: "QuickTime Player",
+        category: "media",
+        bundles: &[
+            "/System/Applications/QuickTime Player.app",
+            "/Applications/QuickTime Player.app",
+        ],
+        cli_name: None,
+    },
+    AppCandidate {
+        id: "iina",
+        label: "IINA",
+        category: "media",
+        bundles: &["/Applications/IINA.app", "IINA.app"],
+        cli_name: None,
+    },
+    AppCandidate {
+        id: "vlc",
+        label: "VLC",
+        category: "media",
+        bundles: &["/Applications/VLC.app", "VLC.app"],
+        cli_name: None,
+    },
+    AppCandidate {
+        id: "iterm",
+        label: "iTerm",
+        category: "terminal",
+        bundles: &["/Applications/iTerm.app", "iTerm.app"],
+        cli_name: None,
+    },
+    AppCandidate {
+        id: "terminal",
+        label: "Terminal",
+        category: "terminal",
+        bundles: &[
+            "/System/Applications/Utilities/Terminal.app",
+            "/Applications/Utilities/Terminal.app",
+        ],
+        cli_name: None,
+    },
+];
+
+fn find_app_bundle(spec: &AppCandidate) -> Option<PathBuf> {
+    let home_apps = std::env::var_os("HOME").map(|h| PathBuf::from(h).join("Applications"));
+    for raw in spec.bundles {
+        let p = Path::new(raw);
+        if p.is_absolute() {
+            if p.exists() {
+                return Some(p.to_path_buf());
+            }
+        } else {
+            let sys = Path::new("/Applications").join(raw);
+            if sys.exists() {
+                return Some(sys);
+            }
+            if let Some(ref ha) = home_apps {
+                let user = ha.join(raw);
+                if user.exists() {
+                    return Some(user);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn app_relevant_for_category(app_id: &str, cat: FileCategory) -> bool {
+    match cat {
+        FileCategory::Dir => matches!(
+            app_id,
+            "vscode" | "cursor" | "antigravity" | "zed" | "iterm" | "terminal"
+        ),
+        FileCategory::Video | FileCategory::Audio => {
+            matches!(app_id, "quicktime" | "iina" | "vlc")
+        }
+        FileCategory::Image | FileCategory::Pdf => {
+            matches!(app_id, "preview" | "wps" | "vscode" | "cursor")
+        }
+        FileCategory::Markdown => matches!(
+            app_id,
+            "vscode" | "cursor" | "antigravity" | "obsidian" | "typora" | "zed"
+        ),
+        FileCategory::CodeOrText => matches!(
+            app_id,
+            "vscode" | "cursor" | "antigravity" | "zed" | "xcode" | "obsidian" | "typora"
+        ),
+        FileCategory::Binary => matches!(app_id, "wps" | "preview" | "quicktime" | "iina" | "vlc"),
+    }
+}
+
+/// Enumerate safe desktop open options installed locally for `canon`.
+pub fn detect_open_options(canon: &Path, is_dir: bool) -> (FileCategory, Vec<LocalOpenOption>) {
+    let (cat, _) = classify_path(canon, is_dir);
+    let mut opts = vec![
+        LocalOpenOption {
+            id: "default".to_string(),
+            label: "系统默认应用".to_string(),
+            category: "system".to_string(),
+        },
+        LocalOpenOption {
+            id: "reveal".to_string(),
+            label: if cfg!(target_os = "macos") {
+                "在 Finder 中显示".to_string()
+            } else {
+                "在文件管理器中显示".to_string()
+            },
+            category: "system".to_string(),
+        },
+    ];
+
+    if cfg!(target_os = "macos") {
+        for spec in APP_WHITELIST {
+            if !app_relevant_for_category(spec.id, cat) {
+                continue;
+            }
+            if find_app_bundle(spec).is_some() {
+                opts.push(LocalOpenOption {
+                    id: spec.id.to_string(),
+                    label: spec.label.to_string(),
+                    category: spec.category.to_string(),
+                });
+            }
+        }
+    }
+
+    (cat, opts)
+}
+
+/// Launch `canon` in a strictly whitelisted local application (never accepts arbitrary binary names).
+pub fn open_local_path_with_app(
+    canon: &Path,
+    app_id: &str,
+    line: Option<u32>,
+) -> Result<(), ApiError> {
+    let clean_id = app_id.trim();
+    if !matches!(clean_id, "default" | "reveal") && !APP_WHITELIST.iter().any(|a| a.id == clean_id)
+    {
+        return Err(ApiError::bad_request(format!(
+            "unsupported or non-whitelisted app id: {app_id:?}"
+        )));
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        if clean_id == "default" {
+            let status = Command::new("open")
+                .arg("--")
+                .arg(canon)
+                .status()
+                .map_err(|e| ApiError::internal(format!("open failed: {e}")))?;
+            if !status.success() {
+                return Err(ApiError::internal(format!(
+                    "`open` exited with status {:?}",
+                    status.code()
+                )));
+            }
+            return Ok(());
+        }
+        if clean_id == "reveal" {
+            let status = Command::new("open")
+                .arg("-R")
+                .arg("--")
+                .arg(canon)
+                .status()
+                .map_err(|e| ApiError::internal(format!("open -R failed: {e}")))?;
+            if !status.success() {
+                return Err(ApiError::internal(format!(
+                    "`open -R` exited with status {:?}",
+                    status.code()
+                )));
+            }
+            return Ok(());
+        }
+
+        let spec = APP_WHITELIST
+            .iter()
+            .find(|a| a.id == clean_id)
+            .ok_or_else(|| ApiError::bad_request(format!("unknown app id: {clean_id}")))?;
+        let bundle = find_app_bundle(spec)
+            .ok_or_else(|| ApiError::not_found(format!("app not installed: {}", spec.label)))?;
+
+        if let (Some(line_no), Some(cli)) = (line, spec.cli_name) {
+            if matches!(cli, "code" | "cursor") {
+                let target_with_line = format!("{}:{line_no}", canon.display());
+                let embedded_cli = bundle
+                    .join("Contents")
+                    .join("Resources")
+                    .join("app")
+                    .join("bin")
+                    .join(cli);
+                let cli_prog = if embedded_cli.is_file() {
+                    embedded_cli
+                } else {
+                    PathBuf::from(cli)
+                };
+                if let Ok(st) = Command::new(cli_prog)
+                    .arg("-g")
+                    .arg(&target_with_line)
+                    .status()
+                {
+                    if st.success() {
+                        return Ok(());
+                    }
+                }
+            }
+        }
+
+        let status = Command::new("open")
+            .arg("-a")
+            .arg(&bundle)
+            .arg("--")
+            .arg(canon)
+            .status()
+            .map_err(|e| ApiError::internal(format!("open -a failed: {e}")))?;
+        if !status.success() {
+            return Err(ApiError::internal(format!(
+                "`open -a {}` exited with status {:?}",
+                spec.label,
+                status.code()
+            )));
+        }
+        Ok(())
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        let target = if clean_id == "reveal" {
+            canon.parent().unwrap_or(canon)
+        } else {
+            canon
+        };
+        let status = Command::new("xdg-open")
+            .arg(target)
+            .status()
+            .map_err(|e| ApiError::internal(format!("xdg-open failed: {e}")))?;
+        if !status.success() {
+            return Err(ApiError::internal(format!(
+                "`xdg-open` exited with status {:?}",
+                status.code()
+            )));
+        }
+        Ok(())
+    }
+}
+
+pub enum PreviewHttpPayload {
+    Bytes {
+        status: u16,
+        content_type: &'static str,
+        csp: Option<&'static str>,
+        content_disposition: Option<String>,
+        accept_ranges: bool,
+        content_range: Option<String>,
+        body: Vec<u8>,
+    },
+    RangeNotSatisfiable {
+        total_len: u64,
+    },
+}
+
+pub fn build_preview_response(
+    canon: &Path,
+    line_start: Option<u32>,
+    line_end: Option<u32>,
+    download: bool,
+    range_header: Option<&str>,
+) -> Result<PreviewHttpPayload, ApiError> {
+    let meta = std::fs::metadata(canon)
+        .map_err(|e| ApiError::internal(format!("stat {}: {e}", canon.display())))?;
+    if meta.is_dir() {
+        let html = render_directory_html(canon)?;
+        return Ok(PreviewHttpPayload::Bytes {
+            status: 200,
+            content_type: "text/html; charset=utf-8",
+            csp: Some("default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'self'"),
+            content_disposition: None,
+            accept_ranges: false,
+            content_range: None,
+            body: html.into_bytes(),
+        });
+    }
+
+    let (cat, mime) = classify_path(canon, false);
+    let total_len = meta.len();
+    let file_name = canon.file_name().and_then(|n| n.to_str()).unwrap_or("file");
+
+    if download || cat == FileCategory::Binary {
+        if let Some(rng) = range_header {
+            return serve_ranged_raw(canon, total_len, rng, "application/octet-stream", None);
+        }
+        if total_len > MAX_DIRECT_MEDIA_BYTES {
+            return Err(ApiError::new(
+                ErrorCode::BadRequest,
+                format!(
+                    "文件较大（{} MiB），请通过「系统默认应用」或「在 Finder 中显示」直接打开",
+                    total_len / (1024 * 1024)
+                ),
+            ));
+        }
+        let bytes = std::fs::read(canon)
+            .map_err(|e| ApiError::internal(format!("read {}: {e}", canon.display())))?;
+        let disp = format!(
+            "attachment; filename=\"{}\"",
+            sanitize_header_filename(file_name)
+        );
+        return Ok(PreviewHttpPayload::Bytes {
+            status: 200,
+            content_type: "application/octet-stream",
+            csp: None,
+            content_disposition: Some(disp),
+            accept_ranges: true,
+            content_range: None,
+            body: bytes,
+        });
+    }
+
+    match cat {
+        FileCategory::Image | FileCategory::Video | FileCategory::Audio | FileCategory::Pdf => {
+            if let Some(rng) = range_header {
+                return serve_ranged_raw(canon, total_len, rng, mime, None);
+            }
+            if total_len > MAX_DIRECT_MEDIA_BYTES {
+                // Return first slice with 206 so media players immediately switch to Range requests.
+                return serve_ranged_raw(canon, total_len, "bytes=0-", mime, None);
+            }
+            let bytes = std::fs::read(canon)
+                .map_err(|e| ApiError::internal(format!("read {}: {e}", canon.display())))?;
+            Ok(PreviewHttpPayload::Bytes {
+                status: 200,
+                content_type: mime,
+                csp: None,
+                content_disposition: None,
+                accept_ranges: true,
+                content_range: None,
+                body: bytes,
+            })
+        }
+        FileCategory::Markdown | FileCategory::CodeOrText => {
+            let mut file = std::fs::File::open(canon)
+                .map_err(|e| ApiError::internal(format!("open {}: {e}", canon.display())))?;
+            let mut buf = Vec::with_capacity((total_len as usize).min(MAX_PREVIEW_TEXT_BYTES));
+            let mut handle = (&mut file).take(MAX_PREVIEW_TEXT_BYTES as u64);
+            handle
+                .read_to_end(&mut buf)
+                .map_err(|e| ApiError::internal(format!("read {}: {e}", canon.display())))?;
+            let truncated = total_len > MAX_PREVIEW_TEXT_BYTES as u64;
+            let text = String::from_utf8_lossy(&buf);
+            let html = render_text_preview_html(canon, &text, line_start, line_end, truncated);
+            Ok(PreviewHttpPayload::Bytes {
+                status: 200,
+                content_type: "text/html; charset=utf-8",
+                csp: Some("default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'self'"),
+                content_disposition: None,
+                accept_ranges: false,
+                content_range: None,
+                body: html.into_bytes(),
+            })
+        }
+        FileCategory::Dir | FileCategory::Binary => unreachable!(),
+    }
+}
+
+fn serve_ranged_raw(
+    canon: &Path,
+    total_len: u64,
+    range_hdr: &str,
+    mime: &'static str,
+    disp: Option<String>,
+) -> Result<PreviewHttpPayload, ApiError> {
+    if total_len == 0 {
+        return Ok(PreviewHttpPayload::RangeNotSatisfiable { total_len: 0 });
+    }
+    let Some((start, end)) = parse_http_range(range_hdr, total_len) else {
+        return Ok(PreviewHttpPayload::RangeNotSatisfiable { total_len });
+    };
+    let len = (end - start + 1).min(MAX_RANGE_SLICE_BYTES);
+    let actual_end = start + len - 1;
+    let mut file = std::fs::File::open(canon)
+        .map_err(|e| ApiError::internal(format!("open {}: {e}", canon.display())))?;
+    file.seek(SeekFrom::Start(start))
+        .map_err(|e| ApiError::internal(format!("seek {}: {e}", canon.display())))?;
+    let mut buf = vec![0u8; len as usize];
+    file.read_exact(&mut buf)
+        .map_err(|e| ApiError::internal(format!("read {}: {e}", canon.display())))?;
+    Ok(PreviewHttpPayload::Bytes {
+        status: 206,
+        content_type: mime,
+        csp: None,
+        content_disposition: disp,
+        accept_ranges: true,
+        content_range: Some(format!("bytes {start}-{actual_end}/{total_len}")),
+        body: buf,
+    })
+}
+
+pub fn parse_http_range(header_val: &str, total_len: u64) -> Option<(u64, u64)> {
+    if total_len == 0 {
+        return None;
+    }
+    let spec = header_val.trim().strip_prefix("bytes=")?;
+    let first = spec.split(',').next()?.trim();
+    let (a, b) = first.split_once('-')?;
+    if a.is_empty() {
+        let suffix: u64 = b.trim().parse().ok()?;
+        if suffix == 0 {
+            return None;
+        }
+        let start = total_len.saturating_sub(suffix);
+        return Some((start, total_len - 1));
+    }
+    let start: u64 = a.trim().parse().ok()?;
+    if start >= total_len {
+        return None;
+    }
+    let end = if b.trim().is_empty() {
+        start
+            .saturating_add(MAX_RANGE_SLICE_BYTES - 1)
+            .min(total_len - 1)
+    } else {
+        let parsed: u64 = b.trim().parse().ok()?;
+        if parsed < start {
+            return None;
+        }
+        parsed.min(total_len - 1)
+    };
+    Some((start, end))
+}
+
+fn sanitize_header_filename(name: &str) -> String {
+    name.chars()
+        .map(|c| {
+            if c.is_control() || matches!(c, '"' | '\\' | '/' | '\r' | '\n') {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect()
+}
+
+pub fn escape_html(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+pub fn encode_uri_component(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for &b in s.as_bytes() {
+        if matches!(
+            b,
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' | b'/'
+        ) {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+const PREVIEW_STYLE: &str = "
+:root{color-scheme:light dark;--bg:#ffffff;--bg2:#f6f7f9;--fg:#1c1e21;--muted:#68707c;--line:#e4e7ec;--hl:#fef3c7;--hl-b:#f59e0b;--link:#0f62fe}
+@media (prefers-color-scheme:dark){:root{--bg:#13161b;--bg2:#1b2028;--fg:#e6edf3;--muted:#9aa4b2;--line:#2d3440;--hl:#3b2f13;--hl-b:#d97706;--link:#60a5fa}}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--fg);font:14px/1.6 ui-sans-serif,system-ui,-apple-system,sans-serif}
+.hdr{position:sticky;top:0;z-index:2;display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:10px;padding:12px 18px;background:var(--bg2);border-bottom:1px solid var(--line)}
+.title{font-weight:600;font-size:15px}.path{font:12px/1.4 ui-monospace,SFMono-Regular,Menlo,monospace;color:var(--muted);word-break:break-all}
+.btn{display:inline-flex;align-items:center;gap:4px;padding:5px 10px;border-radius:6px;border:1px solid var(--line);background:var(--bg);color:var(--fg);text-decoration:none;font-size:12px}
+.btn:hover{border-color:var(--link);color:var(--link)}
+.note{padding:8px 18px;background:var(--bg2);border-bottom:1px solid var(--line);color:var(--muted);font-size:12px}
+table{width:100%;border-collapse:collapse;font:12.5px/1.55 ui-monospace,SFMono-Regular,Menlo,monospace}
+td{padding:0 12px;vertical-align:top}.ln{width:54px;text-align:right;color:var(--muted);user-select:none;border-right:1px solid var(--line);padding-right:10px}
+.ln a{color:inherit;text-decoration:none}.code{white-space:pre-wrap;word-break:break-word;padding-left:14px}
+tr.hl{background:var(--hl);box-shadow:inset 3px 0 0 var(--hl-b)}
+.dir{list-style:none;margin:0;padding:8px 18px}.dir li{display:flex;justify-content:space-between;padding:7px 4px;border-bottom:1px solid var(--line);gap:12px}
+.dir a{color:var(--link);text-decoration:none;font:13px/1.4 ui-monospace,SFMono-Regular,Menlo,monospace}.dir a:hover{text-decoration:underline}
+";
+
+fn render_text_preview_html(
+    canon: &Path,
+    text: &str,
+    line_start: Option<u32>,
+    line_end: Option<u32>,
+    truncated: bool,
+) -> String {
+    let name = canon.file_name().and_then(|n| n.to_str()).unwrap_or("file");
+    let full_path = canon.display().to_string();
+    let enc_path = encode_uri_component(&full_path);
+    let mut rows = String::new();
+    for (idx, line) in text.split('\n').enumerate() {
+        let ln = (idx + 1) as u32;
+        let is_hl = match (line_start, line_end) {
+            (Some(s), Some(e)) => ln >= s && ln <= e,
+            (Some(s), None) => ln == s,
+            _ => false,
+        };
+        let cls = if is_hl { " class=\"hl\"" } else { "" };
+        let clean_line = line.strip_suffix('\r').unwrap_or(line);
+        rows.push_str(&format!(
+            "<tr id=\"L{ln}\"{cls}><td class=\"ln\"><a href=\"#L{ln}\">{ln}</a></td><td class=\"code\">{}</td></tr>\n",
+            escape_html(clean_line)
+        ));
+    }
+    let note = if truncated {
+        format!(
+            "<div class=\"note\">仅预览前 {} MiB 内容；如需查看完整文件请点击右上角「下载原文」。</div>",
+            MAX_PREVIEW_TEXT_BYTES / (1024 * 1024)
+        )
+    } else {
+        String::new()
+    };
+    format!(
+        "<!doctype html><html lang=\"zh-CN\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>{}</title><style>{PREVIEW_STYLE}</style></head><body><header class=\"hdr\"><div><div class=\"title\">{}</div><div class=\"path\">{}</div></div><a class=\"btn\" href=\"/api/files/view?path={}&download=1\">⬇ 下载原文</a></header>{note}<table><tbody>{rows}</tbody></table></body></html>",
+        escape_html(name),
+        escape_html(name),
+        escape_html(&full_path),
+        escape_html(&enc_path),
+    )
+}
+
+fn render_directory_html(canon: &Path) -> Result<String, ApiError> {
+    let name = canon.file_name().and_then(|n| n.to_str()).unwrap_or("/");
+    let full_path = canon.display().to_string();
+    let mut entries: Vec<(bool, String, PathBuf, u64)> = Vec::new();
+    let rd = std::fs::read_dir(canon)
+        .map_err(|e| ApiError::internal(format!("read_dir {}: {e}", canon.display())))?;
+    for entry in rd.flatten().take(500) {
+        let p = entry.path();
+        let meta = entry.metadata().ok();
+        let is_dir = meta.as_ref().is_some_and(|m| m.is_dir());
+        let size = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+        let nm = entry.file_name().to_string_lossy().into_owned();
+        entries.push((is_dir, nm, p, size));
+    }
+    entries.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+
+    let mut items = String::new();
+    for (is_dir, nm, p, size) in entries {
+        let enc = encode_uri_component(&p.to_string_lossy());
+        let icon = if is_dir { "📁" } else { "📄" };
+        let label = if is_dir { format!("{nm}/") } else { nm };
+        let sz = if is_dir {
+            "目录".to_string()
+        } else {
+            format!("{size} B")
+        };
+        items.push_str(&format!(
+            "<li><span>{icon} <a href=\"/api/files/view?path={}\">{}</a></span><span class=\"path\">{sz}</span></li>\n",
+            escape_html(&enc),
+            escape_html(&label)
+        ));
+    }
+    Ok(format!(
+        "<!doctype html><html lang=\"zh-CN\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>{}</title><style>{PREVIEW_STYLE}</style></head><body><header class=\"hdr\"><div><div class=\"title\">📁 {}</div><div class=\"path\">{}</div></div></header><ul class=\"dir\">{items}</ul></body></html>",
+        escape_html(name),
+        escape_html(name),
+        escape_html(&full_path),
+    ))
+}
+
+impl Core {
+    fn session_for_file(&self, session_id: Option<&str>) -> Option<SessionRecord> {
+        let trimmed = session_id.map(str::trim).filter(|s| !s.is_empty())?;
+        lock(&self.inner.state)
+            .sessions
+            .get(&SessionId::new(trimmed))
+            .cloned()
+    }
+
+    pub async fn local_file_options(
+        &self,
+        raw_path: &str,
+        session_id: Option<&str>,
+    ) -> Result<LocalFileOptionsResponse, ApiError> {
+        let session = self.session_for_file(session_id);
+        if let Some(ref s) = session {
+            if !s.is_local_host() {
+                let parsed = parse_local_file_ref(raw_path)?;
+                let path_str = parsed.path.to_string_lossy().into_owned();
+                let name = parsed
+                    .path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .filter(|n| !n.is_empty())
+                    .unwrap_or(&path_str)
+                    .to_string();
+                return Ok(LocalFileOptionsResponse {
+                    is_remote: true,
+                    host_id: Some(s.effective_host_id().to_string()),
+                    host_display_name: s.host_display_name.clone(),
+                    path: path_str,
+                    name,
+                    is_dir: false,
+                    line_start: parsed.line_start,
+                    line_end: parsed.line_end,
+                    preview_kind: None,
+                    view_url: None,
+                    download_url: None,
+                    options: Vec::new(),
+                });
+            }
+        }
+
+        let raw_owned = raw_path.to_string();
+        let sid_owned = session_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        tokio::task::spawn_blocking(move || {
+            let (canon, line_start, line_end) =
+                resolve_allowed_local_path(&raw_owned, session.as_ref(), &[])?;
+            let is_dir = canon.is_dir();
+            let (cat, options) = detect_open_options(&canon, is_dir);
+            let path_str = canon.to_string_lossy().into_owned();
+            let name = canon
+                .file_name()
+                .and_then(|n| n.to_str())
+                .filter(|n| !n.is_empty())
+                .unwrap_or(&path_str)
+                .to_string();
+
+            let enc_path = encode_uri_component(&path_str);
+            let sid_q = sid_owned
+                .as_deref()
+                .map(|id| format!("&session_id={}", encode_uri_component(id)))
+                .unwrap_or_default();
+            let mut line_q = String::new();
+            let mut frag = String::new();
+            if let Some(ls) = line_start {
+                line_q.push_str(&format!("&line={ls}"));
+                if let Some(le) = line_end.filter(|&e| e != ls) {
+                    line_q.push_str(&format!("&end={le}"));
+                }
+                frag = format!("#L{ls}");
+            }
+
+            let view_url = cat
+                .supports_new_tab_preview()
+                .then(|| format!("/api/files/view?path={enc_path}{line_q}{sid_q}{frag}"));
+            let download_url =
+                (!is_dir).then(|| format!("/api/files/view?path={enc_path}&download=1{sid_q}"));
+
+            Ok(LocalFileOptionsResponse {
+                is_remote: false,
+                host_id: None,
+                host_display_name: None,
+                path: path_str,
+                name,
+                is_dir,
+                line_start,
+                line_end,
+                preview_kind: Some(cat.as_str().to_string()),
+                view_url,
+                download_url,
+                options,
+            })
+        })
+        .await
+        .map_err(|e| ApiError::internal(format!("file options task join: {e}")))?
+    }
+
+    pub async fn open_local_file(
+        &self,
+        raw_path: &str,
+        app_id: &str,
+        session_id: Option<&str>,
+    ) -> Result<(), ApiError> {
+        let session = self.session_for_file(session_id);
+        if let Some(ref s) = session {
+            if !s.is_local_host() {
+                return Err(ApiError::bad_request(format!(
+                    "session {} runs on remote host {}; local desktop open is unavailable",
+                    s.session_id,
+                    s.effective_host_id()
+                )));
+            }
+        }
+        let raw_owned = raw_path.to_string();
+        let app_owned = app_id.to_string();
+        tokio::task::spawn_blocking(move || {
+            let (canon, line_start, _) =
+                resolve_allowed_local_path(&raw_owned, session.as_ref(), &[])?;
+            open_local_path_with_app(&canon, &app_owned, line_start)
+        })
+        .await
+        .map_err(|e| ApiError::internal(format!("file open task join: {e}")))?
+    }
+
+    pub async fn preview_local_file(
+        &self,
+        raw_path: &str,
+        session_id: Option<&str>,
+        line: Option<u32>,
+        end: Option<u32>,
+        download: bool,
+        range_header: Option<String>,
+    ) -> Result<PreviewHttpPayload, ApiError> {
+        let session = self.session_for_file(session_id);
+        if let Some(ref s) = session {
+            if !s.is_local_host() {
+                return Err(ApiError::new(
+                    ErrorCode::Conflict,
+                    format!(
+                        "remote host {} file preview is not supported in local file viewer yet",
+                        s.effective_host_id()
+                    ),
+                ));
+            }
+        }
+        let raw_owned = raw_path.to_string();
+        tokio::task::spawn_blocking(move || {
+            let (canon, frag_s, frag_e) =
+                resolve_allowed_local_path(&raw_owned, session.as_ref(), &[])?;
+            let eff_s = line.or(frag_s);
+            let eff_e = end.or(frag_e).or(eff_s);
+            build_preview_response(&canon, eff_s, eff_e, download, range_header.as_deref())
+        })
+        .await
+        .map_err(|e| ApiError::internal(format!("file preview task join: {e}")))?
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_file_urls_percent_encoding_and_line_ranges() {
+        let r = parse_local_file_ref("file:///tmp/my%20file.md#L12-L34").unwrap();
+        assert_eq!(r.path, PathBuf::from("/tmp/my file.md"));
+        assert_eq!(r.line_start, Some(12));
+        assert_eq!(r.line_end, Some(34));
+
+        let single = parse_local_file_ref("file://localhost/tmp/test.rs#L7").unwrap();
+        assert_eq!(single.path, PathBuf::from("/tmp/test.rs"));
+        assert_eq!(single.line_start, Some(7));
+        assert_eq!(single.line_end, Some(7));
+
+        assert!(parse_local_file_ref("file://remote-host/etc/passwd").is_err());
+        assert!(parse_local_file_ref("http://example.com/a").is_err());
+        assert!(parse_local_file_ref("relative/path.txt").is_err());
+        assert!(parse_local_file_ref("").is_err());
+    }
+
+    #[test]
+    fn enforces_boundary_whitelist_escaping_and_http_ranges() {
+        let dir = std::env::temp_dir().join(format!("starfane_local_files_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ok_file = dir.join("sample.html");
+        std::fs::write(&ok_file, "line1 <script>alert(1)</script>\nline2 ok").unwrap();
+
+        let (canon, l1, l2) = resolve_allowed_local_path(
+            &format!("file://{}#L2", ok_file.display()),
+            None,
+            std::slice::from_ref(&dir),
+        )
+        .unwrap();
+        assert_eq!(l1, Some(2));
+        assert_eq!(l2, Some(2));
+
+        // Non-existent file -> NotFound; outside boundary (/etc/passwd) -> Forbidden.
+        let miss_err =
+            resolve_allowed_local_path("/tmp/definitely_missing_starfane_file_12345", None, &[])
+                .unwrap_err();
+        assert_eq!(miss_err.code, ErrorCode::NotFound);
+
+        if Path::new("/etc/passwd").exists() {
+            let forb = resolve_allowed_local_path("/etc/passwd", None, &[]).unwrap_err();
+            assert_eq!(forb.code, ErrorCode::GateRejected);
+        }
+
+        // Non-whitelisted app ID is strictly rejected.
+        let bad_app = open_local_path_with_app(&canon, "rm -rf /", None).unwrap_err();
+        assert_eq!(bad_app.code, ErrorCode::BadRequest);
+
+        // .html file MUST render as escaped code preview with CSP, never active HTML.
+        let payload = build_preview_response(&canon, l1, l2, false, None).unwrap();
+        match payload {
+            PreviewHttpPayload::Bytes {
+                status, csp, body, ..
+            } => {
+                assert_eq!(status, 200);
+                assert!(csp.is_some());
+                let html = String::from_utf8(body).unwrap();
+                assert!(html.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
+                assert!(!html.contains("<script>alert(1)"));
+                assert!(html.contains("<tr id=\"L2\" class=\"hl\">"));
+            }
+            PreviewHttpPayload::RangeNotSatisfiable { .. } => panic!("unexpected 416"),
+        }
+
+        // HTTP Range math.
+        assert_eq!(parse_http_range("bytes=0-99", 500), Some((0, 99)));
+        assert_eq!(parse_http_range("bytes=100-", 500), Some((100, 499)));
+        assert_eq!(parse_http_range("bytes=-50", 500), Some((450, 499)));
+        assert_eq!(parse_http_range("bytes=500-600", 500), None);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

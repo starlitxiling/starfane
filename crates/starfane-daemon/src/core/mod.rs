@@ -7,9 +7,11 @@ pub(crate) mod discover;
 mod engine;
 mod ingest;
 pub(crate) mod linked_docs;
+pub(crate) mod local_files;
 pub(crate) mod metrics;
 pub(crate) mod models;
 pub(crate) mod quota;
+pub(crate) mod recovery;
 mod review;
 pub(crate) mod router;
 pub(crate) mod slash;
@@ -144,6 +146,7 @@ pub(crate) struct Inner {
     pub(crate) doc_registry: Arc<linked_docs::DocMatcherRegistry>,
     pub(crate) doc_resolvers: Vec<Arc<dyn linked_docs::DocTitleResolver>>,
     pub(crate) doc_title_cache: Arc<linked_docs::DocTitleCache>,
+    pub(crate) recovery: Mutex<recovery::RecoveryTracker>,
     pub discovery_cache: Mutex<discover::DiscoveryScanCache>,
     pub(crate) usage_ledger: Mutex<usage::UsageLedger>,
     pub(crate) quota: Arc<quota::QuotaManager>,
@@ -574,6 +577,7 @@ impl Core {
                 doc_registry,
                 doc_resolvers,
                 doc_title_cache,
+                recovery: Mutex::new(recovery::RecoveryTracker::default()),
                 discovery_cache: Mutex::new(discover::DiscoveryScanCache::default()),
                 usage_ledger,
                 quota: Arc::new(quota::QuotaManager::new()),
@@ -2480,6 +2484,7 @@ impl Core {
         let updated_host;
         let maybe_auto_restore;
         let mut remote_usage_records: Vec<SessionRecord> = Vec::new();
+        let mut ssh_idle_resets: Vec<SessionId> = Vec::new();
         {
             let mut st = lock(&self.inner.state);
             let display = st
@@ -2591,6 +2596,19 @@ impl Core {
                 // change so we never trigger endless fsync/SSE floods or reset idle timers.
                 if kind == HostKind::Ssh {
                     if let Some(prev) = st.sessions.get(&s.session_id) {
+                        if s.state == SessionState::Idle
+                            && s.last_error.is_none()
+                            && !s.is_subagent
+                            && prev.state == SessionState::Error
+                        {
+                            ssh_idle_resets.push(s.session_id.clone());
+                        }
+                        if prev.state == s.state
+                            && prev.last_error == s.last_error
+                            && s.recovery.is_none()
+                        {
+                            s.recovery = prev.recovery.clone();
+                        }
                         let same_metrics =
                             metrics::metrics_meaningfully_equal(&prev.metrics, &s.metrics);
                         if same_metrics {
@@ -2610,6 +2628,7 @@ impl Core {
                                 && prev.mux_kind == s.mux_kind
                                 && prev.transcript_path == s.transcript_path
                                 && prev.last_error == s.last_error
+                                && prev.recovery == s.recovery
                                 && prev.subagent_count == s.subagent_count
                                 && prev.active_subagents == s.active_subagents
                                 && prev.resume_id == s.resume_id
@@ -2768,11 +2787,37 @@ impl Core {
                     .get(&ev.session_id)
                     .cloned();
                 if let Some(sess) = sess_opt {
-                    self.on_session_event(&sess, &ev, None, sess.is_subagent)
-                        .await;
+                    let mut handled_transient = false;
+                    if !sess.is_subagent && ev.kind == EventKind::Error {
+                        if let Some(detected) = ev
+                            .detail
+                            .error
+                            .as_deref()
+                            .and_then(|err| starfane_tmux::classify_error_text(ev.agent, err))
+                        {
+                            handled_transient = true;
+                            self.observe_transient_error(
+                                &sess.session_id,
+                                detected,
+                                ev.ts_ms,
+                                true,
+                            )
+                            .await;
+                        }
+                    }
+                    if !handled_transient {
+                        self.on_session_event(&sess, &ev, None, sess.is_subagent)
+                            .await;
+                    }
+                    if !sess.is_subagent && ev.kind == EventKind::TurnComplete {
+                        self.on_session_turn_complete_recovery(&sess.session_id);
+                    }
                 }
             }
             self.refresh_attention();
+        }
+        for sid in ssh_idle_resets {
+            self.on_session_turn_complete_recovery(&sid);
         }
         if maybe_auto_restore {
             Box::pin(self.maybe_auto_restore_remote_host(hid)).await;
@@ -4579,6 +4624,7 @@ pub(crate) async fn run(cfg: DaemonConfig) -> Result<(), DaemonError> {
                     _ = tick.tick() => {
                         c.sync_discovered_panes().await;
                         c.sweep_idle_auto_suspend().await;
+                        c.sweep_transient_error_recovery().await;
                     }
                 }
             }
@@ -4786,6 +4832,7 @@ pub(crate) fn build_core_with_mock_provider<P: NodeProvider + 'static>(
             doc_registry: Arc::new(linked_docs::DocMatcherRegistry::default()),
             doc_resolvers: Vec::new(),
             doc_title_cache: Arc::new(linked_docs::DocTitleCache::default()),
+            recovery: Mutex::new(recovery::RecoveryTracker::default()),
             discovery_cache: Mutex::new(discover::DiscoveryScanCache::default()),
             usage_ledger: Mutex::new(usage::UsageLedger::load(&base.inner.state_dir)),
             quota: Arc::new(quota::QuotaManager::new()),
@@ -4864,6 +4911,7 @@ mod push_tests {
                 mux_kind: Some("tmux".into()),
                 resume_id: None,
                 suspended_at_ms: None,
+                recovery: None,
             }
         }
     }
@@ -5123,6 +5171,7 @@ mod push_tests {
                 doc_registry: Arc::new(linked_docs::DocMatcherRegistry::default()),
                 doc_resolvers: Vec::new(),
                 doc_title_cache: Arc::new(linked_docs::DocTitleCache::default()),
+                recovery: Mutex::new(recovery::RecoveryTracker::default()),
                 discovery_cache: Mutex::new(discover::DiscoveryScanCache::default()),
                 usage_ledger: Mutex::new(usage::UsageLedger::load(&base.inner.state_dir)),
                 quota: Arc::new(quota::QuotaManager::new()),
@@ -5368,6 +5417,7 @@ mod push_tests {
                     mux_kind: Some("tmux".into()),
                     resume_id: None,
                     suspended_at_ms: None,
+                    recovery: None,
                 }
             }
         }
@@ -5609,6 +5659,7 @@ mod push_tests {
                 doc_registry: Arc::new(linked_docs::DocMatcherRegistry::default()),
                 doc_resolvers: Vec::new(),
                 doc_title_cache: Arc::new(linked_docs::DocTitleCache::default()),
+                recovery: Mutex::new(recovery::RecoveryTracker::default()),
                 discovery_cache: Mutex::new(discover::DiscoveryScanCache::default()),
                 usage_ledger: Mutex::new(usage::UsageLedger::load(&base.inner.state_dir)),
                 quota: Arc::new(quota::QuotaManager::new()),
@@ -5941,6 +5992,7 @@ mod push_tests {
                 doc_registry: Arc::new(linked_docs::DocMatcherRegistry::default()),
                 doc_resolvers: Vec::new(),
                 doc_title_cache: Arc::new(linked_docs::DocTitleCache::default()),
+                recovery: Mutex::new(recovery::RecoveryTracker::default()),
                 discovery_cache: Mutex::new(discover::DiscoveryScanCache::default()),
                 usage_ledger: Mutex::new(usage::UsageLedger::load(&base.inner.state_dir)),
                 quota: Arc::new(quota::QuotaManager::new()),

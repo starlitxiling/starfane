@@ -14,6 +14,7 @@ mod gate;
 mod model;
 mod mux;
 mod resolve;
+mod transient_error;
 mod zellij;
 
 pub use backup::{
@@ -41,12 +42,13 @@ pub use exec::{
 };
 pub use gate::{
     adaptive_paste_settle_ms, check_injection_gate, check_injection_gate_with_screen,
-    check_interactive_gate, detect_blocking_startup_prompt, detect_codex_update_prompt,
-    detect_folder_trust_prompt, detect_interactive_permission_prompt,
-    detect_interactive_question_prompt, is_bare_slash_command,
-    is_heuristic_interactive_prompt_reason, is_paste_stuck_in_prompt, is_user_watching,
-    parse_interactive_prompt, validate_interactive_text, validate_pointer_text, GateConfig,
-    InteractivePromptKind, InteractivePromptOption, ParsedInteractivePrompt, WriteInTrigger,
+    check_interactive_gate, check_recovery_injection_gate_with_screen,
+    detect_blocking_startup_prompt, detect_codex_update_prompt, detect_folder_trust_prompt,
+    detect_interactive_permission_prompt, detect_interactive_question_prompt,
+    is_bare_slash_command, is_heuristic_interactive_prompt_reason, is_paste_stuck_in_prompt,
+    is_user_watching, parse_interactive_prompt, validate_interactive_text, validate_pointer_text,
+    GateConfig, InteractivePromptKind, InteractivePromptOption, ParsedInteractivePrompt,
+    WriteInTrigger,
 };
 pub use model::{
     parse_client_line, parse_clients, parse_pane_line, parse_panes, parse_window_line,
@@ -59,6 +61,10 @@ pub use mux::{
     MuxKind, SuspendPaneReq, TerminalMux, WakePaneReq,
 };
 pub use resolve::{pid_ancestors, resolve_pane, PaneHint};
+pub use transient_error::{
+    check_tail_idle_for_recovery_continue, classify_error_text, detect_tail_transient_error,
+    is_heuristic_transient_error_reason, DetectedTransientError, TransientErrorKind,
+};
 pub use zellij::{
     parse_zellij_clients_text, parse_zellij_panes_json, parse_zellij_sessions,
     parse_zellij_tabs_json, parse_zellij_version, slice_zellij_dump, ZellijMux, ZellijTabInfo,

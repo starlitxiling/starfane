@@ -789,6 +789,7 @@ mod tests {
             mux_kind: None,
             resume_id: None,
             suspended_at_ms: None,
+            recovery: None,
         }
     }
 

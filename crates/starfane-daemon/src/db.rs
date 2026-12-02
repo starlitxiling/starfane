@@ -2017,6 +2017,7 @@ mod tests {
             mux_kind: Some("tmux".into()),
             resume_id: Some("res-1".into()),
             suspended_at_ms: None,
+            recovery: None,
         }
     }
 

@@ -150,7 +150,7 @@ export async function act(key, fn, ok) {
 
 export function sessionsDiffSig(map) {
   return [...map.values()]
-    .map((s) => `${s.session_id}|${s.host_id || 'local'}|${s.host_display_name || ''}|${s.mux_kind || ''}|${s.state}|${s.state_since_ms || 0}|${s.tmux_label || ''}|${s.tmux_target || ''}|${s.pane || ''}|${s.model || ''}|${s.effort || ''}|${s.resume_id || ''}|${s.suspended_at_ms || 0}|${s.last_message || ''}|${s.last_error || ''}|${s.transcript_path || ''}|${s.last_event_ms || 0}|${s.subagent_count || 0}|${s.metrics?.context_used_pct ?? ''}|${s.metrics?.tps ?? ''}|${s.metrics?.ttft_ms ?? ''}|${s.metrics?.avg_ttft_ms ?? ''}|${s.metrics?.total_input_tokens ?? ''}|${s.metrics?.total_output_tokens ?? ''}|${s.metrics?.total_cache_read_tokens ?? ''}|${s.metrics?.recent_turns?.length || 0}|${s.metrics?.recent_turns?.at(-1)?.ts_ms || 0}`)
+    .map((s) => `${s.session_id}|${s.host_id || 'local'}|${s.host_display_name || ''}|${s.mux_kind || ''}|${s.state}|${s.state_since_ms || 0}|${s.tmux_label || ''}|${s.tmux_target || ''}|${s.pane || ''}|${s.model || ''}|${s.effort || ''}|${s.resume_id || ''}|${s.suspended_at_ms || 0}|${s.last_message || ''}|${s.last_error || ''}|${s.recovery?.status || ''}:${s.recovery?.attempt || 0}:${s.recovery?.max_retries || 0}:${s.recovery?.next_retry_ms || 0}:${s.recovery?.detail || ''}|${s.transcript_path || ''}|${s.last_event_ms || 0}|${s.subagent_count || 0}|${s.metrics?.context_used_pct ?? ''}|${s.metrics?.tps ?? ''}|${s.metrics?.ttft_ms ?? ''}|${s.metrics?.avg_ttft_ms ?? ''}|${s.metrics?.total_input_tokens ?? ''}|${s.metrics?.total_output_tokens ?? ''}|${s.metrics?.total_cache_read_tokens ?? ''}|${s.metrics?.recent_turns?.length || 0}|${s.metrics?.recent_turns?.at(-1)?.ts_ms || 0}`)
     .sort()
     .join('\n');
 }
@@ -2246,6 +2246,9 @@ function handleEvent(type, d) {
           || prev.state !== ns.state
           || prev.last_message !== ns.last_message
           || prev.last_error !== ns.last_error
+          || prev.recovery?.status !== ns.recovery?.status
+          || prev.recovery?.attempt !== ns.recovery?.attempt
+          || prev.recovery?.next_retry_ms !== ns.recovery?.next_retry_ms
           || prev.transcript_path !== ns.transcript_path
         ) {
           loadSessionOutput(ns, { silent: true });
@@ -2951,4 +2954,24 @@ export async function restoreHostTmuxApi({
       kind: (rep?.warnings?.length || rep?.zellij_warnings?.length) ? 'warn' : 'ok',
     };
   });
+}
+
+export function recoveryContinueApi(sessionId) {
+  if (!sessionId) return Promise.resolve(undefined);
+  return act(`rec-cont:${sessionId}`, async () => {
+    const res = await api('POST', `/api/sessions/${enc(sessionId)}/recovery/continue`, {});
+    if (res?.session?.session_id) upsertSession(res.session);
+    syncStateSilent({ refreshActive: true });
+    return res;
+  }, L('已发送 continue 继续会话', 'Sent continue to resume session'));
+}
+
+export function recoveryCancelApi(sessionId) {
+  if (!sessionId) return Promise.resolve(undefined);
+  return act(`rec-cancel:${sessionId}`, async () => {
+    const updated = await api('POST', `/api/sessions/${enc(sessionId)}/recovery/cancel`, {});
+    if (updated?.session_id) upsertSession(updated);
+    syncStateSilent();
+    return updated;
+  }, L('已取消自动重试', 'Auto-retry cancelled'));
 }

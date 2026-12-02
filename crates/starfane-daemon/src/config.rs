@@ -493,6 +493,119 @@ impl FeishuConfig {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RecoveryConfig {
+    /// Master toggle for transient error classification & recovery tracking.
+    pub enabled: bool,
+    /// Guarded auto-`continue` when a transient recoverable API/stream error occurs.
+    pub auto_continue: bool,
+    /// Delay schedule (seconds) per retry attempt; clamps to last entry if fewer than `max_retries`.
+    pub backoff_secs: Vec<u64>,
+    /// Maximum consecutive auto-`continue` attempts per failure streak before circuit-breaking.
+    pub max_retries: u32,
+    /// Hourly rolling budget of auto-`continue` injections per session.
+    pub max_retries_per_hour: u32,
+    /// Pointer text injected into the idle prompt when auto-recovering (default `"continue"`).
+    pub continue_text: String,
+    /// Whether to emit an initial Feishu / notifier alert as soon as auto-retry is scheduled.
+    pub notify_on_retry: bool,
+    /// Eligible agent kinds (lowercase: `"agy"`, `"claude"`, `"codex"`).
+    pub agents: Vec<String>,
+}
+
+impl Default for RecoveryConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            auto_continue: true,
+            backoff_secs: vec![8, 25],
+            max_retries: 2,
+            max_retries_per_hour: 6,
+            continue_text: "continue".to_string(),
+            notify_on_retry: true,
+            agents: vec!["agy".to_string(), "claude".to_string(), "codex".to_string()],
+        }
+    }
+}
+
+impl RecoveryConfig {
+    pub fn validate(&self) -> Result<(), String> {
+        if self.max_retries > 5 {
+            return Err(format!(
+                "invalid [recovery].max_retries {}: must be <= 5",
+                self.max_retries
+            ));
+        }
+        if self.max_retries_per_hour > 30 {
+            return Err(format!(
+                "invalid [recovery].max_retries_per_hour {}: must be <= 30",
+                self.max_retries_per_hour
+            ));
+        }
+        if self.auto_continue && self.max_retries > 0 {
+            if self.backoff_secs.is_empty() {
+                return Err("invalid [recovery].backoff_secs: must not be empty".to_string());
+            }
+            for &s in &self.backoff_secs {
+                if !(3..=600).contains(&s) {
+                    return Err(format!(
+                        "invalid [recovery].backoff_secs entry {s}: must be in 3..=600"
+                    ));
+                }
+            }
+        }
+        let trimmed = self.continue_text.trim();
+        let ch_count = trimmed.chars().count();
+        if trimmed.is_empty()
+            || ch_count > 120
+            || trimmed.contains(['\n', '\r'])
+            || trimmed.chars().any(char::is_control)
+            || starfane_tmux::is_bare_slash_command(trimmed)
+        {
+            return Err(format!(
+                "invalid [recovery].continue_text {:?}: must be a safe single-line non-slash prompt (1..=120 chars)",
+                self.continue_text
+            ));
+        }
+        for raw in &self.agents {
+            let norm = raw.trim().to_ascii_lowercase();
+            if !matches!(norm.as_str(), "agy" | "claude" | "codex") {
+                return Err(format!(
+                    "invalid [recovery].agents entry {raw:?}: expected one of \"agy\", \"claude\", \"codex\""
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn allows_agent(&self, agent: starfane_proto::AgentKind) -> bool {
+        let target = agent.as_str();
+        self.agents
+            .iter()
+            .any(|raw| raw.trim().eq_ignore_ascii_case(target))
+    }
+
+    pub fn backoff_ms_for_attempt(&self, attempt_zero_based: u32) -> u64 {
+        let secs = if self.backoff_secs.is_empty() {
+            8
+        } else {
+            let idx = (attempt_zero_based as usize).min(self.backoff_secs.len() - 1);
+            self.backoff_secs[idx]
+        };
+        secs.clamp(3, 600).saturating_mul(1000)
+    }
+
+    pub fn normalized_continue_text(&self) -> String {
+        let t = self.continue_text.trim();
+        if t.is_empty() {
+            "continue".to_string()
+        } else {
+            t.to_string()
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PathsConfig {
@@ -1479,6 +1592,7 @@ pub struct StarfaneConfig {
     pub tmux: TmuxConfig,
     pub zellij: ZellijConfig,
     pub discovery: DiscoveryConfig,
+    pub recovery: RecoveryConfig,
     pub agents: AgentsConfig,
     pub notifiers: Vec<NotifierConfig>,
     pub notify_routes: Vec<NotifyRouteConfig>,
@@ -1506,6 +1620,7 @@ impl StarfaneConfig {
         self.web.validate()?;
         self.feishu.validate()?;
         self.docs.validate()?;
+        self.recovery.validate()?;
         self.sync.validate()?;
         self.effective_sync_config().validate()?;
         self.tmux.backup.validate()?;
@@ -3073,5 +3188,52 @@ host = "wiki.corp.com"
         )
         .unwrap();
         assert!(custom_bad_prov.validate().is_err());
+    }
+
+    #[test]
+    fn recovery_config_defaults_and_validation() {
+        let def = StarfaneConfig::default();
+        def.validate().unwrap();
+        assert!(def.recovery.enabled);
+        assert!(def.recovery.auto_continue);
+        assert_eq!(def.recovery.backoff_secs, vec![8, 25]);
+        assert_eq!(def.recovery.max_retries, 2);
+        assert_eq!(def.recovery.max_retries_per_hour, 6);
+        assert_eq!(def.recovery.continue_text, "continue");
+        assert!(def.recovery.notify_on_retry);
+        assert!(def.recovery.allows_agent(starfane_proto::AgentKind::Agy));
+        assert!(def.recovery.allows_agent(starfane_proto::AgentKind::Claude));
+        assert!(def.recovery.allows_agent(starfane_proto::AgentKind::Codex));
+        assert!(!def.recovery.allows_agent(starfane_proto::AgentKind::Shell));
+        assert_eq!(def.recovery.backoff_ms_for_attempt(0), 8_000);
+        assert_eq!(def.recovery.backoff_ms_for_attempt(1), 25_000);
+        assert_eq!(def.recovery.backoff_ms_for_attempt(9), 25_000);
+
+        let partial: StarfaneConfig =
+            toml::from_str("[recovery]\nmax_retries = 3\nagents = [\"agy\", \"claude\"]\n")
+                .unwrap();
+        partial.validate().unwrap();
+        assert_eq!(partial.recovery.backoff_secs, vec![8, 25]);
+        assert!(!partial
+            .recovery
+            .allows_agent(starfane_proto::AgentKind::Codex));
+
+        for bad_toml in [
+            "[recovery]\nmax_retries = 6\n",
+            "[recovery]\nmax_retries_per_hour = 31\n",
+            "[recovery]\nbackoff_secs = []\n",
+            "[recovery]\nbackoff_secs = [1]\n",
+            "[recovery]\nbackoff_secs = [601]\n",
+            "[recovery]\ncontinue_text = \"\"\n",
+            "[recovery]\ncontinue_text = \"/login\"\n",
+            "[recovery]\ncontinue_text = \"a\\nb\"\n",
+            "[recovery]\nagents = [\"shell\"]\n",
+        ] {
+            let parsed: StarfaneConfig = toml::from_str(bad_toml).unwrap();
+            assert!(
+                parsed.validate().is_err(),
+                "expected validation failure for:\n{bad_toml}"
+            );
+        }
     }
 }

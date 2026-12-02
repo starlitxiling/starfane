@@ -8,6 +8,31 @@ export function isSafeUrl(url) {
   return /^(https?:\/\/|file:\/\/)/i.test(u);
 }
 
+function decodeFileHrefDisplay(rawUrl) {
+  try {
+    return decodeURIComponent(String(rawUrl || '').replace(/^file:\/\/(?:localhost)?/i, ''));
+  } catch {
+    return String(rawUrl || '');
+  }
+}
+
+function isStandaloneCodeHttpUrl(raw) {
+  const s = String(raw || '').trim();
+  if (!s || /\s/.test(s) || !/^https?:\/\/[^\s<>"{}|\\^`]+$/i.test(s)) return null;
+  try {
+    const u = new URL(s);
+    return (u.protocol === 'http:' || u.protocol === 'https:') && u.hostname ? s : null;
+  } catch {
+    return null;
+  }
+}
+
+function isStandaloneCodeFileUrl(raw) {
+  const s = String(raw || '').trim();
+  if (!s || /\s/.test(s)) return null;
+  return /^file:\/\/\/[^\s<>"'`]+$/i.test(s) ? s : null;
+}
+
 function splitBareUrlTrailing(raw) {
   let url = String(raw || '');
   let trailing = '';
@@ -53,12 +78,45 @@ export function renderInlineMd(text, depth = 0, inLink = false) {
   while ((m = re.exec(s)) !== null) {
     if (m.index > last) out.push(s.slice(last, m.index));
     if (m[1] !== undefined) {
+      if (!inLink) {
+        const httpUrl = isStandaloneCodeHttpUrl(m[1]);
+        if (httpUrl) {
+          out.push(h('a', {
+            href: httpUrl,
+            target: '_blank',
+            rel: 'noopener noreferrer',
+            class: 'md-link md-code-link',
+          }, h('code', { class: 'md-inline-code' }, m[1])));
+          last = re.lastIndex;
+          continue;
+        }
+        const fileUrl = isStandaloneCodeFileUrl(m[1]);
+        if (fileUrl) {
+          out.push(h('a', {
+            href: fileUrl,
+            class: 'md-link md-code-link md-file-link',
+            'data-file-url': fileUrl,
+            title: decodeFileHrefDisplay(fileUrl),
+          }, h('code', { class: 'md-inline-code' }, m[1])));
+          last = re.lastIndex;
+          continue;
+        }
+      }
       out.push(h('code', { class: 'md-inline-code' }, m[1]));
     } else if (m[2] !== undefined) {
       const inner = renderInlineMd(m[2], depth + 1, true);
       if (!inLink && isSafeUrl(m[3])) {
         const isHttp = /^https?:\/\//i.test(m[3]);
-        out.push(h('a', { href: m[3], ...(isHttp ? { target: '_blank', rel: 'noopener noreferrer', class: 'md-link' } : {}) }, inner));
+        if (isHttp) {
+          out.push(h('a', { href: m[3], target: '_blank', rel: 'noopener noreferrer', class: 'md-link' }, inner));
+        } else {
+          out.push(h('a', {
+            href: m[3],
+            class: 'md-link md-file-link',
+            'data-file-url': m[3],
+            title: decodeFileHrefDisplay(m[3]),
+          }, inner));
+        }
       } else {
         out.push(...inner);
       }

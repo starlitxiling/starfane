@@ -304,7 +304,7 @@ pub fn detect_codex_update_prompt(agent: AgentKind, text: &str) -> Option<&'stat
 }
 
 /// Strip ANSI CSI and OSC escape sequences cleanly for plain-text TUI pattern matching.
-fn strip_ansi_escapes(text: &str) -> String {
+pub(crate) fn strip_ansi_escapes(text: &str) -> String {
     if !text.contains('\x1b') {
         return text.to_string();
     }
@@ -1844,14 +1844,71 @@ pub fn check_injection_gate_with_screen(
     cfg: &GateConfig,
     now_s: u64,
 ) -> GateReport {
+    check_injection_gate_inner(
+        pane,
+        clients,
+        state,
+        agent,
+        cursor_line,
+        visible_screen,
+        cfg,
+        now_s,
+        false,
+    )
+}
+
+/// Recovery injection variant of [`check_injection_gate_with_screen`] that permits
+/// [`SessionState::Error`] in addition to [`SessionState::Idle`] while still enforcing all
+/// 6 tmux/screen checks (`PaneAlive`, `NotInMode`, `NotSynchronized`, `AgentIdle`,
+/// `UserInactive`, `InputEmpty`).
+#[allow(clippy::too_many_arguments)]
+pub fn check_recovery_injection_gate_with_screen(
+    pane: &PaneInfo,
+    clients: &[ClientInfo],
+    state: SessionState,
+    agent: AgentKind,
+    cursor_line: &str,
+    visible_screen: Option<&str>,
+    cfg: &GateConfig,
+    now_s: u64,
+) -> GateReport {
+    check_injection_gate_inner(
+        pane,
+        clients,
+        state,
+        agent,
+        cursor_line,
+        visible_screen,
+        cfg,
+        now_s,
+        true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn check_injection_gate_inner(
+    pane: &PaneInfo,
+    clients: &[ClientInfo],
+    state: SessionState,
+    agent: AgentKind,
+    cursor_line: &str,
+    visible_screen: Option<&str>,
+    cfg: &GateConfig,
+    now_s: u64,
+    allow_error_state: bool,
+) -> GateReport {
     let mut notes: Vec<String> = Vec::new();
 
     let alive = !pane.dead;
     let not_in_mode = !pane.in_mode;
     let not_sync = !pane.synchronized;
-    let idle = state == SessionState::Idle;
+    let idle = state == SessionState::Idle || (allow_error_state && state == SessionState::Error);
     if !idle {
-        notes.push(format!("agent state is {state:?}, not Idle"));
+        if allow_error_state {
+            notes.push(format!("agent state is {state:?}, not Idle/Error"));
+        } else {
+            notes.push(format!("agent state is {state:?}, not Idle"));
+        }
     }
 
     let user_inactive = match newest_activity_for_pane(clients, pane) {
@@ -2321,6 +2378,159 @@ Write-in:
                 "Do you trust the files in this folder?\n❯ 1. Yes, proceed\n  2. No, exit\nEnter to confirm · Esc to cancel\n"
             ),
             None
+        );
+    }
+
+    #[test]
+    fn recovery_injection_gate_accepts_error_state_and_enforces_safety_checks() {
+        let cfg = GateConfig::default();
+        let pane = PaneInfo {
+            pane_id: starfane_proto::PaneId::new("%41"),
+            session_name: "work".into(),
+            window_id: "@1".into(),
+            window_index: 0,
+            pane_index: 0,
+            pane_pid: 123,
+            current_command: "agy".into(),
+            current_path: "/tmp".into(),
+            pane_active: true,
+            window_active: true,
+            session_attached: 1,
+            in_mode: false,
+            dead: false,
+            synchronized: false,
+            alternate_on: false,
+            cursor_x: 2,
+            cursor_y: 10,
+            window_name: "w".into(),
+            session_group: String::new(),
+            history_size: 100,
+            pane_height: 24,
+        };
+        let old_client = [ClientInfo {
+            tty: "/dev/ttys001".into(),
+            session_name: "work".into(),
+            activity_s: 100,
+            flags: String::new(),
+            session_group: String::new(),
+            window_id: "@1".into(),
+        }];
+        let active_client = [ClientInfo {
+            tty: "/dev/ttys001".into(),
+            session_name: "work".into(),
+            activity_s: 195,
+            flags: String::new(),
+            session_group: String::new(),
+            window_id: "@1".into(),
+        }];
+
+        // Normal gate rejects SessionState::Error; recovery gate accepts it when safe.
+        assert!(
+            !check_injection_gate_with_screen(
+                &pane,
+                &old_client,
+                SessionState::Error,
+                AgentKind::Agy,
+                "> ",
+                None,
+                &cfg,
+                200
+            )
+            .passed
+        );
+        assert!(
+            check_recovery_injection_gate_with_screen(
+                &pane,
+                &old_client,
+                SessionState::Error,
+                AgentKind::Agy,
+                "> ",
+                None,
+                &cfg,
+                200
+            )
+            .passed
+        );
+
+        // Active human user fails UserInactive.
+        let g_active = check_recovery_injection_gate_with_screen(
+            &pane,
+            &active_client,
+            SessionState::Error,
+            AgentKind::Agy,
+            "> ",
+            None,
+            &cfg,
+            200,
+        );
+        assert!(!g_active.passed);
+        assert_eq!(g_active.failed_checks(), vec![GateCheck::UserInactive]);
+
+        // User draft fails InputEmpty.
+        let g_draft = check_recovery_injection_gate_with_screen(
+            &pane,
+            &old_client,
+            SessionState::Error,
+            AgentKind::Agy,
+            "> fix something",
+            None,
+            &cfg,
+            200,
+        );
+        assert!(!g_draft.passed);
+        assert_eq!(g_draft.failed_checks(), vec![GateCheck::InputEmpty]);
+
+        // copy-mode fails NotInMode; synchronized fails NotSynchronized.
+        let copy_pane = PaneInfo {
+            in_mode: true,
+            ..pane.clone()
+        };
+        assert_eq!(
+            check_recovery_injection_gate_with_screen(
+                &copy_pane,
+                &old_client,
+                SessionState::Error,
+                AgentKind::Agy,
+                "> ",
+                None,
+                &cfg,
+                200
+            )
+            .failed_checks(),
+            vec![GateCheck::NotInMode]
+        );
+        let sync_pane = PaneInfo {
+            synchronized: true,
+            ..pane.clone()
+        };
+        assert_eq!(
+            check_recovery_injection_gate_with_screen(
+                &sync_pane,
+                &old_client,
+                SessionState::Error,
+                AgentKind::Agy,
+                "> ",
+                None,
+                &cfg,
+                200
+            )
+            .failed_checks(),
+            vec![GateCheck::NotSynchronized]
+        );
+
+        // Blocking trust prompt fails InputEmpty.
+        assert!(
+            !check_recovery_injection_gate_with_screen(
+                &pane,
+                &old_client,
+                SessionState::Error,
+                AgentKind::Agy,
+                "> ",
+                Some("Do you trust the contents of this project?\n> Yes, I trust this folder"),
+                &cfg,
+                200
+            )
+            .passed
         );
     }
 }

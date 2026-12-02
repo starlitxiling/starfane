@@ -1355,6 +1355,29 @@ fn blocked_fallback_buttons(notice: &Notice, nonce: &mut dyn FnMut() -> String) 
     ]
 }
 
+fn error_recovery_buttons(notice: &Notice, nonce: &mut dyn FnMut() -> String) -> Vec<Value> {
+    let (sid_opt, pane_opt) = blocked_session_ids(notice);
+    if sid_opt.is_none() && pane_opt.is_none() {
+        return Vec::new();
+    }
+    let mut val = Map::new();
+    val.insert("starfane".into(), json!(1));
+    val.insert("op".into(), json!("recovery_continue"));
+    if let Some(sid) = sid_opt {
+        val.insert("session_id".into(), json!(sid));
+    }
+    if let Some(pane) = pane_opt {
+        val.insert("pane_id".into(), json!(pane));
+    }
+    val.insert("nonce".into(), json!(nonce()));
+    vec![json!({
+        "tag": "button",
+        "text": plain("▶ 继续 (continue)"),
+        "type": button_type(ActionStyle::Primary),
+        "behaviors": [{ "type": "callback", "value": Value::Object(val) }]
+    })]
+}
+
 fn append_notice_meta_and_controls(
     elements: &mut Vec<Value>,
     notice: &Notice,
@@ -1927,10 +1950,15 @@ fn build_notice_cards_with_mentions(
             );
         }
     } else {
+        let extra = if notice.kind == NoticeKind::Error {
+            error_recovery_buttons(notice, nonce)
+        } else {
+            Vec::new()
+        };
         append_notice_meta_and_controls(
             &mut elements,
             notice,
-            Vec::new(),
+            extra,
             "引用回复或下方输入发给 Agent",
             nonce,
         );
@@ -2461,6 +2489,9 @@ fn build_topic_delivery_plan(
             );
         }
     } else {
+        if notice.kind == NoticeKind::Error {
+            extra_buttons.extend(error_recovery_buttons(notice, nonce));
+        }
         append_notice_meta_and_controls(
             &mut elements,
             notice,
@@ -6190,6 +6221,73 @@ impl Adapter {
                     .as_deref()
                     .and_then(|m| self.core.pipeline_for_message(m))
             });
+        if value.op == "recovery_continue" {
+            let mut cb_ok = false;
+            let mut cb_err = None;
+            let cont_text = self.core.config().recovery.normalized_continue_text();
+            let (reply_target, text) = match self.resolve_card_session_target(&action, &value).await
+            {
+                Ok(target) => {
+                    self.core.clear_feishu_unread(&target.session_id);
+                    let res = match self.core.recovery_continue_now(&target.session_id).await {
+                        Ok((_, report)) => inspect_dispatch_report(
+                            &serde_json::to_value(report).unwrap_or(Value::Null),
+                        ),
+                        Err(e) => {
+                            if let Some(pane) = &target.pane_id {
+                                self.try_interactive_dispatch(
+                                    DispatchTarget::Pane { id: pane.clone() },
+                                    cont_text,
+                                )
+                                .await
+                            } else {
+                                Err(e.message)
+                            }
+                        }
+                    };
+                    let msg = match res {
+                        Ok(DispatchOutcome::Delivered) => {
+                            cb_ok = true;
+                            self.core.mark_feishu_reply_waiter(
+                                Some(&target.session_id),
+                                target.pane_id.as_ref(),
+                            );
+                            format!("▶ 已向 {} 发送 continue", format_session_place(&target))
+                        }
+                        Ok(DispatchOutcome::Unconfirmed(detail)) => {
+                            cb_ok = true;
+                            self.core.mark_feishu_reply_waiter(
+                                Some(&target.session_id),
+                                target.pane_id.as_ref(),
+                            );
+                            format_unconfirmed_confirmation(&target, detail.as_deref())
+                        }
+                        Err(e) => {
+                            cb_err = Some(e.clone());
+                            format!(
+                                "❌ 向 {} 发送 continue 失败：{e}",
+                                format_session_place(&target)
+                            )
+                        }
+                    };
+                    (Some(target), msg)
+                }
+                Err(e) => {
+                    cb_err = Some(e.clone());
+                    (None, format!("❌ {e}"))
+                }
+            };
+            self.core.feishu_diagnostics().record_delivery(
+                "callback",
+                cb_ok,
+                cb_started.elapsed().as_millis() as u64,
+                Some(value.op),
+                cb_err,
+            );
+            self.reply_for_card(&action, pipeline_id.as_ref(), reply_target.as_ref(), &text)
+                .await;
+            return;
+        }
         if value.op == "reply_session" {
             let raw_reply = action
                 .form_value
@@ -7309,6 +7407,7 @@ mod tests {
             mux_kind: None,
             resume_id: None,
             suspended_at_ms: None,
+            recovery: None,
         };
         let ev = NormalizedEvent {
             v: PROTO_VERSION,
@@ -9669,6 +9768,7 @@ esac
                     mux_kind: None,
                     resume_id: None,
                     suspended_at_ms: None,
+                    recovery: None,
                 },
             );
         }
@@ -10195,6 +10295,7 @@ echo "{{\"data\":{{\"message_id\":\"om_msg_${{n}}\"}}}}"
                     mux_kind: None,
                     resume_id: None,
                     suspended_at_ms: None,
+                    recovery: None,
                 },
             );
         }
@@ -10362,5 +10463,44 @@ echo "{{\"data\":{{\"message_id\":\"om_msg_${{n}}\"}}}}"
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn error_notice_cards_include_recovery_continue_button() {
+        let mut target = crate::notice::SessionReplyTarget::basic(
+            SessionId::new("err-s1"),
+            Some(PaneId::new("%41")),
+            Some("main-agy".into()),
+            AgentKind::Agy,
+        );
+        target.tmux_target = Some("main:0.0".into());
+        let notice = Notice {
+            key: "err-s1-1".into(),
+            kind: NoticeKind::Error,
+            title: "❌ agy · main-agy (%41) 出错".into(),
+            body_md: "**窗口**：main-agy\n**状态**：出错\n".into(),
+            pipeline_id: None,
+            session_id: Some(SessionId::new("err-s1")),
+            review_id: None,
+            actions: vec![],
+            binding_form: vec![],
+            reply_session: Some(target),
+            target_chat_override: None,
+            interactive_prompt: None,
+        };
+        let mut seq = 0usize;
+        let mut next_nonce = || {
+            seq += 1;
+            format!("N{seq}")
+        };
+        let cards = build_notice_cards(&notice, &mut next_nonce);
+        let serialized = serde_json::to_string(&cards[0]).unwrap();
+        assert!(serialized.contains("\"op\":\"recovery_continue\""));
+        assert!(serialized.contains("继续 (continue)"));
+
+        let plan =
+            build_topic_delivery_plan(&notice, OverflowMode::Web, "", None, &[], &mut next_nonce);
+        let plan_json = serde_json::to_string(&plan.primary_card).unwrap();
+        assert!(plan_json.contains("\"op\":\"recovery_continue\""));
     }
 }

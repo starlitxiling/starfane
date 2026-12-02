@@ -525,3 +525,69 @@ export function copyText(text, btnEl) {
     fallbackCopy(text, done);
   }
 }
+
+let recTimer = 0;
+
+function formatScheduledBadgeText(deadlineMs, attempt, maxRetries) {
+  const rem = Math.max(0, Math.ceil((deadlineMs - Date.now()) / 1000));
+  const nextTry = Math.min(maxRetries || 1, (attempt || 0) + 1);
+  return L(
+    `⏳ 将在 ${rem}s 后自动继续 (${nextTry}/${maxRetries || 1})`,
+    `⏳ Auto-continue in ${rem}s (${nextTry}/${maxRetries || 1})`,
+  );
+}
+
+function tickRecoveryCountdowns() {
+  const nodes = document.querySelectorAll('.recovery-countdown[data-rec-deadline]');
+  if (!nodes.length) {
+    if (recTimer) {
+      clearInterval(recTimer);
+      recTimer = 0;
+    }
+    return;
+  }
+  for (const el of nodes) {
+    const dl = Number(el.dataset.recDeadline || 0);
+    const att = Number(el.dataset.recAttempt || 0);
+    const maxR = Number(el.dataset.recMax || 1);
+    el.textContent = formatScheduledBadgeText(dl, att, maxR);
+  }
+}
+
+export function recoveryStatusRow(rec) {
+  if (!rec || !rec.status) return null;
+  const att = Number(rec.attempt || 0);
+  const maxR = Number(rec.max_retries || 0);
+  let cls = 'recovery-badge';
+  let badgeEl;
+
+  if (rec.status === 'scheduled') {
+    const dl = Number(rec.next_retry_ms || 0);
+    cls += ' is-scheduled';
+    badgeEl = h('span', {
+      class: `${cls} recovery-countdown`,
+      'data-rec-deadline': String(dl),
+      'data-rec-attempt': String(att),
+      'data-rec-max': String(maxR || 1),
+    }, formatScheduledBadgeText(dl, att, maxR || 1));
+    if (!recTimer) {
+      recTimer = setInterval(tickRecoveryCountdowns, 1000);
+    }
+  } else if (rec.status === 'retrying') {
+    cls += ' is-retrying';
+    badgeEl = h('span', { class: cls }, L(`🔄 正在自动继续 (${att}/${maxR || att || 1})…`, `🔄 Sending continue (${att}/${maxR || att || 1})…`));
+  } else if (rec.status === 'circuit_open') {
+    cls += ' is-circuit';
+    badgeEl = h('span', { class: cls }, L(`🛑 自动重试已熔断 (${att}/${maxR || att})`, `🛑 Retry circuit open (${att}/${maxR || att})`));
+  } else if (rec.status === 'manual_only') {
+    cls += ' is-manual';
+    badgeEl = h('span', { class: cls }, L('⚠ 需人工处理', '⚠ Manual intervention'));
+  } else {
+    cls += ' is-cancelled';
+    badgeEl = h('span', { class: cls }, L('已取消自动重试', 'Auto-retry cancelled'));
+  }
+
+  return h('div', { class: 'recovery-status-row' },
+    badgeEl,
+    rec.detail ? span('muted recovery-detail', rec.detail) : null);
+}

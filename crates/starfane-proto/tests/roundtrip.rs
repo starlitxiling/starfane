@@ -256,6 +256,14 @@ fn state_snapshot_and_sse_roundtrip() {
         mux_kind: Some("tmux".into()),
         resume_id: Some("root-resume-1".into()),
         suspended_at_ms: Some(1_700_000_000_123),
+        recovery: Some(SessionRecoveryInfo {
+            kind: "transient_auth_401".into(),
+            status: "scheduled".into(),
+            attempt: 0,
+            max_retries: 2,
+            next_retry_ms: Some(1_700_000_008_000),
+            detail: Some("将在 8s 后自动发送 continue（第 1/2 次）".into()),
+        }),
     };
     let snap = StateSnapshot {
         v: 1,
@@ -436,6 +444,9 @@ fn suspended_session_and_usage_summary_roundtrip() {
     .unwrap();
     assert_eq!(legacy_session.resume_id, None);
     assert_eq!(legacy_session.suspended_at_ms, None);
+    assert_eq!(legacy_session.recovery, None);
+    let legacy_ser = serde_json::to_value(&legacy_session).unwrap();
+    assert!(legacy_ser.get("recovery").is_none());
 
     let suspended: SessionRecord = SessionRecord {
         state: SessionState::Suspended,

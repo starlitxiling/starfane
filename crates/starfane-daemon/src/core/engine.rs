@@ -62,6 +62,7 @@ impl Core {
                     .get_mut(sid)
                     .ok_or_else(|| ApiError::not_found(format!("session {sid}")))?;
                 s.last_error = None;
+                s.recovery = None;
                 if matches!(
                     s.state,
                     SessionState::Error | SessionState::NeedsPermission | SessionState::NeedsInput
@@ -82,6 +83,7 @@ impl Core {
                 .cloned()
                 .ok_or_else(|| ApiError::not_found(format!("session {sid}")))?
         };
+        self.on_session_ack_recovery(sid);
         self.mark_dirty();
         self.publish_session(updated.clone());
         self.mirror_tmux_status(&updated);

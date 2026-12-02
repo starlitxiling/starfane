@@ -186,6 +186,26 @@ pub struct SessionMetrics {
     pub updated_ms: u64,
 }
 
+/// Fault-tolerance auto-recovery telemetry attached to a session when a transient API /
+/// auth (`401`) / rate-limit (`429`) / stream interruption is observed.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionRecoveryInfo {
+    /// Transient category: `"transient_auth_401" | "rate_limit_429" | "upstream_5xx" | "stream_disconnect"`.
+    #[serde(default)]
+    pub kind: String,
+    /// Recovery state: `"scheduled" | "retrying" | "circuit_open" | "manual_only" | "cancelled"`.
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub attempt: u32,
+    #[serde(default)]
+    pub max_retries: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_retry_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SessionRecord {
     /// Sub: `<root>/<agent_id>` (claude/codex); agy folded subs keep their conversationId.
@@ -263,6 +283,9 @@ pub struct SessionRecord {
     /// Epoch ms when this session was suspended (cleared on wake).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub suspended_at_ms: Option<u64>,
+    /// Live transient API error recovery status (omitted when healthy/idle).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery: Option<SessionRecoveryInfo>,
 }
 
 impl SessionRecord {

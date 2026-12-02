@@ -30,6 +30,7 @@ import {
   syncStateSilent,
 } from './js/api.js';
 import { closeSlashMenu, renderAttachBar, updateSlashFromInput } from './js/composer.js';
+import { initFileLinkHandler } from './js/file_links.js';
 import {
   closeDrawer,
   closeModal,
@@ -667,6 +668,7 @@ async function boot() {
     history.replaceState(null, '', u.pathname + u.search + u.hash);
   }
   route();
+  initFileLinkHandler();
   rerender();
   const healthP = pollHealth();
   await loadAll();

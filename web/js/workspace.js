@@ -34,6 +34,7 @@ import {
   h,
   isFin,
   patchTelemetryStripEl,
+  recoveryStatusRow,
   skeleton,
   span,
   statusInd,
@@ -57,6 +58,8 @@ import {
   probeHostApi,
   pauseHostRetryApi,
   qs,
+  recoveryCancelApi,
+  recoveryContinueApi,
   resumeSessionApi,
   sessionNeedsLiveTail,
   suspendSessionApi,
@@ -903,15 +906,35 @@ export function ackSessionError(s) {
   }, L('已清除异常状态', 'Error state cleared'));
 }
 
+function recoverySigOf(s) {
+  const r = s?.recovery;
+  const rStr = r ? `${r.status || ''}:${r.attempt || 0}:${r.max_retries || 0}:${r.next_retry_ms || 0}:${hashStr(r.detail || '')}` : '';
+  return `${rStr}:${UI.busy.has(`rec-cont:${s?.session_id}`) ? 1 : 0}:${UI.busy.has(`rec-cancel:${s?.session_id}`) ? 1 : 0}`;
+}
+
 function sessionAlertBanner(s) {
-  if (!s || (s.state !== 'error' && !s.last_error)) return null;
+  if (!s || (s.state !== 'error' && !s.last_error && !s.recovery)) return null;
   if (isInteractivePromptSession(s) || interactivePromptStateFor(s).parsed) return null;
   const detail = s.last_error || L('Agent 上报了错误状态，请查看下方终端实时行或事件记录。', 'Agent reported an error state — check the live terminal tail or recent events below.');
-  return h('div', { class: 'callout err' },
+  const canContinue = s.agent !== 'shell' && Boolean(s.pane) && s.state !== 'ended';
+  const recRow = recoveryStatusRow(s.recovery);
+  return h('div', { class: 'callout err recovery-banner' },
     h('div', { class: 'stack-xs grow' },
       h('strong', null, L(`会话${stateText(s.state)}`, `Session: ${stateText(s.state)}`)),
-      h('span', null, detail)),
-    btn(L('清除异常状态', 'Clear error state'), { cls: 'sm danger', busyKey: `ack:${s.session_id}`, onclick: () => ackSessionError(s) }));
+      h('span', null, detail),
+      recRow),
+    h('div', { class: 'recovery-actions' },
+      canContinue ? btn(L('▶ 立即继续', '▶ Continue'), {
+        cls: 'primary sm',
+        busyKey: `rec-cont:${s.session_id}`,
+        onclick: () => recoveryContinueApi(s.session_id),
+      }) : null,
+      s.recovery?.status === 'scheduled' ? btn(L('取消自动重试', 'Cancel auto-retry'), {
+        cls: 'sm',
+        busyKey: `rec-cancel:${s.session_id}`,
+        onclick: () => recoveryCancelApi(s.session_id),
+      }) : null,
+      btn(L('清除异常状态', 'Clear error state'), { cls: 'sm danger', busyKey: `ack:${s.session_id}`, onclick: () => ackSessionError(s) })));
 }
 
 function buildStaleBanner(s, staleErr, onRetry) {
@@ -1637,7 +1660,7 @@ export function buildOutputBody(s) {
   const lang = getLang();
   const hid = hostOf(s);
   const hStatus = isRemoteHost(hid) ? (S.hosts.get(hid)?.status || 'online') : 'online';
-  const errSig = `${s.state}:${hashStr(s.last_error || '')}:${UI.busy.has(`ack:${s.session_id}`) ? 1 : 0}:${hStatus}:${UI.busy.has(`probe-host:${hid}`) ? 1 : 0}`;
+  const errSig = `${s.state}:${hashStr(s.last_error || '')}:${recoverySigOf(s)}:${UI.busy.has(`ack:${s.session_id}`) ? 1 : 0}:${hStatus}:${UI.busy.has(`probe-host:${hid}`) ? 1 : 0}`;
   const optSig = mode === 'reading' ? optimisticSigOf(s.session_id, lang) : '';
   const optCards = optSig ? renderOptimisticCards(s.session_id) : [];
   const alertBanner = sessionAlertBanner(s);
@@ -1782,7 +1805,7 @@ function syncOutputViewport(vp, s) {
   const lang = getLang();
   const hid = hostOf(s);
   const hStatus = isRemoteHost(hid) ? (S.hosts.get(hid)?.status || 'online') : 'online';
-  const baseErrSig = `${s.state}:${hashStr(s.last_error || '')}:${UI.busy.has(`ack:${s.session_id}`) ? 1 : 0}:${hStatus}:${UI.busy.has(`probe-host:${hid}`) ? 1 : 0}:${lang}`;
+  const baseErrSig = `${s.state}:${hashStr(s.last_error || '')}:${recoverySigOf(s)}:${UI.busy.has(`ack:${s.session_id}`) ? 1 : 0}:${hStatus}:${UI.busy.has(`probe-host:${hid}`) ? 1 : 0}:${lang}`;
   const optSig = mode === 'reading' ? optimisticSigOf(s.session_id, lang) : '';
   const sameView = vp.dataset.sid === s.session_id && vp.dataset.mode === mode;
   const isTranscript = mode === 'reading' && tr?.state === 'ok' && tr.source === 'transcript' && tr.messages.length > 0;

@@ -634,6 +634,7 @@ pub(crate) fn reconcile_discovered_panes_with_restarts(
                     }),
                     resume_id: None,
                     suspended_at_ms: None,
+                    recovery: None,
                 };
                 st.sessions.insert(leg_id.clone(), rec.clone());
                 changed = true;
@@ -2181,10 +2182,24 @@ impl Core {
             agent: AgentKind,
             tp: PathBuf,
         }
+        struct TransientTailCandidate {
+            sid: SessionId,
+            agent: AgentKind,
+            state: SessionState,
+            last_error: Option<String>,
+            pane: PaneId,
+        }
 
         let mut transitions = Vec::new();
         let mut metrics_updated = Vec::new();
-        let (agy_roots, live_roots, live_subagents, live_shell_panes, live_local_sids) = {
+        let (
+            agy_roots,
+            live_roots,
+            live_subagents,
+            live_shell_panes,
+            live_local_sids,
+            transient_tail_candidates,
+        ) = {
             let mut st = lock(&self.inner.state);
 
             for (pane, conv_id) in &agy_lock_conv_by_pane {
@@ -2465,6 +2480,34 @@ impl Core {
                 }
             }
 
+            let transient_tail_candidates: Vec<TransientTailCandidate> = st
+                .sessions
+                .values()
+                .filter(|s| {
+                    !s.is_subagent
+                        && s.is_local_host()
+                        && !s.agent.is_shell()
+                        && !matches!(
+                            s.state,
+                            SessionState::Ended
+                                | SessionState::Suspended
+                                | SessionState::NeedsPermission
+                                | SessionState::NeedsInput
+                        )
+                        && (s.state != SessionState::Working
+                            || poll_now.saturating_sub(s.last_event_ms) >= 4_000)
+                })
+                .filter_map(|s| {
+                    s.pane.clone().map(|pane| TransientTailCandidate {
+                        sid: s.session_id.clone(),
+                        agent: s.agent,
+                        state: s.state,
+                        last_error: s.last_error.clone(),
+                        pane,
+                    })
+                })
+                .collect();
+
             let agy_roots: Vec<AgyRootRef> = st
                 .sessions
                 .values()
@@ -2550,6 +2593,7 @@ impl Core {
                 live_subagents,
                 live_shell_panes,
                 live_local_sids,
+                transient_tail_candidates,
             )
         };
 
@@ -2568,181 +2612,209 @@ impl Core {
             root_is_idle: bool,
         }
 
+        enum TransientTailAction {
+            Detected(SessionId, starfane_tmux::DetectedTransientError),
+            Cleared(SessionId),
+        }
+
         let core_tel = self.clone();
         let home_for_children = home_dir.clone();
-        let (agy_batches, computed_metrics, computed_subagents, shell_output_pushes) =
-            tokio::task::spawn_blocking(move || {
-                let mut live_local_sids = live_local_sids;
-                let agy_batches: Vec<AgyChildrenBatch> = {
-                    let tc = lock(&core_tel.inner.telemetry);
-                    agy_roots
-                        .into_iter()
-                        .map(|r| {
-                            let kids = tc
-                                .agy_convs_cache
-                                .children_of_in(home_for_children.as_deref(), &r.ext_id);
-                            let root_is_idle = tc.agy_convs_cache.root_is_idle(&r.ext_id);
-                            AgyChildrenBatch {
-                                root_sid: r.sid,
-                                cwd: r.cwd,
-                                git_root: r.git_root,
-                                kids,
-                                root_is_idle,
-                            }
-                        })
-                        .collect()
+        let (
+            agy_batches,
+            computed_metrics,
+            computed_subagents,
+            shell_output_pushes,
+            transient_actions,
+        ) = tokio::task::spawn_blocking(move || {
+            let mut live_local_sids = live_local_sids;
+            let agy_batches: Vec<AgyChildrenBatch> = {
+                let tc = lock(&core_tel.inner.telemetry);
+                agy_roots
+                    .into_iter()
+                    .map(|r| {
+                        let kids = tc
+                            .agy_convs_cache
+                            .children_of_in(home_for_children.as_deref(), &r.ext_id);
+                        let root_is_idle = tc.agy_convs_cache.root_is_idle(&r.ext_id);
+                        AgyChildrenBatch {
+                            root_sid: r.sid,
+                            cwd: r.cwd,
+                            git_root: r.git_root,
+                            kids,
+                            root_is_idle,
+                        }
+                    })
+                    .collect()
+            };
+
+            let agy_kid_count: usize = agy_batches.iter().map(|b| b.kids.len()).sum();
+            let working_set = live_roots
+                .len()
+                .saturating_add(live_subagents.len())
+                .saturating_add(agy_kid_count)
+                .saturating_add(64);
+            lock(&core_tel.inner.transcript_index).ensure_min_capacity(working_set);
+
+            let mut computed = Vec::with_capacity(live_roots.len());
+            for item in live_roots {
+                let has_transcript = item.tp.is_some();
+                let (mut tr_metrics, tr_model, tr_effort, output_delta) = match item.tp.as_deref() {
+                    Some(p) => sync_transcript_and_output_delta_with_label(
+                        &core_tel,
+                        &item.sid,
+                        item.agent,
+                        p,
+                        poll_now,
+                        item.label.as_deref(),
+                    ),
+                    None => (None, None, None, None),
                 };
-
-                let agy_kid_count: usize = agy_batches.iter().map(|b| b.kids.len()).sum();
-                let working_set = live_roots
-                    .len()
-                    .saturating_add(live_subagents.len())
-                    .saturating_add(agy_kid_count)
-                    .saturating_add(64);
-                lock(&core_tel.inner.transcript_index).ensure_min_capacity(working_set);
-
-                let mut computed = Vec::with_capacity(live_roots.len());
-                for item in live_roots {
-                    let has_transcript = item.tp.is_some();
-                    let (mut tr_metrics, tr_model, tr_effort, output_delta) =
-                        match item.tp.as_deref() {
-                            Some(p) => sync_transcript_and_output_delta_with_label(
-                                &core_tel,
-                                &item.sid,
-                                item.agent,
-                                p,
+                if item.agent == AgentKind::Agy {
+                    let conv_id = item.ext_sid.clone().or_else(|| {
+                        item.tp.as_deref().and_then(|p| {
+                            extract_session_id_from_transcript_path(AgentKind::Agy, p)
+                        })
+                    });
+                    if let Some(cid) = conv_id.as_deref() {
+                        let model_hint = tr_model.as_deref().or(item.model.as_deref());
+                        let db_enriched = {
+                            let mut tc = lock(&core_tel.inner.telemetry);
+                            let timings = tc
+                                .agy_step_timings_cache
+                                .get_or_refresh_in(home_for_children.as_deref(), cid);
+                            agy_step_timings_to_metrics(
+                                timings,
+                                model_hint,
+                                tr_metrics.clone(),
                                 poll_now,
-                                item.label.as_deref(),
-                            ),
-                            None => (None, None, None, None),
+                            )
                         };
-                    if item.agent == AgentKind::Agy {
-                        let conv_id = item.ext_sid.clone().or_else(|| {
-                            item.tp.as_deref().and_then(|p| {
-                                extract_session_id_from_transcript_path(AgentKind::Agy, p)
-                            })
-                        });
-                        if let Some(cid) = conv_id.as_deref() {
-                            let model_hint = tr_model.as_deref().or(item.model.as_deref());
-                            let db_enriched = {
-                                let mut tc = lock(&core_tel.inner.telemetry);
-                                let timings = tc
-                                    .agy_step_timings_cache
-                                    .get_or_refresh_in(home_for_children.as_deref(), cid);
-                                agy_step_timings_to_metrics(
-                                    timings,
-                                    model_hint,
-                                    tr_metrics.clone(),
-                                    poll_now,
-                                )
-                            };
-                            if db_enriched.is_some() {
-                                tr_metrics = db_enriched;
-                            }
+                        if db_enriched.is_some() {
+                            tr_metrics = db_enriched;
                         }
                     }
-                    let pane_tail = item.pane.as_ref().and_then(|p| tails.get(p));
-                    let (st_model, st_effort) = if item.agent == AgentKind::Codex {
-                        pane_tail
-                            .map(|t| parse_codex_status_line_model_effort(t))
-                            .unwrap_or((None, None))
-                    } else {
-                        (None, None)
-                    };
-                    let st_metrics =
-                        pane_tail.and_then(|t| parse_status_line_metrics(item.agent, t, poll_now));
-                    let live_tail = pane_tail.and_then(|t| {
-                        check_live_tail_changed_or_initial_prompt(
-                            &core_tel, &item.sid, item.agent, t,
-                        )
+                }
+                let pane_tail = item.pane.as_ref().and_then(|p| tails.get(p));
+                let (st_model, st_effort) = if item.agent == AgentKind::Codex {
+                    pane_tail
+                        .map(|t| parse_codex_status_line_model_effort(t))
+                        .unwrap_or((None, None))
+                } else {
+                    (None, None)
+                };
+                let st_metrics =
+                    pane_tail.and_then(|t| parse_status_line_metrics(item.agent, t, poll_now));
+                let live_tail = pane_tail.and_then(|t| {
+                    check_live_tail_changed_or_initial_prompt(&core_tel, &item.sid, item.agent, t)
                         .then(|| t.clone())
-                    });
-                    let combined = merge_metrics(tr_metrics, st_metrics);
-                    computed.push(ComputedRootMetrics {
-                        sid: item.sid,
-                        agent: item.agent,
-                        tr_model,
-                        tr_effort,
-                        st_model,
-                        st_effort,
-                        combined,
-                        output_delta,
-                        live_tail,
-                        has_transcript,
-                    });
-                }
+                });
+                let combined = merge_metrics(tr_metrics, st_metrics);
+                computed.push(ComputedRootMetrics {
+                    sid: item.sid,
+                    agent: item.agent,
+                    tr_model,
+                    tr_effort,
+                    st_model,
+                    st_effort,
+                    combined,
+                    output_delta,
+                    live_tail,
+                    has_transcript,
+                });
+            }
 
-                let mut scanned_subagent_sids: HashSet<SessionId> =
-                    HashSet::with_capacity(live_subagents.len());
-                let mut subagent_outputs = Vec::with_capacity(live_subagents.len());
-                for sub in live_subagents {
-                    scanned_subagent_sids.insert(sub.sid.clone());
-                    let (sub_metrics, _, _, output_delta) =
-                        sync_transcript_and_output_delta_with_label(
-                            &core_tel, &sub.sid, sub.agent, &sub.tp, poll_now, None,
-                        );
-                    subagent_outputs.push(ComputedSubagentOutput {
-                        sid: sub.sid,
-                        metrics: sub_metrics,
-                        output_delta,
-                    });
-                }
-                for batch in &agy_batches {
-                    for kid in &batch.kids {
-                        if kid.state == SessionState::Ended {
-                            continue;
-                        }
-                        let ksid = SessionId::new(kid.conversation_id.clone());
-                        if !scanned_subagent_sids.insert(ksid.clone()) {
-                            continue;
-                        }
-                        live_local_sids.insert(ksid.clone());
-                        if kid.transcript_path.is_file() {
-                            let (sub_metrics, _, _, output_delta) =
-                                sync_transcript_and_output_delta_with_label(
-                                    &core_tel,
-                                    &ksid,
-                                    AgentKind::Agy,
-                                    &kid.transcript_path,
-                                    poll_now,
-                                    kid.agent_name.as_deref(),
-                                );
-                            subagent_outputs.push(ComputedSubagentOutput {
-                                sid: ksid,
-                                metrics: sub_metrics,
-                                output_delta,
-                            });
-                        }
+            let mut scanned_subagent_sids: HashSet<SessionId> =
+                HashSet::with_capacity(live_subagents.len());
+            let mut subagent_outputs = Vec::with_capacity(live_subagents.len());
+            for sub in live_subagents {
+                scanned_subagent_sids.insert(sub.sid.clone());
+                let (sub_metrics, _, _, output_delta) = sync_transcript_and_output_delta_with_label(
+                    &core_tel, &sub.sid, sub.agent, &sub.tp, poll_now, None,
+                );
+                subagent_outputs.push(ComputedSubagentOutput {
+                    sid: sub.sid,
+                    metrics: sub_metrics,
+                    output_delta,
+                });
+            }
+            for batch in &agy_batches {
+                for kid in &batch.kids {
+                    if kid.state == SessionState::Ended {
+                        continue;
+                    }
+                    let ksid = SessionId::new(kid.conversation_id.clone());
+                    if !scanned_subagent_sids.insert(ksid.clone()) {
+                        continue;
+                    }
+                    live_local_sids.insert(ksid.clone());
+                    if kid.transcript_path.is_file() {
+                        let (sub_metrics, _, _, output_delta) =
+                            sync_transcript_and_output_delta_with_label(
+                                &core_tel,
+                                &ksid,
+                                AgentKind::Agy,
+                                &kid.transcript_path,
+                                poll_now,
+                                kid.agent_name.as_deref(),
+                            );
+                        subagent_outputs.push(ComputedSubagentOutput {
+                            sid: ksid,
+                            metrics: sub_metrics,
+                            output_delta,
+                        });
                     }
                 }
+            }
 
-                let mut shell_pushes = Vec::new();
-                for (sid, pane) in live_shell_panes {
-                    if let Some(tail) = tails.get(&pane) {
-                        if check_live_tail_changed(&core_tel, &sid, tail) {
-                            shell_pushes.push(PendingOutputPush {
-                                sid,
-                                start_seq: None,
-                                total_messages: None,
-                                appended_messages: Vec::new(),
-                                live_tail: Some(tail.clone()),
-                                metrics: None,
-                                dirty: true,
-                            });
-                        }
+            let mut shell_pushes = Vec::new();
+            for (sid, pane) in live_shell_panes {
+                if let Some(tail) = tails.get(&pane) {
+                    if check_live_tail_changed(&core_tel, &sid, tail) {
+                        shell_pushes.push(PendingOutputPush {
+                            sid,
+                            start_seq: None,
+                            total_messages: None,
+                            appended_messages: Vec::new(),
+                            live_tail: Some(tail.clone()),
+                            metrics: None,
+                            dirty: true,
+                        });
                     }
                 }
+            }
+            let mut transient_actions = Vec::new();
+            for cand in transient_tail_candidates {
+                let Some(tail) = tails.get(&cand.pane) else {
+                    continue;
+                };
+                if let Some(detected) = starfane_tmux::detect_tail_transient_error(cand.agent, tail)
                 {
-                    let mut dc = lock(&core_tel.inner.discovery_cache);
-                    dc.last_output_watermarks
-                        .retain(|sid, _| live_local_sids.contains(sid));
-                    dc.last_output_tail_hash
-                        .retain(|sid, _| live_local_sids.contains(sid));
+                    transient_actions.push(TransientTailAction::Detected(cand.sid, detected));
+                } else if cand.state == SessionState::Error
+                    && starfane_tmux::is_heuristic_transient_error_reason(
+                        cand.last_error.as_deref(),
+                    )
+                {
+                    transient_actions.push(TransientTailAction::Cleared(cand.sid));
                 }
-                (agy_batches, computed, subagent_outputs, shell_pushes)
-            })
-            .await
-            .unwrap_or_default();
+            }
+            {
+                let mut dc = lock(&core_tel.inner.discovery_cache);
+                dc.last_output_watermarks
+                    .retain(|sid, _| live_local_sids.contains(sid));
+                dc.last_output_tail_hash
+                    .retain(|sid, _| live_local_sids.contains(sid));
+            }
+            (
+                agy_batches,
+                computed,
+                subagent_outputs,
+                shell_pushes,
+                transient_actions,
+            )
+        })
+        .await
+        .unwrap_or_default();
 
         // Short State mutation #2: apply precomputed AGY subagent & metrics updates in microseconds.
         let mut output_pushes: Vec<PendingOutputPush> = shell_output_pushes;
@@ -2830,6 +2902,7 @@ impl Core {
                                     mux_kind: None,
                                     resume_id: None,
                                     suspended_at_ms: None,
+                                    recovery: None,
                                 };
                                 st.sessions.insert(ksid, rec.clone());
                                 metrics_updated.push(rec);
@@ -2955,6 +3028,43 @@ impl Core {
                 }
             }
             self.refresh_attention();
+        }
+
+        for action in transient_actions {
+            match action {
+                TransientTailAction::Detected(sid, detected) => {
+                    self.observe_transient_error(&sid, detected, poll_now, false)
+                        .await;
+                }
+                TransientTailAction::Cleared(sid) => {
+                    let cleared_updated = {
+                        let mut st = lock(&self.inner.state);
+                        match st.sessions.get_mut(&sid) {
+                            Some(rec)
+                                if rec.state == SessionState::Error
+                                    && starfane_tmux::is_heuristic_transient_error_reason(
+                                        rec.last_error.as_deref(),
+                                    ) =>
+                            {
+                                rec.state = SessionState::Idle;
+                                rec.last_error = None;
+                                rec.recovery = None;
+                                rec.state_since_ms = poll_now;
+                                rec.last_event_ms = rec.last_event_ms.max(poll_now);
+                                Some(rec.clone())
+                            }
+                            _ => None,
+                        }
+                    };
+                    if let Some(updated) = cleared_updated {
+                        self.on_manual_tail_cleared_recovery(&sid);
+                        self.mark_dirty();
+                        self.publish_session(updated.clone());
+                        self.mirror_tmux_status(&updated);
+                        self.refresh_attention();
+                    }
+                }
+            }
         }
     }
 
@@ -3502,6 +3612,7 @@ impl Core {
             }),
             resume_id: None,
             suspended_at_ms: None,
+            recovery: None,
         };
         let resp_model = rec.model.clone();
         let resp_effort = rec.effort.clone();
@@ -4850,6 +4961,7 @@ mod tests {
                 mux_kind: None,
                 resume_id: None,
                 suspended_at_ms: None,
+                recovery: None,
             },
         );
 
@@ -4912,6 +5024,7 @@ mod tests {
                 mux_kind: None,
                 resume_id: None,
                 suspended_at_ms: None,
+                recovery: None,
             },
         );
 
@@ -5222,6 +5335,7 @@ mod tests {
                 mux_kind: None,
                 resume_id: None,
                 suspended_at_ms: None,
+                recovery: None,
             },
         );
         st.feishu_session_threads
@@ -5260,6 +5374,7 @@ mod tests {
                 mux_kind: None,
                 resume_id: None,
                 suspended_at_ms: None,
+                recovery: None,
             },
         );
 
@@ -5420,6 +5535,7 @@ mod tests {
                 mux_kind: Some("tmux".into()),
                 resume_id: None,
                 suspended_at_ms: None,
+                recovery: None,
             },
         );
         // Also seed a remote peer session with `pane: None` and `tmux_label: Some(...)`.
@@ -5458,6 +5574,7 @@ mod tests {
                 mux_kind: Some("tmux".into()),
                 resume_id: None,
                 suspended_at_ms: None,
+                recovery: None,
             },
         );
 
@@ -5644,6 +5761,7 @@ mod tests {
                 mux_kind: Some("tmux".into()),
                 resume_id: None,
                 suspended_at_ms: None,
+                recovery: None,
             },
         );
 
@@ -5918,6 +6036,7 @@ mod tests {
                 mux_kind: None,
                 resume_id: None,
                 suspended_at_ms: None,
+                recovery: None,
             },
         );
 
@@ -6010,6 +6129,7 @@ mod tests {
             mux_kind: Some("tmux".into()),
             resume_id: None,
             suspended_at_ms: None,
+            recovery: None,
         };
 
         let mut pane_birth = HashMap::new();
@@ -6162,6 +6282,7 @@ mod tests {
                 mux_kind: Some("tmux".into()),
                 resume_id: Some("uuid-88".into()),
                 suspended_at_ms: Some(10_000),
+                recovery: None,
             },
         );
 
@@ -6262,6 +6383,7 @@ mod tests {
                 mux_kind: Some("tmux".into()),
                 resume_id: None,
                 suspended_at_ms: None,
+                recovery: None,
             },
         );
         let err = core.suspend_session(&sid, false).await.unwrap_err();
@@ -6307,6 +6429,7 @@ mod tests {
                 mux_kind: Some("tmux".into()),
                 resume_id: None,
                 suspended_at_ms: None,
+                recovery: None,
             },
         );
         let shell_err = core.suspend_session(&shell_sid, false).await.unwrap_err();
@@ -6390,6 +6513,7 @@ mod tests {
                 mux_kind: Some("tmux".into()),
                 resume_id: None,
                 suspended_at_ms: None,
+                recovery: None,
             },
         );
 
@@ -6486,6 +6610,7 @@ esc to cancel
             mux_kind: Some("tmux".into()),
             resume_id: None,
             suspended_at_ms: None,
+            recovery: None,
         }
     }
 
@@ -6756,6 +6881,7 @@ esc to cancel                         auto · Gemini 4 Neon · high
             mux_kind: Some("tmux".into()),
             resume_id: resume_id.map(str::to_string),
             suspended_at_ms: None,
+            recovery: None,
         }
     }
 

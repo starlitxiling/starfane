@@ -95,6 +95,7 @@ impl Core {
                 | EventKind::NeedsInput
                 | EventKind::NeedsPermission
                 | EventKind::Interrupted
+                | EventKind::Error
         ) {
             for s in &applied.updated {
                 if s.is_local_host() {
@@ -130,8 +131,38 @@ impl Core {
         }
         if let Some((session, is_sub)) = applied.route {
             let route_ev = applied.route_event.as_ref().unwrap_or(&ev);
-            self.on_session_event(&session, route_ev, applied.stage.clone(), is_sub)
-                .await;
+            let mut handled_transient = false;
+            if !is_sub && route_ev.kind == EventKind::Error {
+                if let Some(detected) = route_ev
+                    .detail
+                    .error
+                    .as_deref()
+                    .and_then(|err| starfane_tmux::classify_error_text(route_ev.agent, err))
+                {
+                    handled_transient = true;
+                    if let Some(stage) = &applied.stage {
+                        self.on_stage_session_event(stage, &session, route_ev.kind)
+                            .await;
+                    }
+                    self.observe_transient_error(
+                        &session.session_id,
+                        detected,
+                        route_ev.ts_ms,
+                        true,
+                    )
+                    .await;
+                }
+            }
+            if !handled_transient {
+                self.on_session_event(&session, route_ev, applied.stage.clone(), is_sub)
+                    .await;
+            }
+            if !is_sub && route_ev.kind == EventKind::TurnComplete {
+                self.on_session_turn_complete_recovery(&session.session_id);
+            }
+        }
+        if ev.kind == EventKind::SessionEnd {
+            self.on_session_ended_recovery(&ev.session_id);
         }
         if matches!(
             ev.kind,
@@ -350,6 +381,7 @@ fn new_record(
         mux_kind,
         resume_id: None,
         suspended_at_ms: None,
+        recovery: None,
     }
 }
 
@@ -380,6 +412,7 @@ fn touch(rec: &mut SessionRecord, ev: &NormalizedEvent, next: SessionState) {
             | EventKind::SessionEnd
     ) {
         rec.last_error = None;
+        rec.recovery = None;
     }
     rec.last_event_id = Some(ev.id.clone());
     rec.last_event_ms = ev.ts_ms;
@@ -944,6 +977,7 @@ mod tests {
                 mux_kind: None,
                 resume_id: None,
                 suspended_at_ms: None,
+                recovery: None,
             },
         );
 

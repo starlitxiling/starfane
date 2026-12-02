@@ -32,6 +32,7 @@ import {
   muteUntilLabel,
   pct,
   plainList,
+  recoveryStatusRow,
   selectField,
   sessionTotalTokens,
   shorthand,
@@ -446,7 +447,7 @@ function computeDrawerSig(d) {
       ? `1:${hRec?.has_ssh_target ? 1 : 0}:${syncOverviewSig({ available: true, version: S.sync?.version || '', syncs: sessSyncs })}`
       : '0';
     const evs = (S.activity || []).filter((e) => e.session_id === d.sessionId || (s?.pane && e.pane === s.pane)).slice(0, 15);
-    return `session|${lang}|${d.sessionId}|${s?.state || ''}|${s?.agent || ''}|${s?.is_subagent ? 1 : 0}|${s?.last_event_ms || 0}|${s?.last_error || ''}|${s?.tmux_target || ''}|${s?.pane || ''}|${s?.suspended_at_ms || 0}|${s?.metrics?.context_used_tokens || 0}|${s?.metrics?.total_output_tokens || 0}|${ho?.state || ''}|${ho?.items?.length || 0}|${evs.map((e) => e.id).join(',')}|${syncSig}|${S.hosts.size}|${busySig}`;
+    return `session|${lang}|${d.sessionId}|${s?.state || ''}|${s?.agent || ''}|${s?.is_subagent ? 1 : 0}|${s?.last_event_ms || 0}|${s?.last_error || ''}|${s?.recovery?.status || ''}|${s?.recovery?.attempt || 0}|${s?.recovery?.next_retry_ms || 0}|${s?.tmux_target || ''}|${s?.pane || ''}|${s?.suspended_at_ms || 0}|${s?.metrics?.context_used_tokens || 0}|${s?.metrics?.total_output_tokens || 0}|${ho?.state || ''}|${ho?.items?.length || 0}|${evs.map((e) => e.id).join(',')}|${syncSig}|${S.hosts.size}|${busySig}`;
   }
   if (d.kind === 'terminal') {
     const dMode = UI.drawerPvLines;
@@ -932,6 +933,7 @@ function drawerSession(s) {
       [L('思考强度', 'Reasoning effort'), s.effort ? span('tag mono', s.effort) : span('muted', '—')],
       [L('状态', 'State'), statusInd(s.state, L(`${stateText(s.state)}（持续 ${dur(Date.now() - (s.state_since_ms || Date.now()))}）`, `${stateText(s.state)} (${dur(Date.now() - (s.state_since_ms || Date.now()))})`))],
       s.last_error ? [L('最近错误', 'Last error'), span('mono', s.last_error)] : null,
+      s.recovery ? [L('自动容错', 'Auto-recovery'), recoveryStatusRow(s.recovery)] : null,
       [L('来源', 'Discovery'), s.discovered_only ? span('tag legacy', L('终端扫描发现', 'Terminal scan')) : span('tag soft-green', L('Hook 实时直连', 'Live hook'))],
       [L('终端位置', 'Terminal target'), s.tmux_target ? h('code', null, `${s.tmux_target} (${paneDisplayId(s) || '—'})`) : h('code', null, paneDisplayId(s) || '—')],
       [L('工作目录', 'Working dir'), h('code', null, s.cwd || '—')],

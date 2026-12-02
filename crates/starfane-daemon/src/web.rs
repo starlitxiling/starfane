@@ -73,6 +73,11 @@ const EMBEDDED_ASSETS: &[(&str, &[u8], &str)] = &[
         "text/javascript; charset=utf-8",
     ),
     (
+        "js/file_links.js",
+        include_bytes!("../embedded/web/js/file_links.js"),
+        "text/javascript; charset=utf-8",
+    ),
+    (
         "js/terminal.js",
         include_bytes!("../embedded/web/js/terminal.js"),
         "text/javascript; charset=utf-8",
@@ -185,6 +190,14 @@ pub fn router(core: Core) -> Router {
         .route("/api/sessions/{id}/close", post(close_session))
         .route("/api/sessions/{id}/key", post(send_session_key))
         .route("/api/sessions/{id}/ack", post(ack_session))
+        .route(
+            "/api/sessions/{id}/recovery/continue",
+            post(recovery_continue_session),
+        )
+        .route(
+            "/api/sessions/{id}/recovery/cancel",
+            post(recovery_cancel_session),
+        )
         .route("/api/sessions/{id}/seen", post(mark_session_seen))
         .route(
             "/api/attention/feishu-unread/dismiss-all",
@@ -214,6 +227,9 @@ pub fn router(core: Core) -> Router {
             )),
         )
         .route("/api/uploads/{id}", get(get_upload))
+        .route("/api/files/options", get(file_options))
+        .route("/api/files/open", post(file_open))
+        .route("/api/files/view", get(file_view))
         .route("/api/feishu/test", post(feishu_test))
         .route("/api/feishu/mute", post(feishu_mute))
         .route("/api/hosts", get(list_hosts))
@@ -887,6 +903,25 @@ async fn ack_session(State(core): State<Core>, Path(id): Path<String>) -> Respon
         })
         .await,
     )
+}
+
+async fn recovery_continue_session(State(core): State<Core>, Path(id): Path<String>) -> Response {
+    let r = async {
+        let (session, delivery) = core.recovery_continue_now(&SessionId(id)).await?;
+        Ok::<_, ApiError>(serde_json::json!({
+            "ok": true,
+            "session": session,
+            "delivery": delivery,
+        }))
+    };
+    respond(r.await)
+}
+
+async fn recovery_cancel_session(State(core): State<Core>, Path(id): Path<String>) -> Response {
+    let r = core
+        .cancel_session_recovery(&SessionId(id))
+        .and_then(|s| serde_json::to_value(s).map_err(|e| ApiError::internal(e.to_string())));
+    respond(r)
 }
 
 fn default_seen_watching() -> bool {
@@ -1700,6 +1735,111 @@ async fn get_upload(State(core): State<Core>, Path(id): Path<String>) -> Respons
                 header::CACHE_CONTROL,
                 HeaderValue::from_static("private, max-age=3600"),
             );
+            resp
+        }
+        Err(e) => respond(Err(e)),
+    }
+}
+
+async fn file_options(
+    State(core): State<Core>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Response {
+    let raw_path = q.get("path").map(String::as_str).unwrap_or("");
+    let session_id = q.get("session_id").map(String::as_str);
+    let r = core
+        .local_file_options(raw_path, session_id)
+        .await
+        .and_then(|res| serde_json::to_value(res).map_err(|e| ApiError::internal(e.to_string())));
+    respond(r)
+}
+
+#[derive(Deserialize)]
+struct FileOpenBody {
+    path: String,
+    #[serde(default)]
+    app_id: Option<String>,
+    #[serde(default)]
+    session_id: Option<String>,
+}
+
+async fn file_open(State(core): State<Core>, body: Bytes) -> Response {
+    let r = async {
+        let b: FileOpenBody = parse_body(&body)?;
+        let app_id = b.app_id.as_deref().unwrap_or("default");
+        core.open_local_file(&b.path, app_id, b.session_id.as_deref())
+            .await?;
+        Ok::<_, ApiError>(serde_json::json!({ "ok": true }))
+    };
+    respond(r.await)
+}
+
+async fn file_view(
+    State(core): State<Core>,
+    headers: HeaderMap,
+    Query(q): Query<HashMap<String, String>>,
+) -> Response {
+    let raw_path = q.get("path").map(String::as_str).unwrap_or("");
+    let session_id = q.get("session_id").map(String::as_str);
+    let line = q.get("line").and_then(|s| s.parse::<u32>().ok());
+    let end = q.get("end").and_then(|s| s.parse::<u32>().ok());
+    let download = flag(&q, "download");
+    let range = headers
+        .get(header::RANGE)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    match core
+        .preview_local_file(raw_path, session_id, line, end, download, range)
+        .await
+    {
+        Ok(crate::core::local_files::PreviewHttpPayload::Bytes {
+            status,
+            content_type,
+            csp,
+            content_disposition,
+            accept_ranges,
+            content_range,
+            body,
+        }) => {
+            let mut resp = Response::new(Body::from(body));
+            *resp.status_mut() =
+                StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+            resp.headers_mut()
+                .insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
+            resp.headers_mut().insert(
+                header::X_CONTENT_TYPE_OPTIONS,
+                HeaderValue::from_static("nosniff"),
+            );
+            resp.headers_mut().insert(
+                header::CACHE_CONTROL,
+                HeaderValue::from_static("private, no-store"),
+            );
+            if let Some(c) = csp {
+                resp.headers_mut()
+                    .insert(header::CONTENT_SECURITY_POLICY, HeaderValue::from_static(c));
+            }
+            if let Some(disp) = content_disposition {
+                if let Ok(hv) = HeaderValue::from_str(&disp) {
+                    resp.headers_mut().insert(header::CONTENT_DISPOSITION, hv);
+                }
+            }
+            if accept_ranges {
+                resp.headers_mut()
+                    .insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+            }
+            if let Some(cr) = content_range {
+                if let Ok(hv) = HeaderValue::from_str(&cr) {
+                    resp.headers_mut().insert(header::CONTENT_RANGE, hv);
+                }
+            }
+            resp
+        }
+        Ok(crate::core::local_files::PreviewHttpPayload::RangeNotSatisfiable { total_len }) => {
+            let mut resp = Response::new(Body::empty());
+            *resp.status_mut() = StatusCode::RANGE_NOT_SATISFIABLE;
+            if let Ok(hv) = HeaderValue::from_str(&format!("bytes */{total_len}")) {
+                resp.headers_mut().insert(header::CONTENT_RANGE, hv);
+            }
             resp
         }
         Err(e) => respond(Err(e)),
@@ -2881,6 +3021,7 @@ mod tests {
             mux_kind: Some("tmux".into()),
             resume_id: Some("res-1".into()),
             suspended_at_ms: None,
+            recovery: None,
         }
     }
 
@@ -3980,6 +4121,122 @@ exit 1
         )
         .await;
         assert_eq!(st_bad_mode, 400);
+
+        server.abort();
+        let _ = tokio::fs::remove_dir_all(&root).await;
+    }
+
+    #[tokio::test]
+    async fn recovery_and_file_routes_enforce_validation_and_boundaries() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let root = std::env::temp_dir().join(format!(
+            "starfane_rec_files_http_{}_{}",
+            std::process::id(),
+            id::now_ms()
+        ));
+        let ws = root.join("ws");
+        tokio::fs::create_dir_all(&ws).await.unwrap();
+        let sample = ws.join("notes.md");
+        tokio::fs::write(&sample, "# Hello\nLine two <tag>\n")
+            .await
+            .unwrap();
+
+        let mut cfg = crate::config::StarfaneConfig::default();
+        cfg.paths.tmux = "/usr/bin/false".into();
+        cfg.paths.agy = "/usr/bin/false".into();
+        cfg.zellij.enabled = false;
+        cfg.web.auth_enabled = false;
+        let core = Core::new(&crate::DaemonConfig {
+            state_dir: root.join("state"),
+            socket: root.join("state/starfaned.sock"),
+            config: cfg,
+            web_dir: None,
+            foreground: true,
+        })
+        .unwrap();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv_core = core.clone();
+        let server = tokio::spawn(async move { serve_with_listener(srv_core, listener).await });
+        let host_hdr = format!("127.0.0.1:{}", core.config().web.port);
+
+        // Recovery routes return 404 on unknown session cleanly.
+        let (st_rec_404, _) = send_test_http(
+            addr,
+            &host_hdr,
+            "POST",
+            "/api/sessions/no-such-sid/recovery/continue",
+            Some("{}"),
+        )
+        .await;
+        assert_eq!(st_rec_404, 404);
+        let (st_can_404, _) = send_test_http(
+            addr,
+            &host_hdr,
+            "POST",
+            "/api/sessions/no-such-sid/recovery/cancel",
+            Some("{}"),
+        )
+        .await;
+        assert_eq!(st_can_404, 404);
+
+        // /api/files/options succeeds for local temp workspace file and rejects /etc/passwd with 422.
+        let enc = crate::core::local_files::encode_uri_component(&sample.display().to_string());
+        let (st_opt, r_opt) = send_test_http(
+            addr,
+            &host_hdr,
+            "GET",
+            &format!("/api/files/options?path={enc}"),
+            None,
+        )
+        .await;
+        assert_eq!(st_opt, 200);
+        assert_eq!(r_opt["data"]["is_remote"], false);
+        assert!(r_opt["data"]["options"].as_array().unwrap().len() >= 2);
+
+        if std::path::Path::new("/etc/passwd").exists() {
+            let (st_forb, _) = send_test_http(
+                addr,
+                &host_hdr,
+                "GET",
+                "/api/files/options?path=/etc/passwd",
+                None,
+            )
+            .await;
+            assert_eq!(st_forb, 422);
+        }
+
+        // /api/files/open rejects non-whitelisted app IDs with 400.
+        let (st_bad_app, _) = send_test_http(
+            addr,
+            &host_hdr,
+            "POST",
+            "/api/files/open",
+            Some(
+                &serde_json::json!({
+                    "path": sample.display().to_string(),
+                    "app_id": "evil_shell"
+                })
+                .to_string(),
+            ),
+        )
+        .await;
+        assert_eq!(st_bad_app, 400);
+
+        // /api/files/view returns 200 escaped HTML preview with CSP & line highlight.
+        let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let req = format!(
+            "GET /api/files/view?path={enc}&line=2 HTTP/1.1\r\nHost: {host_hdr}\r\nConnection: close\r\n\r\n"
+        );
+        stream.write_all(req.as_bytes()).await.unwrap();
+        let mut raw = Vec::new();
+        stream.read_to_end(&mut raw).await.unwrap();
+        let raw_resp = String::from_utf8_lossy(&raw);
+        assert!(raw_resp.starts_with("HTTP/1.1 200 OK"), "{raw_resp}");
+        assert!(raw_resp.contains("&lt;tag&gt;"), "{raw_resp}");
+        assert!(raw_resp.contains("id=\"L2\" class=\"hl\""), "{raw_resp}");
 
         server.abort();
         let _ = tokio::fs::remove_dir_all(&root).await;
