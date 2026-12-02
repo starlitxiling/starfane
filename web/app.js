@@ -3,6 +3,7 @@ import { HEALTH_POLL_MS, PREVIEW_POLL_MS, TICK_MS, TOKEN_KEY, VIEWS } from './js
 import { L, getLang } from './js/i18n.js';
 import { $, emptyState, errorBanner, h, skeleton } from './js/dom.js';
 import {
+  broadcastSessionSeen,
   checkSseLeadership,
   connectSSE,
   isSseLeader,
@@ -19,11 +20,13 @@ import {
   loadSlashCommands,
   loadTmuxSessions,
   loadTranscript,
+  markSessionSeenApi,
   pollActivePreview,
   pollHealth,
   refreshActiveOnResume,
   refreshReview,
   renameHostApi,
+  setOnSessionSeenBroadcast,
   syncStateSilent,
 } from './js/api.js';
 import { closeSlashMenu, renderAttachBar, updateSlashFromInput } from './js/composer.js';
@@ -81,6 +84,141 @@ let lastTopSig = '';
 let lastNonWsViewSig = '';
 let lastDrawerMounted = false;
 let lastModalWant = null;
+
+// Active-foreground dwell read-receipt & presence controller (matches backend 90s watch window).
+const WEB_ACTIVE_WINDOW_MS = 90_000;
+const WEB_SEEN_DWELL_MS = 1_500;
+const WEB_PRESENCE_THROTTLE_MS = 30_000;
+const WEB_MOUSEMOVE_THROTTLE_MS = 2_000;
+const WEB_SEEN_CACHE_MAX = 256;
+
+let lastUserActivityMs = document.visibilityState === 'visible' ? Date.now() : 0;
+let lastMouseMoveActivityMs = 0;
+let webSeenSyncTimer = 0;
+let seenDwellTimer = 0;
+let seenDwellTarget = null;
+let lastPresence = { sid: '', ts: 0 };
+const reportedSeenMap = new Map();
+
+function isUserActivelyPresent(now = Date.now()) {
+  return document.visibilityState === 'visible'
+    && lastUserActivityMs > 0
+    && (now - lastUserActivityMs) <= WEB_ACTIVE_WINDOW_MS;
+}
+
+function clearWebSeenDwell() {
+  if (seenDwellTimer) {
+    clearTimeout(seenDwellTimer);
+    seenDwellTimer = 0;
+  }
+  seenDwellTarget = null;
+}
+
+function setReportedSeen(sid, stateMs) {
+  if (!sid || !(stateMs > 0)) return;
+  const prev = reportedSeenMap.get(sid) || 0;
+  if (stateMs <= prev) return;
+  reportedSeenMap.delete(sid);
+  reportedSeenMap.set(sid, stateMs);
+  if (reportedSeenMap.size > WEB_SEEN_CACHE_MAX) {
+    for (const k of reportedSeenMap.keys()) {
+      if (!S.sessions.has(k)) reportedSeenMap.delete(k);
+    }
+    while (reportedSeenMap.size > WEB_SEEN_CACHE_MAX) {
+      const oldest = reportedSeenMap.keys().next().value;
+      if (oldest === undefined) break;
+      reportedSeenMap.delete(oldest);
+    }
+  }
+}
+
+function maybeSendPresence(sid, now = Date.now()) {
+  if (!sid) return;
+  if (lastPresence.sid !== sid || (now - lastPresence.ts) >= WEB_PRESENCE_THROTTLE_MS) {
+    lastPresence = { sid, ts: now };
+    markSessionSeenApi(sid, { watching: true });
+  }
+}
+
+function syncWebSeen() {
+  if (!S.loaded || S.authNeeded || UI.view !== 'workspace') {
+    clearWebSeenDwell();
+    return;
+  }
+  const cur = currentSession();
+  if (!cur || !cur.session_id || cur.is_subagent || cur.state === 'ended' || cur.state === 'suspended') {
+    clearWebSeenDwell();
+    return;
+  }
+  const now = Date.now();
+  if (!isUserActivelyPresent(now)) {
+    clearWebSeenDwell();
+    return;
+  }
+
+  const sid = cur.session_id;
+  if (cur.state === 'idle' || cur.state === 'error') {
+    const stateMs = Number(cur.state_since_ms || cur.last_event_ms || 0);
+    if (stateMs > 0 && (reportedSeenMap.get(sid) || 0) < stateMs) {
+      if (seenDwellTimer && seenDwellTarget?.sid === sid && seenDwellTarget?.stateMs === stateMs) {
+        return;
+      }
+      clearWebSeenDwell();
+      seenDwellTarget = { sid, stateMs };
+      seenDwellTimer = setTimeout(() => {
+        seenDwellTimer = 0;
+        seenDwellTarget = null;
+        if (!S.loaded || S.authNeeded || UI.view !== 'workspace') return;
+        const latest = currentSession();
+        if (!latest || latest.is_subagent || latest.session_id !== sid) return;
+        if (latest.state !== 'idle' && latest.state !== 'error') return;
+        const latestMs = Number(latest.state_since_ms || latest.last_event_ms || 0);
+        const fireNow = Date.now();
+        if (latestMs !== stateMs || !isUserActivelyPresent(fireNow)) return;
+        if ((reportedSeenMap.get(sid) || 0) >= stateMs) return;
+        setReportedSeen(sid, stateMs);
+        lastPresence = { sid, ts: fireNow };
+        markSessionSeenApi(sid, { seenStateSinceMs: stateMs, watching: true });
+        broadcastSessionSeen(sid, stateMs);
+      }, WEB_SEEN_DWELL_MS);
+      return;
+    }
+    clearWebSeenDwell();
+    maybeSendPresence(sid, now);
+    return;
+  }
+
+  clearWebSeenDwell();
+  if (
+    cur.state === 'working'
+    || cur.state === 'starting'
+    || cur.state === 'needs_permission'
+    || cur.state === 'needs_input'
+  ) {
+    maybeSendPresence(sid, now);
+  }
+}
+
+function scheduleWebSeenSync() {
+  if (webSeenSyncTimer) return;
+  webSeenSyncTimer = setTimeout(() => {
+    webSeenSyncTimer = 0;
+    syncWebSeen();
+  }, 0);
+}
+
+function markUserActivity() {
+  lastUserActivityMs = Date.now();
+  scheduleWebSeenSync();
+}
+
+function markMouseActivity() {
+  const now = Date.now();
+  if ((now - lastMouseMoveActivityMs) < WEB_MOUSEMOVE_THROTTLE_MS) return;
+  lastMouseMoveActivityMs = now;
+  lastUserActivityMs = now;
+  scheduleWebSeenSync();
+}
 
 function schedule() {
   if (document.hidden) { dirtyWhileHidden = true; return; }
@@ -272,6 +410,7 @@ function rerender() {
       n.scrollLeft = taScroll[1];
     }
   }
+  syncWebSeen();
 }
 
 function go(view, arg) {
@@ -288,8 +427,12 @@ function openSession(id) {
   const s = S.sessions.get(id);
   if (s) loadSessionOutput(s, { silent: false });
   const wantHash = `#/workspace/${enc(id)}`;
-  if (UI.view !== 'workspace' || location.hash !== wantHash) go('workspace', id);
-  else rerender();
+  if (UI.view !== 'workspace' || location.hash !== wantHash) {
+    go('workspace', id);
+    syncWebSeen();
+  } else {
+    rerender();
+  }
 }
 
 function route() {
@@ -539,19 +682,43 @@ async function boot() {
     if (sel && !sel.isCollapsed && $('.term-viewport')?.contains(sel.anchorNode)) return;
     schedulePassive();
   }, TICK_MS);
+  setOnSessionSeenBroadcast((sid, ms) => {
+    if (!sid) return;
+    const stateMs = Number(ms) || 0;
+    if (stateMs <= 0) return;
+    setReportedSeen(sid, stateMs);
+    if (seenDwellTimer && seenDwellTarget?.sid === sid && seenDwellTarget?.stateMs <= stateMs) {
+      clearWebSeenDwell();
+    }
+  });
+  for (const evName of ['pointerdown', 'keydown', 'wheel', 'touchstart']) {
+    window.addEventListener(evName, markUserActivity, { passive: true, capture: true });
+  }
+  window.addEventListener('mousemove', markMouseActivity, { passive: true, capture: true });
+
   let lastFocusRefreshAt = Date.now();
   document.addEventListener('visibilitychange', () => {
-    if (!document.hidden) {
-      if (dirtyWhileHidden) rerender();
-      lastFocusRefreshAt = Date.now();
-      checkSseLeadership();
-      pollHealth();
-      syncStateSilent({ refreshActive: true });
-      refreshActiveOnResume();
+    if (document.hidden) {
+      clearWebSeenDwell();
+      if (webSeenSyncTimer) {
+        clearTimeout(webSeenSyncTimer);
+        webSeenSyncTimer = 0;
+      }
+      return;
     }
+    lastUserActivityMs = Date.now();
+    scheduleWebSeenSync();
+    if (dirtyWhileHidden) rerender();
+    lastFocusRefreshAt = Date.now();
+    checkSseLeadership();
+    pollHealth();
+    syncStateSilent({ refreshActive: true });
+    refreshActiveOnResume();
   });
   window.addEventListener('focus', () => {
     const now = Date.now();
+    lastUserActivityMs = now;
+    scheduleWebSeenSync();
     if (document.hidden || (now - lastFocusRefreshAt) < 2000) return;
     lastFocusRefreshAt = now;
     refreshActiveOnResume();

@@ -562,7 +562,7 @@ pub struct DeliveryReport {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AttentionItem {
     /// `binding_confirm` | `plan_approval` | `blocked` | `needs_human_finding` |
-    /// `triage_ready` | `delivery_unconfirmed`
+    /// `triage_ready` | `delivery_unconfirmed` | `feishu_unread`
     pub kind: String,
     pub title: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -582,6 +582,7 @@ pub mod attention {
     pub const NEEDS_HUMAN_FINDING: &str = "needs_human_finding";
     pub const TRIAGE_READY: &str = "triage_ready";
     pub const DELIVERY_UNCONFIRMED: &str = "delivery_unconfirmed";
+    pub const FEISHU_UNREAD: &str = "feishu_unread";
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

@@ -3246,6 +3246,64 @@ pub fn extract_message_id(stdout: &str) -> Option<String> {
         .find_map(|v| find(&v))
 }
 
+/// Parse `lark-cli im +message-read-users --as bot --message-id <mid>` JSON output.
+/// Fails closed (`Err`) on malformed JSON, missing `data`, or `ok != true`.
+pub fn parse_message_read_users(
+    stdout: &str,
+    expected_open_ids: &[String],
+) -> Result<bool, String> {
+    let trimmed = stdout.trim();
+    if trimmed.is_empty() {
+        return Err("empty stdout from lark-cli +message-read-users".into());
+    }
+    let v: Value = match serde_json::from_str(trimmed) {
+        Ok(val) => val,
+        Err(first_err) => trimmed
+            .lines()
+            .rev()
+            .filter_map(|l| serde_json::from_str::<Value>(l.trim()).ok())
+            .next()
+            .ok_or_else(|| format!("invalid +message-read-users JSON: {first_err}"))?,
+    };
+    if v.get("ok").and_then(Value::as_bool) != Some(true) {
+        let msg = v
+            .get("error")
+            .and_then(|e| e.get("message"))
+            .or_else(|| v.get("msg"))
+            .and_then(Value::as_str)
+            .unwrap_or("response ok != true");
+        return Err(format!("+message-read-users failed: {msg}"));
+    }
+    if let Some(code) = v.get("code").and_then(Value::as_i64) {
+        if code != 0 {
+            let msg = v.get("msg").and_then(Value::as_str).unwrap_or("error");
+            return Err(format!("+message-read-users code {code}: {msg}"));
+        }
+    }
+    let data = v
+        .get("data")
+        .and_then(Value::as_object)
+        .ok_or_else(|| "+message-read-users response missing data object".to_string())?;
+    let items: &[Value] = match data.get("items") {
+        Some(Value::Array(arr)) => arr.as_slice(),
+        None | Some(Value::Null) => &[],
+        Some(_) => return Err("+message-read-users data.items is not an array".into()),
+    };
+    let total = data.get("total").and_then(Value::as_u64).unwrap_or(0);
+    if !expected_open_ids.is_empty() {
+        let matched = items.iter().any(|it| {
+            it.get("user_id")
+                .or_else(|| it.get("open_id"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .is_some_and(|uid| expected_open_ids.iter().any(|exp| exp.trim() == uid))
+        });
+        return Ok(matched);
+    }
+    Ok(!items.is_empty() || total > 0)
+}
+
 /// Find the created Feishu doc URL (`data.document.url` / `document.url` / `url`) in `lark-cli docs +create` JSON stdout.
 pub fn extract_doc_url(stdout: &str) -> Option<String> {
     fn check_ok(v: &Value) -> bool {
@@ -3711,6 +3769,31 @@ impl LarkCli {
         }
         .await;
         self.record_diag("patch_card", started, Some(message_id.to_string()), &res);
+        res
+    }
+
+    /// Query Feishu read receipts for `message_id` via `lark-cli im +message-read-users`
+    /// and record a `"check_read"` diagnostics sample.
+    pub async fn check_message_read(
+        &self,
+        message_id: &str,
+        expected_open_ids: &[String],
+    ) -> Result<bool, String> {
+        let mid = message_id.trim();
+        let started = Instant::now();
+        if mid.is_empty() {
+            let res: Result<bool, String> =
+                Err("empty message_id for check_message_read".to_string());
+            self.record_diag("check_read", started, None, &res);
+            return res;
+        }
+        let mut a = Self::base("+message-read-users");
+        a.extend(["--message-id".into(), mid.to_string()]);
+        let res = match self.exec(&a).await {
+            Ok(stdout) => parse_message_read_users(&stdout, expected_open_ids),
+            Err(e) => Err(e),
+        };
+        self.record_diag("check_read", started, Some(mid.to_string()), &res);
         res
     }
 
@@ -4631,6 +4714,84 @@ impl Adapter {
         self.create_topic_anchor(spec, notice_key).await
     }
 
+    fn maybe_schedule_unread_inbox_check(&self, notice: &Notice, sent_mid: &str) {
+        if notice.kind != NoticeKind::TurnComplete {
+            return;
+        }
+        let Some(target) = notice.reply_session.as_ref() else {
+            return;
+        };
+        let Some(state_since_ms) = self.core.session_state_since_ms(&target.session_id) else {
+            return;
+        };
+        self.schedule_unread_inbox_check(target, state_since_ms, sent_mid, &notice.title);
+    }
+
+    /// Spawn a shutdown-aware background check after `feishu_unread_to_inbox_after_secs`:
+    /// if the turn is still unattended and unseen in Web AND Feishu reports the sent reply card
+    /// as unread, escalate it into the Web Inbox. Transient CLI/API errors fail safe (skip).
+    fn schedule_unread_inbox_check(
+        &self,
+        target: &SessionReplyTarget,
+        state_since_ms: u64,
+        message_id: &str,
+        title_hint: &str,
+    ) {
+        let delay_secs = self.core.feishu_unread_to_inbox_after_secs();
+        let message_id = message_id.trim().to_string();
+        if delay_secs == 0 || state_since_ms == 0 || message_id.is_empty() {
+            return;
+        }
+        let mut seen_ids = HashSet::new();
+        let mut expected_open_ids = Vec::new();
+        for raw in self
+            .cfg
+            .allow_open_ids
+            .iter()
+            .chain(self.cfg.mention_open_ids.iter())
+        {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() && trimmed != "all" && seen_ids.insert(trimmed.to_string()) {
+                expected_open_ids.push(trimmed.to_string());
+            }
+        }
+        let sent_ms = starfane_proto::id::now_ms();
+        let sid = target.session_id.clone();
+        let title_hint = title_hint.trim().to_string();
+        let core = self.core.clone();
+        let lark = self.lark.clone();
+        let mut shut = core.subscribe_shutdown();
+        tokio::spawn(async move {
+            tokio::select! {
+                _ = crate::core::wait_shutdown(&mut shut) => return,
+                _ = tokio::time::sleep(Duration::from_secs(delay_secs)) => {}
+            }
+            if !core.should_check_feishu_unread(&sid, state_since_ms).await {
+                return;
+            }
+            match lark
+                .check_message_read(&message_id, &expected_open_ids)
+                .await
+            {
+                Ok(false) => {
+                    core.escalate_feishu_unread_to_inbox(
+                        &sid,
+                        state_since_ms,
+                        &message_id,
+                        sent_ms,
+                        (!title_hint.is_empty()).then_some(title_hint),
+                    );
+                }
+                Ok(true) => {}
+                Err(e) => {
+                    log::warn!(
+                        "feishu: unread read-status check for {sid} (msg {message_id}) failed, skipping escalation: {e}"
+                    );
+                }
+            }
+        });
+    }
+
     async fn on_notice(&mut self, notice: Notice) {
         let now = starfane_proto::id::now_ms();
         if is_muted(self.core.feishu_muted_until(), now) {
@@ -4658,6 +4819,7 @@ impl Adapter {
                         self.core
                             .record_feishu_session_message(&mid, target.clone());
                     }
+                    self.maybe_schedule_unread_inbox_check(&notice, &mid);
                     self.send_plan_overflow(&mid, false, &override_chat, &notice, plan)
                         .await;
                 }
@@ -4714,7 +4876,7 @@ impl Adapter {
                     }
                 };
                 let plan = self.resolve_delivery_plan(&notice, true).await;
-                let effective_anchor = match self
+                let (effective_anchor, sent_reply_mid) = match self
                     .lark
                     .reply_card(&anchor_mid, &plan.primary_card, &key)
                     .await
@@ -4726,7 +4888,7 @@ impl Adapter {
                             .record_feishu_session_message(&anchor_mid, target.clone());
                         self.core
                             .record_feishu_session_thread(&target.session_id, &anchor_mid);
-                        anchor_mid
+                        (anchor_mid, mid)
                     }
                     Err(e) if is_missing_root_error(&e) => {
                         log::warn!(
@@ -4755,7 +4917,7 @@ impl Adapter {
                             Ok(mid) => {
                                 self.core
                                     .record_feishu_session_message(&mid, target.clone());
-                                fresh_anchor
+                                (fresh_anchor, mid)
                             }
                             Err(re) => {
                                 log::warn!(
@@ -4774,6 +4936,7 @@ impl Adapter {
                         return;
                     }
                 };
+                self.maybe_schedule_unread_inbox_check(&notice, &sent_reply_mid);
                 self.send_plan_overflow(&effective_anchor, true, &chat, &notice, plan)
                     .await;
                 return;
@@ -4787,6 +4950,7 @@ impl Adapter {
             .and_then(|p| self.core.feishu_thread(p));
         let mut replaced_pipeline_root = false;
         let mut thread_root: Option<String> = None;
+        let mut sent_primary_mid: Option<String> = None;
         let mut thread_chat = thread.as_ref().map(|t| t.chat_id.clone());
         let mut sent_continuation_cards: Option<Vec<Value>> = None;
 
@@ -4817,6 +4981,7 @@ impl Adapter {
                         self.core
                             .record_feishu_session_message(&mid, target.clone());
                     }
+                    sent_primary_mid = Some(mid);
                     thread_root = Some(t.root_message_id.clone());
                     sent_continuation_cards = Some(continuation_cards.to_vec());
                 }
@@ -4851,6 +5016,7 @@ impl Adapter {
                         // Keep the thread root mapped so any message inside the thread routes here.
                         self.core
                             .record_feishu_session_message(&root_om, target.clone());
+                        sent_primary_mid = Some(mid);
                         thread_root = Some(root_om);
                         sent_continuation_cards = Some(continuation_cards.to_vec());
                     }
@@ -4900,6 +5066,7 @@ impl Adapter {
                         self.core
                             .record_feishu_session_message(&mid, target.clone());
                     }
+                    sent_primary_mid = Some(mid.clone());
                     thread_chat = Some(chat);
                     thread_root = Some(mid);
                     sent_continuation_cards = Some(continuation_cards.to_vec());
@@ -4909,6 +5076,10 @@ impl Adapter {
                     return;
                 }
             }
+        }
+
+        if let Some(mid) = sent_primary_mid.as_deref() {
+            self.maybe_schedule_unread_inbox_check(&notice, mid);
         }
 
         if let Some(root_mid) = thread_root {
@@ -5118,6 +5289,7 @@ impl Adapter {
         target: &crate::notice::SessionReplyTarget,
         text: String,
     ) -> Result<String, String> {
+        self.core.clear_feishu_unread(&target.session_id);
         let outcome = match self
             .try_interactive_dispatch(
                 DispatchTarget::Session {
@@ -5556,6 +5728,9 @@ impl Adapter {
                     })
                     .await?;
                 if report.get("status").and_then(Value::as_str) != Some("failed") {
+                    if let Some(sid) = waiter_sid.as_ref() {
+                        self.core.clear_feishu_unread(sid);
+                    }
                     self.core
                         .mark_feishu_reply_waiter(waiter_sid.as_ref(), waiter_pane.as_ref());
                 }
@@ -5665,6 +5840,7 @@ impl Adapter {
             }
             TextCommand::Snap { lines } => {
                 let target = self.resolve_msg_session_target(msg, ctx_session).await?;
+                self.core.clear_feishu_unread(&target.session_id);
                 let n = lines
                     .unwrap_or(SNAP_DEFAULT_LINES)
                     .clamp(SNAP_MIN_LINES, SNAP_MAX_LINES);
@@ -5680,6 +5856,7 @@ impl Adapter {
                     return Ok(format!("🛑 `{pid}` 已停止"));
                 }
                 let target = self.resolve_msg_session_target(msg, ctx_session).await?;
+                self.core.clear_feishu_unread(&target.session_id);
                 self.core
                     .send_session_keys(&target.session_id, &["C-c".to_string()], None, false)
                     .await
@@ -5691,10 +5868,12 @@ impl Adapter {
             }
             TextCommand::Suspend => {
                 let target = self.resolve_msg_session_target(msg, ctx_session).await?;
+                self.core.clear_feishu_unread(&target.session_id);
                 self.suspend_session_msg(&target).await
             }
             TextCommand::Wake => {
                 let target = self.resolve_msg_session_target(msg, ctx_session).await?;
+                self.core.clear_feishu_unread(&target.session_id);
                 self.wake_session_msg(&target).await
             }
             TextCommand::Quota { host, refresh: _ } => {
@@ -6070,6 +6249,7 @@ impl Adapter {
         value: &ActionValue,
     ) -> Result<(), String> {
         let target = self.resolve_card_session_target(action, value).await?;
+        self.core.clear_feishu_unread(&target.session_id);
         let live_prompt = self.capture_live_prompt(&target).await;
 
         let arrow_keys = |from: usize, to: usize| -> Result<Vec<String>, String> {
@@ -6237,6 +6417,7 @@ impl Adapter {
         value: &ActionValue,
     ) -> Result<(), String> {
         let target = self.resolve_card_session_target(action, value).await?;
+        self.core.clear_feishu_unread(&target.session_id);
         match value.op.as_str() {
             "anchor_snap" => {
                 let snap_md = self
@@ -9693,6 +9874,376 @@ esac
             .recent_events
             .iter()
             .any(|e| e.kind == "download_resource" && e.ok));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_message_read_users_handles_read_unread_expected_ids_and_error() {
+        let expected = vec!["ou_me".to_string(), "ou_teammate".to_string()];
+
+        // 1. Expected open_id present -> Ok(true).
+        assert_eq!(
+            parse_message_read_users(
+                r#"{"ok":true,"data":{"items":[{"user_id":"ou_other"},{"user_id":"ou_me"}],"total":2}}"#,
+                &expected
+            ),
+            Ok(true)
+        );
+
+        // 2. Another user read it, but NOT any expected open_id -> Ok(false).
+        assert_eq!(
+            parse_message_read_users(
+                r#"{"ok":true,"data":{"items":[{"user_id":"ou_stranger"}],"total":1}}"#,
+                &expected
+            ),
+            Ok(false)
+        );
+
+        // 3. Empty expected_open_ids falls back to `!items.is_empty() || total > 0`.
+        assert_eq!(
+            parse_message_read_users(
+                r#"{"ok":true,"data":{"items":[{"user_id":"ou_anyone"}],"total":1}}"#,
+                &[]
+            ),
+            Ok(true)
+        );
+        assert_eq!(
+            parse_message_read_users(r#"{"ok":true,"data":{"items":[],"total":2}}"#, &[]),
+            Ok(true)
+        );
+        assert_eq!(
+            parse_message_read_users(r#"{"ok":true,"data":{"items":[],"total":0}}"#, &[]),
+            Ok(false)
+        );
+
+        // 4. Fails closed on ok != true, non-zero code, missing data, or malformed JSON.
+        assert!(parse_message_read_users(
+            r#"{"ok":false,"error":{"message":"permission denied"}}"#,
+            &expected
+        )
+        .is_err());
+        assert!(
+            parse_message_read_users(r#"{"data":{"items":[{"user_id":"ou_me"}]}}"#, &expected)
+                .is_err()
+        );
+        assert!(parse_message_read_users(r#"{"ok":true}"#, &expected).is_err());
+        assert!(parse_message_read_users("not-json", &expected).is_err());
+        assert!(parse_message_read_users("", &expected).is_err());
+    }
+
+    #[tokio::test]
+    async fn check_message_read_runs_fake_lark_cli_and_records_diagnostics() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "starfane-lark-check-read-{}",
+            starfane_proto::id::new_id("T")
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("fake-lark-cli");
+        let log_file = dir.join("calls.log");
+
+        std::fs::write(
+            &script,
+            format!(
+                r#"#!/bin/bash
+set -e
+echo "$*" >> "{log}"
+MID=""
+prev=""
+for a in "$@"; do
+  if [ "$prev" = "--message-id" ]; then MID="$a"; fi
+  prev="$a"
+done
+case "$MID" in
+  om_read)
+    echo '{{"ok":true,"data":{{"items":[{{"user_id":"ou_me"}}],"total":1}}}}'
+    ;;
+  om_unread)
+    echo '{{"ok":true,"data":{{"items":[{{"user_id":"ou_other"}}],"total":1}}}}'
+    ;;
+  om_api_err)
+    echo '{{"ok":false,"error":{{"message":"rate limited"}}}}'
+    ;;
+  *)
+    echo "unexpected mid: $MID" >&2
+    exit 2
+    ;;
+esac
+"#,
+                log = log_file.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let diag = Arc::new(FeishuDiagnosticsTracker::new());
+        let fcfg = FeishuConfig {
+            enabled: true,
+            lark_cli: script.to_string_lossy().into_owned(),
+            chat_id: "oc_team".into(),
+            allow_open_ids: vec!["ou_me".into()],
+            ..FeishuConfig::default()
+        };
+        let lark = LarkCli::new(&fcfg).with_diagnostics(diag.clone());
+        let expected = vec!["ou_me".to_string()];
+
+        assert_eq!(
+            lark.check_message_read("om_unread", &expected).await,
+            Ok(false)
+        );
+        assert_eq!(
+            lark.check_message_read("om_read", &expected).await,
+            Ok(true)
+        );
+        assert!(lark
+            .check_message_read("om_api_err", &expected)
+            .await
+            .is_err());
+
+        let logged = std::fs::read_to_string(&log_file).unwrap();
+        let lines: Vec<&str> = logged.lines().collect();
+        assert_eq!(lines.len(), 3);
+        assert_eq!(
+            lines[0],
+            "im +message-read-users --as bot --message-id om_unread"
+        );
+        assert_eq!(
+            lines[1],
+            "im +message-read-users --as bot --message-id om_read"
+        );
+
+        let snap = diag.snapshot();
+        assert_eq!(snap.total_sent, 2);
+        assert_eq!(snap.total_errors, 1);
+        assert_eq!(snap.recent_events.len(), 3);
+        assert!(snap.recent_events.iter().all(|e| e.kind == "check_read"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn topic_turn_complete_checks_reply_mid_and_escalates_unread_or_skips_on_error() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "starfane-lark-unread-flow-{}",
+            starfane_proto::id::new_id("T")
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("fake-lark-cli");
+        let log_file = dir.join("calls.log");
+        let mode_file = dir.join("read_mode");
+        let cnt_file = dir.join("msg_cnt");
+
+        std::fs::write(&mode_file, "unread").unwrap();
+        // Fake lark-cli emits om_msg_1 for anchor and om_msg_2 for reply;
+        // marks om_msg_1 (anchor) as READ so checking anchor_mid would falsely think user read it!
+        std::fs::write(
+            &script,
+            format!(
+                r#"#!/bin/bash
+set -e
+echo "$*" >> "{log}"
+if [ "$2" = "+message-read-users" ]; then
+  MID=""
+  prev=""
+  for a in "$@"; do
+    if [ "$prev" = "--message-id" ]; then MID="$a"; fi
+    prev="$a"
+  done
+  if [ "$MID" = "om_msg_1" ]; then
+    echo '{{"ok":true,"data":{{"items":[{{"user_id":"ou_me"}}],"total":1}}}}'
+    exit 0
+  fi
+  MODE=$(cat "{mode}")
+  if [ "$MODE" = "error" ]; then
+    echo '{{"ok":false,"error":{{"message":"transient feishu error"}}}}'
+    exit 0
+  fi
+  echo '{{"ok":true,"data":{{"items":[],"total":0}}}}'
+  exit 0
+fi
+if [ "$1" = "im" ] && [ "$2" = "messages" ] && [ "$3" = "patch" ]; then
+  echo '{{"code":0}}'
+  exit 0
+fi
+n=0
+if [ -f "{cnt}" ]; then n=$(cat "{cnt}"); fi
+n=$((n + 1))
+echo "$n" > "{cnt}"
+echo "{{\"data\":{{\"message_id\":\"om_msg_${{n}}\"}}}}"
+"#,
+                log = log_file.display(),
+                mode = mode_file.display(),
+                cnt = cnt_file.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let fcfg = FeishuConfig {
+            enabled: true,
+            lark_cli: script.to_string_lossy().into_owned(),
+            chat_id: "oc_topic_test".into(),
+            allow_open_ids: vec!["ou_me".into()],
+            allow_chat_ids: vec!["oc_topic_test".into()],
+            topic_mode: true,
+            overflow_mode: OverflowMode::Web,
+            mention_open_ids: vec!["all".into(), "ou_me".into()],
+            ..FeishuConfig::default()
+        };
+        let mut cfg = crate::config::StarfaneConfig {
+            feishu: fcfg.clone(),
+            ..Default::default()
+        };
+        cfg.paths.tmux = "/usr/bin/false".into();
+        cfg.zellij.enabled = false;
+        cfg.notify.feishu_unread_to_inbox_after_secs = 1;
+
+        let core = Core::new(&crate::DaemonConfig {
+            socket: dir.join("starfane.sock"),
+            state_dir: dir.join("state"),
+            web_dir: None,
+            config: cfg,
+            foreground: true,
+        })
+        .unwrap();
+
+        let sid = SessionId::new("sess-unread-flow");
+        let pane = PaneId::new("%88");
+        {
+            let mut st = crate::core::lock(&core.inner.state);
+            st.sessions.insert(
+                sid.clone(),
+                starfane_proto::SessionRecord {
+                    session_id: sid.clone(),
+                    agent: AgentKind::Codex,
+                    pane: Some(pane.clone()),
+                    pane_resolution: starfane_proto::PaneResolution::Env,
+                    cwd: Some("/tmp/flow".into()),
+                    git_root: None,
+                    model: None,
+                    effort: None,
+                    state: starfane_proto::SessionState::Idle,
+                    state_since_ms: 4_000,
+                    last_event_id: None,
+                    last_event_ms: 4_000,
+                    last_message: Some("all tests passed".into()),
+                    last_error: None,
+                    parent_session_id: None,
+                    is_subagent: false,
+                    subagent_count: 0,
+                    active_subagents: 0,
+                    stage: None,
+                    unread_inbox: 0,
+                    confidence: starfane_proto::Confidence::Exact,
+                    tmux_target: Some("flow:0.0".into()),
+                    tmux_label: Some("flow-pane".into()),
+                    discovered_only: false,
+                    transcript_path: None,
+                    metrics: None,
+                    host_id: None,
+                    host_display_name: None,
+                    mux_kind: None,
+                    resume_id: None,
+                    suspended_at_ms: None,
+                },
+            );
+        }
+
+        let target = SessionReplyTarget::basic(
+            sid.clone(),
+            Some(pane.clone()),
+            Some("flow-pane".into()),
+            AgentKind::Codex,
+        );
+        let lark = Arc::new(LarkCli::new(&fcfg));
+        let mut adapter = Adapter {
+            core: core.clone(),
+            lark,
+            cfg: fcfg,
+            seen: Dedupe::new(64),
+            paged_outputs: PagedOutputs::default(),
+        };
+
+        let mk_turn_notice = |key: &str| Notice {
+            key: key.into(),
+            kind: NoticeKind::TurnComplete,
+            title: "codex · flow-pane 完成".into(),
+            body_md: "done".into(),
+            pipeline_id: None,
+            session_id: Some(sid.clone()),
+            review_id: None,
+            actions: Vec::new(),
+            binding_form: Vec::new(),
+            reply_session: Some(target.clone()),
+            target_chat_override: None,
+            interactive_prompt: None,
+        };
+
+        // 1. Topic TurnComplete must check om_msg_2 (reply mid), NOT om_msg_1 (anchor mid), and escalate!
+        adapter.on_notice(mk_turn_notice("tc-1")).await;
+        let mut escalated = false;
+        for _ in 0..40 {
+            if core
+                .snapshot()
+                .attention
+                .iter()
+                .any(|a| a.kind == starfane_proto::attention::FEISHU_UNREAD)
+            {
+                escalated = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(
+            escalated,
+            "expected TurnComplete unread reply om_msg_2 to escalate into Inbox"
+        );
+        let logs = std::fs::read_to_string(&log_file).unwrap();
+        assert!(
+            logs.contains("im +message-read-users --as bot --message-id om_msg_2"),
+            "must check reply mid om_msg_2, not anchor_mid om_msg_1:\n{logs}"
+        );
+
+        // 2. Interacting in Feishu (anchor_snap) clears unread Inbox item immediately.
+        adapter
+            .on_card(&json!({
+                "event_id": "ev_anchor_clear",
+                "operator_id": "ou_me",
+                "chat_id": "oc_topic_test",
+                "message_id": "om_msg_1",
+                "action_tag": "button",
+                "action_value": {
+                    "starfane": 1,
+                    "op": "anchor_snap",
+                    "session_id": sid.as_str(),
+                    "pane_id": "%88",
+                    "nonce": "N_CLR_1"
+                }
+            }))
+            .await;
+        assert!(!core
+            .snapshot()
+            .attention
+            .iter()
+            .any(|a| a.kind == starfane_proto::attention::FEISHU_UNREAD));
+
+        // 3. Transient read-check error fails safe (NEVER creates false Inbox alerts).
+        std::fs::write(&mode_file, "error").unwrap();
+        {
+            let mut st = crate::core::lock(&core.inner.state);
+            st.sessions.get_mut(&sid).unwrap().state_since_ms = 5_000;
+        }
+        adapter.on_notice(mk_turn_notice("tc-2-err")).await;
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        assert!(!core
+            .snapshot()
+            .attention
+            .iter()
+            .any(|a| a.kind == starfane_proto::attention::FEISHU_UNREAD));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

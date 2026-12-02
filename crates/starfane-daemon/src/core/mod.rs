@@ -349,6 +349,9 @@ impl Core {
         if state.prune_expired_mutes(startup_now) {
             purged_any = true;
         }
+        if prune_feishu_unread_for_state(&mut state) {
+            purged_any = true;
+        }
         let (events, _) = broadcast::channel(EVENT_CHANNEL);
         let (notice_tx, notice_rx) = mpsc::unbounded_channel();
         let tmux = starfane_tmux::Tmux::new(
@@ -2027,7 +2030,7 @@ impl Core {
                 if !session.is_local_host() && session.effective_host_id() != hid.as_str() {
                     return;
                 }
-                let (changed_session, updated_host) = {
+                let (changed_session, pruned_unread, updated_host) = {
                     let mut st = lock(&self.inner.state);
                     let display = st
                         .host_display_names
@@ -2060,6 +2063,7 @@ impl Core {
                     } else {
                         None
                     };
+                    let pruned_unread = prune_feishu_unread_for_state(&mut st);
                     let now_ms = id::now_ms();
                     let count = st
                         .sessions
@@ -2096,11 +2100,14 @@ impl Core {
                     } else {
                         None
                     };
-                    (changed_session, updated_host)
+                    (changed_session, pruned_unread, updated_host)
                 };
                 if let Some(s) = changed_session {
                     self.mark_dirty();
                     self.publish_session(s);
+                    self.refresh_attention();
+                } else if pruned_unread {
+                    self.mark_dirty();
                     self.refresh_attention();
                 }
                 if let Some(h) = updated_host {
@@ -2442,6 +2449,10 @@ impl Core {
                         changed = true;
                     }
                 }
+            }
+
+            if prune_feishu_unread_for_state(&mut st) {
+                changed = true;
             }
 
             snap.host.session_count = st
@@ -4086,8 +4097,75 @@ pub(crate) fn compute_attention(st: &State) -> Vec<AttentionItem> {
         }
     }
     items.extend(st.unconfirmed.iter().cloned());
+    for item in &st.feishu_unread_inbox {
+        let Some(cur) = st.sessions.get(&item.session_id) else {
+            continue;
+        };
+        if !matches!(cur.state, SessionState::Idle | SessionState::Error)
+            || cur.state_since_ms != item.state_since_ms
+        {
+            continue;
+        }
+        if st
+            .web_seen_turns
+            .get(&item.session_id)
+            .copied()
+            .unwrap_or(0)
+            >= item.state_since_ms
+        {
+            continue;
+        }
+        let title = item
+            .title
+            .as_deref()
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| {
+                format!(
+                    "{}@{} 飞书推送未读",
+                    cur.agent,
+                    cur.pane.as_ref().map(|p| p.as_str()).unwrap_or("?")
+                )
+            });
+        items.push(AttentionItem {
+            kind: attention::FEISHU_UNREAD.into(),
+            title,
+            pipeline_id: None,
+            session_id: Some(item.session_id.clone()),
+            review_id: None,
+            since_ms: item.sent_ms,
+        });
+    }
     items.sort_by(|a, b| a.since_ms.cmp(&b.since_ms).then(a.title.cmp(&b.title)));
     items
+}
+
+/// Remove any `feishu_unread_inbox` entries whose session is missing, not `Idle | Error`,
+/// has a different `state_since_ms`, or has already been marked seen in `web_seen_turns`.
+pub(crate) fn prune_feishu_unread_for_state(st: &mut State) -> bool {
+    let before = st.feishu_unread_inbox.len();
+    st.feishu_unread_inbox.retain(|item| {
+        st.sessions.get(&item.session_id).is_some_and(|cur| {
+            matches!(cur.state, SessionState::Idle | SessionState::Error)
+                && cur.state_since_ms == item.state_since_ms
+                && st
+                    .web_seen_turns
+                    .get(&item.session_id)
+                    .copied()
+                    .unwrap_or(0)
+                    < item.state_since_ms
+        })
+    });
+    st.feishu_unread_inbox.len() != before
+}
+
+/// Remove any `feishu_unread_inbox` entries belonging to `session_id`.
+pub(crate) fn remove_feishu_unread_for_session(st: &mut State, session_id: &SessionId) -> bool {
+    let before = st.feishu_unread_inbox.len();
+    st.feishu_unread_inbox
+        .retain(|item| item.session_id != *session_id);
+    st.feishu_unread_inbox.len() != before
 }
 
 // ----------------------------------------------------------------------

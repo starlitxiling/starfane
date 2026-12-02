@@ -767,6 +767,10 @@ pub(crate) fn reconcile_discovered_panes_with_restarts(
         }
     }
 
+    if super::prune_feishu_unread_for_state(st) {
+        changed = true;
+    }
+
     SyncDelta {
         updated,
         active_legacy,
@@ -2742,7 +2746,7 @@ impl Core {
 
         // Short State mutation #2: apply precomputed AGY subagent & metrics updates in microseconds.
         let mut output_pushes: Vec<PendingOutputPush> = shell_output_pushes;
-        {
+        let pruned_unread = {
             let mut st = lock(&self.inner.state);
 
             for batch in agy_batches {
@@ -2903,6 +2907,12 @@ impl Core {
                     }
                 }
             }
+            super::prune_feishu_unread_for_state(&mut st)
+        };
+
+        if pruned_unread {
+            self.mark_dirty();
+            self.refresh_attention();
         }
 
         if !metrics_updated.is_empty() {
@@ -3620,6 +3630,10 @@ impl Core {
                         .as_ref()
                         .is_none_or(|leg| a.session_id.as_ref() != Some(leg))
             });
+            st.feishu_unread_inbox.retain(|item| {
+                item.session_id != *session_id
+                    && leg_id.as_ref().is_none_or(|leg| item.session_id != *leg)
+            });
             let all_syncs: Vec<crate::sync::ManagedSyncRecord> =
                 st.syncs.values().cloned().collect();
             let mut removed_syncs = Vec::new();
@@ -4080,6 +4094,9 @@ impl Core {
             st.pending_away_notices.remove(session_id);
             st.unconfirmed
                 .retain(|a| a.session_id.as_ref() != Some(session_id));
+            st.feishu_unread_inbox
+                .retain(|item| item.session_id != *session_id);
+            super::prune_feishu_unread_for_state(&mut st);
             updated
         };
         if host_id.as_str() == LOCAL_HOST_ID {
@@ -4391,6 +4408,7 @@ impl Core {
             let snap = rec.clone();
             st.pane_watch.remove(&pane);
             st.pane_watch.remove(&new_pane);
+            super::prune_feishu_unread_for_state(&mut st);
             let mut to_resume = Vec::new();
             for sync_rec in st.syncs.values_mut() {
                 if sync_rec.session_id == *session_id && sync_rec.paused_by_suspend {
@@ -4719,7 +4737,7 @@ pub(crate) fn pick_idle_auto_suspend_candidates(
         }
 
         // Guard 7: verified non-empty resume_id.
-        if !s.resume_id.as_deref().is_some_and(|r| !r.trim().is_empty()) {
+        if s.resume_id.as_deref().is_none_or(|r| r.trim().is_empty()) {
             continue;
         }
 

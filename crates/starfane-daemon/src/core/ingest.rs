@@ -113,11 +113,17 @@ impl Core {
         for s in &applied.updated {
             self.publish_session(s.clone());
         }
-        if ev.kind == EventKind::Working {
-            if let Some(s) = applied.updated.first() {
-                self.resolve_acks(&s.session_id);
+        if matches!(
+            ev.kind,
+            EventKind::Working | EventKind::Interrupted | EventKind::SessionEnd
+        ) {
+            if ev.kind == EventKind::Working {
+                if let Some(s) = applied.updated.first() {
+                    self.resolve_acks(&s.session_id);
+                }
+                self.clear_unconfirmed(&ev.session_id);
             }
-            self.clear_unconfirmed(&ev.session_id);
+            self.clear_feishu_unread_quiet(&ev.session_id);
         }
         if let Some(purpose) = applied.bound_now {
             self.on_spawn_bound(purpose, &ev.session_id).await;
@@ -267,6 +273,14 @@ impl Core {
             self.mark_dirty();
         }
     }
+
+    fn clear_feishu_unread_quiet(&self, session: &SessionId) {
+        let mut st = lock(&self.inner.state);
+        if super::remove_feishu_unread_for_session(&mut st, session) {
+            drop(st);
+            self.mark_dirty();
+        }
+    }
 }
 
 fn canonical_event_transcript_path(agent: AgentKind, raw: Option<&str>) -> Option<String> {
@@ -407,6 +421,37 @@ fn prune_unconfirmed(st: &mut State, session: &SessionId, pane: Option<&PaneId>)
     st.unconfirmed.retain(|a| {
         a.session_id.as_ref() != Some(session)
             && pane.is_none_or(|p| a.session_id != Some(super::discover::legacy_session_id(p)))
+    });
+}
+
+fn prune_feishu_unread(
+    st: &mut State,
+    session: &SessionId,
+    pane: Option<&PaneId>,
+    ev_kind: EventKind,
+) {
+    let leg_id = pane.map(super::discover::legacy_session_id);
+    let force_clear = matches!(
+        ev_kind,
+        EventKind::Working | EventKind::Interrupted | EventKind::SessionEnd
+    );
+    st.feishu_unread_inbox.retain(|item| {
+        if force_clear
+            && (item.session_id == *session
+                || leg_id.as_ref().is_some_and(|leg| item.session_id == *leg))
+        {
+            return false;
+        }
+        st.sessions.get(&item.session_id).is_some_and(|cur| {
+            matches!(cur.state, SessionState::Idle | SessionState::Error)
+                && cur.state_since_ms == item.state_since_ms
+                && st
+                    .web_seen_turns
+                    .get(&item.session_id)
+                    .copied()
+                    .unwrap_or(0)
+                    < item.state_since_ms
+        })
     });
 }
 
@@ -593,6 +638,12 @@ fn apply_event(
             }
         }
         if let Some(parent_snap) = parent_unblocked {
+            prune_feishu_unread(
+                st,
+                &parent_snap.session_id,
+                parent_snap.pane.as_ref(),
+                EventKind::TurnComplete,
+            );
             let mut synth = ev.clone();
             synth.kind = EventKind::TurnComplete;
             synth.session_id = parent_snap.session_id.clone();
@@ -820,6 +871,7 @@ fn apply_event(
     {
         prune_unconfirmed(st, &root_id, snapshot.pane.as_ref());
     }
+    prune_feishu_unread(st, &root_id, snapshot.pane.as_ref(), ev.kind);
     st.recount_unread(&root_id);
     let snapshot = st.sessions.get(&root_id).cloned().unwrap_or(snapshot);
     applied.stage = snapshot.stage.clone();
@@ -1124,5 +1176,99 @@ mod tests {
             st.sessions[&root_sid].last_error.as_deref(),
             Some("command permission awaiting approval in AGY")
         );
+    }
+
+    #[test]
+    fn feishu_unread_pruned_on_working_interrupted_session_end_and_turn_advance() {
+        use super::super::state::FeishuUnreadInboxItem;
+
+        let mk_ev = |sid: &str, kind: EventKind, ts_ms: u64| NormalizedEvent {
+            v: PROTO_VERSION,
+            id: EventId::new(format!("E-{ts_ms}")),
+            ts_ms,
+            agent: AgentKind::Codex,
+            kind,
+            confidence: Confidence::Exact,
+            session_id: SessionId::new(sid),
+            subagent_id: None,
+            pane: Some(PaneId::new("%33")),
+            cwd: Some("/tmp/demo".into()),
+            model: None,
+            native_event: "Hook".into(),
+            transcript_path: None,
+            bind_token: None,
+            detail: EventDetail::default(),
+        };
+
+        let seed = |st: &mut State, sid: &SessionId, state: SessionState, since_ms: u64| {
+            let ev0 = mk_ev(sid.as_str(), EventKind::TurnComplete, since_ms);
+            let mut rec = new_record(
+                sid.clone(),
+                &ev0,
+                Some(PaneId::new("%33")),
+                PaneResolution::Env,
+                None,
+            );
+            rec.state = state;
+            rec.state_since_ms = since_ms;
+            st.sessions.insert(sid.clone(), rec);
+            st.feishu_unread_inbox.push(FeishuUnreadInboxItem {
+                session_id: sid.clone(),
+                state_since_ms: since_ms,
+                message_id: format!("om_{since_ms}"),
+                title: Some("done".into()),
+                sent_ms: since_ms + 10,
+                escalated_ms: since_ms + 20,
+            });
+        };
+
+        // 1. Working clears feishu_unread_inbox.
+        let mut st = State::default();
+        let sid = SessionId::new("sess-prune-1");
+        seed(&mut st, &sid, SessionState::Idle, 1_000);
+        apply_event(
+            &mut st,
+            &mk_ev(sid.as_str(), EventKind::Working, 2_000),
+            None,
+            Some(PaneId::new("%33")),
+            PaneResolution::Env,
+        );
+        assert!(st.feishu_unread_inbox.is_empty());
+
+        // 2. Interrupted while Idle clears feishu_unread_inbox.
+        let mut st2 = State::default();
+        seed(&mut st2, &sid, SessionState::Idle, 1_000);
+        apply_event(
+            &mut st2,
+            &mk_ev(sid.as_str(), EventKind::Interrupted, 2_000),
+            None,
+            Some(PaneId::new("%33")),
+            PaneResolution::Env,
+        );
+        assert!(st2.feishu_unread_inbox.is_empty());
+
+        // 3. SessionEnd clears feishu_unread_inbox.
+        let mut st3 = State::default();
+        seed(&mut st3, &sid, SessionState::Idle, 1_000);
+        apply_event(
+            &mut st3,
+            &mk_ev(sid.as_str(), EventKind::SessionEnd, 2_000),
+            None,
+            Some(PaneId::new("%33")),
+            PaneResolution::Env,
+        );
+        assert!(st3.feishu_unread_inbox.is_empty());
+
+        // 4. TurnComplete advancing state_since_ms (e.g. from Error -> Idle) prunes older turn.
+        let mut st4 = State::default();
+        seed(&mut st4, &sid, SessionState::Error, 1_000);
+        apply_event(
+            &mut st4,
+            &mk_ev(sid.as_str(), EventKind::TurnComplete, 2_000),
+            None,
+            Some(PaneId::new("%33")),
+            PaneResolution::Env,
+        );
+        assert!(st4.feishu_unread_inbox.is_empty());
     }
 }

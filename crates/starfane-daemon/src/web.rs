@@ -179,6 +179,11 @@ pub fn router(core: Core) -> Router {
         .route("/api/sessions/{id}/close", post(close_session))
         .route("/api/sessions/{id}/key", post(send_session_key))
         .route("/api/sessions/{id}/ack", post(ack_session))
+        .route("/api/sessions/{id}/seen", post(mark_session_seen))
+        .route(
+            "/api/attention/feishu-unread/dismiss-all",
+            post(dismiss_all_feishu_unread),
+        )
         .route("/api/sessions/{id}/transcript", get(session_transcript))
         .route("/api/panes/{pane_id}/preview", get(pane_preview))
         .route("/api/pipelines/parse", post(parse))
@@ -876,6 +881,36 @@ async fn ack_session(State(core): State<Core>, Path(id): Path<String>) -> Respon
         })
         .await,
     )
+}
+
+fn default_seen_watching() -> bool {
+    true
+}
+
+#[derive(Deserialize)]
+struct MarkSessionSeenBody {
+    #[serde(default)]
+    seen_state_since_ms: Option<u64>,
+    #[serde(default = "default_seen_watching")]
+    watching: bool,
+}
+
+async fn mark_session_seen(
+    State(core): State<Core>,
+    Path(id): Path<String>,
+    body: Bytes,
+) -> Response {
+    let r = (|| {
+        let b: MarkSessionSeenBody = parse_body(&body)?;
+        let outcome = core.mark_session_seen(&SessionId(id), b.seen_state_since_ms, b.watching)?;
+        serde_json::to_value(outcome).map_err(|e| ApiError::internal(e.to_string()))
+    })();
+    respond(r)
+}
+
+async fn dismiss_all_feishu_unread(State(core): State<Core>) -> Response {
+    let dismissed = core.dismiss_all_feishu_unread();
+    respond(Ok(serde_json::json!({ "dismissed": dismissed })))
 }
 
 async fn session_transcript(
@@ -3455,6 +3490,298 @@ exit 1
             send_test_http(addr, &host_hdr, "GET", "/api/migrations/M-069", None).await;
         assert_eq!(st_one, 200);
         assert_eq!(one_resp["data"]["job_id"], "M-069");
+
+        server.abort();
+        let _ = tokio::fs::remove_dir_all(&root).await;
+    }
+
+    #[tokio::test]
+    async fn session_seen_route_handles_payload_empty_body_blocking_and_404() {
+        let root = std::env::temp_dir().join(format!(
+            "starfane-web-seen-{}",
+            starfane_proto::id::new_id("T")
+        ));
+        let mut cfg = crate::config::StarfaneConfig::default();
+        cfg.paths.tmux = "/usr/bin/false".into();
+        cfg.zellij.enabled = false;
+        cfg.web.auth_enabled = false;
+        cfg.notify.watch_window_secs = 90;
+
+        let core = Core::new(&crate::DaemonConfig {
+            state_dir: root.join("state"),
+            socket: root.join("state/starfaned.sock"),
+            config: cfg,
+            web_dir: None,
+            foreground: true,
+        })
+        .unwrap();
+
+        let mut s_idle = mk_sync_test_session(
+            "s-seen-idle",
+            None,
+            "/tmp/seen-a",
+            SessionState::Idle,
+            false,
+        );
+        s_idle.state_since_ms = 1_000;
+
+        let mut s_empty = mk_sync_test_session(
+            "s-seen-empty",
+            None,
+            "/tmp/seen-b",
+            SessionState::Idle,
+            false,
+        );
+        s_empty.state_since_ms = 2_500;
+
+        let mut s_perm = mk_sync_test_session(
+            "vps-ssh:s-seen-perm",
+            Some("vps-ssh"),
+            "/tmp/seen-c",
+            SessionState::NeedsPermission,
+            false,
+        );
+        s_perm.state_since_ms = 3_000;
+
+        {
+            let mut st = crate::core::lock(&core.inner.state);
+            st.sessions
+                .insert(s_idle.session_id.clone(), s_idle.clone());
+            st.sessions
+                .insert(s_empty.session_id.clone(), s_empty.clone());
+            st.sessions
+                .insert(s_perm.session_id.clone(), s_perm.clone());
+            st.pending_away_notices.insert(
+                s_idle.session_id.clone(),
+                crate::core::state::PendingAwayItem {
+                    session: s_idle.clone(),
+                    notice: crate::notice::Notice {
+                        key: "k-seen-1".into(),
+                        kind: crate::notice::NoticeKind::TurnComplete,
+                        title: "done".into(),
+                        body_md: "body".into(),
+                        pipeline_id: None,
+                        session_id: Some(s_idle.session_id.clone()),
+                        review_id: None,
+                        actions: Vec::new(),
+                        binding_form: Vec::new(),
+                        reply_session: None,
+                        target_chat_override: None,
+                        interactive_prompt: None,
+                    },
+                    due_ms: 999_999,
+                },
+            );
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv_core = core.clone();
+        let server = tokio::spawn(async move { serve_with_listener(srv_core, listener).await });
+        let host_hdr = format!("127.0.0.1:{}", core.config().web.port);
+
+        // 1. 200 with explicit payload suppresses pending away item.
+        let (st1, r1) = send_test_http(
+            addr,
+            &host_hdr,
+            "POST",
+            "/api/sessions/s-seen-idle/seen",
+            Some(r#"{"seen_state_since_ms":1000,"watching":true}"#),
+        )
+        .await;
+        assert_eq!(st1, 200);
+        assert_eq!(r1["ok"], true);
+        assert_eq!(r1["data"]["ok"], true);
+        assert_eq!(r1["data"]["seen_state_since_ms"], 1_000);
+        assert_eq!(r1["data"]["suppressed_pending"], true);
+        assert_eq!(r1["data"]["watching"], true);
+        assert!(crate::core::lock(&core.inner.state)
+            .pending_away_notices
+            .is_empty());
+
+        // 2. 200 with `{}` defaults watching=true and seen_state_since_ms=cur.state_since_ms.
+        let (st2, r2) = send_test_http(
+            addr,
+            &host_hdr,
+            "POST",
+            "/api/sessions/s-seen-empty/seen",
+            Some("{}"),
+        )
+        .await;
+        assert_eq!(st2, 200);
+        assert_eq!(r2["data"]["seen_state_since_ms"], 2_500);
+        assert_eq!(r2["data"]["watching"], true);
+
+        // 3. 200 with truly empty body (b"").
+        let (st3, r3) = send_test_http(
+            addr,
+            &host_hdr,
+            "POST",
+            "/api/sessions/s-seen-empty/seen",
+            Some(""),
+        )
+        .await;
+        assert_eq!(st3, 200);
+        assert_eq!(r3["data"]["seen_state_since_ms"], 2_500);
+        assert_eq!(r3["data"]["watching"], true);
+
+        // 4. NeedsPermission refreshes watching without advancing web_seen_turns.
+        let (st4, r4) = send_test_http(
+            addr,
+            &host_hdr,
+            "POST",
+            "/api/sessions/vps-ssh:s-seen-perm/seen",
+            Some(r#"{"seen_state_since_ms":3000,"watching":true}"#),
+        )
+        .await;
+        assert_eq!(st4, 200);
+        assert!(r4["data"]["seen_state_since_ms"].is_null());
+        assert_eq!(r4["data"]["suppressed_pending"], false);
+        assert_eq!(r4["data"]["watching"], true);
+        assert!(core.user_watching(&s_perm).await);
+
+        // 5. 404 unknown session.
+        let (st404, r404) = send_test_http(
+            addr,
+            &host_hdr,
+            "POST",
+            "/api/sessions/does-not-exist/seen",
+            Some("{}"),
+        )
+        .await;
+        assert_eq!(st404, 404);
+        assert_eq!(r404["ok"], false);
+
+        server.abort();
+        let _ = tokio::fs::remove_dir_all(&root).await;
+    }
+
+    #[tokio::test]
+    async fn dismiss_all_feishu_unread_route_clears_unread_and_keeps_approvals() {
+        let root = std::env::temp_dir().join(format!(
+            "starfane-web-dismiss-unread-{}",
+            starfane_proto::id::new_id("T")
+        ));
+        let mut cfg = crate::config::StarfaneConfig::default();
+        cfg.paths.tmux = "/usr/bin/false".into();
+        cfg.zellij.enabled = false;
+        cfg.web.auth_enabled = false;
+
+        let core = Core::new(&crate::DaemonConfig {
+            state_dir: root.join("state"),
+            socket: root.join("state/starfaned.sock"),
+            config: cfg,
+            web_dir: None,
+            foreground: true,
+        })
+        .unwrap();
+
+        let mut s_u1 =
+            mk_sync_test_session("s-unread-1", None, "/tmp/u1", SessionState::Idle, false);
+        s_u1.state_since_ms = 1_000;
+        let mut s_u2 =
+            mk_sync_test_session("s-unread-2", None, "/tmp/u2", SessionState::Idle, false);
+        s_u2.state_since_ms = 2_000;
+        let mut s_perm = mk_sync_test_session(
+            "s-perm-keep",
+            None,
+            "/tmp/perm",
+            SessionState::NeedsPermission,
+            false,
+        );
+        s_perm.state_since_ms = 3_000;
+
+        {
+            let mut st = crate::core::lock(&core.inner.state);
+            st.sessions.insert(s_u1.session_id.clone(), s_u1.clone());
+            st.sessions.insert(s_u2.session_id.clone(), s_u2.clone());
+            st.sessions
+                .insert(s_perm.session_id.clone(), s_perm.clone());
+            let pid = PipelineId::new("P-APPROVE-1");
+            st.pipelines.insert(
+                pid.clone(),
+                PipelineSpec {
+                    v: PROTO_VERSION,
+                    id: pid,
+                    playbook: PlaybookKind::Feature,
+                    goal: "ship fix".into(),
+                    status: PipelineStatus::AwaitingBindingConfirm,
+                    created_ms: 500,
+                    updated_ms: 500,
+                    project: ProjectRef {
+                        root: "/tmp/perm".into(),
+                        base_branch: None,
+                        worktree: WorktreeMode::Auto,
+                    },
+                    source: PipelineSource {
+                        via: Via::Web,
+                        utterance: None,
+                        operator: None,
+                    },
+                    options: PipelineOptions::default(),
+                    feishu_thread: None,
+                    stages: Vec::new(),
+                },
+            );
+        }
+
+        assert!(core.escalate_feishu_unread_to_inbox(
+            &s_u1.session_id,
+            1_000,
+            "om_w1",
+            1_100,
+            Some("u1".into()),
+        ));
+        assert!(core.escalate_feishu_unread_to_inbox(
+            &s_u2.session_id,
+            2_000,
+            "om_w2",
+            2_100,
+            Some("u2".into()),
+        ));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv_core = core.clone();
+        let server = tokio::spawn(async move { serve_with_listener(srv_core, listener).await });
+        let host_hdr = format!("127.0.0.1:{}", core.config().web.port);
+
+        let (st_dismiss, r_dismiss) = send_test_http(
+            addr,
+            &host_hdr,
+            "POST",
+            "/api/attention/feishu-unread/dismiss-all",
+            Some("{}"),
+        )
+        .await;
+        assert_eq!(st_dismiss, 200);
+        assert_eq!(r_dismiss["ok"], true);
+        assert_eq!(r_dismiss["data"]["dismissed"], 2);
+
+        let (st_state, r_state) = send_test_http(addr, &host_hdr, "GET", "/api/state", None).await;
+        assert_eq!(st_state, 200);
+        let attention = r_state["data"]["attention"].as_array().unwrap();
+        assert!(!attention
+            .iter()
+            .any(|it| it["kind"] == attention::FEISHU_UNREAD));
+        assert!(attention
+            .iter()
+            .any(|it| it["kind"] == attention::BINDING_CONFIRM));
+        assert!(attention
+            .iter()
+            .any(|it| it["kind"] == attention::BLOCKED
+                && it["session_id"] == s_perm.session_id.as_str()));
+
+        let (st_again, r_again) = send_test_http(
+            addr,
+            &host_hdr,
+            "POST",
+            "/api/attention/feishu-unread/dismiss-all",
+            Some(""),
+        )
+        .await;
+        assert_eq!(st_again, 200);
+        assert_eq!(r_again["data"]["dismissed"], 0);
 
         server.abort();
         let _ = tokio::fs::remove_dir_all(&root).await;

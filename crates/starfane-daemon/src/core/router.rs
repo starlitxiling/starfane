@@ -4,6 +4,7 @@
 use super::transcript::{load_session_transcript, strip_codex_internal_tags, TranscriptRole};
 use super::{lock, util, Core};
 use crate::notice::{Notice, NoticeKind, SessionReplyTarget};
+use serde::Serialize;
 use starfane_proto::*;
 use std::time::Duration;
 
@@ -16,6 +17,18 @@ const MAX_AWAY_INDIVIDUAL_NOTICES: usize = 6;
 /// Cross-session content fingerprint deduplication window (30 seconds) to guarantee that
 /// even if two events fire for the same turn, Feishu receives at most one card.
 const NOTICE_CONTENT_DEDUP_MS: u64 = 30_000;
+/// Maximum number of entries retained in Web read-receipt / presence maps before pruning.
+const MAX_WEB_TRACKING_ENTRIES: usize = 256;
+/// Maximum number of unread Feishu turn-complete items retained in the Inbox escalation list.
+const MAX_FEISHU_UNREAD_INBOX_ITEMS: usize = 64;
+
+#[derive(Debug, Clone, Serialize)]
+pub struct MarkSessionSeenOutcome {
+    pub ok: bool,
+    pub seen_state_since_ms: Option<u64>,
+    pub suppressed_pending: bool,
+    pub watching: bool,
+}
 
 /// Compute cross-session content dedup key: `(agent, normalized_cwd, pane_or_empty, kind, normalized_prefix_120)`.
 pub(crate) fn notice_content_fingerprint(
@@ -98,9 +111,18 @@ impl Core {
         if notice_kind == NoticeKind::TurnComplete && stage.is_some() {
             return;
         }
-        let bypass_throttle = self.is_p2p_fallback_session(session)
-            || (notice_kind == NoticeKind::TurnComplete && self.has_feishu_reply_waiter(session));
+        let is_reply_waiter =
+            notice_kind == NoticeKind::TurnComplete && self.has_feishu_reply_waiter(session);
+        let is_p2p_fallback = self.is_p2p_fallback_session(session);
+        let bypass_throttle = is_p2p_fallback || is_reply_waiter;
         if !bypass_throttle && self.in_cooldown(&session.session_id, ev.kind) {
+            return;
+        }
+        if !is_p2p_fallback
+            && ((notice_kind == NoticeKind::TurnComplete && !is_reply_waiter)
+                || notice_kind == NoticeKind::Error)
+            && self.is_turn_web_seen(&session.session_id, session.state_since_ms)
+        {
             return;
         }
         let last_output = self.resolve_last_output_for_notice(session, ev).await;
@@ -154,11 +176,19 @@ impl Core {
                         self.notify(notice);
                     }
                 } else {
+                    if self.is_turn_web_seen(&session.session_id, session.state_since_ms) {
+                        return;
+                    }
                     let delay = self.inner.cfg.notify.away_digest_after_secs;
                     self.enqueue_away_turn_complete(session.clone(), notice, delay);
                 }
             }
             _ => {
+                if notice_kind == NoticeKind::Error
+                    && self.is_turn_web_seen(&session.session_id, session.state_since_ms)
+                {
+                    return;
+                }
                 if self.user_watching(session).await {
                     let delay = self.inner.cfg.notify.escalate_after_secs;
                     self.schedule_if_unchanged(session.clone(), notice, delay);
@@ -227,46 +257,405 @@ impl Core {
         true
     }
 
+    /// Record a foreground Web UI read receipt (`web_seen_turns`) and/or active-watching heartbeat
+    /// (`web_presence`) for `session_id`, suppressing any matching pending `away_digest` item.
+    pub fn mark_session_seen(
+        &self,
+        session_id: &SessionId,
+        seen_state_since_ms: Option<u64>,
+        watching: bool,
+    ) -> Result<MarkSessionSeenOutcome, ApiError> {
+        self.mark_session_seen_at(session_id, seen_state_since_ms, watching, id::now_ms())
+    }
+
+    pub(crate) fn mark_session_seen_at(
+        &self,
+        session_id: &SessionId,
+        seen_state_since_ms: Option<u64>,
+        watching: bool,
+        now_ms: u64,
+    ) -> Result<MarkSessionSeenOutcome, ApiError> {
+        let mut st = lock(&self.inner.state);
+        let cur = st
+            .sessions
+            .get(session_id)
+            .cloned()
+            .ok_or_else(|| ApiError::not_found(format!("session {session_id}")))?;
+
+        if st.web_presence.len() > MAX_WEB_TRACKING_ENTRIES {
+            let max_age_ms = self
+                .inner
+                .cfg
+                .notify
+                .watch_window_secs
+                .saturating_mul(2)
+                .saturating_mul(1000);
+            st.web_presence
+                .retain(|_, ts| now_ms.saturating_sub(*ts) <= max_age_ms);
+        }
+        if st.web_seen_turns.len() > MAX_WEB_TRACKING_ENTRIES {
+            let state = &mut *st;
+            let sessions = &state.sessions;
+            state.web_seen_turns.retain(|sid, _| {
+                sessions
+                    .get(sid)
+                    .is_some_and(|s| s.state != SessionState::Ended)
+            });
+        }
+
+        if watching {
+            st.web_presence.insert(session_id.clone(), now_ms);
+        }
+
+        let mut suppressed_pending = false;
+        let mut web_seen_advanced = false;
+        let mut cleared_unread = false;
+        // CRITICAL INVARIANT: Blocking prompts (`NeedsPermission` / `NeedsInput`) only refresh
+        // `web_presence`, never `web_seen_turns`, so glancing without acting still escalates.
+        if !matches!(
+            cur.state,
+            SessionState::NeedsPermission | SessionState::NeedsInput
+        ) && (seen_state_since_ms.is_some()
+            || matches!(cur.state, SessionState::Idle | SessionState::Error))
+        {
+            let target_ms = seen_state_since_ms.unwrap_or(cur.state_since_ms);
+            if target_ms > 0 {
+                let entry = st.web_seen_turns.entry(session_id.clone()).or_insert(0);
+                if target_ms > *entry {
+                    *entry = target_ms;
+                    web_seen_advanced = true;
+                }
+                if st
+                    .pending_away_notices
+                    .get(session_id)
+                    .is_some_and(|item| item.session.state_since_ms <= target_ms)
+                {
+                    st.pending_away_notices.remove(session_id);
+                    suppressed_pending = true;
+                    if st.pending_away_notices.is_empty() && st.away_digest_wake_ms.take().is_some()
+                    {
+                        st.away_digest_gen = st.away_digest_gen.wrapping_add(1);
+                    }
+                }
+                let before_unread = st.feishu_unread_inbox.len();
+                st.feishu_unread_inbox.retain(|item| {
+                    !(item.session_id == *session_id && item.state_since_ms <= target_ms)
+                });
+                if st.feishu_unread_inbox.len() != before_unread {
+                    suppressed_pending = true;
+                    cleared_unread = true;
+                }
+            }
+        }
+
+        let seen_state_since_ms = st.web_seen_turns.get(session_id).copied();
+        drop(st);
+        if cleared_unread {
+            self.mark_dirty();
+        }
+        if cleared_unread || web_seen_advanced {
+            self.refresh_attention();
+        }
+        Ok(MarkSessionSeenOutcome {
+            ok: true,
+            seen_state_since_ms,
+            suppressed_pending,
+            watching,
+        })
+    }
+
+    /// Configured delay in seconds before checking whether a Feishu turn-complete notice is still unread.
+    pub fn feishu_unread_to_inbox_after_secs(&self) -> u64 {
+        self.inner.cfg.notify.feishu_unread_to_inbox_after_secs
+    }
+
+    /// Current `state_since_ms` timestamp for `session_id`, if present in state.
+    pub fn session_state_since_ms(&self, session_id: &SessionId) -> Option<u64> {
+        lock(&self.inner.state)
+            .sessions
+            .get(session_id)
+            .map(|s| s.state_since_ms)
+    }
+
+    /// Fast pre-check before querying Feishu read receipts: returns `true` only when `session_id`
+    /// is still in `Idle | Error` on the exact same `state_since_ms` turn, not yet seen in Web,
+    /// and the user is not actively watching the session.
+    pub async fn should_check_feishu_unread(
+        &self,
+        session_id: &SessionId,
+        state_since_ms: u64,
+    ) -> bool {
+        if state_since_ms == 0 {
+            return false;
+        }
+        let cur = {
+            let st = lock(&self.inner.state);
+            let Some(cur) = st.sessions.get(session_id) else {
+                return false;
+            };
+            if !matches!(cur.state, SessionState::Idle | SessionState::Error)
+                || cur.state_since_ms != state_since_ms
+            {
+                return false;
+            }
+            cur.clone()
+        };
+        if self.is_turn_web_seen(session_id, state_since_ms) {
+            return false;
+        }
+        !self.user_watching(&cur).await
+    }
+
+    /// Persist an unread Feishu turn-complete alert in the Web Inbox (`feishu_unread_inbox`)
+    /// after re-verifying session state, turn timestamp, and Web read-receipt invariants under lock.
+    pub fn escalate_feishu_unread_to_inbox(
+        &self,
+        session_id: &SessionId,
+        state_since_ms: u64,
+        message_id: &str,
+        sent_ms: u64,
+        title_hint: Option<String>,
+    ) -> bool {
+        if state_since_ms == 0 {
+            return false;
+        }
+        let clean_title = title_hint
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        {
+            let mut st = lock(&self.inner.state);
+            let Some(cur) = st.sessions.get(session_id) else {
+                return false;
+            };
+            if !matches!(cur.state, SessionState::Idle | SessionState::Error)
+                || cur.state_since_ms != state_since_ms
+            {
+                return false;
+            }
+            if st.web_seen_turns.get(session_id).copied().unwrap_or(0) >= state_since_ms {
+                return false;
+            }
+            st.feishu_unread_inbox
+                .retain(|item| item.session_id != *session_id);
+            while st.feishu_unread_inbox.len() >= MAX_FEISHU_UNREAD_INBOX_ITEMS {
+                if let Some((oldest_idx, _)) = st
+                    .feishu_unread_inbox
+                    .iter()
+                    .enumerate()
+                    .min_by_key(|(idx, item)| (item.escalated_ms, *idx))
+                {
+                    st.feishu_unread_inbox.remove(oldest_idx);
+                } else {
+                    break;
+                }
+            }
+            st.feishu_unread_inbox
+                .push(super::state::FeishuUnreadInboxItem {
+                    session_id: session_id.clone(),
+                    state_since_ms,
+                    message_id: message_id.to_string(),
+                    title: clean_title,
+                    sent_ms,
+                    escalated_ms: id::now_ms(),
+                });
+        }
+        self.mark_dirty();
+        self.refresh_attention();
+        true
+    }
+
+    /// Clear any escalated unread Feishu Inbox alert for `session_id` (e.g. after Feishu interaction).
+    pub fn clear_feishu_unread(&self, session_id: &SessionId) -> bool {
+        let removed = {
+            let mut st = lock(&self.inner.state);
+            super::remove_feishu_unread_for_session(&mut st, session_id)
+        };
+        if removed {
+            self.mark_dirty();
+            self.refresh_attention();
+        }
+        removed
+    }
+
+    /// Dismiss all escalated unread Feishu Inbox alerts, advancing `web_seen_turns` and clearing
+    /// matching `pending_away_notices` so dismissed turns never re-escalate.
+    pub fn dismiss_all_feishu_unread(&self) -> usize {
+        let count = {
+            let mut st = lock(&self.inner.state);
+            let drained = std::mem::take(&mut st.feishu_unread_inbox);
+            let count = drained.len();
+            for item in &drained {
+                if item.state_since_ms > 0 {
+                    let entry = st
+                        .web_seen_turns
+                        .entry(item.session_id.clone())
+                        .or_insert(0);
+                    *entry = (*entry).max(item.state_since_ms);
+                    if st
+                        .pending_away_notices
+                        .get(&item.session_id)
+                        .is_some_and(|pending| {
+                            pending.session.state_since_ms <= item.state_since_ms
+                        })
+                    {
+                        st.pending_away_notices.remove(&item.session_id);
+                    }
+                }
+            }
+            if st.pending_away_notices.is_empty() && st.away_digest_wake_ms.take().is_some() {
+                st.away_digest_gen = st.away_digest_gen.wrapping_add(1);
+            }
+            count
+        };
+        if count > 0 {
+            self.mark_dirty();
+        }
+        self.refresh_attention();
+        count
+    }
+
+    pub(crate) fn is_web_watching(&self, session_id: &SessionId, now_ms: u64) -> bool {
+        let window_ms = self.inner.cfg.notify.watch_window_secs.saturating_mul(1000);
+        if window_ms == 0 {
+            return false;
+        }
+        lock(&self.inner.state)
+            .web_presence
+            .get(session_id)
+            .is_some_and(|ts| now_ms.saturating_sub(*ts) <= window_ms)
+    }
+
+    pub(crate) fn is_turn_web_seen(&self, session_id: &SessionId, state_since_ms: u64) -> bool {
+        if state_since_ms == 0 {
+            return false;
+        }
+        lock(&self.inner.state)
+            .web_seen_turns
+            .get(session_id)
+            .copied()
+            .is_some_and(|seen| seen >= state_since_ms)
+    }
+
+    /// Deterministically enqueue a `TurnComplete` notice with an independent per-session deadline
+    /// (`now_ms + delay_secs * 1000`), returning `Some((delay_wait_ms, wake_gen))` when a new or
+    /// earlier wake timer must be armed.
+    pub(crate) fn enqueue_away_turn_complete_at(
+        &self,
+        session: SessionRecord,
+        notice: Notice,
+        now_ms: u64,
+        delay_secs: u64,
+    ) -> Option<(u64, u64)> {
+        let mut st = lock(&self.inner.state);
+        if session.state_since_ms > 0
+            && st
+                .web_seen_turns
+                .get(&session.session_id)
+                .copied()
+                .unwrap_or(0)
+                >= session.state_since_ms
+        {
+            return None;
+        }
+        let due_ms = now_ms.saturating_add(delay_secs.saturating_mul(1000));
+        st.pending_away_notices.insert(
+            session.session_id.clone(),
+            super::state::PendingAwayItem {
+                session,
+                notice,
+                due_ms,
+            },
+        );
+        let earliest = st.pending_away_notices.values().map(|v| v.due_ms).min()?;
+        if st.away_digest_wake_ms.is_none_or(|cur| earliest < cur) {
+            st.away_digest_gen = st.away_digest_gen.wrapping_add(1);
+            st.away_digest_wake_ms = Some(earliest);
+            Some((earliest.saturating_sub(now_ms), st.away_digest_gen))
+        } else {
+            None
+        }
+    }
+
+    fn spawn_away_digest_timer(&self, wait_ms: u64, wake_gen: u64) {
+        let core = self.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(wait_ms)).await;
+            core.flush_due_away_digest(wake_gen).await;
+        });
+    }
+
     /// Enqueue a `TurnComplete` notice into the coalesced away-digest buffer and arm a single
-    /// shared timer so multi-session completions collapse into at most one digest card.
+    /// earliest-deadline wake timer so each session tracks its own independent deadline.
     pub(crate) fn enqueue_away_turn_complete(
         &self,
         session: SessionRecord,
         notice: Notice,
         delay_secs: u64,
     ) {
-        let should_spawn = {
-            let mut st = lock(&self.inner.state);
-            st.pending_away_notices.insert(
-                session.session_id.clone(),
-                super::state::PendingAwayItem { session, notice },
-            );
-            if st.away_digest_scheduled {
-                false
-            } else {
-                st.away_digest_scheduled = true;
-                true
-            }
-        };
-        if should_spawn {
-            let core = self.clone();
-            tokio::spawn(async move {
-                tokio::time::sleep(Duration::from_secs(delay_secs)).await;
-                core.flush_away_digest().await;
-            });
+        if let Some((wait_ms, wake_gen)) =
+            self.enqueue_away_turn_complete_at(session, notice, id::now_ms(), delay_secs)
+        {
+            self.spawn_away_digest_timer(wait_ms, wake_gen);
         }
     }
 
-    /// Flush all queued away `TurnComplete` notices: drop watched or superseded ones, deliver
-    /// individual replyable cards when `ready.len() <= MAX_AWAY_INDIVIDUAL_NOTICES`, or keep the
-    /// newest `MAX_AWAY_INDIVIDUAL_NOTICES - 1` sessions as full replyable cards while collapsing
-    /// only the older excess remainder into one summary card.
+    pub(crate) async fn flush_due_away_digest(&self, expected_gen: u64) {
+        {
+            let st = lock(&self.inner.state);
+            if st.away_digest_gen != expected_gen {
+                return;
+            }
+        }
+        Box::pin(self.flush_away_digest_at(id::now_ms(), false)).await;
+    }
+
+    /// Flush all queued away `TurnComplete` notices immediately (used by tests).
+    #[cfg(test)]
     pub(crate) async fn flush_away_digest(&self) {
-        let pending = {
+        self.flush_away_digest_at(id::now_ms(), true).await;
+    }
+
+    /// Flush queued away `TurnComplete` notices due by `now_ms` (or all queued notices when
+    /// `force_all == true`): drop watched, web-seen, or superseded ones, deliver individual
+    /// replyable cards when `ready.len() <= MAX_AWAY_INDIVIDUAL_NOTICES` (else collapse older
+    /// overflow into one summary card), and re-arm the wake timer if later-due items remain.
+    pub(crate) async fn flush_away_digest_at(&self, now_ms: u64, force_all: bool) {
+        let (pending, rearm) = {
             let mut st = lock(&self.inner.state);
-            st.away_digest_scheduled = false;
-            std::mem::take(&mut st.pending_away_notices)
+            let pending = if force_all {
+                std::mem::take(&mut st.pending_away_notices)
+            } else {
+                let due_keys: Vec<SessionId> = st
+                    .pending_away_notices
+                    .iter()
+                    .filter(|(_, item)| item.due_ms <= now_ms)
+                    .map(|(sid, _)| sid.clone())
+                    .collect();
+                let mut due = std::collections::BTreeMap::new();
+                for sid in due_keys {
+                    if let Some(item) = st.pending_away_notices.remove(&sid) {
+                        due.insert(sid, item);
+                    }
+                }
+                due
+            };
+            if st.away_digest_wake_ms.take().is_some() && force_all {
+                st.away_digest_gen = st.away_digest_gen.wrapping_add(1);
+            }
+            let rearm = if let Some(next_due_ms) =
+                st.pending_away_notices.values().map(|v| v.due_ms).min()
+            {
+                st.away_digest_gen = st.away_digest_gen.wrapping_add(1);
+                st.away_digest_wake_ms = Some(next_due_ms);
+                Some((next_due_ms.saturating_sub(now_ms), st.away_digest_gen))
+            } else {
+                None
+            };
+            (pending, rearm)
         };
+        if let Some((wait_ms, wake_gen)) = rearm {
+            self.spawn_away_digest_timer(wait_ms, wake_gen);
+        }
         if pending.is_empty() {
             return;
         }
@@ -279,6 +668,9 @@ impl Core {
                 continue;
             }
             if cur.discovered_only && cur.is_local_host() {
+                continue;
+            }
+            if self.is_turn_web_seen(&cur.session_id, item.session.state_since_ms) {
                 continue;
             }
             if self.user_watching(&cur).await {
@@ -332,6 +724,11 @@ impl Core {
             if cur.state != session.state || cur.state_since_ms != session.state_since_ms {
                 return;
             }
+            if matches!(notice.kind, NoticeKind::Error | NoticeKind::TurnComplete)
+                && core.is_turn_web_seen(&cur.session_id, session.state_since_ms)
+            {
+                return;
+            }
             if core.user_watching(&cur).await {
                 return;
             }
@@ -350,8 +747,11 @@ impl Core {
         });
     }
 
-    /// Pane visible + recent client activity (focus-events-off safe).
+    /// Foreground Web UI presence OR local pane visible + recent client activity (focus-events-off safe).
     pub(crate) async fn user_watching(&self, session: &SessionRecord) -> bool {
+        if self.is_web_watching(&session.session_id, id::now_ms()) {
+            return true;
+        }
         if !session.is_local_host() {
             return false;
         }
@@ -1351,6 +1751,777 @@ esac
         let n3 = rx.try_recv().expect("expected TurnComplete notice");
         assert_eq!(n3.kind, NoticeKind::TurnComplete);
         assert!(n3.interactive_prompt.is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn away_digest_per_session_independent_deadlines_and_timer_rearm() {
+        let dir =
+            std::env::temp_dir().join(format!("starfane-router-deadlines-{}", id::new_id("T")));
+        let mut cfg = StarfaneConfig::default();
+        cfg.paths.tmux = "/usr/bin/false".into();
+        cfg.zellij.enabled = false;
+        cfg.feishu.enabled = true;
+        cfg.notify.away_digest_after_secs = 600;
+        let core = Core::new(&DaemonConfig {
+            socket: dir.join("starfane.sock"),
+            state_dir: dir.join("state"),
+            web_dir: None,
+            config: cfg,
+            foreground: true,
+        })
+        .unwrap();
+        let mut rx = core.take_notice_rx().unwrap();
+
+        let make_ev = |sid: &SessionId| NormalizedEvent {
+            v: PROTO_VERSION,
+            id: EventId::new(id::new_id("E")),
+            ts_ms: 10_000,
+            agent: AgentKind::Codex,
+            kind: EventKind::TurnComplete,
+            confidence: Confidence::Exact,
+            session_id: sid.clone(),
+            subagent_id: None,
+            pane: None,
+            cwd: Some("/tmp/proj".into()),
+            model: None,
+            native_event: "Stop".into(),
+            transcript_path: None,
+            bind_token: None,
+            detail: EventDetail::default(),
+        };
+
+        let mut s_a = mk_session("dead-a", None, Some("win-a"), "/tmp/da");
+        s_a.state_since_ms = 1_000;
+        let mut s_b = mk_session("dead-b", None, Some("win-b"), "/tmp/db");
+        s_b.state_since_ms = 2_000;
+        let mut s_c = mk_session("dead-c", None, Some("win-c"), "/tmp/dc");
+        s_c.state_since_ms = 3_000;
+        {
+            let mut st = super::super::lock(&core.inner.state);
+            st.sessions.insert(s_a.session_id.clone(), s_a.clone());
+            st.sessions.insert(s_b.session_id.clone(), s_b.clone());
+            st.sessions.insert(s_c.session_id.clone(), s_c.clone());
+        }
+
+        let n_a = build_notice_with_output(
+            NoticeKind::TurnComplete,
+            &s_a,
+            &make_ev(&s_a.session_id),
+            Some("output A"),
+        );
+        let n_b = build_notice_with_output(
+            NoticeKind::TurnComplete,
+            &s_b,
+            &make_ev(&s_b.session_id),
+            Some("output B"),
+        );
+        let n_c = build_notice_with_output(
+            NoticeKind::TurnComplete,
+            &s_c,
+            &make_ev(&s_c.session_id),
+            Some("output C"),
+        );
+
+        // Session A queued at T=0 -> due at 600s, arms first wake timer.
+        let arm1 = core.enqueue_away_turn_complete_at(s_a.clone(), n_a, 0, 600);
+        assert_eq!(arm1, Some((600_000, 1)));
+        // Session B queued at T=550s -> due at 1150s, does NOT replace earlier 600s wake timer.
+        let arm2 = core.enqueue_away_turn_complete_at(s_b.clone(), n_b, 550_000, 600);
+        assert_eq!(arm2, None);
+
+        // Flushing at T=600s emits ONLY A and re-arms timer for B (1150s).
+        core.flush_away_digest_at(600_000, false).await;
+        let emitted_a = rx.try_recv().expect("session A should emit at T=600s");
+        assert!(
+            emitted_a.body_md.contains("output A"),
+            "{}",
+            emitted_a.body_md
+        );
+        assert!(rx.try_recv().is_err(), "session B must NOT emit at T=600s");
+        {
+            let st = super::super::lock(&core.inner.state);
+            assert_eq!(st.pending_away_notices.len(), 1);
+            assert!(st.pending_away_notices.contains_key(&s_b.session_id));
+            assert_eq!(st.away_digest_wake_ms, Some(1_150_000));
+        }
+
+        // Session C queued at T=650s with shorter delay (100s -> 750s < 1150s) preempts wake timer.
+        let arm3 = core.enqueue_away_turn_complete_at(s_c.clone(), n_c, 650_000, 100);
+        let (wait_c, gen_c) = arm3.expect("earlier deadline must arm new timer");
+        assert_eq!(wait_c, 100_000);
+        assert!(gen_c > 1);
+        // Superseded timer generation (gen=1) must be ignored completely.
+        core.flush_due_away_digest(1).await;
+        assert!(rx.try_recv().is_err());
+        assert_eq!(
+            super::super::lock(&core.inner.state)
+                .pending_away_notices
+                .len(),
+            2
+        );
+
+        // Flushing at T=750s emits ONLY C, leaving B armed for T=1150s.
+        core.flush_away_digest_at(750_000, false).await;
+        let emitted_c = rx.try_recv().expect("session C should emit at T=750s");
+        assert!(emitted_c.body_md.contains("output C"));
+        assert!(rx.try_recv().is_err());
+        {
+            let st = super::super::lock(&core.inner.state);
+            assert_eq!(st.pending_away_notices.len(), 1);
+            assert_eq!(st.away_digest_wake_ms, Some(1_150_000));
+        }
+
+        // Flushing at T=1150s emits B and clears wake deadline.
+        core.flush_away_digest_at(1_150_000, false).await;
+        let emitted_b = rx.try_recv().expect("session B should emit at T=1150s");
+        assert!(emitted_b.body_md.contains("output B"));
+        assert!(rx.try_recv().is_err());
+        {
+            let st = super::super::lock(&core.inner.state);
+            assert!(st.pending_away_notices.is_empty());
+            assert_eq!(st.away_digest_wake_ms, None);
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn mark_session_seen_suppresses_current_turn_and_allows_newer_turn() {
+        let dir = std::env::temp_dir().join(format!("starfane-router-seen-{}", id::new_id("T")));
+        let mut cfg = StarfaneConfig::default();
+        cfg.paths.tmux = "/usr/bin/false".into();
+        cfg.zellij.enabled = false;
+        cfg.feishu.enabled = true;
+        cfg.notify.away_digest_after_secs = 600;
+        cfg.notify.watch_window_secs = 90;
+        cfg.notify.cooldown_secs = 0;
+        let core = Core::new(&DaemonConfig {
+            socket: dir.join("starfane.sock"),
+            state_dir: dir.join("state"),
+            web_dir: None,
+            config: cfg,
+            foreground: true,
+        })
+        .unwrap();
+        let mut rx = core.take_notice_rx().unwrap();
+
+        let mut s = mk_session("seen-1", None, Some("win-seen"), "/tmp/seen");
+        s.state = SessionState::Idle;
+        s.state_since_ms = 1_000;
+        super::super::lock(&core.inner.state)
+            .sessions
+            .insert(s.session_id.clone(), s.clone());
+
+        let mk_ev = |kind: EventKind, id_s: &str, msg: &str| NormalizedEvent {
+            v: PROTO_VERSION,
+            id: EventId::new(id_s),
+            ts_ms: 10_000,
+            agent: AgentKind::Codex,
+            kind,
+            confidence: Confidence::Exact,
+            session_id: s.session_id.clone(),
+            subagent_id: None,
+            pane: None,
+            cwd: s.cwd.clone(),
+            model: None,
+            native_event: "Stop".into(),
+            transcript_path: None,
+            bind_token: None,
+            detail: EventDetail {
+                last_message: Some(msg.to_string()),
+                ..EventDetail::default()
+            },
+        };
+
+        // Turn 1 queued into pending_away_notices.
+        core.on_session_event(
+            &s,
+            &mk_ev(EventKind::TurnComplete, "E-S1", "turn 1 done"),
+            None,
+            false,
+        )
+        .await;
+        {
+            let st = super::super::lock(&core.inner.state);
+            assert_eq!(st.pending_away_notices.len(), 1);
+            assert!(st.away_digest_wake_ms.is_some());
+        }
+
+        // Web read-receipt suppresses pending Turn 1 immediately.
+        let outcome = core
+            .mark_session_seen(&s.session_id, Some(1_000), true)
+            .unwrap();
+        assert!(outcome.ok);
+        assert_eq!(outcome.seen_state_since_ms, Some(1_000));
+        assert!(outcome.suppressed_pending);
+        assert!(outcome.watching);
+        {
+            let st = super::super::lock(&core.inner.state);
+            assert!(st.pending_away_notices.is_empty());
+            assert_eq!(st.away_digest_wake_ms, None);
+        }
+
+        // Subsequent flush, repeat TurnComplete, Error for the same state_since_ms, and manual enqueue all skip.
+        core.flush_away_digest().await;
+        assert!(rx.try_recv().is_err());
+
+        core.on_session_event(
+            &s,
+            &mk_ev(EventKind::TurnComplete, "E-S1-DUP", "turn 1 dup"),
+            None,
+            false,
+        )
+        .await;
+        assert!(super::super::lock(&core.inner.state)
+            .pending_away_notices
+            .is_empty());
+
+        let mut s_err = s.clone();
+        s_err.state = SessionState::Error;
+        core.on_session_event(
+            &s_err,
+            &mk_ev(EventKind::Error, "E-S1-ERR", "turn 1 err"),
+            None,
+            false,
+        )
+        .await;
+        assert!(rx.try_recv().is_err());
+
+        let dummy_notice = build_notice_with_output(
+            NoticeKind::TurnComplete,
+            &s,
+            &mk_ev(EventKind::TurnComplete, "E-S1-MAN", "turn 1 manual"),
+            Some("turn 1 manual"),
+        );
+        assert!(core
+            .enqueue_away_turn_complete_at(s.clone(), dummy_notice, 1_000, 600)
+            .is_none());
+
+        // Expire Web presence (user closed tab / walked away), then advance to Turn 2 (state_since_ms = 2_000).
+        core.mark_session_seen_at(
+            &s.session_id,
+            None,
+            true,
+            id::now_ms().saturating_sub(91_000),
+        )
+        .unwrap();
+        s.state_since_ms = 2_000;
+        super::super::lock(&core.inner.state)
+            .sessions
+            .insert(s.session_id.clone(), s.clone());
+
+        core.on_session_event(
+            &s,
+            &mk_ev(EventKind::TurnComplete, "E-S2", "turn 2 newer output"),
+            None,
+            false,
+        )
+        .await;
+        assert_eq!(
+            super::super::lock(&core.inner.state)
+                .pending_away_notices
+                .len(),
+            1
+        );
+        core.flush_away_digest().await;
+        let emitted = rx
+            .try_recv()
+            .expect("newer turn (state_since_ms=2000) must notify");
+        assert!(emitted.body_md.contains("turn 2 newer output"));
+
+        // Verify bounded pruning when > 256 entries exist in web_presence / web_seen_turns.
+        {
+            let mut st = super::super::lock(&core.inner.state);
+            for i in 0..270 {
+                let sid = SessionId::new(format!("stale-{i}"));
+                st.web_presence.insert(sid.clone(), 1);
+                st.web_seen_turns.insert(sid, 100);
+            }
+        }
+        core.mark_session_seen_at(&s.session_id, Some(2_000), true, id::now_ms())
+            .unwrap();
+        {
+            let st = super::super::lock(&core.inner.state);
+            assert_eq!(st.web_presence.len(), 1);
+            assert_eq!(st.web_seen_turns.len(), 1);
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn needs_permission_only_updates_web_presence_and_escalates_after_expiry() {
+        let dir =
+            std::env::temp_dir().join(format!("starfane-router-perm-seen-{}", id::new_id("T")));
+        let mut cfg = StarfaneConfig::default();
+        cfg.paths.tmux = "/usr/bin/false".into();
+        cfg.zellij.enabled = false;
+        cfg.feishu.enabled = true;
+        cfg.notify.watch_window_secs = 90;
+        cfg.notify.escalate_after_secs = 1;
+        cfg.nodes = vec![crate::config::NodeConfig {
+            id: "vps-ssh".into(),
+            kind: crate::config::NodeKindConfig::Ssh,
+            ssh_target: "root@vps-ssh".into(),
+            ssh_bin: "/usr/bin/false".into(),
+            ..crate::config::NodeConfig::default()
+        }];
+        cfg.notify_routes = vec![crate::config::NotifyRouteConfig {
+            notifiers: vec![crate::notify::DEFAULT_FEISHU_NOTIFIER_ID.into()],
+            ownership: Some(crate::config::NotifyOwnership::Hub),
+            ..crate::config::NotifyRouteConfig::default()
+        }];
+        cfg.validate().unwrap();
+        let core = Core::new(&DaemonConfig {
+            socket: dir.join("starfane.sock"),
+            state_dir: dir.join("state"),
+            web_dir: None,
+            config: cfg,
+            foreground: true,
+        })
+        .unwrap();
+        let mut rx = core.take_notice_rx().unwrap();
+
+        // Remote SSH session needing permission (no local tmux check possible!).
+        let mut s_ssh = mk_session(
+            "vps-ssh:perm-1",
+            Some("vps-ssh:%7"),
+            Some("win-ssh"),
+            "/srv/app",
+        );
+        s_ssh.host_id = Some(HostId::new("vps-ssh"));
+        s_ssh.state = SessionState::NeedsPermission;
+        s_ssh.state_since_ms = 5_000;
+
+        let mut s_input = mk_session(
+            "vps-ssh:input-1",
+            Some("vps-ssh:%8"),
+            Some("win-in"),
+            "/srv/in",
+        );
+        s_input.host_id = Some(HostId::new("vps-ssh"));
+        s_input.state = SessionState::NeedsInput;
+        s_input.state_since_ms = 6_000;
+
+        {
+            let mut st = super::super::lock(&core.inner.state);
+            st.sessions.insert(s_ssh.session_id.clone(), s_ssh.clone());
+            st.sessions
+                .insert(s_input.session_id.clone(), s_input.clone());
+        }
+
+        // Glancing at NeedsPermission / NeedsInput refreshes web_presence ONLY, NEVER web_seen_turns.
+        let out_perm = core
+            .mark_session_seen(&s_ssh.session_id, Some(5_000), true)
+            .unwrap();
+        assert!(out_perm.ok);
+        assert_eq!(out_perm.seen_state_since_ms, None);
+        assert!(!out_perm.suppressed_pending);
+        assert!(out_perm.watching);
+        assert!(!core.is_turn_web_seen(&s_ssh.session_id, 5_000));
+        assert!(
+            core.user_watching(&s_ssh).await,
+            "remote SSH session must report user_watching=true via web_presence"
+        );
+
+        let out_in = core
+            .mark_session_seen(&s_input.session_id, Some(6_000), true)
+            .unwrap();
+        assert_eq!(out_in.seen_state_since_ms, None);
+        assert!(!core.is_turn_web_seen(&s_input.session_id, 6_000));
+
+        let ev_perm = NormalizedEvent {
+            v: PROTO_VERSION,
+            id: EventId::new("E-SSH-PERM"),
+            ts_ms: id::now_ms(),
+            agent: AgentKind::Claude,
+            kind: EventKind::NeedsPermission,
+            confidence: Confidence::Exact,
+            session_id: s_ssh.session_id.clone(),
+            subagent_id: None,
+            pane: s_ssh.pane.clone(),
+            cwd: s_ssh.cwd.clone(),
+            model: None,
+            native_event: "Notification".into(),
+            transcript_path: None,
+            bind_token: None,
+            detail: EventDetail {
+                tool_name: Some("Bash".into()),
+                tool_summary: Some("rm -rf /tmp/build".into()),
+                ..EventDetail::default()
+            },
+        };
+
+        // Suppressed immediately while actively viewed, scheduled for escalation.
+        core.on_session_event(&s_ssh, &ev_perm, None, false).await;
+        assert!(
+            rx.try_recv().is_err(),
+            "NeedsPermission must defer while user is watching in Web"
+        );
+
+        // User walks away (web_presence expires past 90s).
+        core.mark_session_seen_at(
+            &s_ssh.session_id,
+            None,
+            true,
+            id::now_ms().saturating_sub(91_000),
+        )
+        .unwrap();
+        assert!(!core.user_watching(&s_ssh).await);
+
+        // Escalation timer (1s) fires and delivers Blocked notice to Feishu.
+        let escalated = tokio::time::timeout(Duration::from_secs(3), rx.recv())
+            .await
+            .expect("timed out waiting for NeedsPermission escalation")
+            .expect("notice channel closed");
+        assert_eq!(escalated.kind, NoticeKind::Blocked);
+        assert_eq!(escalated.session_id, Some(s_ssh.session_id));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn feishu_unread_escalates_into_attention_and_clears_via_seen_or_turn_advance() {
+        let dir = std::env::temp_dir().join(format!("starfane-router-unread-{}", id::new_id("T")));
+        let mut cfg = StarfaneConfig::default();
+        cfg.paths.tmux = "/usr/bin/false".into();
+        cfg.zellij.enabled = false;
+        cfg.notify.watch_window_secs = 90;
+        cfg.notify.feishu_unread_to_inbox_after_secs = 42;
+        let core = Core::new(&DaemonConfig {
+            socket: dir.join("starfane.sock"),
+            state_dir: dir.join("state"),
+            web_dir: None,
+            config: cfg,
+            foreground: true,
+        })
+        .unwrap();
+        assert_eq!(core.feishu_unread_to_inbox_after_secs(), 42);
+
+        let mut rx_sse = core.subscribe();
+        let mut s1 = mk_session("unread-s1", None, Some("win-u1"), "/tmp/u1");
+        s1.state = SessionState::Idle;
+        s1.state_since_ms = 1_000;
+        let mut s2 = mk_session("unread-s2", None, Some("win-u2"), "/tmp/u2");
+        s2.state = SessionState::Error;
+        s2.state_since_ms = 2_000;
+        {
+            let mut st = super::super::lock(&core.inner.state);
+            st.sessions.insert(s1.session_id.clone(), s1.clone());
+            st.sessions.insert(s2.session_id.clone(), s2.clone());
+        }
+        assert_eq!(core.session_state_since_ms(&s1.session_id), Some(1_000));
+        assert_eq!(
+            core.session_state_since_ms(&SessionId::new("missing")),
+            None
+        );
+
+        // Pre-check gates: false when state_since_ms mismatches or watching, true when unattended Idle/Error.
+        assert!(!core.should_check_feishu_unread(&s1.session_id, 999).await);
+        assert!(core.should_check_feishu_unread(&s1.session_id, 1_000).await);
+        assert!(core.should_check_feishu_unread(&s2.session_id, 2_000).await);
+
+        // Escalate s1 into Inbox -> projects into snapshot.attention + emits SSE Attention.
+        assert!(core.escalate_feishu_unread_to_inbox(
+            &s1.session_id,
+            1_000,
+            "om_u1",
+            1_500,
+            Some("codex · win-u1 完成".into()),
+        ));
+        let att1 = core.snapshot().attention;
+        let unread1: Vec<&AttentionItem> = att1
+            .iter()
+            .filter(|a| a.kind == attention::FEISHU_UNREAD)
+            .collect();
+        assert_eq!(unread1.len(), 1);
+        assert_eq!(unread1[0].session_id.as_ref(), Some(&s1.session_id));
+        assert_eq!(unread1[0].since_ms, 1_500);
+        assert_eq!(unread1[0].title, "codex · win-u1 完成");
+
+        // Zero ghost items: stale entry with mismatched turn must NOT project.
+        {
+            let mut st = super::super::lock(&core.inner.state);
+            st.feishu_unread_inbox
+                .push(super::super::state::FeishuUnreadInboxItem {
+                    session_id: SessionId::new("ghost-missing"),
+                    state_since_ms: 9_999,
+                    message_id: "om_ghost".into(),
+                    title: Some("ghost".into()),
+                    sent_ms: 9_999,
+                    escalated_ms: 9_999,
+                });
+            st.feishu_unread_inbox
+                .push(super::super::state::FeishuUnreadInboxItem {
+                    session_id: s2.session_id.clone(),
+                    state_since_ms: 1_111, // mismatched state_since_ms
+                    message_id: "om_stale_turn".into(),
+                    title: Some("stale".into()),
+                    sent_ms: 1_111,
+                    escalated_ms: 1_111,
+                });
+        }
+        let att_no_ghost = core.snapshot().attention;
+        assert_eq!(
+            att_no_ghost
+                .iter()
+                .filter(|a| a.kind == attention::FEISHU_UNREAD)
+                .count(),
+            1
+        );
+
+        // Mark s1 seen in Web -> clears unread entry, returns suppressed_pending=true, emits SSE immediately.
+        while rx_sse.try_recv().is_ok() {}
+        let seen = core
+            .mark_session_seen(&s1.session_id, Some(1_000), false)
+            .unwrap();
+        assert!(seen.suppressed_pending);
+        assert_eq!(seen.seen_state_since_ms, Some(1_000));
+        assert!(!core
+            .snapshot()
+            .attention
+            .iter()
+            .any(|a| a.kind == attention::FEISHU_UNREAD));
+        let mut saw_sse_clear = false;
+        while let Ok(ev) = rx_sse.try_recv() {
+            if let DaemonEvent::Attention { items, .. } = ev {
+                if !items.iter().any(|a| a.kind == attention::FEISHU_UNREAD) {
+                    saw_sse_clear = true;
+                }
+            }
+        }
+        assert!(saw_sse_clear, "mark_session_seen must emit Attention SSE");
+        assert!(!core.escalate_feishu_unread_to_inbox(
+            &s1.session_id,
+            1_000,
+            "om_u1_retry",
+            1_600,
+            None,
+        ));
+
+        // Escalate s1 on a newer turn (state_since_ms = 3_000), then clear via Working + TurnComplete ingest.
+        {
+            let mut st = super::super::lock(&core.inner.state);
+            st.sessions.get_mut(&s1.session_id).unwrap().state_since_ms = 3_000;
+        }
+        assert!(core.escalate_feishu_unread_to_inbox(
+            &s1.session_id,
+            3_000,
+            "om_u1_turn2",
+            3_200,
+            None,
+        ));
+        assert!(core
+            .snapshot()
+            .attention
+            .iter()
+            .any(|a| a.kind == attention::FEISHU_UNREAD
+                && a.session_id.as_ref() == Some(&s1.session_id)));
+
+        core.ingest(EmitRequest {
+            v: PROTO_VERSION,
+            agent: AgentKind::Codex,
+            hook_event: Some("UserPromptSubmit".into()),
+            payload: serde_json::json!({
+                "session_id": s1.session_id.as_str(),
+                "cwd": "/tmp/u1"
+            }),
+            env: EnvCtx::default(),
+            recv_ts_ms: 4_000,
+        })
+        .await;
+        assert!(!core
+            .snapshot()
+            .attention
+            .iter()
+            .any(|a| a.kind == attention::FEISHU_UNREAD
+                && a.session_id.as_ref() == Some(&s1.session_id)));
+        assert!(super::super::lock(&core.inner.state)
+            .feishu_unread_inbox
+            .iter()
+            .all(|i| i.session_id != s1.session_id));
+
+        // Verify cap at 64 entries drops oldest by `escalated_ms`.
+        {
+            let mut st = super::super::lock(&core.inner.state);
+            st.feishu_unread_inbox.clear();
+            for i in 0..70u64 {
+                let mut rec = mk_session(&format!("cap-{i}"), None, None, "/tmp/cap");
+                rec.state = SessionState::Idle;
+                rec.state_since_ms = 10_000 + i;
+                st.sessions.insert(rec.session_id.clone(), rec);
+            }
+        }
+        for i in 0..70u64 {
+            assert!(core.escalate_feishu_unread_to_inbox(
+                &SessionId::new(format!("cap-{i}")),
+                10_000 + i,
+                &format!("om_cap_{i}"),
+                10_500 + i,
+                None,
+            ));
+        }
+        assert_eq!(
+            super::super::lock(&core.inner.state)
+                .feishu_unread_inbox
+                .len(),
+            64
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn dismiss_all_feishu_unread_clears_only_unread_items_and_blocks_reescalation() {
+        let dir =
+            std::env::temp_dir().join(format!("starfane-router-dismiss-all-{}", id::new_id("T")));
+        let mut cfg = StarfaneConfig::default();
+        cfg.paths.tmux = "/usr/bin/false".into();
+        cfg.zellij.enabled = false;
+        let core = Core::new(&DaemonConfig {
+            socket: dir.join("starfane.sock"),
+            state_dir: dir.join("state"),
+            web_dir: None,
+            config: cfg,
+            foreground: true,
+        })
+        .unwrap();
+
+        let mut s_idle_1 = mk_session("da-1", Some("%11"), Some("win-1"), "/tmp/da1");
+        s_idle_1.state = SessionState::Idle;
+        s_idle_1.state_since_ms = 1_000;
+        let mut s_idle_2 = mk_session("da-2", Some("%12"), Some("win-2"), "/tmp/da2");
+        s_idle_2.state = SessionState::Error;
+        s_idle_2.state_since_ms = 2_000;
+        let mut s_perm = mk_session("da-perm", Some("%13"), Some("win-perm"), "/tmp/daperm");
+        s_perm.state = SessionState::NeedsPermission;
+        s_perm.state_since_ms = 3_000;
+
+        {
+            let mut st = super::super::lock(&core.inner.state);
+            st.sessions
+                .insert(s_idle_1.session_id.clone(), s_idle_1.clone());
+            st.sessions
+                .insert(s_idle_2.session_id.clone(), s_idle_2.clone());
+            st.sessions
+                .insert(s_perm.session_id.clone(), s_perm.clone());
+            st.pending_away_notices.insert(
+                s_idle_1.session_id.clone(),
+                super::super::state::PendingAwayItem {
+                    session: s_idle_1.clone(),
+                    notice: Notice {
+                        key: "k-da-1".into(),
+                        kind: NoticeKind::TurnComplete,
+                        title: "done".into(),
+                        body_md: "ok".into(),
+                        pipeline_id: None,
+                        session_id: Some(s_idle_1.session_id.clone()),
+                        review_id: None,
+                        actions: Vec::new(),
+                        binding_form: Vec::new(),
+                        reply_session: None,
+                        target_chat_override: None,
+                        interactive_prompt: None,
+                    },
+                    due_ms: 999_999,
+                },
+            );
+            st.away_digest_wake_ms = Some(999_999);
+            st.unconfirmed.push(AttentionItem {
+                kind: attention::DELIVERY_UNCONFIRMED.into(),
+                title: "unconfirmed".into(),
+                pipeline_id: None,
+                session_id: Some(s_perm.session_id.clone()),
+                review_id: None,
+                since_ms: 3_100,
+            });
+        }
+
+        assert!(core.escalate_feishu_unread_to_inbox(
+            &s_idle_1.session_id,
+            1_000,
+            "om_da_1",
+            1_100,
+            Some("turn 1".into()),
+        ));
+        assert!(core.escalate_feishu_unread_to_inbox(
+            &s_idle_2.session_id,
+            2_000,
+            "om_da_2",
+            2_100,
+            Some("turn 2".into()),
+        ));
+
+        let before = core.snapshot().attention;
+        assert_eq!(
+            before
+                .iter()
+                .filter(|a| a.kind == attention::FEISHU_UNREAD)
+                .count(),
+            2
+        );
+        assert!(before.iter().any(|a| a.kind == attention::BLOCKED));
+        assert!(before
+            .iter()
+            .any(|a| a.kind == attention::DELIVERY_UNCONFIRMED));
+
+        let dismissed = core.dismiss_all_feishu_unread();
+        assert_eq!(dismissed, 2);
+
+        let after = core.snapshot().attention;
+        assert!(!after.iter().any(|a| a.kind == attention::FEISHU_UNREAD));
+        // Blockers & delivery_unconfirmed (plus s_idle_2's SessionState::Error BLOCKED) remain untouched!
+        assert!(after
+            .iter()
+            .any(|a| a.kind == attention::BLOCKED
+                && a.session_id.as_ref() == Some(&s_perm.session_id)));
+        assert!(after
+            .iter()
+            .any(|a| a.kind == attention::DELIVERY_UNCONFIRMED));
+
+        {
+            let st = super::super::lock(&core.inner.state);
+            assert!(st.feishu_unread_inbox.is_empty());
+            assert!(st.pending_away_notices.is_empty());
+            assert_eq!(st.away_digest_wake_ms, None);
+            assert_eq!(st.web_seen_turns.get(&s_idle_1.session_id), Some(&1_000));
+            assert_eq!(st.web_seen_turns.get(&s_idle_2.session_id), Some(&2_000));
+        }
+
+        // Same turn must NEVER re-escalate; newer turn CAN escalate.
+        assert!(
+            !core
+                .should_check_feishu_unread(&s_idle_1.session_id, 1_000)
+                .await
+        );
+        assert!(!core.escalate_feishu_unread_to_inbox(
+            &s_idle_1.session_id,
+            1_000,
+            "om_da_1",
+            1_200,
+            None,
+        ));
+
+        {
+            let mut st = super::super::lock(&core.inner.state);
+            st.sessions
+                .get_mut(&s_idle_1.session_id)
+                .unwrap()
+                .state_since_ms = 5_000;
+        }
+        assert!(
+            core.should_check_feishu_unread(&s_idle_1.session_id, 5_000)
+                .await
+        );
+        assert!(core.escalate_feishu_unread_to_inbox(
+            &s_idle_1.session_id,
+            5_000,
+            "om_da_1_new",
+            5_100,
+            None,
+        ));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

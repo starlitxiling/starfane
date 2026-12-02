@@ -27,13 +27,16 @@ import {
   act,
   api,
   artifact,
+  dismissAllFeishuUnreadApi,
   ensureReview,
   loadPrecision,
   loadPreview,
   loadReviews,
+  markSessionSeenApi,
   refreshReview,
   sendSessionKeyApi,
   sendSessionKeysApi,
+  syncStateSilent,
 } from './api.js';
 import { renderInlineMd, renderMarkdown } from './markdown.js';
 import { extractInteractiveMenuSnippet, parseInteractivePrompt } from './terminal.js';
@@ -651,20 +654,31 @@ function kindInfo(kind) {
     blocked: [L('流程阻塞', 'Pipeline Blocked'), 'blocked'],
     needs_human_finding: [L('评审待裁决', 'Finding Review'), 'needs_human'],
     delivery_unconfirmed: [L('投递未确认', 'Delivery Unconfirmed'), 'needs_permission'],
+    feishu_unread: [L('飞书未读回复', 'Unread on Feishu'), 'feishu_unread'],
   }[kind] || [kind, 'awaiting_human'];
 }
 
 export function viewInbox() {
   const items = inboxItems();
+  const feishuUnreadCount = items.filter((i) => i.kind === 'feishu_unread').length;
   return h('div', { class: 'stack' },
     h('div', { class: 'page-head' },
       h('div', null, h('h1', null, L('待处理', 'Inbox')), h('p', null, L('需要人工确认或响应的事项 —— 权限审批、计划确认、快筛决策与评审裁决', 'Items awaiting human approval or input — permissions, plans, triage decisions, and findings'))),
-      span('status-ind pill-soft', h('i', { class: `dot ${items.length ? 'dot-needs_permission' : 'dot-done'}` }), L(`${items.length} 项待处理`, `${items.length} pending`))),
+      h('div', { class: 'row inbox-head-acts' },
+        feishuUnreadCount >= 2 ? btn(L(`全部标为已读 (${feishuUnreadCount})`, `Mark unread read (${feishuUnreadCount})`), {
+          cls: 'ghost sm',
+          busyKey: 'feishu-unread:all',
+          onclick: () => act('feishu-unread:all', async () => {
+            await dismissAllFeishuUnreadApi();
+            await syncStateSilent({ refreshActive: true });
+          }, L('已清除飞书未读提醒', 'Cleared unread Feishu alerts')),
+        }) : null,
+        span('status-ind pill-soft', h('i', { class: `dot ${items.length ? 'dot-needs_permission' : 'dot-done'}` }), L(`${items.length} 项待处理`, `${items.length} pending`)))),
     items.length
       ? items.map(inboxCard)
       : h('div', { class: 'card' }, emptyState(
         L('当前没有待处理事项', 'Nothing in Inbox'),
-        L('当会话等待审批、计划待确认或排查得出初步假设时，会实时出现在这里。', 'Sessions needing input, plans awaiting approval, or triage hypotheses will appear here in real time.'),
+        L('当会话等待审批、计划待确认、排查得出初步假设，或飞书回复长时间未读时，会实时出现在这里。', 'Sessions needing input, plans awaiting approval, triage hypotheses, or unread Feishu replies will appear here in real time.'),
         btn(L('返回会话对话', 'Back to Workspace'), { cls: 'sm', onclick: () => APP.go('workspace') }))));
 }
 
@@ -683,6 +697,9 @@ function inboxCardTitle(it, p, s, kLabel) {
   }
   if (it.kind === 'delivery_unconfirmed' && s) {
     return L(`${sessionLabel(s)} · 投递未确认`, `${sessionLabel(s)} · Delivery unconfirmed`);
+  }
+  if (it.kind === 'feishu_unread' && s) {
+    return L(`${sessionLabel(s)} · 飞书推送未读`, `${sessionLabel(s)} · Unread Feishu reply`);
   }
   if (s) {
     return `${sessionLabel(s)} · ${stateText(s.state)}`;
@@ -736,6 +753,29 @@ function inboxCard(it) {
         pend.length ? pend.map((af) => findingRow(rev, af)) : h('div', { class: 'muted' }, L('该评审下待裁决条目已全部处理', 'All findings awaiting review have been resolved')),
         h('div', { class: 'row' }, btn(L('打开代码评审页', 'Open Reviews'), { cls: 'sm', onclick: () => APP.go('reviews', it.rid) })))
       : skeleton(3);
+  } else if (it.kind === 'feishu_unread' && s) {
+    body = [
+      h('div', { class: 'stack-sm' },
+        h('div', { class: 'inbox-unread-hint' },
+          L('已推送至飞书，但飞书与 Web 均尚未阅读；查看会话、直接回复或点击「标为已读」即可消除。', 'Sent to Feishu and still unread on both Feishu & Web. Open the session, reply below, or mark as read to dismiss.')),
+        s.last_message ? h('div', { class: 'callout inbox-msg-preview' }, renderMarkdown(s.last_message)) : null,
+        h('div', { class: 'row inbox-unread-acts' },
+          btn(L('前往查看', 'Open & Read'), { cls: 'primary sm', onclick: () => APP.openSession(s.session_id) }),
+          btn(L('标为已读', 'Mark read'), {
+            cls: 'sm',
+            busyKey: `seen:${s.session_id}`,
+            onclick: () => act(`seen:${s.session_id}`, async () => {
+              await markSessionSeenApi(s.session_id, {
+                seenStateSinceMs: Number(s.state_since_ms || s.last_event_ms || Date.now()),
+                watching: false,
+                silent: false,
+              });
+              await syncStateSilent({ refreshActive: true });
+            }, L('已标为已读', 'Marked as read')),
+          }),
+          s.pane ? focusBtn(s.session_id) : null)),
+      quickDispatchRow(`inb:${s.session_id}`, { type: 'session', id: s.session_id }),
+    ];
   } else if (s) {
     const isInteractive = interactivePromptStateFor(s).show;
     body = [

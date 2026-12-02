@@ -196,6 +196,10 @@ impl WebConfig {
     }
 }
 
+fn default_feishu_unread_to_inbox_after_secs() -> u64 {
+    600
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct NotifyConfig {
@@ -203,6 +207,9 @@ pub struct NotifyConfig {
     pub escalate_after_secs: u64,
     pub away_digest_after_secs: u64,
     pub cooldown_secs: u64,
+    /// Seconds after a Feishu turn-complete push before an unread reply escalates to the Web Inbox (`0` disables).
+    #[serde(default = "default_feishu_unread_to_inbox_after_secs")]
+    pub feishu_unread_to_inbox_after_secs: u64,
 }
 impl Default for NotifyConfig {
     fn default() -> Self {
@@ -211,6 +218,7 @@ impl Default for NotifyConfig {
             escalate_after_secs: 180,
             away_digest_after_secs: 600,
             cooldown_secs: 120,
+            feishu_unread_to_inbox_after_secs: 600,
         }
     }
 }
@@ -2739,5 +2747,28 @@ zellij_bin = "zellij\nbad"
         )
         .unwrap();
         assert!(bad.validate().is_err());
+    }
+
+    #[test]
+    fn notify_feishu_unread_to_inbox_defaults_and_overrides() {
+        let def = NotifyConfig::default();
+        assert_eq!(def.feishu_unread_to_inbox_after_secs, 600);
+
+        let cfg_default: StarfaneConfig = toml::from_str("").unwrap();
+        assert_eq!(cfg_default.notify.feishu_unread_to_inbox_after_secs, 600);
+
+        let cfg_partial: StarfaneConfig = toml::from_str("[notify]\ncooldown_secs = 30\n").unwrap();
+        assert_eq!(cfg_partial.notify.cooldown_secs, 30);
+        assert_eq!(cfg_partial.notify.feishu_unread_to_inbox_after_secs, 600);
+
+        let cfg_disabled: StarfaneConfig =
+            toml::from_str("[notify]\nfeishu_unread_to_inbox_after_secs = 0\n").unwrap();
+        cfg_disabled.validate().unwrap();
+        assert_eq!(cfg_disabled.notify.feishu_unread_to_inbox_after_secs, 0);
+
+        let cfg_custom: StarfaneConfig =
+            toml::from_str("[notify]\nfeishu_unread_to_inbox_after_secs = 300\n").unwrap();
+        cfg_custom.validate().unwrap();
+        assert_eq!(cfg_custom.notify.feishu_unread_to_inbox_after_secs, 300);
     }
 }

@@ -8,6 +8,7 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 pub(crate) struct PendingAwayItem {
     pub session: SessionRecord,
     pub notice: crate::notice::Notice,
+    pub due_ms: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -107,6 +108,17 @@ pub(crate) struct FeishuP2pFallbackBinding {
     pub updated_ms: u64,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct FeishuUnreadInboxItem {
+    pub session_id: SessionId,
+    pub state_since_ms: u64,
+    pub message_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    pub sent_ms: u64,
+    pub escalated_ms: u64,
+}
+
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub(crate) struct State {
     #[serde(default)]
@@ -156,6 +168,9 @@ pub(crate) struct State {
     pub feishu_p2p_fallback: Option<FeishuP2pFallbackBinding>,
     #[serde(default)]
     pub unconfirmed: Vec<AttentionItem>,
+    /// Persisted Feishu turn-complete notices escalated to the Web Inbox while unread.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub feishu_unread_inbox: Vec<FeishuUnreadInboxItem>,
     /// Persisted mutable host display names (`HostId -> display_name`).
     #[serde(default)]
     pub host_display_names: HashMap<HostId, String>,
@@ -184,12 +199,21 @@ pub(crate) struct State {
     /// Deduplication cache for `mirror_tmux_status` (`@starfane_state` / `@agent_state` etc.).
     #[serde(skip)]
     pub last_mirrored_tmux: HashMap<PaneId, (SessionState, Option<StageKind>, Option<PipelineId>)>,
-    /// Coalesced turn-complete notices waiting for the shared away-digest timer.
+    /// Coalesced turn-complete notices waiting for their per-session away-digest deadline.
     #[serde(skip)]
     pub pending_away_notices: BTreeMap<SessionId, PendingAwayItem>,
-    /// Whether an away-digest flush task is currently armed.
+    /// Next scheduled away-digest timer wake deadline (ms since epoch), if armed.
     #[serde(skip)]
-    pub away_digest_scheduled: bool,
+    pub away_digest_wake_ms: Option<u64>,
+    /// Monotonic generation counter used to ignore superseded away-digest timers.
+    #[serde(skip)]
+    pub away_digest_gen: u64,
+    /// Web UI turn read-receipts: `session_id -> highest state_since_ms` seen in foreground Web UI.
+    #[serde(skip)]
+    pub web_seen_turns: HashMap<SessionId, u64>,
+    /// Web UI active-watching presence: `session_id -> last active foreground Web view timestamp ms`.
+    #[serde(skip)]
+    pub web_presence: HashMap<SessionId, u64>,
     /// Sliding window timestamps (ms) of outbound Feishu notices for burst rate limiting.
     #[serde(skip)]
     pub feishu_sent_ms: VecDeque<u64>,
@@ -222,6 +246,8 @@ pub(crate) struct PersistentStateSnapshot {
     pub notifier_thread_order: Vec<String>,
     pub feishu_p2p_fallback: Option<FeishuP2pFallbackBinding>,
     pub unconfirmed: Vec<AttentionItem>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub feishu_unread_inbox: Vec<FeishuUnreadInboxItem>,
     pub host_display_names: HashMap<HostId, String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub syncs: BTreeMap<String, crate::sync::ManagedSyncRecord>,
@@ -278,6 +304,7 @@ impl State {
             notifier_thread_order: self.notifier_thread_order.clone(),
             feishu_p2p_fallback: self.feishu_p2p_fallback.clone(),
             unconfirmed: self.unconfirmed.clone(),
+            feishu_unread_inbox: self.feishu_unread_inbox.clone(),
             host_display_names: self.host_display_names.clone(),
             syncs: self.syncs.clone(),
         }
@@ -968,5 +995,33 @@ mod tests {
                 .as_str(),
             "vps-1:real-uuid"
         );
+    }
+
+    #[test]
+    fn feishu_unread_inbox_persists_across_snapshot_roundtrip() {
+        let mut st = State::default();
+        let empty_json = serde_json::to_value(st.persistent_snapshot()).unwrap();
+        assert!(empty_json.get("feishu_unread_inbox").is_none());
+
+        st.feishu_unread_inbox.push(FeishuUnreadInboxItem {
+            session_id: SessionId::new("sess-1"),
+            state_since_ms: 1_000,
+            message_id: "om_msg_1".into(),
+            title: Some("Claude finished".into()),
+            sent_ms: 1_050,
+            escalated_ms: 601_050,
+        });
+        st.feishu_unread_inbox.push(FeishuUnreadInboxItem {
+            session_id: SessionId::new("sess-2"),
+            state_since_ms: 2_000,
+            message_id: "om_msg_2".into(),
+            title: None,
+            sent_ms: 2_050,
+            escalated_ms: 602_050,
+        });
+
+        let snap_json = serde_json::to_string(&st.persistent_snapshot()).unwrap();
+        let loaded: State = serde_json::from_str(&snap_json).unwrap();
+        assert_eq!(loaded.feishu_unread_inbox, st.feishu_unread_inbox);
     }
 }

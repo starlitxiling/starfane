@@ -141,6 +141,34 @@ function hostsDiffSig(list) {
     .join('\n');
 }
 
+function attentionDiffSig(list) {
+  return (list || [])
+    .map((a) => `${a?.kind || ''}|${a?.pipeline_id || ''}|${a?.session_id || ''}|${a?.review_id || ''}|${a?.since_ms || 0}|${a?.title || ''}`)
+    .sort()
+    .join('\n');
+}
+
+function hostBackupTriggerSig(hostsMapOrList, sessionsMap) {
+  const hostsArr = Array.isArray(hostsMapOrList)
+    ? hostsMapOrList
+    : [...(hostsMapOrList?.values?.() || [])];
+  const liveByHost = new Map();
+  const workingByHost = new Map();
+  for (const s of (sessionsMap?.values?.() || [])) {
+    if (!s || s.is_subagent || s.state === 'ended') continue;
+    const hid = hostOf(s);
+    liveByHost.set(hid, (liveByHost.get(hid) || 0) + 1);
+    if (s.state === 'working') {
+      workingByHost.set(hid, (workingByHost.get(hid) || 0) + 1);
+    }
+  }
+  return hostsArr
+    .filter((h) => h && h.id)
+    .map((h) => `${h.id}:${h.status || 'online'}:${h.session_count || 0}:${liveByHost.get(h.id) || 0}:${workingByHost.get(h.id) || 0}`)
+    .sort()
+    .join('|');
+}
+
 export function sessionNeedsLiveTail(s, tr) {
   if (!s) return false;
   if (['error', 'needs_permission', 'needs_input'].includes(s.state)) return true;
@@ -167,7 +195,7 @@ export async function syncStateSilent({ refreshActive = false } = {}) {
     const prevSig = sessionsDiffSig(S.sessions);
     const prevHostsSig = hostsDiffSig([...S.hosts.values()]);
     const prevPolSig = agentPoliciesDiffSig(S.agentPolicies);
-    const prevAttn = S.attention.length;
+    const prevAttnSig = attentionDiffSig(S.attention);
     const prevPipe = [...S.pipelines.values()].map((p) => `${p.id}:${p.status}:${p.updated_ms || 0}`).sort().join(',');
     const nextSessions = new Map();
     for (const s of st.sessions || []) {
@@ -195,11 +223,12 @@ export async function syncStateSilent({ refreshActive = false } = {}) {
     for (const p of st.pipelines || []) if (p && p.id) nextPipelines.set(p.id, p);
     const nextPipe = [...nextPipelines.values()].map((p) => `${p.id}:${p.status}:${p.updated_ms || 0}`).sort().join(',');
     const nextAttn = st.attention || [];
+    const nextAttnSig = attentionDiffSig(nextAttn);
     const notifyChanged = applyNotifiersSnapshot(st);
     const prevTodayTok = S.todayUsage?.total_tokens ?? null;
     S.todayUsage = st.today_usage || null;
     const nextTodayTok = S.todayUsage?.total_tokens ?? null;
-    const changed = prevSig !== nextSig || prevHostsSig !== nextHostsSig || prevPolSig !== nextPolSig || prevPipe !== nextPipe || prevAttn !== nextAttn.length || notifyChanged || prevTodayTok !== nextTodayTok;
+    const changed = prevSig !== nextSig || prevHostsSig !== nextHostsSig || prevPolSig !== nextPolSig || prevPipe !== nextPipe || prevAttnSig !== nextAttnSig || notifyChanged || prevTodayTok !== nextTodayTok;
     S.lastSeq = Math.max(S.lastSeq, st.event_seq || 0);
     if (st.terminal_font || st.has_user_term_font) applyTerminalFontConfig(st.terminal_font || '', !!st.has_user_term_font);
     if (changed) {
@@ -380,6 +409,25 @@ function isLeaseValid(lease, now = Date.now()) {
     && typeof lease.ts === 'number'
     && (now - lease.ts) <= SSE_LEASE_TTL_MS,
   );
+}
+
+let onSessionSeenBroadcast = null;
+
+/** Register a cross-tab listener invoked when another tab reports seeing a session turn. */
+export function setOnSessionSeenBroadcast(fn) {
+  onSessionSeenBroadcast = typeof fn === 'function' ? fn : null;
+}
+
+/** Broadcast a monotonic foreground read-receipt across tabs on `starfane_sse_v1`. */
+export function broadcastSessionSeen(sessionId, seenStateSinceMs) {
+  const sid = String(sessionId || '').trim();
+  if (!sid) return;
+  postSseMux({
+    kind: 'session_seen',
+    id: TAB_ID,
+    sid,
+    state_since_ms: Number(seenStateSinceMs) || 0,
+  });
 }
 
 function postSseMux(msg) {
@@ -629,6 +677,12 @@ function handleSseMuxMessage(ev) {
         || (S.lastSseAt > 0 && (now - S.lastSseAt) > 15000)
       ) {
         openLeaderEventSource();
+      }
+      return;
+    }
+    case 'session_seen': {
+      if (msg.id !== TAB_ID && typeof onSessionSeenBroadcast === 'function' && msg.sid) {
+        onSessionSeenBroadcast(String(msg.sid), Number(msg.state_since_ms) || 0);
       }
       return;
     }
@@ -1831,6 +1885,36 @@ export async function closeSessionApi(sessionId, { isSplitPane = false } = {}) {
       ? L(`已关闭窗格${suffix}`, `Closed pane${suffix}`)
       : L(`已关闭窗口${suffix}`, `Closed window${suffix}`);
   });
+}
+
+/** Best-effort silent POST reporting foreground Web view presence or turn read-receipt. */
+export async function markSessionSeenApi(sessionId, { seenStateSinceMs = null, watching = true, silent = true } = {}) {
+  const sid = String(sessionId || '').trim();
+  if (!sid) return null;
+  const seenMs = seenStateSinceMs != null ? Number(seenStateSinceMs) : 0;
+  const body = {
+    watching: Boolean(watching),
+    ...(Number.isFinite(seenMs) && seenMs > 0 ? { seen_state_since_ms: seenMs } : {}),
+  };
+  try {
+    const res = await api('POST', `/api/sessions/${encodeURIComponent(sid)}/seen`, body);
+    if (!watching && Number.isFinite(seenMs) && seenMs > 0 && S.attention.length) {
+      S.attention = S.attention.filter((a) => !(a.kind === 'feishu_unread' && a.session_id === sid));
+    }
+    return res;
+  } catch (e) {
+    if (!silent) throw e;
+    return null;
+  }
+}
+
+/** Dismiss all escalated unread Feishu notices from the Web Inbox without touching blockers or approvals. */
+export async function dismissAllFeishuUnreadApi() {
+  const res = await api('POST', '/api/attention/feishu-unread/dismiss-all', {});
+  if (S.attention.length) {
+    S.attention = S.attention.filter((a) => a.kind !== 'feishu_unread');
+  }
+  return res;
 }
 
 export async function loadHandoffs(sessionId) {

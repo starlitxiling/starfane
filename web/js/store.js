@@ -1073,6 +1073,7 @@ export function inboxItems() {
     blocked: 4,
     needs_human_finding: 5,
     delivery_unconfirmed: 6,
+    feishu_unread: 7,
   };
   return items.sort((a, b) => (prio[a.kind] ?? 9) - (prio[b.kind] ?? 9) || (a.since || 0) - (b.since || 0));
 }
