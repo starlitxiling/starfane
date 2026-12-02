@@ -297,6 +297,7 @@ export const APP = {
   patchTelemetryStrip: () => {},
   compactTranscript: () => {},
   collectUserPrompts: () => [],
+  collectSessionLinkedDocs: () => ({ docs: [], sig: '' }),
   jumpToPrompt: () => {},
   loadAll: async () => {},
   syncStateSilent: async () => {},

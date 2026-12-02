@@ -5,6 +5,7 @@
 //! character boundary), hydrates truncated AGY entries from sibling `transcript_full.jsonl`
 //! by `step_index`, and skips malformed lines without ever panicking.
 
+use super::linked_docs::{DocMatcherRegistry, LinkedDocRef};
 use super::metrics::{
     encode_claude_project_dir, file_identity, merge_metrics, resolve_codex_transcript_by_id_in,
     TelemetryFold,
@@ -17,6 +18,7 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 /// Hard cap on trailing bytes kept by legacy `read_tail_utf8` helper (8 MiB).
 #[cfg(test)]
@@ -201,10 +203,12 @@ pub struct TranscriptResponse {
     pub next_before: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub metrics: Option<SessionMetrics>,
+    #[serde(default)]
+    pub linked_docs: Vec<LinkedDocRef>,
 }
 
 impl TranscriptResponse {
-    fn none(metrics: Option<SessionMetrics>) -> Self {
+    pub(crate) fn none(metrics: Option<SessionMetrics>) -> Self {
         Self {
             source: "none".to_string(),
             transcript_path: None,
@@ -214,6 +218,7 @@ impl TranscriptResponse {
             start_seq: 0,
             next_before: None,
             metrics,
+            linked_docs: Vec::new(),
         }
     }
 }
@@ -1165,6 +1170,7 @@ impl TranscriptIndex {
         query: TranscriptQuery,
         session_metrics: Option<SessionMetrics>,
         now_ms: u64,
+        doc_registry: &DocMatcherRegistry,
     ) -> (TranscriptResponse, Option<SessionMetrics>) {
         let has_trailing_tools = !self.pending_tools.is_empty();
         let total = self.turns.len() + usize::from(has_trailing_tools);
@@ -1206,6 +1212,14 @@ impl TranscriptIndex {
 
         let (parsed_metrics, _, _) = self.telemetry.snapshot(now_ms);
         let metrics = merge_transcript_metrics(session_metrics, parsed_metrics.clone());
+        let trailing = has_trailing_tools.then(|| self.trailing_pending_tools_message());
+        let linked_docs = doc_registry.extract_from_messages(
+            self.turns
+                .iter()
+                .enumerate()
+                .map(|(i, t)| (i, &t.msg))
+                .chain(trailing.as_ref().map(|m| (self.turns.len(), m))),
+        );
 
         (
             TranscriptResponse {
@@ -1217,6 +1231,7 @@ impl TranscriptIndex {
                 start_seq,
                 next_before: has_more.then_some(start_seq),
                 metrics,
+                linked_docs,
             },
             parsed_metrics,
         )
@@ -1344,8 +1359,14 @@ impl TranscriptIndex {
         session_metrics: Option<SessionMetrics>,
         now_ms: u64,
     ) -> TranscriptResponse {
-        self.slice_page_with_parsed_metrics(path, query, session_metrics, now_ms)
-            .0
+        self.slice_page_with_parsed_metrics(
+            path,
+            query,
+            session_metrics,
+            now_ms,
+            &DocMatcherRegistry::default(),
+        )
+        .0
     }
 
     pub(crate) fn telemetry_snapshot(
@@ -1484,6 +1505,7 @@ pub struct TranscriptIndexCache {
     max_indices: usize,
     max_pages: usize,
     max_page_bytes: usize,
+    doc_registry: Arc<DocMatcherRegistry>,
     #[cfg(test)]
     stats: TranscriptCacheStats,
 }
@@ -1513,9 +1535,16 @@ impl TranscriptIndexCache {
             max_indices: max_indices.max(1),
             max_pages: max_pages.max(1),
             max_page_bytes: max_page_bytes.max(1024),
+            doc_registry: Arc::new(DocMatcherRegistry::default()),
             #[cfg(test)]
             stats: TranscriptCacheStats::default(),
         }
+    }
+
+    pub fn set_doc_registry(&mut self, reg: Arc<DocMatcherRegistry>) {
+        self.doc_registry = reg;
+        self.pages.clear();
+        self.page_bytes = 0;
     }
 
     /// Ensure `max_indices` stays above the active working set of live sessions + subagents
@@ -1759,9 +1788,15 @@ impl TranscriptIndexCache {
         {
             self.stats.page_misses += 1;
         }
+        let doc_registry = Arc::clone(&self.doc_registry);
         let idx = self.get_or_sync_canonical(agent, &key_path)?;
-        let (mut resp, parsed_metrics) =
-            idx.slice_page_with_parsed_metrics(&key_path, query, session_metrics, now_ms);
+        let (mut resp, parsed_metrics) = idx.slice_page_with_parsed_metrics(
+            &key_path,
+            query,
+            session_metrics,
+            now_ms,
+            &doc_registry,
+        );
         resp.transcript_path = Some(path.to_string_lossy().into_owned());
         self.insert_page(page_key, resp.clone(), parsed_metrics);
         Some(resp)
@@ -1876,41 +1911,68 @@ impl Core {
         if session.agent.is_shell() || claimed_by_other {
             return Ok(TranscriptResponse::none(None));
         }
-        if !session.is_local_host() {
-            let hid = starfane_proto::HostId::new(session.effective_host_id());
+        let hid = starfane_proto::HostId::new(session.effective_host_id());
+        let is_local_host = session.is_local_host();
+        let mut resp = if !is_local_host {
             if let Some(provider) = self.inner.remote_nodes.get(&hid).cloned() {
                 let remote_sid = sid
                     .as_str()
                     .strip_prefix(&format!("{}:", hid.as_str()))
                     .map(SessionId::new)
                     .unwrap_or_else(|| sid.clone());
-                return match provider.fetch_transcript(&remote_sid, &query).await {
-                    Ok(resp) => Ok(resp),
+                match provider.fetch_transcript(&remote_sid, &query).await {
+                    Ok(resp) => resp,
                     Err(e) if e.code == starfane_proto::ErrorCode::NotFound => {
-                        Ok(TranscriptResponse::none(session.metrics.clone()))
+                        TranscriptResponse::none(session.metrics.clone())
                     }
-                    Err(e) => Err(e),
+                    Err(e) => return Err(e),
+                }
+            } else {
+                TranscriptResponse::none(session.metrics.clone())
+            }
+        } else {
+            let core = self.clone();
+            let home_dir = self.effective_home_dir();
+            tokio::task::spawn_blocking(move || {
+                let Some(path) = resolve_transcript_path_with_home(home_dir.as_deref(), &session)
+                else {
+                    return TranscriptResponse::none(session.metrics.clone());
                 };
+                if core.is_legacy_transcript_pre_birth(&session, &path) {
+                    return TranscriptResponse::none(None);
+                }
+                let now_ms = starfane_proto::id::now_ms();
+                let mut tc = lock(&core.inner.transcript_index);
+                tc.get_page_or_sync(session.agent, &path, query, session.metrics.clone(), now_ms)
+                    .unwrap_or_else(|| TranscriptResponse::none(session.metrics.clone()))
+            })
+            .await
+            .map_err(|e| ApiError::internal(e.to_string()))?
+        };
+        if !self.inner.cfg.docs.enabled {
+            resp.linked_docs.clear();
+        } else {
+            if !is_local_host && resp.linked_docs.is_empty() && !resp.messages.is_empty() {
+                resp.linked_docs = self.inner.doc_registry.extract_from_messages(
+                    resp.messages
+                        .iter()
+                        .enumerate()
+                        .map(|(i, m)| (resp.start_seq + i, m)),
+                );
             }
-            return Ok(TranscriptResponse::none(session.metrics.clone()));
+            if !resp.linked_docs.is_empty() {
+                let now_ms = starfane_proto::id::now_ms();
+                let missing = self.inner.doc_title_cache.apply_and_collect_missing(
+                    &mut resp.linked_docs,
+                    &self.inner.doc_resolvers,
+                    now_ms,
+                );
+                if !missing.is_empty() {
+                    self.inner.doc_title_cache.spawn_resolve_missing(missing);
+                }
+            }
         }
-        let core = self.clone();
-        let home_dir = self.effective_home_dir();
-        tokio::task::spawn_blocking(move || {
-            let Some(path) = resolve_transcript_path_with_home(home_dir.as_deref(), &session)
-            else {
-                return TranscriptResponse::none(session.metrics.clone());
-            };
-            if core.is_legacy_transcript_pre_birth(&session, &path) {
-                return TranscriptResponse::none(None);
-            }
-            let now_ms = starfane_proto::id::now_ms();
-            let mut tc = lock(&core.inner.transcript_index);
-            tc.get_page_or_sync(session.agent, &path, query, session.metrics.clone(), now_ms)
-                .unwrap_or_else(|| TranscriptResponse::none(session.metrics.clone()))
-        })
-        .await
-        .map_err(|e| ApiError::internal(e.to_string()))
+        Ok(resp)
     }
 }
 

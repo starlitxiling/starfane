@@ -78,6 +78,11 @@ const EMBEDDED_ASSETS: &[(&str, &[u8], &str)] = &[
         "text/javascript; charset=utf-8",
     ),
     (
+        "js/linked_docs.js",
+        include_bytes!("../embedded/web/js/linked_docs.js"),
+        "text/javascript; charset=utf-8",
+    ),
+    (
         "js/api.js",
         include_bytes!("../embedded/web/js/api.js"),
         "text/javascript; charset=utf-8",

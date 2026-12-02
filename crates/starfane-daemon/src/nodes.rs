@@ -8133,16 +8133,7 @@ printf 'STAGED:%s\n' "$DST"
                 )
             };
             let Some(info) = lookup else {
-                return Ok(TranscriptResponse {
-                    source: "none".to_string(),
-                    transcript_path: None,
-                    messages: Vec::new(),
-                    has_more: false,
-                    total_messages: 0,
-                    start_seq: 0,
-                    next_before: None,
-                    metrics: None,
-                });
+                return Ok(TranscriptResponse::none(None));
             };
             if remote_home.is_empty() {
                 return Ok(TranscriptResponse {
@@ -8154,6 +8145,7 @@ printf 'STAGED:%s\n' "$DST"
                     start_seq: 0,
                     next_before: None,
                     metrics: info.metrics,
+                    linked_docs: Vec::new(),
                 });
             }
             RemoteTranscriptMirror::validate_remote_transcript_path(

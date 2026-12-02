@@ -6,6 +6,7 @@ mod delivery;
 pub(crate) mod discover;
 mod engine;
 mod ingest;
+pub(crate) mod linked_docs;
 pub(crate) mod metrics;
 pub(crate) mod models;
 pub(crate) mod quota;
@@ -140,6 +141,9 @@ pub(crate) struct Inner {
     pub slash_cache: Mutex<slash::SlashCache>,
     pub telemetry: Mutex<TelemetryCaches>,
     pub transcript_index: Arc<Mutex<transcript::TranscriptIndexCache>>,
+    pub(crate) doc_registry: Arc<linked_docs::DocMatcherRegistry>,
+    pub(crate) doc_resolvers: Vec<Arc<dyn linked_docs::DocTitleResolver>>,
+    pub(crate) doc_title_cache: Arc<linked_docs::DocTitleCache>,
     pub discovery_cache: Mutex<discover::DiscoveryScanCache>,
     pub(crate) usage_ledger: Mutex<usage::UsageLedger>,
     pub(crate) quota: Arc<quota::QuotaManager>,
@@ -415,7 +419,22 @@ impl Core {
         );
         let access_gate = AccessGate::from_config(&cfg.config.web);
         let notify_router = NotifyRouter::from_config(&cfg.config);
-        let transcript_index = Arc::new(Mutex::new(transcript::TranscriptIndexCache::default()));
+        let doc_registry = Arc::new(linked_docs::DocMatcherRegistry::from_config(
+            &cfg.config.docs,
+        ));
+        let mut doc_resolvers: Vec<Arc<dyn linked_docs::DocTitleResolver>> = Vec::new();
+        if let Some((lark_cli, profile)) = cfg.config.effective_feishu_doc_resolver() {
+            doc_resolvers.push(Arc::new(linked_docs::FeishuLarkCliResolver {
+                lark_cli,
+                profile,
+            }));
+        }
+        let doc_title_cache = Arc::new(linked_docs::DocTitleCache::default());
+        let transcript_index = Arc::new(Mutex::new({
+            let mut tc = transcript::TranscriptIndexCache::default();
+            tc.set_doc_registry(Arc::clone(&doc_registry));
+            tc
+        }));
         let usage_ledger = Mutex::new(usage::UsageLedger::load_from_store(&store));
         let remote_nodes = build_remote_providers_with_transcript_cache(
             &cfg.config.nodes,
@@ -552,6 +571,9 @@ impl Core {
                 slash_cache: Mutex::new(slash::SlashCache::default()),
                 telemetry: Mutex::new(TelemetryCaches::default()),
                 transcript_index,
+                doc_registry,
+                doc_resolvers,
+                doc_title_cache,
                 discovery_cache: Mutex::new(discover::DiscoveryScanCache::default()),
                 usage_ledger,
                 quota: Arc::new(quota::QuotaManager::new()),
@@ -4761,6 +4783,9 @@ pub(crate) fn build_core_with_mock_provider<P: NodeProvider + 'static>(
             slash_cache: Mutex::new(slash::SlashCache::default()),
             telemetry: Mutex::new(TelemetryCaches::default()),
             transcript_index: Arc::new(Mutex::new(transcript::TranscriptIndexCache::default())),
+            doc_registry: Arc::new(linked_docs::DocMatcherRegistry::default()),
+            doc_resolvers: Vec::new(),
+            doc_title_cache: Arc::new(linked_docs::DocTitleCache::default()),
             discovery_cache: Mutex::new(discover::DiscoveryScanCache::default()),
             usage_ledger: Mutex::new(usage::UsageLedger::load(&base.inner.state_dir)),
             quota: Arc::new(quota::QuotaManager::new()),
@@ -5095,6 +5120,9 @@ mod push_tests {
                 slash_cache: Mutex::new(slash::SlashCache::default()),
                 telemetry: Mutex::new(TelemetryCaches::default()),
                 transcript_index: Arc::new(Mutex::new(transcript::TranscriptIndexCache::default())),
+                doc_registry: Arc::new(linked_docs::DocMatcherRegistry::default()),
+                doc_resolvers: Vec::new(),
+                doc_title_cache: Arc::new(linked_docs::DocTitleCache::default()),
                 discovery_cache: Mutex::new(discover::DiscoveryScanCache::default()),
                 usage_ledger: Mutex::new(usage::UsageLedger::load(&base.inner.state_dir)),
                 quota: Arc::new(quota::QuotaManager::new()),
@@ -5578,6 +5606,9 @@ mod push_tests {
                 slash_cache: Mutex::new(slash::SlashCache::default()),
                 telemetry: Mutex::new(TelemetryCaches::default()),
                 transcript_index: Arc::new(Mutex::new(transcript::TranscriptIndexCache::default())),
+                doc_registry: Arc::new(linked_docs::DocMatcherRegistry::default()),
+                doc_resolvers: Vec::new(),
+                doc_title_cache: Arc::new(linked_docs::DocTitleCache::default()),
                 discovery_cache: Mutex::new(discover::DiscoveryScanCache::default()),
                 usage_ledger: Mutex::new(usage::UsageLedger::load(&base.inner.state_dir)),
                 quota: Arc::new(quota::QuotaManager::new()),
@@ -5907,6 +5938,9 @@ mod push_tests {
                 slash_cache: Mutex::new(slash::SlashCache::default()),
                 telemetry: Mutex::new(TelemetryCaches::default()),
                 transcript_index: Arc::new(Mutex::new(transcript::TranscriptIndexCache::default())),
+                doc_registry: Arc::new(linked_docs::DocMatcherRegistry::default()),
+                doc_resolvers: Vec::new(),
+                doc_title_cache: Arc::new(linked_docs::DocTitleCache::default()),
                 discovery_cache: Mutex::new(discover::DiscoveryScanCache::default()),
                 usage_ledger: Mutex::new(usage::UsageLedger::load(&base.inner.state_dir)),
                 quota: Arc::new(quota::QuotaManager::new()),

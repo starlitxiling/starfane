@@ -1,6 +1,7 @@
 // starfane web console — Right Inspection Drawer & Modals (Spawn, Pipeline, Auth, Rename Host, Close Window)
 import { AGENTS, AGENT_DISPLAY, NON_TMUX_GROUP, PLAYBOOK_STAGES, SEVERITIES, TOKEN_KEY, effortLabel } from './constants.js';
 import { L, getLang, localeTag } from './i18n.js';
+import { linkedDocsSig, renderLinkedDocRow } from './linked_docs.js';
 import {
   $,
   agentTag,
@@ -468,8 +469,14 @@ function computeDrawerSig(d) {
   if (d.kind === 'outline') {
     const s = S.sessions.get(d.sessionId) || currentSession();
     const prompts = s ? APP.collectUserPrompts(s) : [];
+    const docsRes = s ? APP.collectSessionLinkedDocs(s) : { docs: [], sig: '' };
     const lastP = prompts[prompts.length - 1];
-    return `outline|${lang}|${s?.session_id || ''}|${prompts.length}|${lastP?.idx ?? ''}:${lastP?.ts_ms ?? ''}`;
+    return `outline|${lang}|${s?.session_id || ''}|${prompts.length}|${lastP?.idx ?? ''}:${lastP?.ts_ms ?? ''}|${linkedDocsSig(docsRes.docs)}`;
+  }
+  if (d.kind === 'docs') {
+    const s = S.sessions.get(d.sessionId) || currentSession();
+    const docsRes = s ? APP.collectSessionLinkedDocs(s) : { docs: [], sig: '' };
+    return `docs|${lang}|${s?.session_id || ''}|${docsRes.sig}`;
   }
   if (d.kind === 'paste') {
     const list = UI.attachments.get(d.sessionId) || [];
@@ -548,6 +555,12 @@ export function renderDrawer() {
     title = L(`提问目录（${prompts.length}）`, `Prompt Outline (${prompts.length})`);
     sub = s ? sessionLabel(s) : '';
     body = s ? drawerOutline(s, prompts) : emptyState(L('会话不存在', 'Session Not Found'), L('该会话可能已被清理。', 'This session may have been cleaned up.'));
+  } else if (d.kind === 'docs') {
+    const s = S.sessions.get(d.sessionId) || currentSession();
+    const docsRes = s ? APP.collectSessionLinkedDocs(s) : { docs: [] };
+    title = L(`关联文档（${docsRes.docs.length}）`, `Linked Docs (${docsRes.docs.length})`);
+    sub = s ? sessionLabel(s) : '';
+    body = s ? drawerLinkedDocs(docsRes.docs) : emptyState(L('会话不存在', 'Session Not Found'), L('该会话可能已被清理。', 'This session may have been cleaned up.'));
   } else if (d.kind === 'paste') {
     const list = UI.attachments.get(d.sessionId) || [];
     const att = list.find((x) => x.id === d.attachmentId);
@@ -571,8 +584,26 @@ export function renderDrawer() {
   }
 }
 
+function drawerLinkedDocs(docs) {
+  if (!Array.isArray(docs) || !docs.length) {
+    return emptyState(
+      L('暂无关联文档', 'No Linked Docs'),
+      L('当前对话中尚未检测到协作文档链接。', 'No linked document URLs detected in this conversation yet.'),
+    );
+  }
+  return h('div', { class: 'docs-drawer-list' }, ...docs.map((d) => renderLinkedDocRow(d, { variant: 'drawer' })));
+}
+
 function drawerOutline(s, prompts) {
+  const docsRes = APP.collectSessionLinkedDocs(s);
+  const docsSection = docsRes.docs.length
+    ? h('div', { class: 'docs-drawer-sec' },
+      h('div', { class: 'docs-drawer-sec-head' },
+        span('docs-drawer-sec-title', L(`关联文档 · ${docsRes.docs.length}`, `Linked Docs · ${docsRes.docs.length}`))),
+      h('div', { class: 'docs-drawer-list' }, ...docsRes.docs.map((d) => renderLinkedDocRow(d, { variant: 'drawer' }))))
+    : null;
   if (!prompts.length) {
+    if (docsSection) return h('div', { class: 'stack-sm' }, docsSection);
     return emptyState(
       L('暂无提问记录', 'No Prompts Yet'),
       L('当前会话尚未检测到用户提问记录。', 'No user prompts detected in this session yet.'),
@@ -623,7 +654,7 @@ function drawerOutline(s, prompts) {
     return inp;
   })() : null;
   renderList();
-  return h('div', { class: 'stack-sm' }, filterInp, listEl);
+  return h('div', { class: 'stack-sm' }, docsSection, filterInp, listEl);
 }
 
 function drawerMetricsCard(m) {

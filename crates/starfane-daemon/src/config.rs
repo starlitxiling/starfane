@@ -298,6 +298,128 @@ pub struct FeishuConfig {
     #[serde(default)]
     pub mention_open_ids: Vec<String>,
 }
+
+fn default_doc_kind() -> String {
+    "doc".to_string()
+}
+
+/// Custom internal / self-hosted documentation domain rule under `[[docs.custom_domains]]`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CustomDocDomainConfig {
+    pub provider: String,
+    pub host: String,
+    pub path_prefix: String,
+    #[serde(default = "default_doc_kind")]
+    pub kind: String,
+    pub label: String,
+}
+
+impl Default for CustomDocDomainConfig {
+    fn default() -> Self {
+        Self {
+            provider: String::new(),
+            host: String::new(),
+            path_prefix: String::new(),
+            kind: default_doc_kind(),
+            label: String::new(),
+        }
+    }
+}
+
+/// Optional async title resolver settings for `[docs.feishu_resolver]`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FeishuDocResolverConfig {
+    /// `None` (default) = auto-enable only when `[feishu]` or an enabled `[[notifiers]] kind = "feishu"` exists;
+    /// `Some(true)` = always enable; `Some(false)` = never resolve titles via `lark-cli`.
+    pub enabled: Option<bool>,
+    pub lark_cli: String,
+    pub profile: String,
+}
+
+/// Provider-agnostic conversation-pinned document extraction & title resolution config (`[docs]`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DocsConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// Empty = all built-in + custom providers enabled; non-empty = allowlisted provider IDs.
+    pub providers: Vec<String>,
+    pub custom_domains: Vec<CustomDocDomainConfig>,
+    pub feishu_resolver: FeishuDocResolverConfig,
+}
+
+impl Default for DocsConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            providers: Vec::new(),
+            custom_domains: Vec::new(),
+            feishu_resolver: FeishuDocResolverConfig::default(),
+        }
+    }
+}
+
+impl DocsConfig {
+    pub fn validate(&self) -> Result<(), String> {
+        for (idx, p) in self.providers.iter().enumerate() {
+            let trimmed = p.trim();
+            if trimmed.is_empty()
+                || !trimmed
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+            {
+                return Err(format!(
+                    "invalid [docs].providers[{idx}] {p:?}: must match [A-Za-z0-9_-]+"
+                ));
+            }
+        }
+        for (idx, rule) in self.custom_domains.iter().enumerate() {
+            let host = rule.host.trim();
+            if host.is_empty()
+                || host.contains("://")
+                || host.contains('/')
+                || host.chars().any(char::is_whitespace)
+            {
+                return Err(format!(
+                    "invalid [[docs.custom_domains]][{idx}].host {:?}: must be hostname or *.suffix without scheme/path",
+                    rule.host
+                ));
+            }
+            let prov = rule.provider.trim();
+            if prov.is_empty()
+                || !prov
+                    .chars()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '_' | '-'))
+            {
+                return Err(format!(
+                    "invalid [[docs.custom_domains]][{idx}].provider {:?}: must be non-empty [a-z0-9_-]",
+                    rule.provider
+                ));
+            }
+            let kind = rule.kind.trim();
+            if !kind.is_empty()
+                && !kind
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+            {
+                return Err(format!(
+                    "invalid [[docs.custom_domains]][{idx}].kind {:?}: must match [A-Za-z0-9_-]+",
+                    rule.kind
+                ));
+            }
+            let pfx = rule.path_prefix.trim();
+            if pfx.contains("://") || pfx.contains("..") || pfx.chars().any(char::is_whitespace) {
+                return Err(format!(
+                    "invalid [[docs.custom_domains]][{idx}].path_prefix {:?}: must not contain scheme, whitespace, or '..'",
+                    rule.path_prefix
+                ));
+            }
+        }
+        Ok(())
+    }
+}
 impl Default for FeishuConfig {
     fn default() -> Self {
         FeishuConfig {
@@ -1350,6 +1472,7 @@ pub struct StarfaneConfig {
     pub notify: NotifyConfig,
     pub gate: GateSection,
     pub feishu: FeishuConfig,
+    pub docs: DocsConfig,
     pub paths: PathsConfig,
     #[serde(default)]
     pub sync: crate::sync::SyncConfig,
@@ -1382,6 +1505,7 @@ impl StarfaneConfig {
     pub fn validate(&self) -> Result<(), String> {
         self.web.validate()?;
         self.feishu.validate()?;
+        self.docs.validate()?;
         self.sync.validate()?;
         self.effective_sync_config().validate()?;
         self.tmux.backup.validate()?;
@@ -1496,6 +1620,44 @@ impl StarfaneConfig {
             starfane_proto::AgentKind::Shell => return "sh".to_string(),
         };
         non_empty(configured).unwrap_or_else(|| agent.as_str().to_string())
+    }
+
+    /// Resolve effective `(lark_cli_bin, optional_profile)` for Feishu doc title resolution,
+    /// returning `None` when `[docs]` is disabled, explicitly disabled, or auto mode sees no
+    /// enabled Feishu channel.
+    pub fn effective_feishu_doc_resolver(&self) -> Option<(String, Option<String>)> {
+        if !self.docs.enabled || self.docs.feishu_resolver.enabled == Some(false) {
+            return None;
+        }
+        let feishu_channel = if self.feishu.enabled {
+            Some((
+                non_empty(&self.feishu.lark_cli).unwrap_or_else(|| "lark-cli".to_string()),
+                None,
+            ))
+        } else {
+            self.notifiers
+                .iter()
+                .find(|n| n.enabled && n.kind == NotifierKind::Feishu)
+                .map(|n| {
+                    (
+                        non_empty(&n.lark_cli).unwrap_or_else(|| "lark-cli".to_string()),
+                        non_empty(&n.profile),
+                    )
+                })
+        };
+        let should_enable = match self.docs.feishu_resolver.enabled {
+            Some(true) => true,
+            Some(false) => false,
+            None => feishu_channel.is_some(),
+        };
+        if !should_enable {
+            return None;
+        }
+        let (fallback_cli, fallback_profile) =
+            feishu_channel.unwrap_or_else(|| ("lark-cli".to_string(), None));
+        let cli = non_empty(&self.docs.feishu_resolver.lark_cli).unwrap_or(fallback_cli);
+        let profile = non_empty(&self.docs.feishu_resolver.profile).or(fallback_profile);
+        Some((cli, profile))
     }
 }
 
@@ -2799,5 +2961,117 @@ zellij_bin = "zellij\nbad"
             toml::from_str("[notify]\nfeishu_unread_to_inbox_after_secs = 300\n").unwrap();
         cfg_custom.validate().unwrap();
         assert_eq!(cfg_custom.notify.feishu_unread_to_inbox_after_secs, 300);
+    }
+
+    #[test]
+    fn docs_config_validation_and_feishu_resolver_auto_modes() {
+        // Default auto mode: [docs].enabled = true, zero Feishu channels => resolver inactive.
+        let def_cfg: StarfaneConfig = toml::from_str("").unwrap();
+        def_cfg.validate().unwrap();
+        assert!(def_cfg.docs.enabled);
+        assert_eq!(def_cfg.effective_feishu_doc_resolver(), None);
+
+        // Auto mode picks up legacy [feishu] enabled = true.
+        let legacy_feishu: StarfaneConfig = toml::from_str(
+            r#"
+[feishu]
+enabled = true
+lark_cli = "/opt/bin/lark-cli"
+"#,
+        )
+        .unwrap();
+        legacy_feishu.validate().unwrap();
+        assert_eq!(
+            legacy_feishu.effective_feishu_doc_resolver(),
+            Some(("/opt/bin/lark-cli".to_string(), None))
+        );
+
+        // Auto mode picks up [[notifiers]] kind = "feishu" including profile.
+        let notifier_feishu: StarfaneConfig = toml::from_str(
+            r#"
+[[notifiers]]
+id = "work-lark"
+kind = "feishu"
+enabled = true
+profile = "corp"
+lark_cli = "lark-custom"
+chat_id = "oc_abc"
+"#,
+        )
+        .unwrap();
+        notifier_feishu.validate().unwrap();
+        assert_eq!(
+            notifier_feishu.effective_feishu_doc_resolver(),
+            Some(("lark-custom".to_string(), Some("corp".to_string())))
+        );
+
+        // Explicit feishu_resolver.enabled = true works even with no Feishu notifications configured.
+        let explicit_on: StarfaneConfig = toml::from_str(
+            r#"
+[docs.feishu_resolver]
+enabled = true
+lark_cli = "/usr/local/bin/lark-cli"
+profile = "personal"
+"#,
+        )
+        .unwrap();
+        explicit_on.validate().unwrap();
+        assert_eq!(
+            explicit_on.effective_feishu_doc_resolver(),
+            Some((
+                "/usr/local/bin/lark-cli".to_string(),
+                Some("personal".to_string())
+            ))
+        );
+
+        // Explicit feishu_resolver.enabled = false or docs.enabled = false suppresses resolver.
+        let explicit_off: StarfaneConfig = toml::from_str(
+            r#"
+[feishu]
+enabled = true
+[docs.feishu_resolver]
+enabled = false
+"#,
+        )
+        .unwrap();
+        explicit_off.validate().unwrap();
+        assert_eq!(explicit_off.effective_feishu_doc_resolver(), None);
+
+        // Custom domains + validation.
+        let custom_ok: StarfaneConfig = toml::from_str(
+            r#"
+[docs]
+providers = ["feishu", "wiki_internal"]
+[[docs.custom_domains]]
+provider = "wiki_internal"
+host = "*.corp.example.com"
+path_prefix = "/wiki"
+kind = "wiki"
+label = "内网 Wiki"
+"#,
+        )
+        .unwrap();
+        custom_ok.validate().unwrap();
+        assert_eq!(custom_ok.docs.custom_domains[0].label, "内网 Wiki");
+
+        let custom_bad_host: StarfaneConfig = toml::from_str(
+            r#"
+[[docs.custom_domains]]
+provider = "wiki"
+host = "https://wiki.corp.com"
+"#,
+        )
+        .unwrap();
+        assert!(custom_bad_host.validate().is_err());
+
+        let custom_bad_prov: StarfaneConfig = toml::from_str(
+            r#"
+[[docs.custom_domains]]
+provider = "BadProvider!"
+host = "wiki.corp.com"
+"#,
+        )
+        .unwrap();
+        assert!(custom_bad_prov.validate().is_err());
     }
 }

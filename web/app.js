@@ -65,6 +65,7 @@ import {
 } from './js/store.js';
 import { renderTop, syncConnTitle } from './js/topbar.js';
 import { viewInbox, viewPipelines, viewReviews } from './js/views.js';
+import { collectSessionLinkedDocs } from './js/linked_docs.js';
 import {
   ackSessionError,
   collectUserPrompts,
@@ -487,6 +488,7 @@ Object.assign(APP, {
   patchTelemetryStrip,
   compactTranscript,
   collectUserPrompts,
+  collectSessionLinkedDocs,
   jumpToPrompt,
   loadAll,
   syncStateSilent,

@@ -773,16 +773,7 @@ impl RemoteTranscriptMirror {
                     session_metrics.clone(),
                     now_ms,
                 )
-                .unwrap_or_else(|| TranscriptResponse {
-                    source: "none".to_string(),
-                    transcript_path: None,
-                    messages: Vec::new(),
-                    has_more: false,
-                    total_messages: 0,
-                    start_seq: 0,
-                    next_before: None,
-                    metrics: session_metrics,
-                });
+                .unwrap_or_else(|| TranscriptResponse::none(session_metrics));
             let (_, model, effort) = guard.sync_and_telemetry(agent, &sync.local_path, now_ms);
             (resp, model, effort)
         };
@@ -1112,16 +1103,7 @@ impl RemoteTranscriptMirror {
                     session_metrics.clone(),
                     now_ms,
                 )
-                .unwrap_or_else(|| TranscriptResponse {
-                    source: "none".to_string(),
-                    transcript_path: None,
-                    messages: Vec::new(),
-                    has_more: false,
-                    total_messages: 0,
-                    start_seq: 0,
-                    next_before: None,
-                    metrics: session_metrics,
-                });
+                .unwrap_or_else(|| TranscriptResponse::none(session_metrics));
             let (_, model, effort) = guard.sync_and_telemetry(agent, &sync.local_path, now_ms);
             (resp, model, effort)
         };

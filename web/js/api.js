@@ -50,7 +50,27 @@ import {
   upsertPipeline,
   upsertSession,
 } from './store.js';
+import { linkedDocsSig } from './linked_docs.js';
 import { applyTerminalFontConfig } from './terminal.js';
+
+const docTitleRefetchScheduled = new Set();
+
+function scheduleDocTitleRefetch(sessionId, linkedDocs) {
+  if (!sessionId || !Array.isArray(linkedDocs) || !linkedDocs.length) return;
+  const unresolved = linkedDocs
+    .filter((d) => !d.title && d.resolvable === true && d.token)
+    .map((d) => `${d.provider || 'feishu'}:${d.kind}:${d.token}`);
+  if (!unresolved.length) return;
+  const key = `${sessionId}|${unresolved.join(',')}`;
+  if (docTitleRefetchScheduled.has(key)) return;
+  docTitleRefetchScheduled.add(key);
+  if (docTitleRefetchScheduled.size > 256) docTitleRefetchScheduled.clear();
+  setTimeout(() => {
+    if (currentSession()?.session_id === sessionId) {
+      loadTranscript(sessionId, { silent: true });
+    }
+  }, 1800);
+}
 
 export class ApiError extends Error {
   constructor(code, message, status) {
@@ -1054,12 +1074,18 @@ export async function loadTranscript(sessionId, { silent = false, limit, all = f
     if (trReqSeq.get(sessionId) !== seq) return;
     const latestPrev = S.transcripts.get(sessionId) || prev;
     const msgs = Array.isArray(data?.messages) ? data.messages : [];
+    const rawLinkedDocs = Array.isArray(data?.linked_docs)
+      ? data.linked_docs
+      : (Array.isArray(data?.feishu_docs) ? data.feishu_docs : null);
+    const hasServerLinkedDocs = Array.isArray(rawLinkedDocs);
+    const linkedDocs = hasServerLinkedDocs ? rawLinkedDocs : [];
     const source = data?.source === 'transcript' && msgs.length > 0 ? 'transcript' : 'none';
     const hasMore = Boolean(data?.has_more);
     const totalMessages = Number.isFinite(data?.total_messages) ? data.total_messages : msgs.length;
     const startSeq = Number.isFinite(data?.start_seq) ? data.start_seq : Math.max(0, totalMessages - msgs.length);
     const nextBefore = Number.isFinite(data?.next_before) ? data.next_before : (hasMore ? startSeq : null);
     const now = Date.now();
+    scheduleDocTitleRefetch(sessionId, linkedDocs);
     const liveTail = typeof data?.live_tail === 'string' ? data.live_tail : latestPrev?.live_tail;
     const liveTailUpdatedMs = typeof data?.live_tail === 'string' ? now : (latestPrev?.liveTailUpdatedMs || 0);
     if (typeof data?.live_tail === 'string') setLiveTailEntry(sessionId, data.live_tail, now);
@@ -1091,14 +1117,21 @@ export async function loadTranscript(sessionId, { silent = false, limit, all = f
         if (same) {
           const hadStale = Boolean(prev.staleErr);
           const tailChanged = typeof data?.live_tail === 'string' && data.live_tail !== prev.live_tail;
+          const nextDocs = hasServerLinkedDocs ? linkedDocs : (prev.linkedDocs || []);
+          const docsChanged = linkedDocsSig(prev.linkedDocs) !== linkedDocsSig(nextDocs)
+            || Boolean(prev.hasServerLinkedDocs) !== hasServerLinkedDocs
+            || (hasServerLinkedDocs && prev.linkedDocsBaseLen !== totalMessages);
           prev.updatedMs = now;
           prev.staleErr = null;
+          prev.linkedDocs = nextDocs;
+          prev.hasServerLinkedDocs = hasServerLinkedDocs;
+          if (hasServerLinkedDocs) prev.linkedDocsBaseLen = totalMessages;
           if (typeof data?.live_tail === 'string') {
             prev.live_tail = liveTail;
             prev.liveTailUpdatedMs = liveTailUpdatedMs;
           }
           const optChanged = reconcileOptimisticTurns(sessionId, prev);
-          if (hadStale || optChanged || tailChanged) {
+          if (hadStale || optChanged || tailChanged || docsChanged) {
             if (!prefetch || isActive) APP.notifyOutputUpdated(sessionId);
           } else if (isActive) {
             APP.updateOutputClock(sessionId);
@@ -1116,6 +1149,9 @@ export async function loadTranscript(sessionId, { silent = false, limit, all = f
           source,
           transcriptPath: data?.transcript_path || prev.transcriptPath || null,
           messages: merged,
+          linkedDocs: hasServerLinkedDocs ? linkedDocs : (prev.linkedDocs || []),
+          hasServerLinkedDocs: hasServerLinkedDocs || Boolean(prev.hasServerLinkedDocs),
+          linkedDocsBaseLen: hasServerLinkedDocs ? totalMessages : (prev.linkedDocsBaseLen ?? null),
           hasMore: mergedHasMore,
           totalMessages: mergedTotal,
           startSeq: prevStart,
@@ -1153,12 +1189,16 @@ export async function loadTranscript(sessionId, { silent = false, limit, all = f
     }
 
     const nextHash = hashTranscriptPayload(source, startSeq, totalMessages, hasMore, msgs);
-    const changed = !latestPrev || latestPrev.state !== 'ok' || latestPrev.hash !== nextHash || Boolean(latestPrev.autoPollPaused) || Boolean(latestPrev.staleErr);
+    const docsChanged = linkedDocsSig(latestPrev?.linkedDocs) !== linkedDocsSig(linkedDocs);
+    const changed = !latestPrev || latestPrev.state !== 'ok' || latestPrev.hash !== nextHash || docsChanged || Boolean(latestPrev.autoPollPaused) || Boolean(latestPrev.staleErr);
     const nextEntry = {
       state: 'ok',
       source,
       transcriptPath: data?.transcript_path || null,
       messages: msgs,
+      linkedDocs,
+      hasServerLinkedDocs,
+      linkedDocsBaseLen: hasServerLinkedDocs ? totalMessages : null,
       hasMore,
       totalMessages,
       startSeq,
@@ -1249,8 +1289,14 @@ export async function loadEarlierTranscript(sessionId, step = TRANSCRIPT_PAGE_ST
     const data = await api('GET', `/api/sessions/${enc(sessionId)}/transcript${qs({ before: cursor, limit: step })}`);
     const older = Array.isArray(data?.messages) ? data.messages : [];
     const merged = [...older, ...prev.messages];
+    const rawLinkedDocs = Array.isArray(data?.linked_docs)
+      ? data.linked_docs
+      : (Array.isArray(data?.feishu_docs) ? data.feishu_docs : null);
+    const hasServerLinkedDocs = Array.isArray(rawLinkedDocs);
+    const linkedDocs = hasServerLinkedDocs ? rawLinkedDocs : (prev.linkedDocs || []);
     const hasMore = Boolean(data?.has_more);
     const totalMessages = Number.isFinite(data?.total_messages) ? Math.max(prev.totalMessages, data.total_messages) : merged.length;
+    const serverTotal = Number.isFinite(data?.total_messages) ? data.total_messages : totalMessages;
     const startSeq = Number.isFinite(data?.start_seq) ? data.start_seq : Math.max(0, cursor - older.length);
     const nextBefore = Number.isFinite(data?.next_before) ? data.next_before : (hasMore ? startSeq : null);
     const nextHash = hashTranscriptPayload(prev.source, startSeq, totalMessages, hasMore, merged);
@@ -1258,6 +1304,9 @@ export async function loadEarlierTranscript(sessionId, step = TRANSCRIPT_PAGE_ST
     setTranscriptEntry(sessionId, {
       ...prev,
       messages: merged,
+      linkedDocs,
+      hasServerLinkedDocs: hasServerLinkedDocs || Boolean(prev.hasServerLinkedDocs),
+      linkedDocsBaseLen: hasServerLinkedDocs ? serverTotal : (prev.linkedDocsBaseLen ?? null),
       hasMore,
       totalMessages,
       startSeq,

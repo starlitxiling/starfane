@@ -111,6 +111,7 @@ import {
   saveCollapsedGroups,
   saveCollapsedHosts,
   sessionLabel,
+  short,
   shortPaneId,
   sidebarSubMeta,
   sidebarWindowTitle,
@@ -130,9 +131,18 @@ import {
   parseTerminalTurns,
   renderChunkedTerminal,
 } from './terminal.js';
+import {
+  collectSessionLinkedDocs,
+  docsStackIconSvg,
+  externalArrowSvg,
+  linkedDocIconSvg,
+  linkedDocMeta,
+  renderLinkedDocRow,
+  shortDocTitle,
+} from './linked_docs.js';
 import { interactivePromptStateFor, isInteractivePromptSession, renderInteractivePromptBar } from './views.js';
 
-export { renderInteractivePromptBar };
+export { renderInteractivePromptBar, collectSessionLinkedDocs };
 
 const TIMELINE_CHUNK_SIZE = 20;
 const HOVER_PREFETCH_MS = 120;
@@ -143,7 +153,31 @@ const SIDEBAR_TABLET_MAX_W = 340;
 const SIDEBAR_MIN_W = 220;
 const SIDEBAR_MAX_W = 560;
 const composerDeliveryIssues = new Map();
+const docsRailExpanded = new Set();
+let docsPopOpenSid = null;
+let docsPopListenersBound = false;
 const SVG_NS = 'http://www.w3.org/2000/svg';
+
+function ensureDocsPopDismissListeners() {
+  if (docsPopListenersBound || typeof document === 'undefined') return;
+  docsPopListenersBound = true;
+  document.addEventListener('pointerdown', (e) => {
+    if (!docsPopOpenSid) return;
+    if (e.target instanceof Element && e.target.closest('.docs-float-wrap')) return;
+    docsPopOpenSid = null;
+    const s = currentSession();
+    const effMode = s?.agent === 'shell' ? 'raw' : UI.outputMode;
+    if (UI.wsShell && s) syncOutlineRail(UI.wsShell, s, effMode);
+  });
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && docsPopOpenSid) {
+      docsPopOpenSid = null;
+      const s = currentSession();
+      const effMode = s?.agent === 'shell' ? 'raw' : UI.outputMode;
+      if (UI.wsShell && s) syncOutlineRail(UI.wsShell, s, effMode);
+    }
+  });
+}
 
 function currentViewportWidth() {
   return (typeof window !== 'undefined' && window.innerWidth) || 1440;
@@ -676,11 +710,47 @@ function extractLiveTail(rawText, maxLines = LIVE_TAIL_LINES) {
   return lines.length > maxLines ? lines.slice(-maxLines).join('\n') : formatted;
 }
 
+function renderFloatDocPill(doc) {
+  const meta = linkedDocMeta(doc);
+  const shortTitle = shortDocTitle(doc, 18);
+  const tooltip = [doc?.title || meta.label, meta.label, doc?.url].filter(Boolean).join('\n');
+  return h('a', {
+    class: 'docs-float-pill',
+    href: doc.url,
+    target: '_blank',
+    rel: 'noopener noreferrer',
+    title: tooltip,
+  },
+  h('span', { class: `linked-doc-ico sm ${meta.cls}` }, linkedDocIconSvg(doc.kind, 12)),
+  h('span', { class: 'docs-float-title trunc' }, shortTitle),
+  span('linked-doc-ext', externalArrowSvg(11)));
+}
+
 function syncOutlineRail(W, s, effectiveMode) {
   if (!W || !s) return;
   const isShell = s.agent === 'shell';
   const cached = isShell ? { prompts: [], sig: 'empty' } : collectUserPromptsCached(s);
   const prompts = cached.prompts;
+  const docsCached = isShell ? { docs: [], sig: '' } : collectSessionLinkedDocs(s);
+  const linkedDocs = docsCached.docs;
+
+  const mobDocsBtn = W.mobDocsBtn || W.headEl?.querySelector('.ws-docs-mob-btn');
+  if (mobDocsBtn) {
+    const showMobDocs = linkedDocs.length > 0;
+    mobDocsBtn.classList.toggle('ws-hidden', !showMobDocs);
+    if (showMobDocs) {
+      const cntStr = String(linkedDocs.length);
+      if (mobDocsBtn.dataset.cnt !== cntStr) {
+        mobDocsBtn.dataset.cnt = cntStr;
+        const cntEl = mobDocsBtn.querySelector('.ws-docs-cnt');
+        if (cntEl) cntEl.textContent = cntStr;
+      }
+      const lbl = L(`查看关联文档（${linkedDocs.length}）`, `Open linked docs (${linkedDocs.length})`);
+      mobDocsBtn.setAttribute('aria-label', lbl);
+      mobDocsBtn.title = lbl;
+    }
+  }
+
   const showMobToc = effectiveMode === 'reading' && prompts.length > 0;
   const mobBtn = W.mobOutlineBtn || W.headEl?.querySelector('.ws-outline-mob-btn');
   if (mobBtn) {
@@ -697,7 +767,9 @@ function syncOutlineRail(W, s, effectiveMode) {
       mobBtn.title = lbl;
     }
   }
-  const railSig = `${s.session_id}|${effectiveMode}|${UI.outlineCollapsed ? 1 : 0}|${getLang()}|${cached.sig}`;
+
+  const railExpanded = docsRailExpanded.has(s.session_id) ? 1 : 0;
+  const railSig = `${s.session_id}|${effectiveMode}|${UI.outlineCollapsed ? 1 : 0}|${getLang()}|${cached.sig}|d:${docsCached.sig}|rx:${railExpanded}`;
   if (W.railSig !== railSig || (!UI.outlineCollapsed && prompts.length > 0 && effectiveMode === 'reading' && !W.rail?.isConnected)) {
     W.railSig = railSig;
     const showReopen = effectiveMode === 'reading' && prompts.length > 0 && UI.outlineCollapsed;
@@ -707,9 +779,49 @@ function syncOutlineRail(W, s, effectiveMode) {
       W.reopenBtn.textContent = L(`« 目录 (${prompts.length})`, `« Outline (${prompts.length})`);
     }
     if (W.rail) { W.rail.remove(); W.rail = null; }
-    const nextRail = outlineRailPane(s, prompts);
+    const nextRail = outlineRailPane(s, prompts, linkedDocs);
     if (nextRail) { W.rail = nextRail; W.bodySplit.appendChild(nextRail); }
   }
+
+  const railOpen = effectiveMode === 'reading' && prompts.length > 0 && !UI.outlineCollapsed;
+  const showFloatDocs = linkedDocs.length > 0 && !railOpen;
+  if (!showFloatDocs && docsPopOpenSid === s.session_id) {
+    docsPopOpenSid = null;
+  }
+  const popOpen = showFloatDocs && docsPopOpenSid === s.session_id;
+  const floatSig = showFloatDocs ? `${s.session_id}|${docsCached.sig}|${popOpen ? 1 : 0}|${getLang()}` : '';
+  if (W.floatSig !== floatSig && W.docsFloatSlot) {
+    W.floatSig = floatSig;
+    W.docsFloatSlot.classList.toggle('ws-hidden', !showFloatDocs);
+    if (!showFloatDocs) {
+      W.docsFloatSlot.replaceChildren();
+    } else if (linkedDocs.length <= 2) {
+      W.docsFloatSlot.replaceChildren(...linkedDocs.map((d) => renderFloatDocPill(d)));
+    } else {
+      const triggerBtn = h('button', {
+        type: 'button',
+        class: `docs-float-pill is-trigger${popOpen ? ' on' : ''}`,
+        'aria-expanded': popOpen ? 'true' : 'false',
+        title: L(`查看全部 ${linkedDocs.length} 个关联文档`, `Show all ${linkedDocs.length} linked docs`),
+        onclick: (e) => {
+          e.stopPropagation();
+          ensureDocsPopDismissListeners();
+          docsPopOpenSid = (docsPopOpenSid === s.session_id) ? null : s.session_id;
+          const curMode = s.agent === 'shell' ? 'raw' : UI.outputMode;
+          syncOutlineRail(W, s, curMode);
+        },
+      }, docsStackIconSvg(13), span(null, L(`文档 · ${linkedDocs.length}`, `Docs · ${linkedDocs.length}`)), span('docs-caret', popOpen ? '▴' : '▾'));
+      const pop = popOpen
+        ? h('div', { class: 'docs-float-pop', role: 'dialog', 'aria-label': L('本对话关联文档', 'Conversation Linked Docs') },
+          h('div', { class: 'docs-float-pop-head' },
+            span('docs-float-pop-title', L(`关联文档 · ${linkedDocs.length}`, `Linked Docs · ${linkedDocs.length}`))),
+          h('div', { class: 'docs-float-pop-list' }, ...linkedDocs.map((d) => renderLinkedDocRow(d, { variant: 'pop' }))))
+        : null;
+      W.docsFloatSlot.replaceChildren(renderFloatDocPill(linkedDocs[0]), triggerBtn, pop);
+    }
+  }
+  const showReopenNow = !W.reopenBtn.classList.contains('ws-hidden');
+  if (W.cornerDock) W.cornerDock.classList.toggle('ws-hidden', !showReopenNow && !showFloatDocs);
 }
 
 function syncInteractivePromptBar(W, s) {
@@ -1838,9 +1950,31 @@ function setOutlineCollapsed(val) {
   APP.rerender();
 }
 
-function outlineRailPane(s, prompts) {
+function outlineRailPane(s, prompts, linkedDocs = []) {
   if (UI.outputMode !== 'reading' || !prompts.length || UI.outlineCollapsed) return null;
   const fk = `pjump:${s.session_id}`;
+  const isExpanded = docsRailExpanded.has(s.session_id);
+  const railDocs = Array.isArray(linkedDocs) ? linkedDocs : [];
+  const shownDocs = isExpanded ? railDocs : railDocs.slice(0, 3);
+  const docsSecEl = railDocs.length
+    ? h('div', { class: 'linked-docs-rail-sec', 'data-cnt': String(railDocs.length) },
+      h('div', { class: 'linked-docs-rail-head' },
+        h('span', { class: 'linked-docs-rail-label' },
+          docsStackIconSvg(13),
+          span('linked-docs-rail-title', L(`关联文档 · ${railDocs.length}`, `Linked Docs · ${railDocs.length}`))),
+        railDocs.length > 3
+          ? btn(isExpanded ? L('收起', 'Less') : L(`+${railDocs.length - 3}`, `+${railDocs.length - 3}`), {
+            cls: 'ghost xs docs-rail-more-btn',
+            title: isExpanded ? L('只看最近 3 个文档', 'Show latest 3 docs') : L(`展开全部 ${railDocs.length} 个文档`, `Show all ${railDocs.length} docs`),
+            onclick: () => {
+              if (docsRailExpanded.has(s.session_id)) docsRailExpanded.delete(s.session_id);
+              else docsRailExpanded.add(s.session_id);
+              if (UI.wsShell) syncOutlineRail(UI.wsShell, s, UI.outputMode);
+            },
+          })
+          : null),
+      h('div', { class: 'linked-docs-rail-list' }, ...shownDocs.map((d) => renderLinkedDocRow(d, { variant: 'rail' }))))
+    : null;
   const listEl = h('div', { class: 'outline-list' });
   const itemByIdx = new Map();
   let railEl = null;
@@ -1880,6 +2014,7 @@ function outlineRailPane(s, prompts) {
     return inp;
   })() : null;
   railEl = h('aside', { class: 'outline-rail', 'aria-label': L('提问目录', 'Prompt Outline'), 'data-cnt': String(prompts.length) },
+    docsSecEl,
     h('div', { class: 'outline-head' },
       h('div', { class: 'outline-head-row' },
         span('outline-title', L(`提问目录 · ${prompts.length}`, `Prompts · ${prompts.length}`)),
@@ -2644,6 +2779,8 @@ export function createWorkspaceShell() {
     title: L('展开提问目录', 'Open prompt outline'),
     onclick: () => setOutlineCollapsed(false),
   });
+  const docsFloatSlot = h('div', { class: 'docs-float-wrap ws-hidden' });
+  const cornerDock = h('div', { class: 'ws-corner-dock ws-hidden' }, reopenBtn, docsFloatSlot);
   const vp = h('div', { class: 'term-viewport' });
   let scrollRaf = 0;
   vp.addEventListener('scroll', () => {
@@ -3171,7 +3308,7 @@ export function createWorkspaceShell() {
   const promptBarSlot = h('div', { class: 'prompt-dock-wrap ws-hidden' });
   const dock = h('div', { class: 'composer-dock' }, card);
   const comp = { dock, card, slashEl, readonlyHint, suspendBanner, modeBar, modeBtns, modeHint, deliveryAlertEl, renderDeliveryAlert, attachBar, mobToolsBar, mobMoreBtn, mobToolSlash, mobToolImg, mobToolFeature, mobToolDebug, directRow, ta, slashBtn, imgBtn, sendBtn, sendDeskLbl, pipeSlot, sid: null, agent: null, lastSel: null, syncTaMetrics };
-  const convCol = h('div', { class: 'ws-conv-col' }, reopenBtn, chatStage, promptBarSlot, dock);
+  const convCol = h('div', { class: 'ws-conv-col' }, cornerDock, chatStage, promptBarSlot, dock);
   const bodySplit = h('div', { class: 'ws-body-split' }, convCol);
   const emptyMain = emptyState(L('选择一个会话开始对话', 'Select a Session to Start'), L('从左侧点击任意正在运行的 tmux / Zellij 会话，即可查看实时终端并直接发送指令。', 'Pick any running tmux or Zellij session on the left to inspect output and send messages.'),
     h('div', { class: 'row', style: 'justify-content:center;margin-top:4px' },
@@ -3295,11 +3432,14 @@ export function createWorkspaceShell() {
     sideShowEnded,
     sideList,
     headEl,
+    mobDocsBtn: null,
     mobOutlineBtn: null,
     crumbEl,
     bodySplit,
     convCol,
+    cornerDock,
     reopenBtn,
+    docsFloatSlot,
     vp,
     latestBtn,
     promptBarSlot,
@@ -3307,6 +3447,7 @@ export function createWorkspaceShell() {
     comp,
     rail: null,
     railSig: '',
+    floatSig: '',
     promptBarSig: '',
     errBannerSig: '',
     sideHostMap: new Map(),
@@ -3580,6 +3721,14 @@ export function patchWorkspace(W) {
       buildMobCtxEl(s),
       showMobHost ? h('span', { class: 'ws-mob-host trunc' }, headHostLabel) : null,
       mobPctVal == null && !showMobHost ? h('span', { class: 'trunc' }, stateText(s.state)) : null));
+    const mobDocsBtn = h('button', {
+      type: 'button',
+      class: 'btn sm ws-docs-mob-btn ws-hidden',
+      'aria-label': L('关联文档', 'Linked docs'),
+      title: L('关联文档', 'Linked docs'),
+      onclick: () => APP.openDrawer('docs', { sessionId: s.session_id }),
+    }, docsStackIconSvg(15), span('ws-docs-cnt tabular', '0'));
+    W.mobDocsBtn = mobDocsBtn;
     const mobOutlineBtn = h('button', {
       type: 'button',
       class: 'btn sm ws-outline-mob-btn ws-hidden',
@@ -3691,6 +3840,7 @@ export function patchWorkspace(W) {
         deskSyncPill),
       h('div', { class: 'ws-head-right' },
         buildTelemetryStrip(s),
+        mobDocsBtn,
         mobOutlineBtn,
         viewToggle,
         mobModeBtn,
