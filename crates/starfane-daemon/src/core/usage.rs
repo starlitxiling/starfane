@@ -15,7 +15,7 @@ use super::metrics::{
     DailyTokenCounts,
 };
 use super::{id, lock, Core};
-use crate::store::write_private;
+use crate::store::Store;
 use serde::{Deserialize, Serialize};
 use starfane_proto::{
     AgentKind, DailyUsageBucket, SessionUsageRankItem, TokenUsageTotals, UsageSummaryResponse,
@@ -25,7 +25,6 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, UNIX_EPOCH};
 
 const USAGE_LEDGER_VERSION: u32 = 1;
-const USAGE_FILE_NAME: &str = "usage_daily.json";
 const USAGE_FLUSH_INTERVAL_MS: u64 = 15_000;
 const BACKFILL_DAYS: i64 = 35;
 const BACKFILL_MAX_FILES: usize = 1_500;
@@ -97,49 +96,57 @@ pub(crate) struct UsageLedgerData {
 }
 
 #[derive(Debug)]
+pub(crate) struct UsageFlushDelta {
+    pub tz_offset: Option<String>,
+    pub sources: Vec<(String, UsageSourceEntry)>,
+}
+
+#[derive(Debug)]
 pub(crate) struct UsageLedger {
-    path: PathBuf,
     data: UsageLedgerData,
-    dirty: bool,
+    dirty_keys: HashSet<String>,
+    tz_dirty: bool,
     last_flushed_ms: u64,
 }
 
 impl UsageLedger {
-    pub fn load(state_dir: &Path) -> Self {
-        let path = state_dir.join(USAGE_FILE_NAME);
+    pub fn load_from_store(store: &Store) -> Self {
         let (_, cur_tz) = local_tz_offset_info();
-        let data = match std::fs::read_to_string(&path) {
-            Ok(raw) => match serde_json::from_str::<UsageLedgerData>(&raw) {
-                Ok(mut parsed) => {
-                    if parsed.tz_offset.is_empty() {
-                        parsed.tz_offset = cur_tz;
-                    }
-                    parsed
+        let mut tz_dirty = false;
+        let data = match store.load_or_migrate_usage() {
+            Ok(Some(mut parsed)) => {
+                if parsed.tz_offset.is_empty() {
+                    parsed.tz_offset = cur_tz;
+                    tz_dirty = true;
                 }
-                Err(e) => {
-                    log::warn!(
-                        "usage ledger {} unreadable ({e}); rebuilding",
-                        path.display()
-                    );
-                    UsageLedgerData {
-                        v: USAGE_LEDGER_VERSION,
-                        tz_offset: cur_tz,
-                        sources: HashMap::new(),
-                    }
-                }
-            },
-            Err(_) => UsageLedgerData {
+                parsed
+            }
+            Ok(None) => UsageLedgerData {
                 v: USAGE_LEDGER_VERSION,
                 tz_offset: cur_tz,
                 sources: HashMap::new(),
             },
+            Err(e) => {
+                log::warn!("usage ledger db unreadable ({e}); rebuilding in memory");
+                UsageLedgerData {
+                    v: USAGE_LEDGER_VERSION,
+                    tz_offset: cur_tz,
+                    sources: HashMap::new(),
+                }
+            }
         };
         Self {
-            path,
             data,
-            dirty: false,
+            dirty_keys: HashSet::new(),
+            tz_dirty,
             last_flushed_ms: 0,
         }
+    }
+
+    #[cfg(test)]
+    pub fn load(state_dir: &Path) -> Self {
+        let store = Store::new(state_dir.to_path_buf());
+        Self::load_from_store(&store)
     }
 
     pub fn tz_mismatch(&self) -> bool {
@@ -165,13 +172,13 @@ impl UsageLedger {
         let (_, cur_tz) = local_tz_offset_info();
         if self.data.tz_offset != cur_tz {
             self.data.tz_offset = cur_tz;
-            self.dirty = true;
+            self.tz_dirty = true;
         }
         if self.data.sources.get(&source_key) == Some(&entry) {
             return false;
         }
-        self.data.sources.insert(source_key, entry);
-        self.dirty = true;
+        self.data.sources.insert(source_key.clone(), entry);
+        self.dirty_keys.insert(source_key);
         true
     }
 
@@ -187,7 +194,7 @@ impl UsageLedger {
         let (_, cur_tz) = local_tz_offset_info();
         if self.data.tz_offset != cur_tz {
             self.data.tz_offset = cur_tz;
-            self.dirty = true;
+            self.tz_dirty = true;
         }
         match self.data.sources.get_mut(&upd.source_key) {
             Some(existing) => {
@@ -237,7 +244,7 @@ impl UsageLedger {
                     }
                 }
                 if changed {
-                    self.dirty = true;
+                    self.dirty_keys.insert(upd.source_key);
                 }
                 changed
             }
@@ -252,7 +259,7 @@ impl UsageLedger {
                     },
                 );
                 self.data.sources.insert(
-                    upd.source_key,
+                    upd.source_key.clone(),
                     UsageSourceEntry {
                         agent: upd.agent,
                         session_id: upd.session_id,
@@ -264,7 +271,7 @@ impl UsageLedger {
                         daily,
                     },
                 );
-                self.dirty = true;
+                self.dirty_keys.insert(upd.source_key);
                 true
             }
         }
@@ -458,8 +465,8 @@ impl UsageLedger {
         }
     }
 
-    fn take_flush_payload(&mut self, force: bool, now_ms: u64) -> Option<(PathBuf, String)> {
-        if !self.dirty {
+    pub(crate) fn take_flush_delta(&mut self, force: bool, now_ms: u64) -> Option<UsageFlushDelta> {
+        if self.dirty_keys.is_empty() && !self.tz_dirty {
             return None;
         }
         if !force
@@ -468,14 +475,30 @@ impl UsageLedger {
         {
             return None;
         }
-        let body = serde_json::to_string(&self.data).ok()?;
-        self.dirty = false;
+        let tz_offset = if self.tz_dirty {
+            self.tz_dirty = false;
+            Some(self.data.tz_offset.clone())
+        } else {
+            None
+        };
+        let keys: Vec<String> = self.dirty_keys.drain().collect();
+        let mut sources = Vec::with_capacity(keys.len());
+        for k in keys {
+            if let Some(entry) = self.data.sources.get(&k) {
+                sources.push((k, entry.clone()));
+            }
+        }
         self.last_flushed_ms = now_ms;
-        Some((self.path.clone(), body))
+        Some(UsageFlushDelta { tz_offset, sources })
     }
 
-    fn restore_dirty(&mut self) {
-        self.dirty = true;
+    pub(crate) fn restore_dirty_delta(&mut self, delta: UsageFlushDelta) {
+        if delta.tz_offset.is_some() {
+            self.tz_dirty = true;
+        }
+        for (k, _) in delta.sources {
+            self.dirty_keys.insert(k);
+        }
     }
 }
 
@@ -787,33 +810,54 @@ impl Core {
 
     pub(crate) async fn flush_usage_async(&self) {
         let now_ms = id::now_ms();
-        let payload = lock(&self.inner.usage_ledger).take_flush_payload(false, now_ms);
-        let Some((path, body)) = payload else {
+        let Some(delta) = lock(&self.inner.usage_ledger).take_flush_delta(false, now_ms) else {
             return;
         };
+        let restore_tz = delta.tz_offset.is_some();
+        let restore_keys: Vec<String> = delta.sources.iter().map(|(k, _)| k.clone()).collect();
         let core = self.clone();
-        let res = tokio::task::spawn_blocking(move || write_private(&path, body.as_bytes())).await;
+        let store = self.inner.store.clone();
+        let res = tokio::task::spawn_blocking(move || {
+            store.flush_usage_delta(delta.tz_offset.as_deref(), &delta.sources)
+        })
+        .await;
         match res {
             Ok(Ok(())) => {}
             Ok(Err(e)) => {
                 log::warn!("usage ledger write failed: {e}");
-                lock(&core.inner.usage_ledger).restore_dirty();
+                let mut l = lock(&core.inner.usage_ledger);
+                if restore_tz {
+                    l.tz_dirty = true;
+                }
+                for k in restore_keys {
+                    l.dirty_keys.insert(k);
+                }
             }
             Err(e) => {
                 log::warn!("usage ledger write task failed: {e}");
-                lock(&core.inner.usage_ledger).restore_dirty();
+                let mut l = lock(&core.inner.usage_ledger);
+                if restore_tz {
+                    l.tz_dirty = true;
+                }
+                for k in restore_keys {
+                    l.dirty_keys.insert(k);
+                }
             }
         }
     }
 
     pub(crate) fn flush_usage_sync(&self) {
         let now_ms = id::now_ms();
-        let payload = lock(&self.inner.usage_ledger).take_flush_payload(true, now_ms);
-        if let Some((path, body)) = payload {
-            if let Err(e) = write_private(&path, body.as_bytes()) {
-                log::warn!("usage ledger sync write failed: {e}");
-                lock(&self.inner.usage_ledger).restore_dirty();
-            }
+        let Some(delta) = lock(&self.inner.usage_ledger).take_flush_delta(true, now_ms) else {
+            return;
+        };
+        if let Err(e) = self
+            .inner
+            .store
+            .flush_usage_delta(delta.tz_offset.as_deref(), &delta.sources)
+        {
+            log::warn!("usage ledger sync write failed: {e}");
+            lock(&self.inner.usage_ledger).restore_dirty_delta(delta);
         }
     }
 
@@ -1037,8 +1081,12 @@ mod tests {
                     daily: d,
                 },
             ));
-            let (path, body) = ledger.take_flush_payload(true, now_ms).unwrap();
-            write_private(&path, body.as_bytes()).unwrap();
+            let store = Store::new(dir.clone());
+            let delta = ledger.take_flush_delta(true, now_ms).unwrap();
+            assert_eq!(delta.sources.len(), 1);
+            store
+                .flush_usage_delta(delta.tz_offset.as_deref(), &delta.sources)
+                .unwrap();
         }
 
         let reloaded = UsageLedger::load(&dir);
@@ -1088,6 +1136,50 @@ mod tests {
             Some("codex-019abcde".to_string())
         );
 
+        // Verify legacy usage_daily.json migration on fresh state_dir.
+        let leg_dir = std::env::temp_dir().join(format!("starfane-usage-leg-{}", id::new_id("U")));
+        std::fs::create_dir_all(&leg_dir).unwrap();
+        let mut leg_daily = BTreeMap::new();
+        leg_daily.insert(
+            today.clone(),
+            DailyTokenCounts {
+                input_tokens: 777,
+                output_tokens: 123,
+                cache_read_tokens: 55,
+            },
+        );
+        let mut leg_sources = HashMap::new();
+        leg_sources.insert(
+            "/tmp/legacy.jsonl".to_string(),
+            UsageSourceEntry {
+                agent: AgentKind::Agy,
+                session_id: "leg-1".into(),
+                label: Some("leg".into()),
+                model: Some("gemini-4".into()),
+                file_len: 10,
+                mtime_ns: 20,
+                last_active_ms: now_ms,
+                daily: leg_daily,
+            },
+        );
+        let leg_json = UsageLedgerData {
+            v: USAGE_LEDGER_VERSION,
+            tz_offset: "+08:00".into(),
+            sources: leg_sources,
+        };
+        std::fs::write(
+            leg_dir.join("usage_daily.json"),
+            serde_json::to_string(&leg_json).unwrap(),
+        )
+        .unwrap();
+        let migrated = UsageLedger::load(&leg_dir);
+        let mig_sum = migrated.build_summary(7, now_ms, &HashMap::new(), &HashMap::new());
+        assert_eq!(mig_sum.today.total_tokens, 900);
+        assert_eq!(mig_sum.today.cache_read_tokens, 55);
+        assert!(leg_dir.join("starfane.db").is_file());
+        assert!(leg_dir.join("usage_daily.json").is_file());
+
         let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&leg_dir);
     }
 }

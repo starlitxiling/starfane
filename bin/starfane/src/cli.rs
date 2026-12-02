@@ -674,8 +674,21 @@ fn doctor(ctx: &Ctx) -> R<()> {
                 ),
                 fix_hint: None,
             });
-            let backups =
-                starfane_tmux::list_snapshots(&paths::tmux_backups_dir()).unwrap_or_default();
+            let backups = {
+                let db_path = paths::state_dir().join(starfane_daemon::db::DB_FILE_NAME);
+                let db_list = if db_path.is_file() {
+                    starfane_daemon::store::Store::new(paths::state_dir())
+                        .list_tmux_snapshots("local")
+                        .unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
+                if !db_list.is_empty() {
+                    db_list
+                } else {
+                    starfane_tmux::list_snapshots(&paths::tmux_backups_dir()).unwrap_or_default()
+                }
+            };
             findings.push(starfane_adapters::DoctorFinding {
                 id: "tmux.backup".into(),
                 agent: None,
@@ -1547,51 +1560,16 @@ fn tmux_cmd(ctx: &Ctx, cmd: TmuxCmd) -> R<()> {
                     Err(e) => eprintln!("warning: zellij backup skipped: {e}"),
                 }
             }
-            let dir = paths::tmux_backups_dir();
-            let out = if !force && snap.sessions.is_empty() && snap.zellij_sessions.is_empty() {
-                if let Ok(Some((latest_path, prev))) = starfane_tmux::load_latest_snapshot(&dir) {
-                    if !prev.sessions.is_empty() || !prev.zellij_sessions.is_empty() {
-                        starfane_tmux::BackupSaveOutcome {
-                            saved: false,
-                            skipped_reason: Some("empty_live_preserves_existing".into()),
-                            path: None,
-                            latest_path,
-                            session_count: prev.sessions.len(),
-                            window_count: prev.window_count(),
-                            pane_count: prev.pane_count(),
-                            resumable_agent_count: prev.resumable_agent_count(),
-                            suspended_agent_count: prev.suspended_agent_count(),
-                            active_agent_count: prev.active_agent_count(),
-                            non_resumable_agent_count: prev.non_resumable_agent_count(),
-                            zellij_session_count: prev.zellij_sessions.len(),
-                        }
-                    } else {
-                        starfane_tmux::save_snapshot_to_dir(
-                            &dir,
-                            &snap,
-                            cfg.tmux.backup.max_snapshots,
-                            force,
-                        )
-                        .map_err(|e| err(format!("save snapshot: {e}")))?
-                    }
-                } else {
-                    starfane_tmux::save_snapshot_to_dir(
-                        &dir,
-                        &snap,
-                        cfg.tmux.backup.max_snapshots,
-                        force,
-                    )
-                    .map_err(|e| err(format!("save snapshot: {e}")))?
-                }
-            } else {
-                starfane_tmux::save_snapshot_to_dir(
-                    &dir,
-                    &snap,
-                    cfg.tmux.backup.max_snapshots,
-                    force,
-                )
-                .map_err(|e| err(format!("save snapshot: {e}")))?
-            };
+            let store = starfane_daemon::store::Store::new(paths::state_dir());
+            store
+                .ensure_dirs()
+                .map_err(|e| err(format!("init store: {e}")))?;
+            store
+                .migrate_legacy_tmux_backups_if_needed(cfg.tmux.backup.max_snapshots)
+                .map_err(|e| err(format!("migrate legacy tmux backups: {e}")))?;
+            let out = store
+                .save_tmux_snapshot_with_guard("local", &snap, cfg.tmux.backup.max_snapshots, force)
+                .map_err(|e| err(format!("save snapshot: {e}")))?;
             if ctx.json {
                 print_json(&serde_json::to_value(&out).unwrap_or_default());
             } else {
@@ -1639,25 +1617,69 @@ fn tmux_cmd(ctx: &Ctx, cmd: TmuxCmd) -> R<()> {
             }
             let cfg = load_config()?;
             let dir = paths::tmux_backups_dir();
+            let store = starfane_daemon::store::Store::new(paths::state_dir());
+            let db_exists = store.db_path().is_file();
+            let load_disk = |resolved: PathBuf| -> Result<(PathBuf, starfane_tmux::TmuxBackupSnapshot), CliError> {
+                let s = starfane_tmux::load_snapshot_file(&resolved)
+                    .map_err(|e| err(format!("load {}: {e}", resolved.display())))?;
+                Ok((resolved, s))
+            };
             let (snap_path, snap) = match file {
                 Some(p) => {
-                    let resolved = if p.is_absolute() || p.components().count() > 1 {
-                        p
+                    let raw = p.to_string_lossy().into_owned();
+                    if let Some((loc_host, file_name)) =
+                        starfane_daemon::db::parse_db_snapshot_locator(&raw)
+                    {
+                        if loc_host != "local" {
+                            return Err(err(format!(
+                                "offline restore only supports local snapshots, got host {loc_host}"
+                            )));
+                        }
+                        if !db_exists {
+                            return Err(err(format!("tmux backup not found: {raw}")));
+                        }
+                        store
+                            .load_tmux_snapshot_by_name(&loc_host, &file_name)
+                            .map_err(|e| err(format!("load {raw}: {e}")))?
+                            .ok_or_else(|| err(format!("tmux backup not found: {raw}")))?
+                    } else if !p.is_absolute() && p.components().count() == 1 && db_exists {
+                        match store
+                            .load_tmux_snapshot_by_name("local", &raw)
+                            .map_err(|e| err(format!("load {raw}: {e}")))?
+                        {
+                            Some(found) => found,
+                            None => load_disk(dir.join(p))?,
+                        }
                     } else {
-                        dir.join(p)
-                    };
-                    let s = starfane_tmux::load_snapshot_file(&resolved)
-                        .map_err(|e| err(format!("load {}: {e}", resolved.display())))?;
-                    (resolved, s)
+                        let resolved = if p.is_absolute() || p.components().count() > 1 {
+                            p
+                        } else {
+                            dir.join(p)
+                        };
+                        load_disk(resolved)?
+                    }
                 }
-                None => starfane_tmux::load_latest_snapshot(&dir)
-                    .map_err(|e| err(format!("load latest snapshot: {e}")))?
-                    .ok_or_else(|| {
-                        err(format!(
-                            "no tmux backup snapshot found under {}",
-                            dir.display()
-                        ))
-                    })?,
+                None => {
+                    let db_hit = if db_exists {
+                        store
+                            .load_latest_tmux_snapshot("local")
+                            .map_err(|e| err(format!("load latest snapshot: {e}")))?
+                    } else {
+                        None
+                    };
+                    match db_hit {
+                        Some(found) => found,
+                        None => starfane_tmux::load_latest_snapshot(&dir)
+                            .map_err(|e| err(format!("load latest snapshot: {e}")))?
+                            .ok_or_else(|| {
+                                err(format!(
+                                    "no tmux backup snapshot found in {} or {}",
+                                    store.db_path().display(),
+                                    dir.display()
+                                ))
+                            })?,
+                    }
+                }
             };
             let tmux = offline_tmux(&cfg);
             let zellij = offline_zellij(&cfg);
@@ -1757,15 +1779,32 @@ fn tmux_cmd(ctx: &Ctx, cmd: TmuxCmd) -> R<()> {
                 Err(e) if requires_daemon => return Err(e.into()),
                 Err(_) => {}
             }
+            let store = starfane_daemon::store::Store::new(paths::state_dir());
             let dir = paths::tmux_backups_dir();
-            let list = starfane_tmux::list_snapshots(&dir)
-                .map_err(|e| err(format!("list snapshots: {e}")))?;
+            let list = if store.db_path().is_file() {
+                let db_list = store
+                    .list_tmux_snapshots("local")
+                    .map_err(|e| err(format!("list snapshots: {e}")))?;
+                if !db_list.is_empty() {
+                    db_list
+                } else {
+                    starfane_tmux::list_snapshots(&dir)
+                        .map_err(|e| err(format!("list snapshots: {e}")))?
+                }
+            } else {
+                starfane_tmux::list_snapshots(&dir)
+                    .map_err(|e| err(format!("list snapshots: {e}")))?
+            };
             if ctx.json {
                 print_json(&serde_json::to_value(&list).unwrap_or_default());
                 return Ok(());
             }
             if list.is_empty() {
-                println!("no tmux snapshots under {}", dir.display());
+                println!(
+                    "no tmux snapshots under {} or {}",
+                    store.db_path().display(),
+                    dir.display()
+                );
                 return Ok(());
             }
             for line in format_backups_table(&list) {

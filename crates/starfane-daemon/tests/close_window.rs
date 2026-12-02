@@ -305,11 +305,12 @@ async fn close_single_pane_window_kills_pane_marks_ended_persists_and_emits_sse(
         "expected immediate SSE attention clear event"
     );
 
-    // 4. Snapshot persisted on disk (`<state_dir>/state.json`) immediately!
-    let persisted: Value =
-        serde_json::from_str(&std::fs::read_to_string(state_dir.join("state.json")).unwrap())
-            .unwrap();
-    assert_eq!(persisted["sessions"]["s-target"]["state"], "ended");
+    // 4. Snapshot persisted in SQLite (`<state_dir>/starfane.db`) immediately!
+    assert!(state_dir.join(starfane_daemon::db::DB_FILE_NAME).is_file());
+    let persisted_state = starfane_daemon::store::Store::new(state_dir.clone())
+        .db_session_state("s-target")
+        .unwrap();
+    assert_eq!(persisted_state.as_deref(), Some("ended"));
 
     // 5. Re-closing an already-closed pane is idempotent (`200 OK`).
     let (status2, _, body2) = raw_http(

@@ -112,7 +112,7 @@ pub(crate) struct FeishuP2pFallbackBinding {
     pub updated_ms: u64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub(crate) struct FeishuUnreadInboxItem {
     pub session_id: SessionId,
     pub state_since_ms: u64,

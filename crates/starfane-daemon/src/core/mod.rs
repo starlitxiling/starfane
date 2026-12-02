@@ -41,6 +41,8 @@ use tokio::sync::{broadcast, mpsc, oneshot, watch, Notify};
 
 const SNAPSHOT_INTERVAL: Duration = Duration::from_secs(3);
 const SPOOL_INTERVAL: Duration = Duration::from_secs(5);
+const MAINTENANCE_INITIAL_DELAY: Duration = Duration::from_secs(10);
+const MAINTENANCE_INTERVAL: Duration = Duration::from_secs(6 * 3600);
 const DISCOVER_INTERVAL: Duration = Duration::from_secs(3);
 const REMOTE_SYNC_BUSY_FAST_INTERVAL: Duration = Duration::from_secs(3);
 const REMOTE_SYNC_BUSY_SLOW_INTERVAL: Duration = Duration::from_secs(5);
@@ -303,17 +305,26 @@ impl Core {
     pub fn new(cfg: &DaemonConfig) -> Result<Core, DaemonError> {
         let store = Store::new(cfg.state_dir.clone());
         store.ensure_dirs()?;
-        let mut state: State = match store.load_snapshot::<State>() {
+        let mut state: State = match store.load_state() {
             Ok(Some(s)) => s,
             Ok(None) => State::default(),
-            Err(e) => {
-                // Keep the corrupt file for inspection and start fresh.
+            Err(e) if store.snapshot_path().exists() && store.load_snapshot::<State>().is_err() => {
+                // Keep the corrupt legacy file for inspection and start fresh.
                 let bad = store.snapshot_path().with_extension("corrupt.json");
                 log::error!("snapshot unreadable ({e}); moved to {}", bad.display());
                 std::fs::rename(store.snapshot_path(), &bad)?;
                 State::default()
             }
+            Err(e) => return Err(e.into()),
         };
+        if let Err(e) = store.migrate_legacy_audit_if_needed() {
+            log::warn!("legacy audit migration skipped: {e}");
+        }
+        if let Err(e) =
+            store.migrate_legacy_tmux_backups_if_needed(cfg.config.tmux.backup.max_snapshots)
+        {
+            log::warn!("legacy tmux backup migration skipped: {e}");
+        }
         let startup_now = id::now_ms();
         // Purge legacy Codex memory/suggestion probes, stale CwdMatch hijackers on claimed panes,
         // and >24h Ended non-pipeline sessions from snapshots loaded at startup.
@@ -405,7 +416,7 @@ impl Core {
         let access_gate = AccessGate::from_config(&cfg.config.web);
         let notify_router = NotifyRouter::from_config(&cfg.config);
         let transcript_index = Arc::new(Mutex::new(transcript::TranscriptIndexCache::default()));
-        let usage_ledger = Mutex::new(usage::UsageLedger::load(&cfg.state_dir));
+        let usage_ledger = Mutex::new(usage::UsageLedger::load_from_store(&store));
         let remote_nodes = build_remote_providers_with_transcript_cache(
             &cfg.config.nodes,
             &cfg.state_dir,
@@ -3750,7 +3761,7 @@ impl Core {
         self.inner.dirty.store(false, Ordering::SeqCst);
         let snap = lock(&self.inner.state).persistent_snapshot();
         let store = self.inner.store.clone();
-        let res = tokio::task::spawn_blocking(move || store.save_snapshot(&snap)).await;
+        let res = tokio::task::spawn_blocking(move || store.save_state_snapshot(&snap)).await;
         self.inner.snapshot_in_flight.store(false, Ordering::SeqCst);
         match res {
             Ok(Ok(())) => {}
@@ -3770,7 +3781,7 @@ impl Core {
             return;
         }
         let snap = lock(&self.inner.state).persistent_snapshot();
-        if let Err(e) = self.inner.store.save_snapshot(&snap) {
+        if let Err(e) = self.inner.store.save_state_snapshot(&snap) {
             log::error!("snapshot write failed: {e}");
             self.inner.dirty.store(true, Ordering::SeqCst);
         }
@@ -4579,6 +4590,47 @@ pub(crate) async fn run(cfg: DaemonConfig) -> Result<(), DaemonError> {
                 tokio::select! {
                     _ = wait_shutdown(&mut shut) => return,
                     _ = tick.tick() => c.drain_spool().await,
+                }
+            }
+        });
+    }
+    {
+        let c = core.clone();
+        tokio::spawn(async move {
+            let mut shut = c.subscribe_shutdown();
+            tokio::select! {
+                _ = wait_shutdown(&mut shut) => return,
+                _ = tokio::time::sleep(MAINTENANCE_INITIAL_DELAY) => {}
+            }
+            let mut tick = tokio::time::interval(MAINTENANCE_INTERVAL);
+            loop {
+                tokio::select! {
+                    _ = wait_shutdown(&mut shut) => return,
+                    _ = tick.tick() => {
+                        let store = c.inner.store.clone();
+                        match tokio::task::spawn_blocking(move || store.run_maintenance(id::now_ms())).await {
+                            Ok(Ok(rep)) => {
+                                if rep.db.pruned_events > 0
+                                    || rep.db.pruned_audit_logs > 0
+                                    || rep.removed_input_files > 0
+                                    || rep.removed_legacy_event_files > 0
+                                    || rep.removed_stale_tmp_files > 0
+                                {
+                                    log::info!(
+                                        "store maintenance: pruned events={}, audit={}, inputs={} ({}B), legacy_events={}, tmp={}",
+                                        rep.db.pruned_events,
+                                        rep.db.pruned_audit_logs,
+                                        rep.removed_input_files,
+                                        rep.freed_input_bytes,
+                                        rep.removed_legacy_event_files,
+                                        rep.removed_stale_tmp_files,
+                                    );
+                                }
+                            }
+                            Ok(Err(e)) => log::warn!("store maintenance failed: {e}"),
+                            Err(e) => log::warn!("store maintenance task panicked: {e}"),
+                        }
+                    }
                 }
             }
         });

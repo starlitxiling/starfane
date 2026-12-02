@@ -10,9 +10,9 @@ use starfane_proto::{
 };
 use starfane_tmux::{
     build_snapshot, capture_zellij_backup_sessions, list_snapshots, load_latest_snapshot,
-    load_snapshot_file, restore_zellij_sessions, save_snapshot_to_dir, validate_resume_id,
-    BackupSaveOutcome, DiscoverOptions, PaneAgentHint, RestoreMode, RestoreOptions, RestoreReport,
-    SnapshotSummary, TerminalMux, TmuxBackupSnapshot,
+    load_snapshot_file, restore_zellij_sessions, validate_resume_id, BackupSaveOutcome,
+    DiscoverOptions, PaneAgentHint, RestoreMode, RestoreOptions, RestoreReport, SnapshotSummary,
+    TerminalMux, TmuxBackupSnapshot,
 };
 use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
@@ -98,6 +98,17 @@ pub(crate) fn remote_host_backups_dir(base_dir: &Path, host_id: &str) -> Result<
     Ok(base_dir.join("hosts").join(safe_hid))
 }
 
+fn load_disk_snapshot_api(path: PathBuf) -> Result<(PathBuf, TmuxBackupSnapshot), ApiError> {
+    let snap = load_snapshot_file(&path).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            ApiError::not_found(format!("tmux backup not found: {}", path.display()))
+        } else {
+            ApiError::bad_request(format!("unreadable backup {}: {e}", path.display()))
+        }
+    })?;
+    Ok((path, snap))
+}
+
 fn resolve_backup_file_path(dir: &Path, raw: &str) -> Result<PathBuf, ApiError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -135,33 +146,6 @@ fn empty_restore_report(dry_run: bool) -> RestoreReport {
         dry_run,
         ..Default::default()
     }
-}
-
-/// Protect an existing non-empty `latest.json` from being overwritten when `force == false`
-/// and live tmux + Zellij capture returned zero sessions (e.g., freshly rebooted host).
-fn save_snapshot_with_guard(
-    dir: &Path,
-    snap: &TmuxBackupSnapshot,
-    max_snapshots: usize,
-    force: bool,
-) -> std::io::Result<BackupSaveOutcome> {
-    if !force && snap.sessions.is_empty() && snap.zellij_sessions.is_empty() {
-        let latest_path = dir.join("latest.json");
-        if latest_path.is_file() {
-            if let Ok(existing) = load_snapshot_file(&latest_path) {
-                if !existing.sessions.is_empty() || !existing.zellij_sessions.is_empty() {
-                    return Ok(BackupSaveOutcome {
-                        saved: false,
-                        skipped_reason: Some("empty_live_preserves_existing".to_string()),
-                        path: None,
-                        latest_path,
-                        ..Default::default()
-                    });
-                }
-            }
-        }
-    }
-    save_snapshot_to_dir(dir, snap, max_snapshots, force)
 }
 
 fn snapshot_non_resumable_sessions(snap: &TmuxBackupSnapshot) -> Vec<String> {
@@ -470,7 +454,7 @@ impl Core {
             });
         }
 
-        let dir = remote_host_backups_dir(&self.tmux_backups_dir(), &hid_str)?;
+        let _ = validate_remote_backup_host_id(&hid_str)?;
         let hid = HostId::new(&hid_str);
         let provider = self
             .inner
@@ -489,8 +473,11 @@ impl Core {
             .await?;
         let non_resumable_sessions = snapshot_non_resumable_sessions(&snap);
         let max_snapshots = self.inner.cfg.tmux.backup.max_snapshots;
+        let store = self.inner.store.clone();
+        let hid_save = hid_str.clone();
         let outcome = tokio::task::spawn_blocking(move || {
-            save_snapshot_with_guard(&dir, &snap, max_snapshots, force)
+            store
+                .save_tmux_snapshot_with_guard(&hid_save, &snap, max_snapshots, force)
                 .map_err(|e| ApiError::internal(format!("save remote tmux backup: {e}")))
         })
         .await
@@ -562,10 +549,7 @@ impl Core {
                         let st = lock(&self.inner.state);
                         self.collect_host_live_meta_locked(&st, &hid)
                     };
-                    let latest_path = self
-                        .host_tmux_backups_dir(Some(&hid))
-                        .map(|d| d.join("latest.json"))
-                        .unwrap_or_default();
+                    let latest_path = self.latest_backup_locator_for_host(&hid);
                     hosts.push(HostBackupOutcome {
                         host_id: hid,
                         display_name: meta.display_name,
@@ -585,10 +569,7 @@ impl Core {
                         let st = lock(&self.inner.state);
                         self.collect_host_live_meta_locked(&st, &hid)
                     };
-                    let latest_path = self
-                        .host_tmux_backups_dir(Some(&hid))
-                        .map(|d| d.join("latest.json"))
-                        .unwrap_or_default();
+                    let latest_path = self.latest_backup_locator_for_host(&hid);
                     hosts.push(HostBackupOutcome {
                         host_id: hid,
                         display_name: meta.display_name,
@@ -612,6 +593,25 @@ impl Core {
         }
     }
 
+    fn latest_backup_locator_for_host(&self, host_id: &str) -> PathBuf {
+        crate::db::format_db_snapshot_locator(&self.inner.store.db_path(), host_id, "latest.json")
+    }
+
+    fn load_host_latest_snapshot_with_fallback(
+        &self,
+        host_id: &str,
+    ) -> std::io::Result<Option<(PathBuf, TmuxBackupSnapshot)>> {
+        if let Some(found) = self.inner.store.load_latest_tmux_snapshot(host_id)? {
+            return Ok(Some(found));
+        }
+        if let Ok(dir) = self.host_tmux_backups_dir(Some(host_id)) {
+            if let Some(found) = load_latest_snapshot(&dir)? {
+                return Ok(Some(found));
+            }
+        }
+        Ok(None)
+    }
+
     async fn backup_tmux_inner(
         &self,
         force: bool,
@@ -623,7 +623,6 @@ impl Core {
         };
 
         let core = self.clone();
-        let dir = self.tmux_backups_dir();
         let max_snapshots = self.inner.cfg.tmux.backup.max_snapshots;
         let exclude = self.inner.cfg.tmux.backup.exclude_sessions.clone();
         let now_ms = starfane_proto::id::now_ms();
@@ -772,7 +771,10 @@ impl Core {
                     }
                 }
             }
-            let outcome = save_snapshot_with_guard(&dir, &snap, max_snapshots, force)
+            let outcome = core
+                .inner
+                .store
+                .save_tmux_snapshot_with_guard(LOCAL_HOST_ID, &snap, max_snapshots, force)
                 .map_err(|e| ApiError::internal(format!("save tmux backup: {e}")))?;
             Ok((outcome, snap))
         })
@@ -816,17 +818,40 @@ impl Core {
 
         let (path, snap) = match file.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             Some(raw) => {
-                let p = resolve_backup_file_path(&dir, raw)?;
-                let snap = load_snapshot_file(&p).map_err(|e| {
-                    if e.kind() == std::io::ErrorKind::NotFound {
-                        ApiError::not_found(format!("tmux backup not found: {}", p.display()))
-                    } else {
-                        ApiError::bad_request(format!("unreadable backup {}: {e}", p.display()))
+                if let Some((loc_host, file_name)) = crate::db::parse_db_snapshot_locator(raw) {
+                    if loc_host != hid_str {
+                        return Err(ApiError::bad_request(format!(
+                            "tmux backup locator belongs to host {loc_host}, not {hid_str}"
+                        )));
                     }
-                })?;
-                (p, snap)
+                    self.inner
+                        .store
+                        .load_tmux_snapshot_by_name(&loc_host, &file_name)
+                        .map_err(|e| ApiError::internal(format!("load tmux backup: {e}")))?
+                        .ok_or_else(|| {
+                            ApiError::not_found(format!("tmux backup not found: {raw}"))
+                        })?
+                } else {
+                    let p = resolve_backup_file_path(&dir, raw)?;
+                    let is_bare_name =
+                        !Path::new(raw).is_absolute() && !raw.contains('/') && !raw.contains('\\');
+                    if is_bare_name {
+                        match self
+                            .inner
+                            .store
+                            .load_tmux_snapshot_by_name(&hid_str, raw)
+                            .map_err(|e| ApiError::internal(format!("load tmux backup: {e}")))?
+                        {
+                            Some(found) => found,
+                            None => load_disk_snapshot_api(p)?,
+                        }
+                    } else {
+                        load_disk_snapshot_api(p)?
+                    }
+                }
             }
-            None => load_latest_snapshot(&dir)
+            None => self
+                .load_host_latest_snapshot_with_fallback(&hid_str)
                 .map_err(|e| ApiError::internal(format!("load latest tmux backup: {e}")))?
                 .ok_or_else(|| {
                     ApiError::not_found(format!("no tmux backup snapshot found for {hid_str}"))
@@ -913,15 +938,22 @@ impl Core {
     ) -> Result<Vec<SnapshotSummary>, ApiError> {
         let hid_str = self.normalize_backup_host_id(host_id)?;
         let dir = self.host_tmux_backups_dir(Some(&hid_str))?;
-        if hid_str != LOCAL_HOST_ID
-            && !self.inner.remote_nodes.contains_key(&HostId::new(&hid_str))
-            && !dir.is_dir()
-        {
-            return Err(ApiError::not_found(format!(
-                "unknown remote host {hid_str}"
-            )));
-        }
+        let known_host = hid_str == LOCAL_HOST_ID
+            || self.inner.remote_nodes.contains_key(&HostId::new(&hid_str));
+        let store = self.inner.store.clone();
+        let hid_for_task = hid_str.clone();
         tokio::task::spawn_blocking(move || {
+            let db_list = store
+                .list_tmux_snapshots(&hid_for_task)
+                .map_err(|e| ApiError::internal(format!("list tmux backups: {e}")))?;
+            if !db_list.is_empty() {
+                return Ok(db_list);
+            }
+            if !known_host && !dir.is_dir() {
+                return Err(ApiError::not_found(format!(
+                    "unknown remote host {hid_for_task}"
+                )));
+            }
             list_snapshots(&dir).map_err(|e| ApiError::internal(format!("list tmux backups: {e}")))
         })
         .await
@@ -954,12 +986,23 @@ impl Core {
                 .collect()
         };
 
+        let store = self.inner.store.clone();
         tokio::task::spawn_blocking(move || {
             let mut out = Vec::with_capacity(entries.len());
             for (host_id, meta, dir_opt, auto_restore_on_reboot) in entries {
-                let loaded = dir_opt
-                    .as_deref()
-                    .and_then(|dir| load_latest_snapshot(dir).ok().flatten());
+                let loaded = if meta.kind == HostKind::Peer {
+                    None
+                } else {
+                    store
+                        .load_latest_tmux_snapshot(&host_id)
+                        .ok()
+                        .flatten()
+                        .or_else(|| {
+                            dir_opt
+                                .as_deref()
+                                .and_then(|dir| load_latest_snapshot(dir).ok().flatten())
+                        })
+                };
                 if let Some((latest_path, snap)) = loaded {
                     let session_count = snap.sessions.len();
                     let window_count = snap.window_count();
@@ -1037,10 +1080,11 @@ impl Core {
         if provider.kind() != HostKind::Ssh || !provider.auto_restore_on_reboot() {
             return;
         }
-        let Ok(dir) = self.host_tmux_backups_dir(Some(host_id.as_str())) else {
-            return;
-        };
-        let Some((path, snap)) = load_latest_snapshot(&dir).ok().flatten() else {
+        let Some((path, snap)) = self
+            .load_host_latest_snapshot_with_fallback(host_id.as_str())
+            .ok()
+            .flatten()
+        else {
             return;
         };
         if snap.sessions.is_empty() && snap.zellij_sessions.is_empty() {
@@ -1106,8 +1150,11 @@ impl Core {
         if !bk.enabled || !bk.auto_restore_on_start {
             return;
         }
-        let dir = self.tmux_backups_dir();
-        let Some((_, snap)) = load_latest_snapshot(&dir).ok().flatten() else {
+        let Some((_, snap)) = self
+            .load_host_latest_snapshot_with_fallback(LOCAL_HOST_ID)
+            .ok()
+            .flatten()
+        else {
             return;
         };
         let core = self.clone();
@@ -1226,6 +1273,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("starfane-bk-zj-{}", id::new_id("T")));
         std::fs::create_dir_all(&dir).unwrap();
 
+        use starfane_tmux::save_snapshot_to_dir;
         let out1 = save_snapshot_to_dir(&dir, &snap, 5, false).unwrap();
         assert!(out1.saved);
         assert_eq!(out1.session_count, 0);
@@ -1781,8 +1829,12 @@ exit 1
             guard_out.outcome.skipped_reason.as_deref(),
             Some("empty_live_preserves_existing")
         );
-        let remote_dir = remote_host_backups_dir(&core.tmux_backups_dir(), "mac-xiling").unwrap();
-        let (_, preserved) = load_latest_snapshot(&remote_dir).unwrap().unwrap();
+        let (_, preserved) = core
+            .inner
+            .store
+            .load_latest_tmux_snapshot("mac-xiling")
+            .unwrap()
+            .unwrap();
         assert_eq!(preserved.sessions.len(), 1);
 
         // 5. Simulate reboot (0 live sessions on remote host): status recommends restore, and apply_remote_snapshot triggers auto-restore once!
