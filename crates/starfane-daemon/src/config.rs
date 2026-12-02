@@ -1101,6 +1101,10 @@ pub struct NodeConfig {
     /// `None` inherits `discovery.auto_suspend_idle_mins`, `Some(0)` disables on this node,
     /// `Some(n)` overrides to `n` minutes.
     pub auto_suspend_idle_mins: Option<u64>,
+    /// Automatically restore this remote node's latest snapshot when it reconnects with 0 live
+    /// sessions after a reboot (`false` by default).
+    #[serde(default)]
+    pub auto_restore_on_reboot: bool,
 }
 
 impl Default for NodeConfig {
@@ -1129,6 +1133,7 @@ impl Default for NodeConfig {
             token_env: String::new(),
             notify_ownership: None,
             auto_suspend_idle_mins: None,
+            auto_restore_on_reboot: false,
         }
     }
 }
@@ -1230,10 +1235,18 @@ pub struct TmuxBackupConfig {
     pub max_snapshots: usize,
     /// Automatically restore `latest.json` at daemon startup when no tmux sessions exist.
     pub auto_restore_on_start: bool,
-    /// Resume saved `claude` (`--resume`) and `codex` (`resume`) sessions after recreating panes.
+    /// Resume saved `claude` (`--resume`), `codex` (`resume`), and `agy` (`--resume`) sessions after recreating panes.
+    #[serde(default = "default_true")]
     pub restore_agents: bool,
-    /// Append bypass-permission flags when resuming `claude` / `codex` agents (`false` by default).
+    /// Append bypass-permission flags when resuming `claude` / `codex` / `agy` agents (`true` by default).
+    #[serde(default = "default_true")]
     pub restore_bypass_permissions: bool,
+    /// Agent launch mode applied when restoring coding-agent panes (`preserve`, `suspended`, or `active`).
+    #[serde(default)]
+    pub restore_mode: starfane_tmux::RestoreMode,
+    /// Include remote SSH hosts in periodic multi-host snapshots when `[tmux.backup].enabled = true` (`true` by default).
+    #[serde(default = "default_true")]
+    pub include_remote_hosts: bool,
     /// Session names excluded from snapshots.
     pub exclude_sessions: Vec<String>,
 }
@@ -1246,7 +1259,9 @@ impl Default for TmuxBackupConfig {
             max_snapshots: 20,
             auto_restore_on_start: false,
             restore_agents: true,
-            restore_bypass_permissions: false,
+            restore_bypass_permissions: true,
+            restore_mode: starfane_tmux::RestoreMode::Preserve,
+            include_remote_hosts: true,
             exclude_sessions: Vec::new(),
         }
     }
@@ -1893,7 +1908,13 @@ claude_args = ["--dangerously-skip-permissions"]
         assert_eq!(def.tmux.backup.max_snapshots, 20);
         assert!(!def.tmux.backup.auto_restore_on_start);
         assert!(def.tmux.backup.restore_agents);
-        assert!(!def.tmux.backup.restore_bypass_permissions);
+        assert!(def.tmux.backup.restore_bypass_permissions);
+        assert_eq!(
+            def.tmux.backup.restore_mode,
+            starfane_tmux::RestoreMode::Preserve
+        );
+        assert!(def.tmux.backup.include_remote_hosts);
+        assert!(!NodeConfig::default().auto_restore_on_reboot);
 
         let dir = std::env::temp_dir().join("starfane-cfg-bk-test.toml");
         std::fs::write(&dir, "[tmux.backup]\nenabled = true\ninterval_secs = 5\n").unwrap();
@@ -1902,7 +1923,7 @@ claude_args = ["--dangerously-skip-permissions"]
 
         std::fs::write(
             &dir,
-            "[discovery]\ninclude_shell_panes = true\n[tmux.backup]\nenabled = true\ninterval_secs = 60\nmax_snapshots = 10\nauto_restore_on_start = true\nexclude_sessions = [\"tmp\"]\n",
+            "[discovery]\ninclude_shell_panes = true\n[tmux.backup]\nenabled = true\ninterval_secs = 60\nmax_snapshots = 10\nauto_restore_on_start = true\nrestore_bypass_permissions = false\nrestore_mode = \"suspended\"\ninclude_remote_hosts = false\nexclude_sessions = [\"tmp\"]\n[[nodes]]\nid = \"mac-xiling\"\nkind = \"ssh\"\nssh_target = \"xiling@mac\"\nauto_restore_on_reboot = true\n",
         )
         .unwrap();
         let ok = StarfaneConfig::load(&dir).unwrap();
@@ -1912,7 +1933,15 @@ claude_args = ["--dangerously-skip-permissions"]
         assert_eq!(ok.tmux.backup.interval_secs, 60);
         assert_eq!(ok.tmux.backup.max_snapshots, 10);
         assert!(ok.tmux.backup.auto_restore_on_start);
+        assert!(!ok.tmux.backup.restore_bypass_permissions);
+        assert_eq!(
+            ok.tmux.backup.restore_mode,
+            starfane_tmux::RestoreMode::Suspended
+        );
+        assert!(!ok.tmux.backup.include_remote_hosts);
         assert_eq!(ok.tmux.backup.exclude_sessions, vec!["tmp".to_string()]);
+        assert_eq!(ok.nodes.len(), 1);
+        assert!(ok.nodes[0].auto_restore_on_reboot);
     }
 
     #[test]

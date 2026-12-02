@@ -19,6 +19,23 @@ pub const DEFAULT_SSH_TIMEOUT: Duration = Duration::from_secs(8);
 pub const DEFAULT_SSH_CONNECT_TIMEOUT_SECS: u64 = 5;
 /// Environment variable fallback for overriding the `ssh` binary path (e.g. `fake-ssh` in tests).
 pub const SSH_BIN_ENV: &str = "STARFANE_SSH_BIN";
+/// Portable POSIX `/bin/sh` preamble adding common user/Homebrew binary paths and a UTF-8
+/// `LC_CTYPE` locale so non-interactive SSH commands find `tmux`/`zellij` and preserve TABs.
+pub const REMOTE_SHELL_ENV_BOOTSTRAP: &str = r#"for _d in "$HOME/.local/bin" "$HOME/.cargo/bin" "$HOME/.npm-global/bin" "$HOME/bin" /opt/homebrew/bin /usr/local/bin; do
+  [ -d "$_d" ] && case ":$PATH:" in *":$_d:"*) ;; *) PATH="$PATH:$_d" ;; esac
+done
+export PATH
+case "${LC_ALL:-${LC_CTYPE:-${LANG:-}}}" in
+  *[Uu][Tt][Ff]-8*|*[Uu][Tt][Ff]8*) ;;
+  *) if [ -n "${LC_ALL:-}" ]; then LC_ALL=C.UTF-8; export LC_ALL; else LC_CTYPE=C.UTF-8; export LC_CTYPE; fi ;;
+esac
+"#;
+
+const DEFAULT_UTF8_LOCALE: &str = if cfg!(target_os = "macos") {
+    "en_US.UTF-8"
+} else {
+    "C.UTF-8"
+};
 
 const POLL_INTERVAL: Duration = Duration::from_millis(5);
 /// macOS `sockaddr_un.sun_path` is 104 bytes; keep ControlPath strictly shorter.
@@ -526,9 +543,9 @@ impl ExecTransport for SshExec {
         for a in args {
             cmd_parts.push(ssh_universal_quote(a));
         }
-        let remote_cmd = cmd_parts.join(" ");
+        let wrapped = format!("{REMOTE_SHELL_ENV_BOOTSTRAP}exec {}", cmd_parts.join(" "));
         let mut ssh_args = self.ssh_prefix_args();
-        ssh_args.push(remote_cmd);
+        ssh_args.push(format!("/bin/sh -c {}", ssh_universal_quote(&wrapped)));
         self.exec_ssh_bytes_once(&ssh_args, stdin, self.timeout)
             .0
             .map(ExecBytesOutput::into_utf8_lossy)
@@ -555,6 +572,18 @@ impl ExecTransport for SshExec {
     }
 }
 
+fn needs_utf8_ctype_injection() -> bool {
+    let is_utf8 = |key: &str| {
+        std::env::var_os(key).is_some_and(|v| {
+            let s = v.to_string_lossy().to_ascii_lowercase();
+            s.contains("utf-8") || s.contains("utf8")
+        })
+    };
+    let lc_all_set =
+        std::env::var_os("LC_ALL").is_some_and(|v| !v.to_string_lossy().trim().is_empty());
+    !lc_all_set && !is_utf8("LC_CTYPE") && !is_utf8("LANG")
+}
+
 pub(crate) fn run_bytes_with_timeout(
     bin: &Path,
     args: &[String],
@@ -566,17 +595,19 @@ pub(crate) fn run_bytes_with_timeout(
         what: format!("{what}: {} {shown}", bin.display()),
         source,
     };
-    let mut child = Command::new(bin)
-        .args(args)
+    let mut cmd = Command::new(bin);
+    cmd.args(args)
         .stdin(if stdin.is_some() {
             Stdio::piped()
         } else {
             Stdio::null()
         })
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| io_err("spawn", e))?;
+        .stderr(Stdio::piped());
+    if needs_utf8_ctype_injection() {
+        cmd.env("LC_CTYPE", DEFAULT_UTF8_LOCALE);
+    }
+    let mut child = cmd.spawn().map_err(|e| io_err("spawn", e))?;
 
     let writer = match (stdin, child.stdin.take()) {
         (Some(data), Some(mut pipe)) => {
@@ -984,5 +1015,62 @@ exec /bin/sh -c "$1"
         assert_eq!(ssh.rtt_ms(), Some(175));
         ssh.record_rtt_sample(100);
         assert_eq!(ssh.rtt_ms(), Some(156));
+    }
+
+    #[test]
+    fn ssh_exec_run_bootstraps_local_bin_path_utf8_locale_and_stdin() {
+        let dir = temp_test_dir("run-bootstrap");
+        let sock = dir.join("cm.sock");
+        let fake_home = dir.join("remote_home");
+        let local_bin = fake_home.join(".local/bin");
+        std::fs::create_dir_all(&local_bin).unwrap();
+        let fake_tool = local_bin.join("demo-tool");
+        write_executable(
+            &fake_tool,
+            "#!/bin/sh\nin=$(cat)\nprintf '%s|%s|%s\\n' \"$1\" \"${LC_CTYPE:-${LC_ALL:-}}\" \"$in\"\n",
+        );
+
+        let fake_ssh = dir.join("fake-ssh");
+        write_executable(
+            &fake_ssh,
+            &format!(
+                r#"#!/bin/sh
+while [ "$#" -gt 0 ]; do
+  if [ "$1" = "--" ]; then
+    shift
+    break
+  fi
+  shift
+done
+exec /usr/bin/env -i HOME="{}" PATH="/usr/bin:/bin" /bin/sh -c "$1"
+"#,
+                fake_home.display()
+            ),
+        );
+
+        let ssh = SshExec::new("gpu-01", sock)
+            .with_ssh_bin(Some(fake_ssh.to_string_lossy().into_owned()))
+            .with_timeout(Duration::from_secs(5));
+        let out = ssh
+            .run(
+                Path::new("demo-tool"),
+                &["hello".into()],
+                Some(b"stdin-payload"),
+            )
+            .unwrap();
+        assert!(out.success, "stderr={}", out.stderr);
+        let line = out.stdout.trim();
+        assert!(line.starts_with("hello|"), "unexpected stdout: {line:?}");
+        assert!(
+            line.ends_with("|stdin-payload"),
+            "stdin lost across exec: {line:?}"
+        );
+        assert!(
+            line.to_ascii_lowercase().contains("utf-8")
+                || line.to_ascii_lowercase().contains("utf8"),
+            "expected UTF-8 locale injection: {line:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

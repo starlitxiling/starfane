@@ -1,6 +1,7 @@
 //! `Core`: shared daemon state + command dispatch (contracts §7).
 
-mod backup;
+pub mod backup;
+pub use backup::{AllHostsBackupReport, HostBackupOutcome, HostBackupStatus};
 mod delivery;
 pub(crate) mod discover;
 mod engine;
@@ -142,6 +143,7 @@ pub(crate) struct Inner {
     pub(crate) quota: Arc<quota::QuotaManager>,
     pub(crate) sync_client: crate::sync::MutagenClient,
     pub(crate) migrations: Mutex<HashMap<String, crate::migrate::MigrateJobRecord>>,
+    pub(crate) remote_auto_restored: Mutex<HashSet<(HostId, u64)>>,
 }
 
 /// Level-triggered shutdown waiter whose future is unconditionally `Send`
@@ -166,6 +168,43 @@ pub(crate) fn session_state_zh(state: SessionState) -> &'static str {
         SessionState::Suspended => "已休眠",
         SessionState::Ended => "已结束",
     }
+}
+
+pub(crate) fn strip_host_colon_prefix<'a>(raw: &'a str, host_id: &str) -> &'a str {
+    let t = raw.trim();
+    if host_id != LOCAL_HOST_ID {
+        if let Some(rest) = t.strip_prefix(host_id).and_then(|s| s.strip_prefix(':')) {
+            return rest.trim();
+        }
+    }
+    t
+}
+
+fn notifier_entry_host_id(entry: &state::NotifierThreadEntry) -> &str {
+    if let Some(rest) = entry
+        .thread_key
+        .strip_prefix("pane:")
+        .or_else(|| entry.thread_key.strip_prefix("win:"))
+    {
+        if let Some((h, _)) = rest.split_once(':') {
+            let h = h.trim();
+            if !h.is_empty() {
+                return h;
+            }
+        }
+    }
+    if let Some(ref p) = entry.pane_id {
+        if let (Some(h), _) = starfane_tmux::split_host_prefix(p.as_str()) {
+            return h;
+        }
+    }
+    if let Some((prefix, _)) = entry.active_session_id.as_str().split_once(':') {
+        let p = prefix.trim();
+        if !p.is_empty() && p != "zj" {
+            return p;
+        }
+    }
+    LOCAL_HOST_ID
 }
 
 pub(crate) fn compute_thread_key(
@@ -507,6 +546,7 @@ impl Core {
                 quota: Arc::new(quota::QuotaManager::new()),
                 sync_client: crate::sync::MutagenClient::new(cfg.config.effective_sync_config()),
                 migrations: Mutex::new(HashMap::new()),
+                remote_auto_restored: Mutex::new(HashSet::new()),
             }),
         })
     }
@@ -800,6 +840,7 @@ impl Core {
         self.mark_dirty();
     }
 
+    #[cfg(test)]
     pub(crate) fn notifier_thread(
         &self,
         notifier_id: &str,
@@ -836,6 +877,166 @@ impl Core {
         if removed {
             self.mark_dirty();
         }
+    }
+
+    pub(crate) fn session_resume_id(&self, session_id: &SessionId) -> Option<String> {
+        let st = lock(&self.inner.state);
+        let s = st.sessions.get(session_id)?;
+        let raw = s
+            .resume_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(str::to_string)
+            .or_else(|| metrics::canonical_external_session_id(s))
+            .or_else(|| {
+                s.transcript_path.as_deref().and_then(|p| {
+                    metrics::extract_session_id_from_transcript_path(s.agent, Path::new(p))
+                })
+            })?;
+        let host = s.effective_host_id();
+        let stripped = strip_host_colon_prefix(&raw, host);
+        if stripped.is_empty() || stripped.starts_with("tmux-") || stripped.starts_with("zj:") {
+            None
+        } else {
+            Some(stripped.to_string())
+        }
+    }
+
+    pub(crate) fn find_or_migrate_notifier_thread(
+        &self,
+        notifier_id: &str,
+        thread_key: &str,
+        host_id: &str,
+        tmux_target: Option<&str>,
+        session_id: &SessionId,
+        resume_id: Option<&str>,
+    ) -> Option<state::NotifierThreadEntry> {
+        let clean_host = {
+            let t = host_id.trim();
+            if t.is_empty() {
+                LOCAL_HOST_ID
+            } else {
+                t
+            }
+        };
+        let exact_key = format!("{notifier_id}|{thread_key}");
+        let clean_target = tmux_target.and_then(|t| {
+            let s = strip_host_colon_prefix(t, clean_host);
+            (!s.is_empty()).then(|| s.to_string())
+        });
+        let clean_resume = resume_id.and_then(|r| {
+            let s = strip_host_colon_prefix(r, clean_host);
+            if s.is_empty() || s.starts_with("tmux-") || s.starts_with("zj:") {
+                None
+            } else {
+                Some(s.to_string())
+            }
+        });
+        let incoming_sid = {
+            let s = strip_host_colon_prefix(session_id.as_str(), clean_host);
+            if s.is_empty() || s.starts_with("tmux-") || s.starts_with("zj:") {
+                None
+            } else {
+                Some(s)
+            }
+        };
+
+        let migrated_entry = {
+            let mut st = lock(&self.inner.state);
+            if let Some(hit) = st.notifier_threads.get(&exact_key).cloned() {
+                return Some(hit);
+            }
+
+            let by_id = st
+                .notifier_threads
+                .iter()
+                .filter(|(_, e)| {
+                    e.notifier_id == notifier_id && notifier_entry_host_id(e) == clean_host
+                })
+                .filter(|(_, e)| {
+                    let e_res = e
+                        .resume_id
+                        .as_deref()
+                        .map(|r| strip_host_colon_prefix(r, clean_host))
+                        .filter(|s| {
+                            !s.is_empty() && !s.starts_with("tmux-") && !s.starts_with("zj:")
+                        });
+                    let e_sid = Some(strip_host_colon_prefix(
+                        e.active_session_id.as_str(),
+                        clean_host,
+                    ))
+                    .filter(|s| !s.is_empty() && !s.starts_with("tmux-") && !s.starts_with("zj:"));
+                    let matches_id = |cand: &str| e_res == Some(cand) || e_sid == Some(cand);
+                    clean_resume.as_deref().is_some_and(matches_id)
+                        || incoming_sid.is_some_and(matches_id)
+                })
+                .max_by_key(|(_, e)| e.updated_ms)
+                .map(|(k, _)| k.clone());
+
+            let old_map_key = by_id.or_else(|| {
+                let target = clean_target.as_deref()?;
+                st.notifier_threads
+                    .iter()
+                    .filter(|(_, e)| {
+                        e.notifier_id == notifier_id && notifier_entry_host_id(e) == clean_host
+                    })
+                    .filter(|(_, e)| {
+                        e.tmux_target
+                            .as_deref()
+                            .map(|t| strip_host_colon_prefix(t, clean_host))
+                            .is_some_and(|t| !t.is_empty() && t == target)
+                    })
+                    .max_by_key(|(_, e)| e.updated_ms)
+                    .map(|(k, _)| k.clone())
+            })?;
+
+            let mut entry = st.notifier_threads.remove(&old_map_key)?;
+            st.notifier_thread_order.retain(|k| k != &old_map_key);
+
+            let migrated_pane_id = st
+                .sessions
+                .get(session_id)
+                .and_then(|s| s.pane.clone())
+                .or_else(|| {
+                    let rest = thread_key.strip_prefix("pane:")?;
+                    let (h, p) = rest.split_once(':')?;
+                    if p.is_empty() {
+                        return None;
+                    }
+                    if h == LOCAL_HOST_ID || h.is_empty() {
+                        Some(PaneId::new(p))
+                    } else {
+                        Some(PaneId::new(format!("{h}:{p}")))
+                    }
+                });
+
+            entry.thread_key = thread_key.to_string();
+            entry.active_session_id = session_id.clone();
+            if let Some(p) = migrated_pane_id {
+                entry.pane_id = Some(p);
+            }
+            if let Some(tt) = clean_target {
+                entry.tmux_target = Some(tt);
+            }
+            if let Some(rid) = clean_resume {
+                entry.resume_id = Some(rid);
+            }
+            entry.updated_ms = id::now_ms();
+
+            const MAX_NOTIFIER_THREADS: usize = 512;
+            if !st.notifier_threads.contains_key(&exact_key) {
+                st.notifier_thread_order.push(exact_key.clone());
+            }
+            st.notifier_threads.insert(exact_key, entry.clone());
+            while st.notifier_thread_order.len() > MAX_NOTIFIER_THREADS {
+                let oldest = st.notifier_thread_order.remove(0);
+                st.notifier_threads.remove(&oldest);
+            }
+            entry
+        };
+        self.mark_dirty();
+        Some(migrated_entry)
     }
 
     pub(crate) fn feishu_p2p_fallback(&self) -> Option<state::FeishuP2pFallbackBinding> {
@@ -2244,6 +2445,7 @@ impl Core {
         let mut transitioned_local_panes = Vec::new();
         let mut changed = false;
         let updated_host;
+        let maybe_auto_restore;
         let mut remote_usage_records: Vec<SessionRecord> = Vec::new();
         {
             let mut st = lock(&self.inner.state);
@@ -2495,6 +2697,12 @@ impl Core {
                         || p.auto_suspend_idle_mins != snap.host.auto_suspend_idle_mins
                 });
             updated_host = host_diff.then(|| snap.host.clone());
+            maybe_auto_restore = !is_partial
+                && kind == HostKind::Ssh
+                && snap.host.status == HostStatus::Online
+                && snap.host.session_count == 0
+                && snap.live_pane_ids.is_empty()
+                && provider.auto_restore_on_reboot();
             st.hosts.insert(hid.clone(), snap.host);
         }
 
@@ -2532,6 +2740,9 @@ impl Core {
                 }
             }
             self.refresh_attention();
+        }
+        if maybe_auto_restore {
+            Box::pin(self.maybe_auto_restore_remote_host(hid)).await;
         }
         transitioned_local_panes
     }
@@ -3733,16 +3944,58 @@ impl Core {
                 .await
             }
             C::FeishuTest { text } => self.feishu_test(&text).await,
-            C::TmuxBackup { force } => self.backup_tmux(force).await.and_then(to_json),
+            C::TmuxBackup {
+                force,
+                host_id,
+                all_hosts,
+            } => {
+                if all_hosts {
+                    to_json(self.backup_all_hosts_tmux(force).await)
+                } else if host_id.is_some() {
+                    self.backup_host_tmux(host_id.as_deref(), force)
+                        .await
+                        .and_then(to_json)
+                } else {
+                    self.backup_tmux(force).await.and_then(to_json)
+                }
+            }
             C::TmuxRestore {
                 file,
                 restore_agents,
+                restore_mode,
                 dry_run,
-            } => self
-                .restore_tmux(file, restore_agents, dry_run)
+                host_id,
+            } => {
+                let parsed_mode = match restore_mode
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    Some(raw) => Some(
+                        raw.parse::<starfane_tmux::RestoreMode>()
+                            .map_err(ApiError::bad_request)?,
+                    ),
+                    None => None,
+                };
+                self.restore_host_tmux(
+                    host_id.as_deref(),
+                    file,
+                    restore_agents,
+                    parsed_mode,
+                    dry_run,
+                )
                 .await
-                .and_then(to_json),
-            C::ListTmuxBackups => self.list_tmux_backups().await.and_then(to_json),
+                .and_then(to_json)
+            }
+            C::ListTmuxBackups { host_id, all_hosts } => {
+                if all_hosts {
+                    to_json(self.host_backup_statuses().await)
+                } else {
+                    self.list_host_backups(host_id.as_deref())
+                        .await
+                        .and_then(to_json)
+                }
+            }
             C::MigratePreflight {
                 session_id,
                 target_host,
@@ -4240,18 +4493,46 @@ pub(crate) async fn run(cfg: DaemonConfig) -> Result<(), DaemonError> {
                             _ = wait_shutdown(&mut bshut) => return,
                             _ = tick.tick() => {}
                         }
-                        match bc.backup_tmux(false).await {
-                            Ok(out) if out.saved => {
-                                log::info!(
-                                    "tmux backup saved: sessions={} windows={} panes={} resumable={}",
-                                    out.session_count,
-                                    out.window_count,
-                                    out.pane_count,
-                                    out.resumable_agent_count
-                                );
+                        if bc.config().tmux.backup.include_remote_hosts {
+                            let rep = bc.backup_all_hosts_tmux(false).await;
+                            for h in &rep.hosts {
+                                if let Some(ref err) = h.error {
+                                    if h.online {
+                                        log::warn!(
+                                            "tmux backup for host {} failed: {err}",
+                                            h.host_id
+                                        );
+                                    } else {
+                                        log::debug!(
+                                            "tmux backup for offline host {} skipped: {err}",
+                                            h.host_id
+                                        );
+                                    }
+                                } else if h.outcome.saved {
+                                    log::info!(
+                                        "tmux backup saved ({}): sessions={} windows={} panes={} resumable={}",
+                                        h.host_id,
+                                        h.outcome.session_count,
+                                        h.outcome.window_count,
+                                        h.outcome.pane_count,
+                                        h.outcome.resumable_agent_count
+                                    );
+                                }
                             }
-                            Ok(_) => {}
-                            Err(e) => log::warn!("tmux backup failed: {}", e.message),
+                        } else {
+                            match bc.backup_tmux(false).await {
+                                Ok(out) if out.saved => {
+                                    log::info!(
+                                        "tmux backup saved: sessions={} windows={} panes={} resumable={}",
+                                        out.session_count,
+                                        out.window_count,
+                                        out.pane_count,
+                                        out.resumable_agent_count
+                                    );
+                                }
+                                Ok(_) => {}
+                                Err(e) => log::warn!("tmux backup failed: {}", e.message),
+                            }
                         }
                     }
                 });
@@ -4351,6 +4632,91 @@ pub(crate) async fn run(cfg: DaemonConfig) -> Result<(), DaemonError> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+pub(crate) fn build_core_with_mock_provider<P: NodeProvider + 'static>(
+    root: &Path,
+    cfg: StarfaneConfig,
+    provider: Arc<P>,
+) -> Core {
+    let base = Core::new(&DaemonConfig {
+        state_dir: root.join("state"),
+        socket: root.join("state/starfaned.sock"),
+        config: cfg.clone(),
+        web_dir: None,
+        foreground: true,
+    })
+    .unwrap();
+    let hid = provider.host_id().clone();
+    let wake = Arc::new(Notify::new());
+    let mut remote_nodes: HashMap<HostId, Arc<dyn NodeProvider>> = HashMap::new();
+    remote_nodes.insert(hid.clone(), provider);
+    let mut remote_wake = HashMap::new();
+    remote_wake.insert(hid.clone(), wake);
+    let mut state = State::default();
+    state.hosts.insert(
+        hid.clone(),
+        HostRecord {
+            id: hid,
+            display_name: "Mock Host".into(),
+            kind: HostKind::Ssh,
+            status: HostStatus::Offline,
+            active_endpoint: None,
+            last_seen_ms: None,
+            error: None,
+            session_count: 0,
+            rtt_ms: None,
+            sync_ms: None,
+            next_retry_ms: None,
+            retry_paused: false,
+            has_ssh_target: true,
+            auto_suspend_idle_mins: None,
+        },
+    );
+    let (events, _) = broadcast::channel(EVENT_CHANNEL);
+    let (notice_tx, notice_rx) = mpsc::unbounded_channel();
+    Core {
+        inner: Arc::new(Inner {
+            cfg: base.inner.cfg.clone(),
+            state_dir: base.inner.state_dir.clone(),
+            web_dir: None,
+            started_ms: base.inner.started_ms,
+            web_token: base.inner.web_token.clone(),
+            state: Mutex::new(state),
+            events,
+            replay: Mutex::new(VecDeque::with_capacity(SSE_REPLAY_CAPACITY)),
+            seq: AtomicU64::new(0),
+            notice_tx,
+            notice_rx: Mutex::new(Some(notice_rx)),
+            feishu: RwLock::new(None),
+            feishu_diag: Arc::new(crate::feishu_diag::FeishuDiagnosticsTracker::new()),
+            tmux: base.inner.tmux.clone(),
+            mux: base.inner.mux.clone(),
+            access_gate: base.inner.access_gate.clone(),
+            notify_router: NotifyRouter::from_config(&cfg),
+            remote_nodes,
+            remote_wake,
+            store: Store::new(root.join("state")),
+            acks: Mutex::new(HashMap::new()),
+            dirty: AtomicBool::new(false),
+            snapshot_in_flight: AtomicBool::new(false),
+            shutdown: Notify::new(),
+            shutdown_tx: watch::channel(false).0,
+            startup_restore_done: AtomicBool::new(false),
+            last_attention: Mutex::new(Vec::new()),
+            model_catalog: Mutex::new(None),
+            slash_cache: Mutex::new(slash::SlashCache::default()),
+            telemetry: Mutex::new(TelemetryCaches::default()),
+            transcript_index: Arc::new(Mutex::new(transcript::TranscriptIndexCache::default())),
+            discovery_cache: Mutex::new(discover::DiscoveryScanCache::default()),
+            usage_ledger: Mutex::new(usage::UsageLedger::load(&base.inner.state_dir)),
+            quota: Arc::new(quota::QuotaManager::new()),
+            sync_client: crate::sync::MutagenClient::new(base.inner.cfg.effective_sync_config()),
+            migrations: Mutex::new(HashMap::new()),
+            remote_auto_restored: Mutex::new(HashSet::new()),
+        }),
+    }
 }
 
 #[cfg(test)]
@@ -4684,6 +5050,7 @@ mod push_tests {
                     base.inner.cfg.effective_sync_config(),
                 ),
                 migrations: Mutex::new(HashMap::new()),
+                remote_auto_restored: Mutex::new(HashSet::new()),
             }),
         };
         (core, hid, wake)
@@ -5166,6 +5533,7 @@ mod push_tests {
                     base.inner.cfg.effective_sync_config(),
                 ),
                 migrations: Mutex::new(HashMap::new()),
+                remote_auto_restored: Mutex::new(HashSet::new()),
             }),
         };
 
@@ -5494,6 +5862,7 @@ mod push_tests {
                     base.inner.cfg.effective_sync_config(),
                 ),
                 migrations: Mutex::new(HashMap::new()),
+                remote_auto_restored: Mutex::new(HashSet::new()),
             }),
         };
 
@@ -5780,6 +6149,99 @@ mod push_tests {
             .await
             .unwrap_err();
         assert_eq!(orphan_err.code, ErrorCode::NotFound);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn find_or_migrate_notifier_thread_preserves_root_across_rebooted_pane_id() {
+        let root = std::env::temp_dir().join(format!("starfane-thread-mig-{}", id::new_id("T")));
+        let mut cfg = StarfaneConfig::default();
+        cfg.paths.tmux = "/usr/bin/false".into();
+        cfg.zellij.enabled = false;
+        let core = Core::new(&DaemonConfig {
+            state_dir: root.join("state"),
+            socket: root.join("state/starfaned.sock"),
+            config: cfg,
+            web_dir: None,
+            foreground: true,
+        })
+        .unwrap();
+
+        // 1. Pre-reboot local entry on `%12`, `work:0.0`, resume_id `res-uuid-1`.
+        core.upsert_notifier_thread(state::NotifierThreadEntry {
+            notifier_id: "feishu".into(),
+            thread_key: "pane:local:%12".into(),
+            chat_id: "oc_topic".into(),
+            root_message_id: "om_root_local".into(),
+            external_thread_id: None,
+            active_session_id: SessionId::new("res-uuid-1"),
+            pane_id: Some(PaneId::new("%12")),
+            tmux_target: Some("work:0.0".into()),
+            resume_id: Some("res-uuid-1".into()),
+            anchor_sig: "sig-old".into(),
+            created_ms: 100,
+            updated_ms: 200,
+        });
+        // Same-target entry on ANOTHER host (`mac-xiling`) must NOT cross-migrate into `local`.
+        core.upsert_notifier_thread(state::NotifierThreadEntry {
+            notifier_id: "feishu".into(),
+            thread_key: "pane:mac-xiling:%5".into(),
+            chat_id: "oc_topic".into(),
+            root_message_id: "om_root_mac".into(),
+            external_thread_id: None,
+            active_session_id: SessionId::new("mac-xiling:tmux-%5"),
+            pane_id: Some(PaneId::new("mac-xiling:%5")),
+            tmux_target: Some("work:0.0".into()),
+            resume_id: Some("mac-uuid-9".into()),
+            anchor_sig: "sig-mac".into(),
+            created_ms: 100,
+            updated_ms: 250,
+        });
+        core.inner.dirty.store(false, Ordering::Release);
+
+        // Rebooted local session re-appears on `%99` (`pane:local:%99`) -> migrates by resume_id and preserves `om_root_local`!
+        let migrated = core
+            .find_or_migrate_notifier_thread(
+                "feishu",
+                "pane:local:%99",
+                "local",
+                Some("work:0.0"),
+                &SessionId::new("tmux-%99"),
+                Some("res-uuid-1"),
+            )
+            .expect("migrated local thread");
+        assert_eq!(migrated.root_message_id, "om_root_local");
+        assert_eq!(migrated.thread_key, "pane:local:%99");
+        assert_eq!(migrated.pane_id, Some(PaneId::new("%99")));
+        assert_eq!(migrated.tmux_target.as_deref(), Some("work:0.0"));
+        assert_eq!(migrated.resume_id.as_deref(), Some("res-uuid-1"));
+        assert_eq!(migrated.active_session_id, SessionId::new("tmux-%99"));
+        assert!(core.inner.dirty.load(Ordering::Acquire));
+        assert!(core.notifier_thread("feishu", "pane:local:%12").is_none());
+        assert_eq!(
+            core.notifier_thread("feishu", "pane:local:%99")
+                .map(|e| e.root_message_id),
+            Some("om_root_local".into())
+        );
+
+        // 2. Fallback by normalized `tmux_target` on remote host when `resume_id` is absent after reboot.
+        let mac_migrated = core
+            .find_or_migrate_notifier_thread(
+                "feishu",
+                "pane:mac-xiling:%41",
+                "mac-xiling",
+                Some("mac-xiling:work:0.0"),
+                &SessionId::new("mac-xiling:tmux-%41"),
+                None,
+            )
+            .expect("migrated remote thread by tmux_target");
+        assert_eq!(mac_migrated.root_message_id, "om_root_mac");
+        assert_eq!(mac_migrated.pane_id, Some(PaneId::new("mac-xiling:%41")));
+        assert_eq!(mac_migrated.tmux_target.as_deref(), Some("work:0.0"));
+        assert!(core
+            .notifier_thread("feishu", "pane:mac-xiling:%5")
+            .is_none());
 
         let _ = std::fs::remove_dir_all(&root);
     }

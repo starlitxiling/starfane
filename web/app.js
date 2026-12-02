@@ -33,6 +33,7 @@ import { closeSlashMenu, renderAttachBar, updateSlashFromInput } from './js/comp
 import {
   closeDrawer,
   closeModal,
+  openBackupModal,
   openDrawer,
   openMigrateSessionModal,
   openRenameHostModal,
@@ -478,6 +479,7 @@ Object.assign(APP, {
   closeDrawer,
   openSpawnModal,
   openRenameHostModal,
+  openBackupModal,
   openMigrateSessionModal,
   closeModal,
   notifyOutputUpdated,

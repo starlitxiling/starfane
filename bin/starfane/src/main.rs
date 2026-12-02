@@ -5,6 +5,7 @@
 
 mod cli;
 mod logger;
+mod service;
 
 use starfane_proto::AgentKind;
 use std::io::Write;

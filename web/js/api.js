@@ -29,6 +29,7 @@ import {
   hashMessage,
   hashStr,
   hashTranscriptPayload,
+  hostBackupsDiffSig,
   hostDisplayName,
   hostOf,
   hostStatusLabel,
@@ -129,7 +130,7 @@ export async function act(key, fn, ok) {
 
 export function sessionsDiffSig(map) {
   return [...map.values()]
-    .map((s) => `${s.session_id}|${s.host_id || 'local'}|${s.host_display_name || ''}|${s.mux_kind || ''}|${s.state}|${s.tmux_label || ''}|${s.tmux_target || ''}|${s.pane || ''}|${s.model || ''}|${s.effort || ''}|${s.resume_id || ''}|${s.suspended_at_ms || 0}|${s.last_message || ''}|${s.last_error || ''}|${s.transcript_path || ''}|${s.last_event_ms || 0}|${s.subagent_count || 0}|${s.metrics?.context_used_pct ?? ''}|${s.metrics?.tps ?? ''}|${s.metrics?.ttft_ms ?? ''}|${s.metrics?.avg_ttft_ms ?? ''}|${s.metrics?.total_input_tokens ?? ''}|${s.metrics?.total_output_tokens ?? ''}|${s.metrics?.total_cache_read_tokens ?? ''}|${s.metrics?.recent_turns?.length || 0}|${s.metrics?.recent_turns?.at(-1)?.ts_ms || 0}`)
+    .map((s) => `${s.session_id}|${s.host_id || 'local'}|${s.host_display_name || ''}|${s.mux_kind || ''}|${s.state}|${s.state_since_ms || 0}|${s.tmux_label || ''}|${s.tmux_target || ''}|${s.pane || ''}|${s.model || ''}|${s.effort || ''}|${s.resume_id || ''}|${s.suspended_at_ms || 0}|${s.last_message || ''}|${s.last_error || ''}|${s.transcript_path || ''}|${s.last_event_ms || 0}|${s.subagent_count || 0}|${s.metrics?.context_used_pct ?? ''}|${s.metrics?.tps ?? ''}|${s.metrics?.ttft_ms ?? ''}|${s.metrics?.avg_ttft_ms ?? ''}|${s.metrics?.total_input_tokens ?? ''}|${s.metrics?.total_output_tokens ?? ''}|${s.metrics?.total_cache_read_tokens ?? ''}|${s.metrics?.recent_turns?.length || 0}|${s.metrics?.recent_turns?.at(-1)?.ts_ms || 0}`)
     .sort()
     .join('\n');
 }
@@ -194,6 +195,7 @@ export async function syncStateSilent({ refreshActive = false } = {}) {
     if (typeof st?.uptime_ms === 'number') S.uptimeMs = st.uptime_ms;
     const prevSig = sessionsDiffSig(S.sessions);
     const prevHostsSig = hostsDiffSig([...S.hosts.values()]);
+    const prevBackupTrigSig = hostBackupTriggerSig(S.hosts, S.sessions);
     const prevPolSig = agentPoliciesDiffSig(S.agentPolicies);
     const prevAttnSig = attentionDiffSig(S.attention);
     const prevPipe = [...S.pipelines.values()].map((p) => `${p.id}:${p.status}:${p.updated_ms || 0}`).sort().join(',');
@@ -244,6 +246,10 @@ export async function syncStateSilent({ refreshActive = false } = {}) {
       if (Array.isArray(st.hosts)) upsertHosts(st.hosts);
       pickDefaultSession();
       APP.schedulePassive();
+    }
+    const nextBackupTrigSig = hostBackupTriggerSig(S.hosts, S.sessions);
+    if (prevBackupTrigSig !== nextBackupTrigSig) {
+      loadHostBackupsStatus({ silent: true });
     }
     const nextCur = currentSession();
     if (
@@ -305,6 +311,7 @@ export async function loadAll() {
       loadNotifiers({ silent: true });
     }
     loadSyncOverview({ silent: true });
+    loadHostBackupsStatus({ silent: true });
   } catch (e) {
     S.loadError = errText(e);
   }
@@ -2735,4 +2742,164 @@ export async function getMigrationJobApi(jobId) {
     APP.schedulePassive();
   }
   return job;
+}
+
+let hostBackupsStatusInFlight = false;
+export async function loadHostBackupsStatus({ silent = true } = {}) {
+  if (hostBackupsStatusInFlight && silent) return null;
+  hostBackupsStatusInFlight = true;
+  try {
+    const res = await api('GET', '/api/tmux/backups/status');
+    const list = Array.isArray(res?.hosts) ? res.hosts : (Array.isArray(res) ? res : []);
+    const next = new Map();
+    for (const item of list) {
+      if (item && item.host_id) next.set(item.host_id, item);
+    }
+    const changed = hostBackupsDiffSig(S.hostBackups) !== hostBackupsDiffSig(next);
+    S.hostBackups = next;
+    if (changed || !silent) {
+      if (silent) APP.schedulePassive();
+      else APP.schedule();
+    }
+    return list;
+  } catch (e) {
+    if (!silent) throw e;
+    if (!isMissingRouteError(e)) {
+      console.warn('GET /api/tmux/backups/status failed', e);
+    }
+    return null;
+  } finally {
+    hostBackupsStatusInFlight = false;
+  }
+}
+
+export async function listHostBackupsApi(hostId = 'local', { silent = false } = {}) {
+  const hid = (hostId && String(hostId).trim()) || 'local';
+  const busyKey = `backups-list:${hid}`;
+  if (!silent) {
+    UI.busy.add(busyKey);
+    APP.schedule();
+  }
+  try {
+    const res = await api('GET', `/api/tmux/backups${qs({ host_id: hid })}`);
+    const list = Array.isArray(res?.backups) ? res.backups : [];
+    if (!UI.backupHostId || UI.backupHostId === hid) {
+      UI.backupSnapshots = list;
+    }
+    if (silent) APP.schedulePassive();
+    else APP.schedule();
+    return list;
+  } catch (e) {
+    if (!silent) toast(errText(e), 'err');
+    else if (!isMissingRouteError(e)) console.warn('GET /api/tmux/backups failed', hid, e);
+    return null;
+  } finally {
+    if (!silent) {
+      UI.busy.delete(busyKey);
+      APP.schedule();
+    }
+  }
+}
+
+export async function backupHostTmuxApi({ force = true, hostId = null, allHosts = false } = {}) {
+  const hid = (hostId && String(hostId).trim()) || (UI.backupHostId || 'local');
+  const busyKey = allHosts ? 'backup:all' : `backup:${hid}`;
+  return act(busyKey, async () => {
+    const body = { force: Boolean(force) };
+    if (allHosts) body.all_hosts = true;
+    else body.host_id = hid;
+    const res = await api('POST', '/api/tmux/backup', body, { timeoutMs: 45000 });
+    await loadHostBackupsStatus({ silent: true });
+    if (UI.modal === 'backup' && (UI.backupHostId || hid)) {
+      await listHostBackupsApi(UI.backupHostId || hid, { silent: true });
+    }
+    APP.schedule();
+    return res;
+  }, (res) => {
+    if (allHosts && Array.isArray(res?.hosts)) {
+      const okCnt = res.saved_count ?? res.hosts.filter((x) => !x.error).length;
+      const failCnt = res.failed_count ?? res.hosts.filter((x) => x.error).length;
+      if (failCnt > 0) {
+        return {
+          msg: L(`全主机快照完成：${okCnt} 成功，${failCnt} 失败`, `Multi-host backup: ${okCnt} succeeded, ${failCnt} failed`),
+          kind: 'warn',
+        };
+      }
+      return {
+        msg: L(`已为 ${res.hosts.length} 台主机完成重启前快照`, `Captured pre-reboot snapshot across ${res.hosts.length} host(s)`),
+        kind: 'ok',
+      };
+    }
+    const name = hostDisplayName(res?.host_id || hid);
+    if (res?.error) {
+      return { msg: L(`${name} 快照失败：${res.error}`, `${name} backup failed: ${res.error}`), kind: 'err' };
+    }
+    if (res?.saved === false) {
+      return {
+        msg: L(`${name} 已有最新一致快照（${res.resumable_agent_count ?? 0} 个可恢复 Agent）`, `${name} snapshot unchanged (${res.resumable_agent_count ?? 0} resumable)`),
+        kind: 'ok',
+      };
+    }
+    return {
+      msg: L(
+        `已保存 ${name} 快照（${res?.session_count ?? 0} 会话 · 可恢复 ${res?.resumable_agent_count ?? 0}）`,
+        `Saved ${name} snapshot (${res?.session_count ?? 0} sessions · ${res?.resumable_agent_count ?? 0} resumable)`,
+      ),
+      kind: 'ok',
+    };
+  });
+}
+
+export async function restoreHostTmuxApi({
+  hostId = null,
+  file = null,
+  restoreAgents = true,
+  restoreMode = 'preserve',
+  dryRun = false,
+} = {}) {
+  const hid = (hostId && String(hostId).trim()) || (UI.backupHostId || 'local');
+  const busyKey = dryRun ? `restore-dry:${hid}` : `restore:${hid}`;
+  return act(busyKey, async () => {
+    const body = {
+      host_id: hid,
+      restore_agents: restoreAgents !== false,
+      restore_mode: restoreMode || 'preserve',
+      dry_run: Boolean(dryRun),
+    };
+    if (file && String(file).trim()) body.file = String(file).trim();
+    const rep = await api('POST', '/api/tmux/restore', body, { timeoutMs: 60000 });
+    UI.backupLastReport = { hostId: hid, report: rep };
+    if (dryRun) {
+      APP.schedule();
+    } else {
+      await loadAll();
+      if (UI.modal === 'backup') {
+        await listHostBackupsApi(hid, { silent: true });
+      }
+      APP.schedule();
+    }
+    return rep;
+  }, (rep) => {
+    const rest = rep?.restored_sessions?.length || 0;
+    const zjRest = rep?.restored_zellij_sessions?.length || 0;
+    const skip = (rep?.skipped_sessions?.length || 0) + (rep?.skipped_zellij_sessions?.length || 0);
+    const agents = rep?.resumed_agents?.length || 0;
+    const totalRest = rest + zjRest;
+    if (dryRun) {
+      return {
+        msg: L(
+          `预览完成：将恢复 ${totalRest} 个会话、${agents} 个 Agent（跳过 ${skip} 个已存在）`,
+          `Dry run: would restore ${totalRest} session(s), ${agents} agent(s) (${skip} skipped)`,
+        ),
+        kind: 'ok',
+      };
+    }
+    return {
+      msg: L(
+        `已恢复 ${totalRest} 个会话、${agents} 个 Agent${skip ? `（跳过 ${skip} 个已存在）` : ''}`,
+        `Restored ${totalRest} session(s), ${agents} agent(s)${skip ? ` (${skip} skipped)` : ''}`,
+      ),
+      kind: (rep?.warnings?.length || rep?.zellij_warnings?.length) ? 'warn' : 'ok',
+    };
+  });
 }

@@ -332,6 +332,25 @@ function infoDotsIcon() {
   ]);
 }
 
+function hostBackupIcon() {
+  return wsSvg({
+    class: 'ws-host-backup-ico',
+    viewBox: '0 0 16 16',
+    width: '13',
+    height: '13',
+    fill: 'none',
+    stroke: 'currentColor',
+    'stroke-width': '1.6',
+    'stroke-linecap': 'round',
+    'stroke-linejoin': 'round',
+    'aria-hidden': 'true',
+  }, [
+    ['path', { d: 'M3.2 5.4A5.5 5.5 0 1 1 2.7 9.5' }],
+    ['path', { d: 'M2.4 3.1v2.6h2.6' }],
+    ['path', { d: 'M8 5.2V8l2 1.2' }],
+  ]);
+}
+
 function plusIcon() {
   return wsSvg({
     class: 'comp-mob-ico',
@@ -2284,6 +2303,12 @@ function reconcileSidebarHost(W, hb, q, activeRootId, curId, splitWindowKeys, la
         APP.rerender();
       },
     }, caretEl, dotEl, nameEl, idEl, kindTagEl, rttEl);
+    const backupBtn = h('button', {
+      type: 'button',
+      class: 'ws-host-backup ws-hidden',
+      'data-host-backup': hb.id,
+      onclick: () => APP.openBackupModal(entry.hid),
+    }, hostBackupIcon());
     const renameBtn = h('button', {
       type: 'button',
       class: 'ws-host-rename',
@@ -2291,7 +2316,7 @@ function reconcileSidebarHost(W, hb, q, activeRootId, curId, splitWindowKeys, la
       onclick: () => APP.openRenameHostModal(entry.hid),
     }, '✎');
     const totalEl = span('tag tabular', '0');
-    const actsEl = h('div', { class: 'row-nowrap ws-host-acts', style: 'gap:4px;flex-shrink:0' }, renameBtn, totalEl);
+    const actsEl = h('div', { class: 'row-nowrap ws-host-acts', style: 'gap:4px;flex-shrink:0' }, backupBtn, renameBtn, totalEl);
     const headEl = h('div', { class: 'ws-host-head' }, toggleBtn, actsEl);
 
     const bannerTagEl = span('tag', '');
@@ -2312,6 +2337,16 @@ function reconcileSidebarHost(W, hb, q, activeRootId, curId, splitWindowKeys, la
         h('div', { class: 'ws-host-banner-acts' }, bannerPauseBtn, bannerProbeBtn)),
       bannerErrEl);
 
+    const rebootTitleEl = span('ws-host-reboot-title', '');
+    const rebootMetaEl = span('ws-host-reboot-meta tabular', '');
+    const rebootRestoreBtn = btn(L('一键恢复', 'Restore'), {
+      cls: 'xs primary ws-host-reboot-btn',
+      onclick: () => APP.openBackupModal(entry.hid),
+    });
+    const rebootBannerEl = h('div', { class: 'ws-host-reboot-banner' },
+      h('div', { class: 'ws-host-reboot-info' }, rebootTitleEl, rebootMetaEl),
+      rebootRestoreBtn);
+
     const emptyHostEl = h('div', { class: 'dim ws-empty-host', style: 'font-size:12px;padding:2px 8px' }, L('暂无活跃会话', 'No active sessions'));
     const hostEl = h('div', { class: 'ws-host-block', 'data-host-id': hb.id });
     entry = {
@@ -2324,6 +2359,7 @@ function reconcileSidebarHost(W, hb, q, activeRootId, curId, splitWindowKeys, la
       kindTagEl,
       rttEl,
       toggleBtn,
+      backupBtn,
       renameBtn,
       totalEl,
       bannerEl,
@@ -2332,10 +2368,15 @@ function reconcileSidebarHost(W, hb, q, activeRootId, curId, splitWindowKeys, la
       bannerPauseBtn,
       bannerProbeBtn,
       bannerErrEl,
+      rebootBannerEl,
+      rebootTitleEl,
+      rebootMetaEl,
+      rebootRestoreBtn,
       emptyHostEl,
       hid: hb.id,
       headSig: '',
       bannerSig: '',
+      rebootBannerSig: '',
     };
     W.sideHostMap.set(hb.id, entry);
   }
@@ -2347,7 +2388,12 @@ function reconcileSidebarHost(W, hb, q, activeRootId, curId, splitWindowKeys, la
   const hName = hostDisplayName(hb.id, [...hb.groups.values()][0]?.[0]);
   const isRemote = hb.id !== 'local';
   const hostCollapsed = !q && UI.collapsedHosts.has(hb.id);
-  const headSig = `${lang}|${hostCollapsed ? 1 : 0}|${hStatus}|${hKind}|${hName}|${hRec?.rtt_ms ?? ''}|${hRec?.sync_ms ?? ''}|${hRec?.active_endpoint || ''}|${hb.total}`;
+  const bkRec = S.hostBackups.get(hb.id);
+  const supportsBackup = hKind === 'local' || hKind === 'ssh';
+  const bkHeadSig = bkRec
+    ? `${bkRec.has_snapshot ? 1 : 0}:${bkRec.reboot_restore_recommended ? 1 : 0}:${bkRec.session_count || 0}:${bkRec.pane_count || 0}:${bkRec.zellij_session_count || 0}:${bkRec.resumable_agent_count || 0}:${bkRec.working_count || 0}:${bkRec.latest_created_ms || 0}`
+    : '';
+  const headSig = `${lang}|${hostCollapsed ? 1 : 0}|${hStatus}|${hKind}|${hName}|${hRec?.rtt_ms ?? ''}|${hRec?.sync_ms ?? ''}|${hRec?.active_endpoint || ''}|${hb.total}|${supportsBackup ? 1 : 0}|${bkHeadSig}`;
 
   if (entry.headSig !== headSig) {
     entry.headSig = headSig;
@@ -2391,6 +2437,17 @@ function reconcileSidebarHost(W, hb, q, activeRootId, curId, splitWindowKeys, la
 
     if (isRemote && hStatus !== 'offline') patchRttBadgeEl(entry.rttEl, hRec?.rtt_ms, hRec?.sync_ms);
     else entry.rttEl.classList.add('ws-hidden');
+
+    entry.backupBtn.classList.toggle('ws-hidden', !supportsBackup);
+    if (supportsBackup) {
+      const wantBackupCls = `ws-host-backup${bkRec?.reboot_restore_recommended ? ' has-reboot-rec' : ''}`;
+      if (entry.backupBtn.className !== wantBackupCls) entry.backupBtn.className = wantBackupCls;
+      const backupTip = L('备份快照与重启恢复', 'Backup & Reboot Restore');
+      if (entry.backupBtn.title !== backupTip) {
+        entry.backupBtn.title = backupTip;
+        entry.backupBtn.setAttribute('aria-label', backupTip);
+      }
+    }
 
     const renameTip = L(`重命名主机 ${hName}`, `Rename host ${hName}`);
     if (entry.renameBtn.title !== renameTip) {
@@ -2456,6 +2513,41 @@ function reconcileSidebarHost(W, hb, q, activeRootId, curId, splitWindowKeys, la
     entry.bannerSig = '';
   }
 
+  const showRebootBanner = Boolean(supportsBackup && bkRec?.reboot_restore_recommended);
+  if (showRebootBanner) {
+    const sc = bkRec?.session_count || 0;
+    const pc = bkRec?.pane_count || 0;
+    const zc = bkRec?.zellij_session_count || 0;
+    const rc = bkRec?.resumable_agent_count || 0;
+    const rbSig = `${lang}|${sc}|${pc}|${zc}|${rc}|${bkRec?.latest_created_ms || 0}|${hName}`;
+    if (entry.rebootBannerSig !== rbSig) {
+      entry.rebootBannerSig = rbSig;
+      const titleTxt = L('检测到重启后会话未恢复', 'Pre-reboot snapshot ready');
+      if (entry.rebootTitleEl.textContent !== titleTxt) entry.rebootTitleEl.textContent = titleTxt;
+      const countsParts = [];
+      if (sc > 0 || pc > 0 || zc === 0) {
+        countsParts.push(L(`${sc} 会话 / ${pc} 窗格`, `${sc} sessions / ${pc} panes`));
+      }
+      if (zc > 0) {
+        countsParts.push(L(`${zc} Zellij`, `${zc} Zellij`));
+      }
+      if (rc > 0) {
+        countsParts.push(L(`可续聊 ${rc}`, `${rc} resumable`));
+      }
+      const metaTxt = countsParts.join(' · ');
+      if (entry.rebootMetaEl.textContent !== metaTxt) entry.rebootMetaEl.textContent = metaTxt;
+      const btnTxt = L('一键恢复', 'Restore');
+      if (entry.rebootRestoreBtn.textContent !== btnTxt) entry.rebootRestoreBtn.textContent = btnTxt;
+      const btnTip = L(`打开主机 ${hName} 的一键恢复控制台`, `Open backup & restore modal for ${hName}`);
+      if (entry.rebootRestoreBtn.title !== btnTip) {
+        entry.rebootRestoreBtn.title = btnTip;
+        entry.rebootRestoreBtn.setAttribute('aria-label', btnTip);
+      }
+    }
+  } else {
+    entry.rebootBannerSig = '';
+  }
+
   let bodyNodes = [];
   if (!hostCollapsed) {
     const sortedGroups = [...hb.groups.entries()].sort((a, b) => {
@@ -2481,6 +2573,7 @@ function reconcileSidebarHost(W, hb, q, activeRootId, curId, splitWindowKeys, la
   reconcileKeyed(entry.hostEl, [
     entry.headEl,
     ...(showBanner ? [entry.bannerEl] : []),
+    ...(showRebootBanner ? [entry.rebootBannerEl] : []),
     ...bodyNodes,
   ]);
   return entry.hostEl;
@@ -3279,6 +3372,11 @@ export function patchWorkspace(W) {
       if (S.hosts.size > 1 || hRec.id === 'local') ensureHostBucket(hRec.id);
     }
   }
+  for (const bk of S.hostBackups.values()) {
+    if (bk?.reboot_restore_recommended && (!q || bk.host_id.toLowerCase().includes(q) || (bk.display_name || '').toLowerCase().includes(q))) {
+      ensureHostBucket(bk.host_id);
+    }
+  }
   for (const s of shown) {
     const hid = hostOf(s);
     const hb = ensureHostBucket(hid);
@@ -3363,7 +3461,7 @@ export function patchWorkspace(W) {
 
   const visibleHostBlocks = hostOrder
     .map((hid) => hostMap.get(hid))
-    .filter((hb) => hb.total > 0 || (S.hosts.size > 1 && S.hosts.has(hb.id)));
+    .filter((hb) => hb.total > 0 || (S.hosts.size > 1 && S.hosts.has(hb.id)) || Boolean(S.hostBackups.get(hb.id)?.reboot_restore_recommended));
 
   // Precompute active multi-pane tmux windows in O(N) for split-pane tooltips & signature tracking.
   const windowPaneSets = new Map();
@@ -3388,14 +3486,18 @@ export function patchWorkspace(W) {
   const seenGroupKeys = new Set();
   const seenItemIds = new Set();
   const seenSubIds = new Set();
-  if (!shown.length && S.hosts.size <= 1) {
-    const emptyKey = `${lang}:${roots.length ? 1 : 0}`;
+  const hasRebootBannerHost = visibleHostBlocks.some((hb) => S.hostBackups.get(hb.id)?.reboot_restore_recommended);
+  const localHasSnap = Boolean(S.hostBackups.get('local')?.has_snapshot);
+  if (!shown.length && S.hosts.size <= 1 && !hasRebootBannerHost) {
+    const emptyKey = `${lang}:${roots.length ? 1 : 0}:${localHasSnap ? 1 : 0}`;
     if (W.sideEmptyKey !== emptyKey || W.sideList.firstChild?.className !== 'empty-state') {
       W.sideEmptyKey = emptyKey;
       W.sideList.replaceChildren(emptyState(
         roots.length ? L('没有匹配的会话', 'No Matching Sessions') : L('暂未发现活跃会话', 'No Active Sessions Found'),
         roots.length ? L('尝试清空搜索关键词或切换 Agent 过滤条件。', 'Try clearing the search query or Agent filter.') : L('启动中的 tmux / Zellij 会话会自动同步到这里，也可直接新建一个交互会话。', 'Active tmux / Zellij sessions sync here automatically, or click below to create one.'),
-        !roots.length ? btn(L('新建交互会话', 'New Session'), { cls: 'primary sm', onclick: () => APP.openSpawnModal() }) : null,
+        !roots.length ? h('div', { class: 'row', style: 'justify-content:center;gap:8px;flex-wrap:wrap' },
+          btn(L('新建交互会话', 'New Session'), { cls: 'primary sm', onclick: () => APP.openSpawnModal() }),
+          localHasSnap ? btn(L('快照恢复', 'Backup & Restore'), { cls: 'sm', onclick: () => APP.openBackupModal('local') }) : null) : null,
       ));
     }
   } else {

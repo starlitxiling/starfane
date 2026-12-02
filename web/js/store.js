@@ -144,6 +144,7 @@ export const S = {
   agentPolicies: {},
   sync: { available: false, version: null, syncs: [] },
   migrations: new Map(),
+  hostBackups: new Map(),
 };
 
 const THEME_MEDIA = typeof window.matchMedia === 'function'
@@ -176,6 +177,11 @@ export const UI = {
   usageTab: 'tokens',
   drawer: null,
   renameHostId: null,
+  backupHostId: null,
+  backupMode: 'preserve',
+  backupFile: '',
+  backupLastReport: null,
+  backupSnapshots: [],
   suspendFreshSessionId: null,
   spawnMissingDir: null,
   spawnErr: '',
@@ -283,6 +289,7 @@ export const APP = {
   closeDrawer: () => {},
   openSpawnModal: () => {},
   openRenameHostModal: () => {},
+  openBackupModal: () => {},
   openMigrateSessionModal: () => {},
   closeModal: () => {},
   notifyOutputUpdated: () => {},
@@ -1291,4 +1298,13 @@ export function canMigrateSession(s) {
     && s.state !== 'ended'
     && S.hosts.size > 1,
   );
+}
+
+export function hostBackupsDiffSig(map = S.hostBackups) {
+  if (!map || typeof map.entries !== 'function') return '';
+  return [...map.values()]
+    .filter((b) => b && b.host_id)
+    .map((b) => `${b.host_id}|${b.online ? 1 : 0}|${b.live_session_count || 0}|${b.working_count || 0}|${b.has_snapshot ? 1 : 0}|${b.latest_created_ms || 0}|${b.session_count || 0}|${b.window_count || 0}|${b.pane_count || 0}|${b.resumable_agent_count || 0}|${b.suspended_agent_count || 0}|${b.active_agent_count || 0}|${b.non_resumable_agent_count || 0}|${b.zellij_session_count || 0}|${b.reboot_restore_recommended ? 1 : 0}|${b.auto_restore_on_reboot ? 1 : 0}|${(b.non_resumable_sessions || []).join(',')}|${(b.working_sessions || []).join(',')}`)
+    .sort()
+    .join(';');
 }

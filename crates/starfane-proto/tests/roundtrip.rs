@@ -542,3 +542,95 @@ fn migration_commands_and_sse_roundtrip() {
         serde_json::from_str(frame.lines().nth(2).unwrap().trim_start_matches("data: ")).unwrap();
     assert_eq!(sse_back, sse);
 }
+
+#[test]
+fn tmux_backup_restore_commands_roundtrip_and_legacy_compat() {
+    let backup = DaemonCommand::TmuxBackup {
+        force: true,
+        host_id: Some("gpu".into()),
+        all_hosts: false,
+    };
+    assert_eq!(backup.name(), "tmux_backup");
+    let backup_json = serde_json::to_string(&backup).unwrap();
+    let backup_back: DaemonCommand = serde_json::from_str(&backup_json).unwrap();
+    assert_eq!(
+        serde_json::to_value(&backup_back).unwrap(),
+        serde_json::to_value(&backup).unwrap()
+    );
+
+    let restore = DaemonCommand::TmuxRestore {
+        file: Some("snapshot-1.json".into()),
+        restore_agents: Some(true),
+        restore_mode: Some("suspended".into()),
+        dry_run: true,
+        host_id: Some("local".into()),
+    };
+    assert_eq!(restore.name(), "tmux_restore");
+    let restore_json = serde_json::to_string(&restore).unwrap();
+    let restore_back: DaemonCommand = serde_json::from_str(&restore_json).unwrap();
+    assert_eq!(
+        serde_json::to_value(&restore_back).unwrap(),
+        serde_json::to_value(&restore).unwrap()
+    );
+
+    let list = DaemonCommand::ListTmuxBackups {
+        host_id: Some("gpu".into()),
+        all_hosts: true,
+    };
+    assert_eq!(list.name(), "list_tmux_backups");
+    let list_json = serde_json::to_string(&list).unwrap();
+    let list_back: DaemonCommand = serde_json::from_str(&list_json).unwrap();
+    assert_eq!(
+        serde_json::to_value(&list_back).unwrap(),
+        serde_json::to_value(&list).unwrap()
+    );
+
+    // Legacy payloads without newly added optional fields must deserialize cleanly.
+    let legacy_backup: DaemonCommand =
+        serde_json::from_value(json!({ "cmd": "tmux_backup", "force": true })).unwrap();
+    match legacy_backup {
+        DaemonCommand::TmuxBackup {
+            force,
+            host_id,
+            all_hosts,
+        } => {
+            assert!(force);
+            assert_eq!(host_id, None);
+            assert!(!all_hosts);
+        }
+        other => panic!("unexpected variant: {other:?}"),
+    }
+
+    let legacy_restore: DaemonCommand = serde_json::from_value(json!({
+        "cmd": "tmux_restore",
+        "file": "latest.json",
+        "dry_run": false
+    }))
+    .unwrap();
+    match legacy_restore {
+        DaemonCommand::TmuxRestore {
+            file,
+            restore_agents,
+            restore_mode,
+            dry_run,
+            host_id,
+        } => {
+            assert_eq!(file.as_deref(), Some("latest.json"));
+            assert_eq!(restore_agents, None);
+            assert_eq!(restore_mode, None);
+            assert!(!dry_run);
+            assert_eq!(host_id, None);
+        }
+        other => panic!("unexpected variant: {other:?}"),
+    }
+
+    let legacy_list: DaemonCommand =
+        serde_json::from_value(json!({ "cmd": "list_tmux_backups" })).unwrap();
+    match legacy_list {
+        DaemonCommand::ListTmuxBackups { host_id, all_hosts } => {
+            assert_eq!(host_id, None);
+            assert!(!all_hosts);
+        }
+        other => panic!("unexpected variant: {other:?}"),
+    }
+}

@@ -47,6 +47,7 @@ import {
   act,
   api,
   artifact,
+  backupHostTmuxApi,
   closeSessionApi,
   connectSSE,
   createSyncApi,
@@ -54,8 +55,10 @@ import {
   flushSyncApi,
   getMigrationJobApi,
   isTmuxSessionsLoading,
+  listHostBackupsApi,
   loadAll,
   loadHandoffs,
+  loadHostBackupsStatus,
   loadModels,
   loadPreview,
   loadQuotaCache,
@@ -70,6 +73,7 @@ import {
   refreshQuota,
   refreshReview,
   renameHostApi,
+  restoreHostTmuxApi,
   resumeSessionApi,
   resumeSyncApi,
   startMigrateSessionApi,
@@ -89,6 +93,7 @@ import {
   enc,
   fmtRtt,
   formatRetryCountdown,
+  hostBackupsDiffSig,
   hostDisplayName,
   hostOf,
   hostRecord,
@@ -270,6 +275,20 @@ export function openRenameHostModal(hostId) {
   APP.schedule();
 }
 
+export function openBackupModal(hostId = 'local') {
+  const hid = (hostId && String(hostId).trim()) || 'local';
+  UI.mobileSessionsOpen = false;
+  UI.backupHostId = hid;
+  UI.backupMode = 'preserve';
+  UI.backupFile = '';
+  UI.backupLastReport = null;
+  UI.backupSnapshots = [];
+  UI.modal = 'backup';
+  APP.schedule();
+  loadHostBackupsStatus({ silent: true });
+  listHostBackupsApi(hid, { silent: true });
+}
+
 export function openCloseSessionModal(sessionId) {
   if (!sessionId) return;
   const s = S.sessions.get(sessionId);
@@ -392,6 +411,11 @@ export function closeModal() {
   migratePreflightSeq++;
   UI.modal = null;
   UI.renameHostId = null;
+  UI.backupHostId = null;
+  UI.backupMode = 'preserve';
+  UI.backupFile = '';
+  UI.backupLastReport = null;
+  UI.backupSnapshots = [];
   UI.closeSessionId = null;
   UI.suspendFreshSessionId = null;
   UI.spawnMissingDir = null;
@@ -1132,6 +1156,14 @@ export function renderModal() {
     lastModalCoreSig = sig;
     lastModalListSig = '';
     d.replaceChildren(renameHostModalBody());
+  } else if (want === 'backup') {
+    const hid = UI.backupHostId || 'local';
+    const sig = computeBackupModalSig(hid);
+    if (wasOpen && lastModalKey === 'backup' && lastModalCoreSig === sig) return;
+    lastModalKey = 'backup';
+    lastModalCoreSig = sig;
+    lastModalListSig = '';
+    d.replaceChildren(backupModalBody());
   } else if (want === 'close-session') {
     const sid = UI.closeSessionId || '';
     const s = sid ? S.sessions.get(sid) : null;
@@ -1910,6 +1942,378 @@ function renameHostModalBody() {
     h('div', { class: 'modal-foot' },
       btn(L('取消', 'Cancel'), { cls: 'ghost', onclick: closeModal }),
       btn(L('保存名称', 'Save Name'), { cls: 'primary', busyKey: `rename-host:${hostId}`, onclick: submit })));
+}
+
+function computeBackupModalSig(hid) {
+  const hostOrderSig = sortedHosts()
+    .filter((x) => (x.kind || (x.id === 'local' ? 'local' : 'peer')) !== 'peer')
+    .map((x) => `${x.id}:${x.status}:${x.display_name || ''}`)
+    .join(',');
+  const snapsSig = (Array.isArray(UI.backupSnapshots) ? UI.backupSnapshots : [])
+    .map((s) => `${s.file_name}:${s.created_ms}:${s.session_count}:${s.pane_count}:${s.resumable_agent_count}`)
+    .join(',');
+  const repSig = UI.backupLastReport ? JSON.stringify(UI.backupLastReport) : '';
+  const busySig = [`backup:${hid}`, 'backup:all', `restore-dry:${hid}`, `restore:${hid}`, `backups-list:${hid}`, `probe-host:${hid}`]
+    .filter((k) => UI.busy.has(k))
+    .join(',');
+  return [
+    'backup',
+    getLang(),
+    hid,
+    UI.backupMode || 'preserve',
+    UI.backupFile || '',
+    hostOrderSig,
+    hostBackupsDiffSig(S.hostBackups),
+    snapsSig,
+    repSig,
+    busySig,
+  ].join('|');
+}
+
+function backupModeDescription(mode) {
+  switch (mode) {
+    case 'suspended':
+      return L(
+        '所有可续聊 Agent 以轻量化休眠占位符重建（不立即启动 CLI，最省内存；点击唤醒后再原地续聊）。',
+        'Recreate all resumable agents as lightweight suspended placeholders (minimal RAM; click Wake to resume in-place).',
+      );
+    case 'active':
+      return L(
+        '所有可续聊 Agent 立即拉起 CLI（多会话时自动错峰启动，并保留原模型与思考强度）。',
+        'Launch all resumable agent CLIs immediately (staggered launch, preserving model & effort).',
+      );
+    default:
+      return L(
+        '保持关机/重启前各会话的休眠或活跃状态：休眠过的继续占位省内存，原本活跃的直接拉活。',
+        'Preserve each session’s pre-reboot state: suspended stays placeholder, active launches immediately.',
+      );
+  }
+}
+
+function backupModalBody() {
+  const hid = UI.backupHostId || 'local';
+  const backupHosts = sortedHosts().filter((hr) => (hr.kind || (hr.id === 'local' ? 'local' : 'peer')) !== 'peer');
+  const hRec = hostRecord(hid);
+  const bk = S.hostBackups.get(hid) || null;
+  const hName = bk?.display_name || hostDisplayName(hid);
+  const hKind = bk?.kind || hRec?.kind || (hid === 'local' ? 'local' : 'ssh');
+  const online = bk ? Boolean(bk.online) : (hid === 'local' || hRec?.status !== 'offline');
+  const hStatus = hRec?.status || (online ? 'online' : 'offline');
+  const remoteOffline = hid !== 'local' && !online;
+
+  const hostPills = backupHosts.length > 1
+    ? h('div', { class: 'backup-modal-hosts', role: 'tablist', 'aria-label': L('选择主机', 'Select Host') },
+      backupHosts.map((hr) => {
+        const active = hr.id === hid;
+        const hBk = S.hostBackups.get(hr.id);
+        const dotCls = hr.status === 'offline' ? 'offline' : hr.status === 'degraded' ? 'degraded' : 'live';
+        return h('button', {
+          type: 'button',
+          role: 'tab',
+          class: `quota-host-pill${active ? ' on' : ''}`,
+          'aria-selected': active ? 'true' : 'false',
+          onclick: () => {
+            if (hr.id === hid) return;
+            UI.backupHostId = hr.id;
+            UI.backupFile = '';
+            UI.backupSnapshots = [];
+            UI.backupLastReport = null;
+            APP.schedule();
+            loadHostBackupsStatus({ silent: true });
+            listHostBackupsApi(hr.id, { silent: true });
+          },
+        },
+        h('i', { class: `dot dot-${dotCls}`, 'aria-hidden': 'true' }),
+        span(null, hostDisplayName(hr.id)),
+        hBk?.reboot_restore_recommended
+          ? span('tag soft-amber', L('待恢复', 'Restore'))
+          : null);
+      }))
+    : null;
+
+  const liveSessions = bk?.live_session_count ?? [...S.sessions.values()].filter((s) => !s.is_subagent && s.state !== 'ended' && hostOf(s) === hid).length;
+  const workingCount = bk?.working_count ?? 0;
+  const hasSnapshot = Boolean(bk?.has_snapshot);
+  const snapSess = bk?.session_count ?? 0;
+  const snapWin = bk?.window_count ?? 0;
+  const snapPane = bk?.pane_count ?? 0;
+  const snapZj = bk?.zellij_session_count ?? 0;
+  const resumable = bk?.resumable_agent_count ?? 0;
+  const suspCnt = bk?.suspended_agent_count ?? 0;
+  const actCnt = bk?.active_agent_count ?? 0;
+  const nonResumable = bk?.non_resumable_agent_count ?? 0;
+  const workingSessions = Array.isArray(bk?.working_sessions) ? bk.working_sessions : [];
+  const nonResumableSessions = Array.isArray(bk?.non_resumable_sessions) ? bk.non_resumable_sessions : [];
+
+  const hostCard = h('div', { class: 'backup-modal-host' },
+    h('div', { class: 'backup-modal-host-top' },
+      h('div', { class: 'row', style: 'gap:7px;min-width:0;flex-wrap:wrap' },
+        h('i', { class: `dot dot-${hStatus}` }),
+        h('strong', { style: 'font-size:14px' }, hName),
+        h('code', null, hid),
+        span('tag', hKind === 'ssh' ? 'SSH' : L('本机', 'Local')),
+        span(`tag ${online ? 'soft-green' : 'soft-red'}`, hostStatusLabel(hStatus))),
+      h('div', { class: 'row', style: 'gap:6px;flex-wrap:wrap' },
+        span('tag tabular', L(`当前活跃 ${liveSessions}`, `Live ${liveSessions}`)),
+        bk?.auto_restore_on_reboot
+          ? span('tag soft-blue', L('已开启开机自动恢复', 'Auto-restore enabled'))
+          : span('tag', L('手动按需恢复', 'Manual restore')))),
+    hasSnapshot && bk?.latest_created_ms
+      ? h('div', { class: 'backup-modal-snap-meta muted tabular' },
+        span(null, L(`最近快照：${clock(bk.latest_created_ms)}（${ago(bk.latest_created_ms)}）`, `Latest snapshot: ${clock(bk.latest_created_ms)} (${ago(bk.latest_created_ms)})`)),
+        bk.latest_path ? h('code', { class: 'backup-modal-path' }, bk.latest_path) : null)
+      : h('div', { class: 'backup-modal-snap-meta muted' },
+        bk
+          ? L('该主机尚无已保存快照。', 'No saved snapshot on this host yet.')
+          : L('正在加载主机快照状态…', 'Loading host backup status…')));
+
+  const offlineWarn = remoteOffline
+    ? h('div', { class: 'callout err' },
+      h('span', null, L(
+        `远程主机「${hName}」当前离线，无法实时拍照或远程恢复。可先重连后再操作。`,
+        `Remote host "${hName}" is currently offline — reconnect before backing up or restoring.`,
+      )),
+      btn(L('重连', 'Retry'), {
+        cls: 'xs',
+        busyKey: `probe-host:${hid}`,
+        onclick: async () => {
+          const r = await probeHostApi(hid);
+          if (r && r.status !== 'offline') {
+            await loadHostBackupsStatus({ silent: true });
+            await listHostBackupsApi(hid, { silent: true });
+          }
+        },
+      }))
+    : null;
+
+  const metricsGrid = h('div', { class: 'backup-modal-metrics' },
+    h('div', { class: 'backup-metric-card' },
+      span('backup-metric-lbl', L('会话 / 窗格', 'Sessions / Panes')),
+      h('div', { class: 'backup-metric-val tabular' }, hasSnapshot ? `${snapSess} / ${snapPane}` : '—'),
+      span('backup-metric-sub tabular', hasSnapshot
+        ? L(`${snapWin} 窗口${snapZj > 0 ? ` · ${snapZj} Zellij` : ''}`, `${snapWin} win${snapZj > 0 ? ` · ${snapZj} Zellij` : ''}`)
+        : L('暂无快照', 'No snapshot'))),
+    h('div', { class: 'backup-metric-card' },
+      span('backup-metric-lbl', L('可自动续聊', 'Resumable Agents')),
+      h('div', { class: 'backup-metric-val tabular' }, hasSnapshot ? String(resumable) : '—'),
+      span('backup-metric-sub tabular', hasSnapshot
+        ? L(`休眠 ${suspCnt} / 活跃 ${actCnt}`, `${suspCnt} suspended / ${actCnt} active`)
+        : L('Claude / Codex / AGY', 'Claude / Codex / AGY'))),
+    h('div', { class: 'backup-metric-card' },
+      span('backup-metric-lbl', L('运行中任务', 'Active Working')),
+      h('div', { class: `backup-metric-val tabular${workingCount > 0 ? ' is-warn' : ''}` }, String(workingCount)),
+      span('backup-metric-sub', workingCount > 0 ? L('建议等待完成或休眠', 'Wait or suspend first') : L('当前无执行中回合', 'No working turns'))),
+    h('div', { class: 'backup-metric-card' },
+      span('backup-metric-lbl', L('不可续聊会话', 'Non-Resumable')),
+      h('div', { class: `backup-metric-val tabular${nonResumable > 0 ? ' is-warn' : ''}` }, hasSnapshot ? String(nonResumable) : '—'),
+      span('backup-metric-sub', nonResumable > 0 ? L('缺少 resume_id', 'Missing resume_id') : L('全部支持原位续聊', 'All agents resumable'))));
+
+  const readinessWarnItems = [];
+  if (workingCount > 0) {
+    readinessWarnItems.push(h('div', { class: 'backup-warn-item' },
+      h('strong', null, L(
+        `⚠ 当前有 ${workingCount} 个会话正在执行中：`,
+        `⚠ ${workingCount} session(s) currently working:`,
+      )),
+      workingSessions.length
+        ? h('div', { class: 'backup-warn-list mono' }, workingSessions.join(' · '))
+        : null,
+      h('div', { class: 'muted', style: 'font-size:12px' }, L(
+        '建议等待当前回合完成或先点击「休眠」后再重启电脑，避免中断正在进行的修改。',
+        'Wait for active turns to settle or suspend them before rebooting to avoid interrupting edits.',
+      ))));
+  }
+  if (nonResumable > 0) {
+    readinessWarnItems.push(h('div', { class: 'backup-warn-item' },
+      h('strong', null, L(
+        `⚠ 有 ${nonResumable} 个 Agent 会话缺少 resume_id：`,
+        `⚠ ${nonResumable} agent session(s) lack a persistent resume_id:`,
+      )),
+      nonResumableSessions.length
+        ? h('div', { class: 'backup-warn-list mono' }, nonResumableSessions.join(' · '))
+        : null,
+      h('div', { class: 'muted', style: 'font-size:12px' }, L(
+        '重启恢复时将保留其终端窗口与工作目录，但无法自动续聊原对话（可先发送一条短消息或等待首次事件落盘）。',
+        'Windows & directories will still be restored, without automatic conversation resume.',
+      ))));
+  }
+
+  let readinessBox;
+  if (readinessWarnItems.length > 0) {
+    readinessBox = h('div', { class: 'callout warn stack-xs backup-modal-readiness' }, ...readinessWarnItems);
+  } else if (hasSnapshot && (snapSess > 0 || snapZj > 0)) {
+    readinessBox = h('div', { class: 'callout ok backup-modal-readiness' },
+      L(
+        `✅ 重启前检查就绪：可恢复 ${resumable}（休眠 ${suspCnt} / 活跃 ${actCnt}），无运行中任务与不可续聊阻塞。`,
+        `✅ Ready for reboot: ${resumable} resumable (${suspCnt} suspended / ${actCnt} active), 0 working/non-resumable blockers.`,
+      ));
+  } else {
+    readinessBox = h('div', { class: 'callout backup-modal-readiness' },
+      L(
+        '尚未保存有效快照。关机或重启前，点击下方「立即拍重启前快照」即可留存当前全部布局与续聊状态。',
+        'No snapshot saved yet. Click "Take Pre-Reboot Snapshot Now" before rebooting to preserve layouts and resume IDs.',
+      ));
+  }
+
+  const quickActions = h('div', { class: 'backup-modal-actions' },
+    btn(L('立即拍重启前快照', 'Take Pre-Reboot Snapshot Now'), {
+      cls: 'sm',
+      busyKey: `backup:${hid}`,
+      disabled: remoteOffline,
+      title: L(`强制为 ${hName} 立即生成最新快照`, `Capture a fresh snapshot for ${hName} now`),
+      onclick: () => backupHostTmuxApi({ force: true, hostId: hid }),
+    }),
+    btn(L('同时备份全部在线主机', 'Backup All Online Hosts'), {
+      cls: 'sm',
+      busyKey: 'backup:all',
+      title: L('为本机及所有在线 SSH 主机同时拍下最新快照', 'Capture snapshots across local and all online SSH hosts'),
+      onclick: () => backupHostTmuxApi({ force: true, allHosts: true }),
+    }));
+
+  const modeOptions = [
+    ['preserve', L('按关机前状态（默认）', 'Preserve pre-reboot state (Default)')],
+    ['suspended', L('全部休眠占位（省内存）', 'All suspended placeholders (Save RAM)')],
+    ['active', L('全部直接拉活', 'All active immediately')],
+  ];
+  const curMode = modeOptions.some(([v]) => v === UI.backupMode) ? UI.backupMode : 'preserve';
+  const modeSelect = h('select', {
+    class: 'inp backup-modal-select',
+    'aria-label': L('恢复启动模式', 'Restore mode'),
+    onchange: (e) => {
+      UI.backupMode = e.target.value || 'preserve';
+      APP.schedule();
+    },
+  }, modeOptions.map(([val, lbl]) => h('option', { value: val, selected: val === curMode }, lbl)));
+  modeSelect.value = curMode;
+
+  const snaps = Array.isArray(UI.backupSnapshots) ? UI.backupSnapshots : [];
+  const snapOptions = [
+    h('option', { value: '', selected: !UI.backupFile }, L('最新快照 (latest.json)', 'Latest snapshot (latest.json)')),
+    ...snaps.map((sn) => {
+      const lbl = `${sn.file_name} (${sn.session_count}S/${sn.pane_count}P · ${L('可恢复', 'Resumable')} ${sn.resumable_agent_count} · ${clock(sn.created_ms)})`;
+      return h('option', { value: sn.file_name, selected: UI.backupFile === sn.file_name }, lbl);
+    }),
+  ];
+  const snapSelect = h('select', {
+    class: 'inp mono backup-modal-select',
+    'aria-label': L('选择快照版本', 'Snapshot file'),
+    onchange: (e) => {
+      UI.backupFile = e.target.value || '';
+      APP.schedule();
+    },
+  }, snapOptions);
+  snapSelect.value = UI.backupFile || '';
+
+  const hasRestoreSource = hasSnapshot || snaps.length > 0 || Boolean(UI.backupFile);
+  const restoreControls = h('div', { class: 'backup-modal-controls stack-sm' },
+    h('div', { class: 'opt-grid backup-modal-select-grid' },
+      h('div', { class: 'stack-xs' },
+        h('label', { class: 'lbl', style: 'margin:0' }, L('恢复启动策略', 'Restore Launch Mode')),
+        modeSelect),
+      h('div', { class: 'stack-xs' },
+        h('label', { class: 'lbl', style: 'margin:0' }, L('快照版本', 'Snapshot Version')),
+        snapSelect)),
+    h('div', { class: 'muted', style: 'font-size:12px;line-height:1.45' }, backupModeDescription(curMode)),
+    h('div', { class: 'backup-modal-restore-btns' },
+      btn(L('恢复预览 (Dry Run)', 'Dry Run Preview'), {
+        cls: 'sm',
+        busyKey: `restore-dry:${hid}`,
+        disabled: !hasRestoreSource || remoteOffline,
+        onclick: () => restoreHostTmuxApi({
+          hostId: hid,
+          file: UI.backupFile || null,
+          restoreAgents: true,
+          restoreMode: curMode,
+          dryRun: true,
+        }),
+      }),
+      btn(L('立即恢复', 'Restore Now'), {
+        cls: 'sm primary',
+        busyKey: `restore:${hid}`,
+        disabled: !hasRestoreSource || remoteOffline,
+        onclick: () => restoreHostTmuxApi({
+          hostId: hid,
+          file: UI.backupFile || null,
+          restoreAgents: true,
+          restoreMode: curMode,
+          dryRun: false,
+        }),
+      })));
+
+  const rawLastRep = UI.backupLastReport;
+  const rep = rawLastRep && Object.prototype.hasOwnProperty.call(rawLastRep, 'report')
+    ? (rawLastRep.hostId === hid ? rawLastRep.report : null)
+    : rawLastRep;
+
+  let reportSection = null;
+  if (rep) {
+    const restoredSess = Array.isArray(rep.restored_sessions) ? rep.restored_sessions : [];
+    const skippedSess = Array.isArray(rep.skipped_sessions) ? rep.skipped_sessions : [];
+    const restoredZj = Array.isArray(rep.restored_zellij_sessions) ? rep.restored_zellij_sessions : [];
+    const skippedZj = Array.isArray(rep.skipped_zellij_sessions) ? rep.skipped_zellij_sessions : [];
+    const resumedAgents = Array.isArray(rep.resumed_agents) ? rep.resumed_agents : [];
+    const warnings = [
+      ...(Array.isArray(rep.warnings) ? rep.warnings : []),
+      ...(Array.isArray(rep.zellij_warnings) ? rep.zellij_warnings.map((w) => `[zellij] ${w}`) : []),
+    ];
+
+    reportSection = h('div', { class: 'backup-modal-report stack-sm' },
+      h('div', { class: 'backup-report-head' },
+        h('div', { class: 'row', style: 'gap:6px;flex-wrap:wrap' },
+          span(`tag ${rep.dry_run ? 'soft-blue' : 'soft-green'}`, rep.dry_run ? L('恢复预览 (Dry Run)', 'Dry Run Preview') : L('恢复结果', 'Restore Result')),
+          span('tag tabular', L(`${rep.restored_windows || 0} 窗口 / ${rep.restored_panes || 0} 窗格`, `${rep.restored_windows || 0} win / ${rep.restored_panes || 0} panes`)),
+          span('tag tabular', L(`${resumedAgents.length} 个 Agent`, `${resumedAgents.length} agent(s)`))),
+        rep.snapshot_path ? h('code', { class: 'backup-modal-path' }, rep.snapshot_path) : null),
+      kvGrid([
+        [L('已恢复会话', 'Restored sessions'), restoredSess.length ? h('code', null, restoredSess.join(', ')) : span('muted', '—')],
+        skippedSess.length ? [L('已跳过（已存在）', 'Skipped (existing)'), h('code', null, skippedSess.join(', '))] : null,
+        restoredZj.length ? [L('已恢复 Zellij', 'Restored Zellij'), h('code', null, restoredZj.join(', '))] : null,
+        skippedZj.length ? [L('已跳过 Zellij', 'Skipped Zellij'), h('code', null, skippedZj.join(', '))] : null,
+      ].filter(Boolean)),
+      resumedAgents.length
+        ? h('div', { class: 'backup-agent-list' },
+          resumedAgents.map((a) => h('div', { class: 'backup-agent-row' },
+            h('div', { class: 'backup-agent-top' },
+              h('div', { class: 'row', style: 'gap:6px;min-width:0;flex-wrap:wrap' },
+                agentTag(a.agent),
+                h('strong', { style: 'font-size:12.5px' }, `${a.session_name}:${a.window_name}`),
+                a.pane_id ? h('code', null, a.pane_id) : null),
+              a.restored_suspended
+                ? span('tag soft-plum', L('[休眠占位]', '[Suspended]'))
+                : span('tag soft-green', L('[立即拉起]', '[Active]'))),
+            a.command ? h('code', { class: 'backup-agent-cmd' }, a.command) : null)))
+        : h('div', { class: 'muted', style: 'font-size:12px' }, L('本次操作未包含需恢复的 Agent 会话。', 'No agent sessions queued for resume.')),
+      warnings.length
+        ? h('div', { class: 'callout warn stack-xs' }, warnings.map((w) => h('div', { style: 'font-size:12px;word-break:break-word' }, `⚠ ${w}`)))
+        : null);
+  }
+
+  return h('div', { class: 'modal-shell backup-modal' },
+    h('div', { class: 'sheet-handle', 'aria-hidden': 'true' }),
+    h('div', { class: 'modal-head' },
+      h('div', { class: 'row', style: 'gap:8px;min-width:0;flex-wrap:wrap' },
+        h('h3', null, L('备份快照与重启恢复', 'Backup & Reboot Restore')),
+        span('tag', hName)),
+      btn(L('关闭', 'Close'), { cls: 'ghost sm', onclick: closeModal })),
+    h('div', { class: 'modal-body stack' },
+      hostPills,
+      hostCard,
+      offlineWarn,
+      metricsGrid,
+      readinessBox,
+      quickActions,
+      restoreControls,
+      reportSection),
+    h('div', { class: 'modal-foot' },
+      btn(L('刷新状态', 'Refresh'), {
+        cls: 'ghost',
+        busyKey: `backups-list:${hid}`,
+        onclick: () => {
+          loadHostBackupsStatus({ silent: true });
+          listHostBackupsApi(hid, { silent: false });
+        },
+      }),
+      btn(L('关闭', 'Close'), { cls: 'primary', onclick: closeModal })));
 }
 
 function buildSpawnModalContext() {

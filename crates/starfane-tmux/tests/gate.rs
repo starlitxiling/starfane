@@ -1620,6 +1620,7 @@ fn sandbox_backup_and_restore_layout_idempotently() {
             agent: AgentKind::Codex,
             resume_id: Some("11111111-2222-4333-8444-555555555555".into()),
             model: Some("gpt-5".into()),
+            ..Default::default()
         },
     );
     let snap = build_snapshot(&windows, &panes, &[], &hints, &[], 123_456);
@@ -1638,6 +1639,7 @@ fn sandbox_backup_and_restore_layout_idempotently() {
         dry_run: true,
         claude_bin: "claude".into(),
         codex_bin: "echo codex-dry".into(),
+        ..Default::default()
     };
     let dry_rep = sb.tmux.restore_snapshot(&loaded, &opts_dry).unwrap();
     assert!(dry_rep.dry_run);
@@ -1658,6 +1660,7 @@ fn sandbox_backup_and_restore_layout_idempotently() {
         dry_run: false,
         claude_bin: "/bin/echo".into(),
         codex_bin: "/bin/echo".into(),
+        ..Default::default()
     };
     let rep = sb.tmux.restore_snapshot(&loaded, &opts_real).unwrap();
     assert!(!rep.dry_run);

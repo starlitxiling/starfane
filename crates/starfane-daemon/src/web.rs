@@ -172,6 +172,7 @@ pub fn router(core: Core) -> Router {
         .route("/api/tmux/backup", post(tmux_backup))
         .route("/api/tmux/restore", post(tmux_restore))
         .route("/api/tmux/backups", get(tmux_backups))
+        .route("/api/tmux/backups/status", get(tmux_backups_status))
         .route("/api/sessions/spawn", post(spawn_session))
         .route("/api/sessions/{id}/focus", post(focus))
         .route("/api/sessions/{id}/suspend", post(suspend_session))
@@ -988,14 +989,29 @@ async fn tmux_sessions(State(core): State<Core>, Query(q): Query<TmuxSessionsQue
 struct TmuxBackupBody {
     #[serde(default)]
     force: bool,
+    #[serde(default)]
+    host_id: Option<String>,
+    #[serde(default)]
+    all_hosts: bool,
 }
 
 async fn tmux_backup(State(core): State<Core>, body: Bytes) -> Response {
     let r = async {
         let b: TmuxBackupBody = parse_body(&body)?;
-        core.backup_tmux(b.force)
-            .await
-            .and_then(|o| serde_json::to_value(o).map_err(|e| ApiError::internal(e.to_string())))
+        if b.all_hosts {
+            let report = core.backup_all_hosts_tmux(b.force).await;
+            serde_json::to_value(report).map_err(|e| ApiError::internal(e.to_string()))
+        } else if b.host_id.is_some() {
+            core.backup_host_tmux(b.host_id.as_deref(), b.force)
+                .await
+                .and_then(|o| {
+                    serde_json::to_value(o).map_err(|e| ApiError::internal(e.to_string()))
+                })
+        } else {
+            core.backup_tmux(b.force).await.and_then(|o| {
+                serde_json::to_value(o).map_err(|e| ApiError::internal(e.to_string()))
+            })
+        }
     };
     respond(r.await)
 }
@@ -1007,26 +1023,62 @@ struct TmuxRestoreBody {
     #[serde(default)]
     restore_agents: Option<bool>,
     #[serde(default)]
+    restore_mode: Option<String>,
+    #[serde(default)]
     dry_run: bool,
+    #[serde(default)]
+    host_id: Option<String>,
 }
 
 async fn tmux_restore(State(core): State<Core>, body: Bytes) -> Response {
     let r = async {
         let b: TmuxRestoreBody = parse_body(&body)?;
-        core.restore_tmux(b.file, b.restore_agents, b.dry_run)
-            .await
-            .and_then(|rep| {
-                serde_json::to_value(rep).map_err(|e| ApiError::internal(e.to_string()))
-            })
+        let restore_mode = match b
+            .restore_mode
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(raw) => Some(
+                raw.parse::<starfane_tmux::RestoreMode>()
+                    .map_err(ApiError::bad_request)?,
+            ),
+            None => None,
+        };
+        core.restore_host_tmux(
+            b.host_id.as_deref(),
+            b.file,
+            b.restore_agents,
+            restore_mode,
+            b.dry_run,
+        )
+        .await
+        .and_then(|rep| serde_json::to_value(rep).map_err(|e| ApiError::internal(e.to_string())))
     };
     respond(r.await)
 }
 
-async fn tmux_backups(State(core): State<Core>) -> Response {
-    let r = core.list_tmux_backups().await.and_then(|backups| {
-        serde_json::to_value(serde_json::json!({ "backups": backups }))
-            .map_err(|e| ApiError::internal(e.to_string()))
-    });
+#[derive(Deserialize, Default)]
+struct TmuxBackupsQuery {
+    #[serde(default)]
+    host_id: Option<String>,
+}
+
+async fn tmux_backups(State(core): State<Core>, Query(q): Query<TmuxBackupsQuery>) -> Response {
+    let r = core
+        .list_host_backups(q.host_id.as_deref())
+        .await
+        .and_then(|backups| {
+            serde_json::to_value(serde_json::json!({ "backups": backups }))
+                .map_err(|e| ApiError::internal(e.to_string()))
+        });
+    respond(r)
+}
+
+async fn tmux_backups_status(State(core): State<Core>) -> Response {
+    let hosts = core.host_backup_statuses().await;
+    let r = serde_json::to_value(serde_json::json!({ "hosts": hosts }))
+        .map_err(|e| ApiError::internal(e.to_string()));
     respond(r)
 }
 
@@ -3782,6 +3834,147 @@ exit 1
         .await;
         assert_eq!(st_again, 200);
         assert_eq!(r_again["data"]["dismissed"], 0);
+
+        server.abort();
+        let _ = tokio::fs::remove_dir_all(&root).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn tmux_backups_status_and_host_backup_routes_work() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = std::env::temp_dir().join(format!(
+            "starfane-web-bk-status-{}",
+            starfane_proto::id::new_id("T")
+        ));
+        let bin_dir = root.join("bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        let fake_tmux = bin_dir.join("tmux");
+        std::fs::write(&fake_tmux, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&fake_tmux, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut cfg = crate::config::StarfaneConfig::default();
+        cfg.paths.tmux = fake_tmux.to_string_lossy().into_owned();
+        cfg.zellij.enabled = false;
+        cfg.web.auth_enabled = false;
+        cfg.nodes = vec![crate::config::NodeConfig {
+            id: "mac-xiling".into(),
+            display_name: Some("Mac Xiling".into()),
+            kind: crate::config::NodeKindConfig::Ssh,
+            ssh_target: "xiling@mac".into(),
+            auto_restore_on_reboot: true,
+            ..crate::config::NodeConfig::default()
+        }];
+
+        let core = Core::new(&crate::DaemonConfig {
+            state_dir: root.join("state"),
+            socket: root.join("state/starfaned.sock"),
+            config: cfg,
+            web_dir: None,
+            foreground: true,
+        })
+        .unwrap();
+
+        let local_snap = starfane_tmux::TmuxBackupSnapshot {
+            v: starfane_tmux::BACKUP_VERSION,
+            created_ms: 1_760_100_000_000,
+            active_session: Some("main".into()),
+            sessions: vec![starfane_tmux::SavedSession {
+                name: "main".into(),
+                active_window_index: 0,
+                windows: vec![starfane_tmux::SavedWindow {
+                    index: 0,
+                    name: "agy".into(),
+                    layout: String::new(),
+                    active: true,
+                    panes: vec![starfane_tmux::SavedPane {
+                        index: 0,
+                        cwd: "/tmp/proj".into(),
+                        command: "agy".into(),
+                        active: true,
+                        agent: Some(AgentKind::Agy),
+                        resume_id: Some("agy-uuid-1".into()),
+                        model: None,
+                        effort: Some("high".into()),
+                        suspended: true,
+                    }],
+                }],
+            }],
+            zellij_sessions: Vec::new(),
+        };
+        starfane_tmux::save_snapshot_to_dir(&core.tmux_backups_dir(), &local_snap, 5, true)
+            .unwrap();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv_core = core.clone();
+        let server = tokio::spawn(async move { serve_with_listener(srv_core, listener).await });
+        let host_hdr = format!("127.0.0.1:{}", core.config().web.port);
+
+        let (st_status, r_status) =
+            send_test_http(addr, &host_hdr, "GET", "/api/tmux/backups/status", None).await;
+        assert_eq!(st_status, 200);
+        assert_eq!(r_status["ok"], true);
+        let hosts = r_status["data"]["hosts"].as_array().unwrap();
+        assert_eq!(hosts.len(), 2);
+        let local_entry = hosts.iter().find(|h| h["host_id"] == "local").unwrap();
+        assert_eq!(local_entry["has_snapshot"], true);
+        assert_eq!(local_entry["session_count"], 1);
+        assert_eq!(local_entry["resumable_agent_count"], 1);
+        assert_eq!(local_entry["suspended_agent_count"], 1);
+        assert_eq!(local_entry["reboot_restore_recommended"], true);
+        let remote_entry = hosts.iter().find(|h| h["host_id"] == "mac-xiling").unwrap();
+        assert_eq!(remote_entry["auto_restore_on_reboot"], true);
+        assert_eq!(remote_entry["has_snapshot"], false);
+
+        // `GET /api/tmux/backups?host_id=local` returns saved snapshot list, while invalid host_id fails 400.
+        let (st_list, r_list) = send_test_http(
+            addr,
+            &host_hdr,
+            "GET",
+            "/api/tmux/backups?host_id=local",
+            None,
+        )
+        .await;
+        assert_eq!(st_list, 200);
+        assert_eq!(r_list["data"]["backups"].as_array().unwrap().len(), 1);
+
+        let (st_bad, _) = send_test_http(
+            addr,
+            &host_hdr,
+            "GET",
+            "/api/tmux/backups?host_id=../secret",
+            None,
+        )
+        .await;
+        assert_eq!(st_bad, 400);
+
+        // `POST /api/tmux/restore` with `dry_run: true` and `restore_mode: "active"` works cleanly.
+        let (st_dry, r_dry) = send_test_http(
+            addr,
+            &host_hdr,
+            "POST",
+            "/api/tmux/restore",
+            Some(r#"{"host_id":"local","restore_mode":"active","dry_run":true}"#),
+        )
+        .await;
+        assert_eq!(st_dry, 200);
+        assert_eq!(r_dry["data"]["dry_run"], true);
+        assert_eq!(
+            r_dry["data"]["resumed_agents"][0]["restored_suspended"],
+            false
+        );
+
+        let (st_bad_mode, _) = send_test_http(
+            addr,
+            &host_hdr,
+            "POST",
+            "/api/tmux/restore",
+            Some(r#"{"host_id":"local","restore_mode":"bogus","dry_run":true}"#),
+        )
+        .await;
+        assert_eq!(st_bad_mode, 400);
 
         server.abort();
         let _ = tokio::fs::remove_dir_all(&root).await;

@@ -207,6 +207,10 @@ pub enum DaemonCommand {
     TmuxBackup {
         #[serde(default)]
         force: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        host_id: Option<String>,
+        #[serde(default)]
+        all_hosts: bool,
     },
     /// -> `RestoreReport`
     TmuxRestore {
@@ -214,11 +218,20 @@ pub enum DaemonCommand {
         file: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         restore_agents: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        restore_mode: Option<String>,
         #[serde(default)]
         dry_run: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        host_id: Option<String>,
     },
     /// -> `Vec<SnapshotSummary>`
-    ListTmuxBackups,
+    ListTmuxBackups {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        host_id: Option<String>,
+        #[serde(default)]
+        all_hosts: bool,
+    },
     /// -> `MigratePreflightReport`
     MigratePreflight {
         session_id: SessionId,
@@ -292,7 +305,7 @@ impl DaemonCommand {
             DaemonCommand::FeishuTest { .. } => "feishu_test",
             DaemonCommand::TmuxBackup { .. } => "tmux_backup",
             DaemonCommand::TmuxRestore { .. } => "tmux_restore",
-            DaemonCommand::ListTmuxBackups => "list_tmux_backups",
+            DaemonCommand::ListTmuxBackups { .. } => "list_tmux_backups",
             DaemonCommand::MigratePreflight { .. } => "migrate_preflight",
             DaemonCommand::MigrateSession { .. } => "migrate_session",
             DaemonCommand::GetMigrationJob { .. } => "get_migration_job",

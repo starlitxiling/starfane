@@ -1,0 +1,1739 @@
+//! OS auto-start service lifecycle (`starfane service install|uninstall|status`).
+//!
+//! Manages a macOS user `LaunchAgent` (`~/Library/LaunchAgents/io.starfane.daemon.plist`)
+//! or a Linux `systemd --user` unit (`~/.config/systemd/user/starfane.service`) using only
+//! `std` and workspace crates.
+
+use serde_json::{json, Value};
+use starfane_daemon::client::DaemonClient;
+use starfane_proto::{paths, DaemonCommand};
+use std::collections::HashSet;
+use std::fs;
+use std::io::Write;
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
+#[cfg(unix)]
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::{Duration, Instant};
+
+#[cfg(any(target_os = "macos", test))]
+const MACOS_LABEL: &str = "io.starfane.daemon";
+#[cfg(target_os = "linux")]
+const LINUX_UNIT_NAME: &str = "starfane.service";
+
+const DISCOVER_TOOLS: &[&str] = &[
+    "tmux", "zellij", "lark-cli", "agy", "claude", "codex", "node",
+];
+
+const PROXY_ENV_KEYS: &[&str] = &[
+    "HTTPS_PROXY",
+    "HTTP_PROXY",
+    "ALL_PROXY",
+    "NO_PROXY",
+    "https_proxy",
+    "http_proxy",
+    "all_proxy",
+    "no_proxy",
+];
+
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
+const LOCALE_ENV_KEYS: &[&str] = &["LANG", "LC_CTYPE", "LC_ALL"];
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+const DAEMON_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+const POLL_INTERVAL: Duration = Duration::from_millis(25);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ServiceAction {
+    Install,
+    Uninstall,
+    Status,
+}
+
+impl ServiceAction {
+    fn as_str(self) -> &'static str {
+        match self {
+            ServiceAction::Install => "install",
+            ServiceAction::Uninstall => "uninstall",
+            ServiceAction::Status => "status",
+        }
+    }
+}
+
+/// Entry point for `starfane service <install|uninstall|status> [--json]`.
+pub fn run_service(action: ServiceAction, json: bool) -> i32 {
+    match execute_service(action) {
+        Ok(report) => {
+            if json {
+                print_json(&report.to_json(action));
+            } else {
+                println!("{}", report.format_human(action));
+            }
+            0
+        }
+        Err(msg) => {
+            if json {
+                print_json(&json!({
+                    "ok": false,
+                    "action": action.as_str(),
+                    "error": msg,
+                }));
+            } else {
+                eprintln!("starfane service {}: {msg}", action.as_str());
+            }
+            1
+        }
+    }
+}
+
+fn print_json(v: &Value) {
+    println!(
+        "{}",
+        serde_json::to_string_pretty(v).unwrap_or_else(|_| v.to_string())
+    );
+}
+
+#[derive(Debug, Clone)]
+struct ServiceReport {
+    platform: &'static str,
+    manager: &'static str,
+    unit_name: String,
+    service_file: PathBuf,
+    installed: bool,
+    loaded: bool,
+    running: bool,
+    service_state: String,
+    service_pid: Option<i32>,
+    daemon_pid: Option<i32>,
+    daemon_pid_alive: bool,
+    socket_path: PathBuf,
+    socket_reachable: bool,
+    health_ok: bool,
+    bin_path: Option<PathBuf>,
+    stdout_log: Option<PathBuf>,
+    stderr_log: Option<PathBuf>,
+    removed: bool,
+}
+
+impl ServiceReport {
+    fn to_json(&self, action: ServiceAction) -> Value {
+        json!({
+            "ok": true,
+            "action": action.as_str(),
+            "platform": self.platform,
+            "manager": self.manager,
+            "label": self.unit_name,
+            "service_file": self.service_file.display().to_string(),
+            "installed": self.installed,
+            "loaded": self.loaded,
+            "running": self.running,
+            "service_state": self.service_state,
+            "service_pid": self.service_pid,
+            "daemon_pid": self.daemon_pid,
+            "daemon_pid_alive": self.daemon_pid_alive,
+            "socket_path": self.socket_path.display().to_string(),
+            "socket_reachable": self.socket_reachable,
+            "health_ok": self.health_ok,
+            "bin_path": self.bin_path.as_ref().map(|p| p.display().to_string()),
+            "stdout_log": self.stdout_log.as_ref().map(|p| p.display().to_string()),
+            "stderr_log": self.stderr_log.as_ref().map(|p| p.display().to_string()),
+            "removed": self.removed,
+        })
+    }
+
+    fn format_human(&self, action: ServiceAction) -> String {
+        let mut lines = Vec::new();
+        match action {
+            ServiceAction::Install => {
+                lines.push(format!(
+                    "starfane service installed ({}: {})",
+                    self.manager, self.unit_name
+                ));
+                lines.push(format!("  file:   {}", self.service_file.display()));
+                if let Some(bin) = &self.bin_path {
+                    lines.push(format!("  bin:    {}", bin.display()));
+                }
+                let sock_state = if self.health_ok {
+                    "healthy"
+                } else if self.socket_reachable {
+                    "reachable"
+                } else {
+                    "unreachable"
+                };
+                let pid_note = self
+                    .service_pid
+                    .or(self.daemon_pid.filter(|_| self.daemon_pid_alive))
+                    .map(|p| format!(", pid {p}"))
+                    .unwrap_or_default();
+                lines.push(format!(
+                    "  socket: {} ({sock_state}{pid_note})",
+                    self.socket_path.display()
+                ));
+                if let Some(err_log) = &self.stderr_log {
+                    lines.push(format!("  logs:   {}", err_log.display()));
+                }
+            }
+            ServiceAction::Uninstall => {
+                lines.push(format!(
+                    "starfane service uninstalled ({}: {})",
+                    self.manager, self.unit_name
+                ));
+                let file_note = if self.removed {
+                    "removed"
+                } else {
+                    "not present"
+                };
+                lines.push(format!(
+                    "  file:   {} ({file_note})",
+                    self.service_file.display()
+                ));
+            }
+            ServiceAction::Status => {
+                lines.push(format!(
+                    "starfane service ({}: {})",
+                    self.manager, self.unit_name
+                ));
+                lines.push(format!(
+                    "  installed: {} ({})",
+                    if self.installed { "yes" } else { "no" },
+                    self.service_file.display()
+                ));
+                let svc_pid = self
+                    .service_pid
+                    .map(|p| format!(", pid {p}"))
+                    .unwrap_or_default();
+                lines.push(format!(
+                    "  service:   {} (loaded={}{svc_pid})",
+                    self.service_state,
+                    if self.loaded { "yes" } else { "no" }
+                ));
+                let daemon_state = if self.health_ok {
+                    "healthy"
+                } else if self.socket_reachable {
+                    "reachable"
+                } else {
+                    "down"
+                };
+                let pid_desc = match (self.daemon_pid, self.daemon_pid_alive) {
+                    (Some(p), true) => format!(", pid {p}"),
+                    (Some(p), false) => format!(", stale pid {p}"),
+                    (None, _) => String::new(),
+                };
+                lines.push(format!(
+                    "  daemon:    {daemon_state} ({}{pid_desc})",
+                    self.socket_path.display()
+                ));
+                if let Some(err_log) = &self.stderr_log {
+                    lines.push(format!("  stderr:    {}", err_log.display()));
+                }
+            }
+        }
+        lines.join("\n")
+    }
+}
+
+fn execute_service(action: ServiceAction) -> Result<ServiceReport, String> {
+    #[cfg(target_os = "macos")]
+    {
+        execute_macos(action)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        execute_linux(action)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = action;
+        Err(
+            "service management is only supported on macOS (launchd) and Linux (systemd --user)"
+                .into(),
+        )
+    }
+}
+
+/// Escape XML reserved characters (`&`, `<`, `>`, `"`, `'`) in a single pass.
+#[cfg(any(target_os = "macos", test))]
+fn xml_escape(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        if ch == '\0' || ch == '\r' || ch == '\n' {
+            continue;
+        }
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Render the macOS `LaunchAgent` XML plist (`io.starfane.daemon`).
+#[cfg(any(target_os = "macos", test))]
+pub fn render_macos_plist(
+    bin_path: &Path,
+    home_dir: &Path,
+    state_dir: &Path,
+    path_env: &str,
+    env_vars: &[(String, String)],
+) -> String {
+    let bin = xml_escape(&bin_path.to_string_lossy());
+    let home = xml_escape(&home_dir.to_string_lossy());
+    let stdout_log = xml_escape(&state_dir.join("launchd.stdout.log").to_string_lossy());
+    let stderr_log = xml_escape(&state_dir.join("launchd.stderr.log").to_string_lossy());
+    let escaped_path = xml_escape(path_env);
+
+    let mut env_entries = String::new();
+    env_entries.push_str(&format!(
+        "        <key>PATH</key>\n        <string>{escaped_path}</string>\n"
+    ));
+    for (k, v) in env_vars {
+        if k.is_empty() || v.is_empty() || k == "PATH" {
+            continue;
+        }
+        let ek = xml_escape(k);
+        let ev = xml_escape(v);
+        env_entries.push_str(&format!(
+            "        <key>{ek}</key>\n        <string>{ev}</string>\n"
+        ));
+    }
+
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>{MACOS_LABEL}</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>{bin}</string>
+        <string>daemon</string>
+        <string>--foreground</string>
+    </array>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <dict>
+        <key>SuccessfulExit</key>
+        <false/>
+    </dict>
+    <key>ProcessType</key>
+    <string>Interactive</string>
+    <key>WorkingDirectory</key>
+    <string>{home}</string>
+    <key>StandardOutPath</key>
+    <string>{stdout_log}</string>
+    <key>StandardErrorPath</key>
+    <string>{stderr_log}</string>
+    <key>EnvironmentVariables</key>
+    <dict>
+{env_entries}    </dict>
+</dict>
+</plist>
+"#
+    )
+}
+
+fn sanitize_single_line(raw: &str) -> String {
+    raw.chars()
+        .filter(|&c| c != '\0' && c != '\r' && c != '\n')
+        .collect()
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn format_systemd_exec_arg(raw: &str) -> String {
+    let clean = sanitize_single_line(raw);
+    let needs_quotes = clean.is_empty()
+        || clean
+            .chars()
+            .any(|c| c.is_whitespace() || matches!(c, '"' | '\'' | '\\' | '$'));
+    if !needs_quotes {
+        return clean;
+    }
+    let mut quoted = String::with_capacity(clean.len() + 4);
+    quoted.push('"');
+    for ch in clean.chars() {
+        match ch {
+            '\\' | '"' => {
+                quoted.push('\\');
+                quoted.push(ch);
+            }
+            '%' => quoted.push_str("%%"),
+            c => quoted.push(c),
+        }
+    }
+    quoted.push('"');
+    quoted
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn format_systemd_env_pair(key: &str, val: &str) -> String {
+    let k = sanitize_single_line(key);
+    let v = sanitize_single_line(val);
+    let mut escaped = String::with_capacity(k.len() + v.len() + 1);
+    for ch in format!("{k}={v}").chars() {
+        match ch {
+            '\\' | '"' => {
+                escaped.push('\\');
+                escaped.push(ch);
+            }
+            '%' => escaped.push_str("%%"),
+            c => escaped.push(c),
+        }
+    }
+    format!("Environment=\"{escaped}\"")
+}
+
+/// Render the Linux `systemd --user` service unit (`starfane.service`).
+#[cfg(any(target_os = "linux", test))]
+pub fn render_systemd_unit(
+    bin_path: &Path,
+    home_dir: &Path,
+    path_env: &str,
+    env_vars: &[(String, String)],
+) -> String {
+    let exec_bin = format_systemd_exec_arg(&bin_path.to_string_lossy());
+    let work_dir = format_systemd_exec_arg(&home_dir.to_string_lossy());
+    let mut env_lines = Vec::new();
+    env_lines.push(format_systemd_env_pair("PATH", path_env));
+    for (k, v) in env_vars {
+        if k.is_empty() || v.is_empty() || k == "PATH" {
+            continue;
+        }
+        env_lines.push(format_systemd_env_pair(k, v));
+    }
+    let env_block = env_lines.join("\n");
+
+    format!(
+        "[Unit]\n\
+Description=Starfane control-plane daemon\n\
+After=network-online.target\n\
+Wants=network-online.target\n\
+\n\
+[Service]\n\
+Type=simple\n\
+WorkingDirectory={work_dir}\n\
+ExecStart={exec_bin} daemon --foreground\n\
+Restart=on-failure\n\
+RestartSec=3\n\
+KillMode=process\n\
+{env_block}\n\
+\n\
+[Install]\n\
+WantedBy=default.target\n"
+    )
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(meta) = fs::metadata(path) else {
+        return false;
+    };
+    #[cfg(unix)]
+    {
+        meta.is_file() && (meta.permissions().mode() & 0o111 != 0)
+    }
+    #[cfg(not(unix))]
+    {
+        meta.is_file()
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
+fn resolve_service_bin_with(
+    home: Option<&Path>,
+    current_exe: Option<PathBuf>,
+) -> Result<PathBuf, String> {
+    if let Some(h) = home {
+        let preferred = h.join(".local").join("bin").join("starfane");
+        if is_executable_file(&preferred) {
+            return Ok(preferred);
+        }
+    }
+    current_exe.ok_or_else(|| "cannot resolve starfane executable path".to_string())
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn resolve_service_bin(home: &Path) -> Result<PathBuf, String> {
+    let current = std::env::current_exe().ok();
+    resolve_service_bin_with(Some(home), current)
+}
+
+fn parse_node_version_key(name: &str) -> (u64, u64, u64) {
+    let trimmed = name.trim().trim_start_matches(['v', 'V']);
+    let mut parts = trimmed.split('.').map(|p| p.parse::<u64>().unwrap_or(0));
+    (
+        parts.next().unwrap_or(0),
+        parts.next().unwrap_or(0),
+        parts.next().unwrap_or(0),
+    )
+}
+
+fn append_nvm_node_bins(dirs: &mut Vec<PathBuf>, base: &Path) {
+    let versions = base.join("versions").join("node");
+    let Ok(rd) = fs::read_dir(&versions) else {
+        return;
+    };
+    let mut entries: Vec<(String, PathBuf)> = rd
+        .flatten()
+        .filter_map(|e| {
+            let bin = e.path().join("bin");
+            bin.is_dir()
+                .then(|| (e.file_name().to_string_lossy().into_owned(), bin))
+        })
+        .collect();
+    entries.sort_by(|(na, _), (nb, _)| {
+        parse_node_version_key(nb)
+            .cmp(&parse_node_version_key(na))
+            .then_with(|| nb.cmp(na))
+    });
+    dirs.extend(entries.into_iter().map(|(_, p)| p));
+}
+
+fn append_homebrew_node_bins(dirs: &mut Vec<PathBuf>, opt_root: &Path) {
+    let default_node = opt_root.join("node").join("bin");
+    if default_node.is_dir() {
+        dirs.push(default_node);
+    }
+    let Ok(rd) = fs::read_dir(opt_root) else {
+        return;
+    };
+    let mut versioned: Vec<(String, PathBuf)> = rd
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            if !name.starts_with("node@") {
+                return None;
+            }
+            let bin = e.path().join("bin");
+            bin.is_dir().then_some((name, bin))
+        })
+        .collect();
+    versioned.sort_by(|(a, _), (b, _)| b.cmp(a));
+    dirs.extend(versioned.into_iter().map(|(_, p)| p));
+}
+
+fn normalize_path_entry(raw: &str) -> Option<String> {
+    let clean = sanitize_single_line(raw.trim());
+    if clean.is_empty() {
+        return None;
+    }
+    if clean == "/" {
+        return Some(clean);
+    }
+    let trimmed = clean.trim_end_matches('/');
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+fn push_unique_path(out: &mut Vec<String>, seen: &mut HashSet<String>, raw: &str) {
+    if let Some(norm) = normalize_path_entry(raw) {
+        if seen.insert(norm.clone()) {
+            out.push(norm);
+        }
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
+fn build_service_path_with(
+    current_path: Option<&str>,
+    home: Option<&Path>,
+    nvm_dir: Option<&Path>,
+    pnpm_home: Option<&Path>,
+    extra_probe_dirs: &[PathBuf],
+) -> String {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+
+    if let Some(path_str) = current_path {
+        for part in path_str.split(':') {
+            push_unique_path(&mut out, &mut seen, part);
+        }
+    }
+
+    push_unique_path(&mut out, &mut seen, "/opt/homebrew/bin");
+    push_unique_path(&mut out, &mut seen, "/usr/local/bin");
+    if let Some(h) = home {
+        push_unique_path(&mut out, &mut seen, &h.join(".local/bin").to_string_lossy());
+        push_unique_path(&mut out, &mut seen, &h.join(".cargo/bin").to_string_lossy());
+    }
+
+    // Build ordered probe dirs to locate tmux, zellij, lark-cli, agy, claude, codex, node.
+    let mut probe_dirs: Vec<PathBuf> = Vec::new();
+    if let Some(path_str) = current_path {
+        for part in path_str.split(':').filter(|s| !s.is_empty()) {
+            probe_dirs.push(PathBuf::from(part));
+        }
+    }
+    probe_dirs.extend(extra_probe_dirs.iter().cloned());
+    probe_dirs.push(PathBuf::from("/opt/homebrew/bin"));
+    probe_dirs.push(PathBuf::from("/opt/homebrew/sbin"));
+    probe_dirs.push(PathBuf::from("/usr/local/bin"));
+    if let Some(pnpm) = pnpm_home {
+        probe_dirs.push(pnpm.to_path_buf());
+    }
+    if let Some(nvm) = nvm_dir {
+        append_nvm_node_bins(&mut probe_dirs, nvm);
+    }
+    if let Some(h) = home {
+        probe_dirs.push(h.join(".local/bin"));
+        probe_dirs.push(h.join(".cargo/bin"));
+        probe_dirs.push(h.join(".npm-global/bin"));
+        probe_dirs.push(h.join("bin"));
+        probe_dirs.push(h.join(".volta/bin"));
+        probe_dirs.push(h.join(".bun/bin"));
+        probe_dirs.push(h.join(".local/share/pnpm"));
+        probe_dirs.push(h.join(".fnm/aliases/default/bin"));
+        probe_dirs.push(h.join(".local/share/fnm/aliases/default/bin"));
+        probe_dirs.push(h.join(".asdf/shims"));
+        probe_dirs.push(h.join(".local/share/mise/shims"));
+        let home_nvm = h.join(".nvm");
+        if nvm_dir != Some(home_nvm.as_path()) {
+            append_nvm_node_bins(&mut probe_dirs, &home_nvm);
+        }
+    }
+    append_homebrew_node_bins(&mut probe_dirs, Path::new("/opt/homebrew/opt"));
+    append_homebrew_node_bins(&mut probe_dirs, Path::new("/usr/local/opt"));
+    probe_dirs.push(PathBuf::from(
+        "/Applications/Antigravity.app/Contents/Resources/app/bin",
+    ));
+
+    for tool in DISCOVER_TOOLS {
+        for dir in &probe_dirs {
+            let cand = dir.join(tool);
+            if is_executable_file(&cand) {
+                push_unique_path(&mut out, &mut seen, &dir.to_string_lossy());
+                break;
+            }
+        }
+    }
+
+    push_unique_path(&mut out, &mut seen, "/usr/bin");
+    push_unique_path(&mut out, &mut seen, "/bin");
+    out.join(":")
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn build_service_path(home: &Path) -> String {
+    let current_path = std::env::var("PATH").ok();
+    let nvm_dir = std::env::var("NVM_DIR")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from);
+    let pnpm_home = std::env::var("PNPM_HOME")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from);
+    build_service_path_with(
+        current_path.as_deref(),
+        Some(home),
+        nvm_dir.as_deref(),
+        pnpm_home.as_deref(),
+        &[],
+    )
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
+fn collect_proxy_env_with(get: &dyn Fn(&str) -> Option<String>) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for &key in PROXY_ENV_KEYS {
+        if let Some(raw) = get(key) {
+            let clean = sanitize_single_line(raw.trim());
+            if !clean.is_empty() {
+                out.push((key.to_string(), clean));
+            }
+        }
+    }
+    out
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn collect_proxy_env() -> Vec<(String, String)> {
+    collect_proxy_env_with(&|k| std::env::var(k).ok())
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
+fn is_utf8_locale(raw: &str) -> bool {
+    let lower = raw.trim().to_ascii_lowercase();
+    lower.contains("utf-8") || lower.contains("utf8")
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
+fn default_utf8_locale() -> &'static str {
+    #[cfg(target_os = "macos")]
+    {
+        "en_US.UTF-8"
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        "C.UTF-8"
+    }
+}
+
+/// Preserve UTF-8 locale variables for `launchd`/`systemd` so child `tmux -F` commands keep
+/// TAB delimiters instead of falling back to `C` locale (`_` sanitization).
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
+fn collect_locale_env_with(get: &dyn Fn(&str) -> Option<String>) -> Vec<(String, String)> {
+    let mut vals = Vec::new();
+    for &key in LOCALE_ENV_KEYS {
+        if let Some(raw) = get(key) {
+            let clean = sanitize_single_line(raw.trim());
+            if !clean.is_empty() {
+                vals.push((key, clean));
+            }
+        }
+    }
+
+    let lc_all_utf8 = vals
+        .iter()
+        .find(|(k, _)| *k == "LC_ALL")
+        .is_some_and(|(_, v)| is_utf8_locale(v));
+    let has_any_utf8 = vals.iter().any(|(_, v)| is_utf8_locale(v));
+
+    let mut out = Vec::new();
+    for (k, v) in vals {
+        if k == "LC_ALL" && !lc_all_utf8 {
+            continue;
+        }
+        if !has_any_utf8 {
+            continue;
+        }
+        out.push((k.to_string(), v));
+    }
+    if !has_any_utf8 {
+        out.push(("LANG".to_string(), default_utf8_locale().to_string()));
+    }
+    out
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn collect_service_env() -> Vec<(String, String)> {
+    let mut env = collect_proxy_env();
+    env.extend(collect_locale_env_with(&|k| std::env::var(k).ok()));
+    env
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn home_dir() -> Result<PathBuf, String> {
+    std::env::var("HOME")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .ok_or_else(|| "$HOME is not set".to_string())
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn read_daemon_pid(pid_path: &Path) -> Option<i32> {
+    let raw = fs::read_to_string(pid_path).ok()?;
+    let pid: i32 = raw.trim().parse().ok()?;
+    (pid > 0).then_some(pid)
+}
+
+#[cfg(all(unix, any(target_os = "macos", target_os = "linux")))]
+fn unix_pid_alive(pid: i32) -> bool {
+    if pid <= 0 {
+        return false;
+    }
+    extern "C" {
+        fn kill(pid: std::ffi::c_int, sig: std::ffi::c_int) -> std::ffi::c_int;
+    }
+    // SAFETY: `kill(pid, 0)` only queries process existence for `pid > 0`.
+    unsafe { kill(pid, 0) == 0 }
+}
+
+#[cfg(all(unix, any(target_os = "macos", target_os = "linux")))]
+fn unix_send_sigterm(pid: i32) {
+    if pid <= 0 {
+        return;
+    }
+    const SIGTERM: std::ffi::c_int = 15;
+    extern "C" {
+        fn kill(pid: std::ffi::c_int, sig: std::ffi::c_int) -> std::ffi::c_int;
+    }
+    // SAFETY: POSIX `kill(pid, SIGTERM)` on validated positive PID.
+    unsafe {
+        let _ = kill(pid, SIGTERM);
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn probe_socket_and_health(socket_path: &Path) -> (bool, bool) {
+    #[cfg(unix)]
+    let socket_ok = UnixStream::connect(socket_path).is_ok();
+    #[cfg(not(unix))]
+    let socket_ok = false;
+
+    if !socket_ok {
+        return (false, false);
+    }
+    let health_ok = DaemonClient::connect(socket_path, false)
+        .and_then(|mut c| c.call(DaemonCommand::Ping))
+        .is_ok();
+    (true, health_ok)
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn stop_existing_daemon(socket_path: &Path, pid_path: &Path) -> Result<(), String> {
+    let pid = read_daemon_pid(pid_path);
+    #[cfg(unix)]
+    let sock_live = UnixStream::connect(socket_path).is_ok();
+    #[cfg(not(unix))]
+    let sock_live = false;
+    #[cfg(unix)]
+    let proc_live = pid.is_some_and(unix_pid_alive);
+    #[cfg(not(unix))]
+    let proc_live = false;
+
+    if !sock_live && !proc_live {
+        return Ok(());
+    }
+
+    if sock_live {
+        if let Ok(mut client) = DaemonClient::connect(socket_path, false) {
+            let _ = client.call(DaemonCommand::Shutdown);
+        }
+    }
+    #[cfg(unix)]
+    if let Some(p) = pid.filter(|&p| unix_pid_alive(p)) {
+        unix_send_sigterm(p);
+    }
+
+    let deadline = Instant::now() + DAEMON_WAIT_TIMEOUT;
+    while Instant::now() < deadline {
+        #[cfg(unix)]
+        let s_up = UnixStream::connect(socket_path).is_ok();
+        #[cfg(not(unix))]
+        let s_up = false;
+        #[cfg(unix)]
+        let p_up = pid.is_some_and(unix_pid_alive);
+        #[cfg(not(unix))]
+        let p_up = false;
+        if !s_up && !p_up {
+            return Ok(());
+        }
+        std::thread::sleep(POLL_INTERVAL);
+    }
+    Err("timed out waiting for existing daemon to stop".into())
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn read_tail_lines(path: &Path, max_lines: usize) -> Option<String> {
+    let raw = fs::read_to_string(path).ok()?;
+    let lines: Vec<&str> = raw.lines().collect();
+    if lines.is_empty() {
+        return None;
+    }
+    let start = lines.len().saturating_sub(max_lines);
+    Some(lines[start..].join(" | "))
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn wait_for_daemon_ready(socket_path: &Path, stderr_log: Option<&Path>) -> Result<(), String> {
+    let deadline = Instant::now() + DAEMON_WAIT_TIMEOUT;
+    while Instant::now() < deadline {
+        let (_, health_ok) = probe_socket_and_health(socket_path);
+        if health_ok {
+            return Ok(());
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let log_hint = stderr_log
+        .and_then(|p| read_tail_lines(p, 5))
+        .map(|tail| format!(" (stderr tail: {tail})"))
+        .unwrap_or_default();
+    Err(format!(
+        "timed out waiting for starfane daemon at {}{log_hint}",
+        socket_path.display()
+    ))
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+type TempFileValidator<'a> = &'a dyn Fn(&Path) -> Result<(), String>;
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn write_file_0644_atomic(
+    dest: &Path,
+    contents: &str,
+    validate_tmp: Option<TempFileValidator<'_>>,
+) -> Result<(), String> {
+    let parent = dest
+        .parent()
+        .ok_or_else(|| format!("invalid destination path {}", dest.display()))?;
+    fs::create_dir_all(parent).map_err(|e| format!("create {}: {e}", parent.display()))?;
+    let file_name = dest
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("service");
+    let tmp_path = parent.join(format!(".{file_name}.tmp.{}", std::process::id()));
+
+    let write_res: Result<(), String> = (|| {
+        let mut f = fs::File::create(&tmp_path)
+            .map_err(|e| format!("create {}: {e}", tmp_path.display()))?;
+        f.write_all(contents.as_bytes())
+            .map_err(|e| format!("write {}: {e}", tmp_path.display()))?;
+        f.sync_all()
+            .map_err(|e| format!("sync {}: {e}", tmp_path.display()))?;
+        #[cfg(unix)]
+        fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o644))
+            .map_err(|e| format!("chmod 0644 {}: {e}", tmp_path.display()))?;
+        if let Some(check) = validate_tmp {
+            check(&tmp_path)?;
+        }
+        fs::rename(&tmp_path, dest)
+            .map_err(|e| format!("rename {} -> {}: {e}", tmp_path.display(), dest.display()))?;
+        Ok(())
+    })();
+
+    if write_res.is_err() {
+        let _ = fs::remove_file(&tmp_path);
+    }
+    write_res
+}
+
+// ---------------------------------------------------------------------------
+// macOS (launchd LaunchAgent)
+// ---------------------------------------------------------------------------
+
+#[cfg(any(target_os = "macos", test))]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct LaunchdInspect {
+    loaded: bool,
+    running: bool,
+    state: String,
+    pid: Option<i32>,
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn parse_launchctl_print(stdout: &str) -> LaunchdInspect {
+    let mut info = LaunchdInspect {
+        loaded: true,
+        running: false,
+        state: "unknown".into(),
+        pid: None,
+    };
+    for line in stdout.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("state = ") {
+            let st = rest.trim().to_string();
+            info.running = st.eq_ignore_ascii_case("running");
+            if !st.is_empty() {
+                info.state = st;
+            }
+        } else if let Some(rest) = trimmed.strip_prefix("pid = ") {
+            if let Ok(pid) = rest.trim().parse::<i32>() {
+                if pid > 0 {
+                    info.pid = Some(pid);
+                }
+            }
+        }
+    }
+    if info.pid.is_some() && info.state == "unknown" {
+        info.state = "running".into();
+        info.running = true;
+    }
+    info
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn parse_launchctl_list_entry(stdout: &str) -> Option<LaunchdInspect> {
+    let mut pid = None;
+    let mut found_label = false;
+    for line in stdout.lines() {
+        let trimmed = line.trim();
+        if trimmed.contains("\"Label\"") {
+            found_label = true;
+        }
+        if let Some(rest) = trimmed.strip_prefix("\"PID\" = ") {
+            let num = rest.trim().trim_end_matches(';').trim();
+            if let Ok(p) = num.parse::<i32>() {
+                if p > 0 {
+                    pid = Some(p);
+                }
+            }
+        }
+    }
+    if !found_label && pid.is_none() {
+        return None;
+    }
+    let running = pid.is_some();
+    Some(LaunchdInspect {
+        loaded: true,
+        running,
+        state: if running {
+            "running".into()
+        } else {
+            "loaded".into()
+        },
+        pid,
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn current_uid() -> u32 {
+    extern "C" {
+        fn getuid() -> u32;
+    }
+    // SAFETY: POSIX `getuid()` has no preconditions and always succeeds.
+    unsafe { getuid() }
+}
+
+#[cfg(target_os = "macos")]
+fn launchd_not_loaded_error(stderr: &str, stdout: &str, code: Option<i32>) -> bool {
+    let combined = format!("{stdout}\n{stderr}").to_ascii_lowercase();
+    code == Some(3)
+        || code == Some(113)
+        || combined.contains("could not find service")
+        || combined.contains("no such process")
+        || combined.contains("service not found")
+}
+
+#[cfg(target_os = "macos")]
+fn launchctl_bootout(service_target: &str) -> Result<bool, String> {
+    let out = Command::new("launchctl")
+        .args(["bootout", service_target])
+        .output()
+        .map_err(|e| format!("run launchctl bootout: {e}"))?;
+    if out.status.success() {
+        return Ok(true);
+    }
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    if launchd_not_loaded_error(&stderr, &stdout, out.status.code()) {
+        return Ok(false);
+    }
+    Err(format!(
+        "launchctl bootout {service_target} failed ({}): {}",
+        out.status,
+        stderr.trim()
+    ))
+}
+
+#[cfg(target_os = "macos")]
+fn inspect_launchd(service_target: &str) -> LaunchdInspect {
+    if let Ok(out) = Command::new("launchctl")
+        .args(["print", service_target])
+        .output()
+    {
+        if out.status.success() {
+            return parse_launchctl_print(&String::from_utf8_lossy(&out.stdout));
+        }
+    }
+    if let Ok(out) = Command::new("launchctl")
+        .args(["list", MACOS_LABEL])
+        .output()
+    {
+        if out.status.success() {
+            if let Some(parsed) = parse_launchctl_list_entry(&String::from_utf8_lossy(&out.stdout))
+            {
+                return parsed;
+            }
+        }
+    }
+    LaunchdInspect {
+        loaded: false,
+        running: false,
+        state: "unloaded".into(),
+        pid: None,
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn validate_plist_with_plutil(path: &Path) -> Result<(), String> {
+    let out = Command::new("plutil")
+        .arg("-lint")
+        .arg(path)
+        .output()
+        .map_err(|e| format!("run plutil -lint: {e}"))?;
+    if out.status.success() {
+        return Ok(());
+    }
+    let msg = format!(
+        "{} {}",
+        String::from_utf8_lossy(&out.stdout).trim(),
+        String::from_utf8_lossy(&out.stderr).trim()
+    );
+    Err(format!("plutil -lint failed: {}", msg.trim()))
+}
+
+#[cfg(target_os = "macos")]
+fn execute_macos(action: ServiceAction) -> Result<ServiceReport, String> {
+    let home = home_dir()?;
+    let state_dir = paths::state_dir();
+    let socket_path = paths::socket_path();
+    let pid_path = paths::pid_path();
+    let plist_path = home
+        .join("Library")
+        .join("LaunchAgents")
+        .join(format!("{MACOS_LABEL}.plist"));
+    let stdout_log = state_dir.join("launchd.stdout.log");
+    let stderr_log = state_dir.join("launchd.stderr.log");
+    let uid = current_uid();
+    let domain_target = format!("gui/{uid}");
+    let service_target = format!("{domain_target}/{MACOS_LABEL}");
+
+    match action {
+        ServiceAction::Install => {
+            fs::create_dir_all(&state_dir)
+                .map_err(|e| format!("create {}: {e}", state_dir.display()))?;
+            let bin_path = resolve_service_bin(&home)?;
+            let path_env = build_service_path(&home);
+            let service_env = collect_service_env();
+            let plist = render_macos_plist(&bin_path, &home, &state_dir, &path_env, &service_env);
+            write_file_0644_atomic(&plist_path, &plist, Some(&validate_plist_with_plutil))?;
+            validate_plist_with_plutil(&plist_path)?;
+
+            let unloaded_existing = launchctl_bootout(&service_target)?;
+            if unloaded_existing {
+                let wait_gone = Instant::now() + Duration::from_secs(2);
+                while Instant::now() < wait_gone && inspect_launchd(&service_target).loaded {
+                    std::thread::sleep(POLL_INTERVAL);
+                }
+            }
+
+            stop_existing_daemon(&socket_path, &pid_path)?;
+
+            let _ = Command::new("launchctl")
+                .args(["enable", &service_target])
+                .output();
+
+            let boot = Command::new("launchctl")
+                .arg("bootstrap")
+                .arg(&domain_target)
+                .arg(&plist_path)
+                .output()
+                .map_err(|e| format!("run launchctl bootstrap: {e}"))?;
+            if !boot.status.success() {
+                let err_txt = String::from_utf8_lossy(&boot.stderr);
+                return Err(format!(
+                    "launchctl bootstrap {} {} failed ({}): {}",
+                    domain_target,
+                    plist_path.display(),
+                    boot.status,
+                    err_txt.trim()
+                ));
+            }
+
+            wait_for_daemon_ready(&socket_path, Some(&stderr_log))?;
+            let inspect = inspect_launchd(&service_target);
+            let daemon_pid = read_daemon_pid(&pid_path);
+            let daemon_pid_alive = daemon_pid.is_some_and(unix_pid_alive);
+            let (socket_reachable, health_ok) = probe_socket_and_health(&socket_path);
+
+            Ok(ServiceReport {
+                platform: "macos",
+                manager: "launchd",
+                unit_name: MACOS_LABEL.into(),
+                service_file: plist_path,
+                installed: true,
+                loaded: inspect.loaded,
+                running: inspect.running || health_ok,
+                service_state: inspect.state,
+                service_pid: inspect.pid.or(daemon_pid.filter(|_| daemon_pid_alive)),
+                daemon_pid,
+                daemon_pid_alive,
+                socket_path,
+                socket_reachable,
+                health_ok,
+                bin_path: Some(bin_path),
+                stdout_log: Some(stdout_log),
+                stderr_log: Some(stderr_log),
+                removed: false,
+            })
+        }
+        ServiceAction::Uninstall => {
+            let unloaded = launchctl_bootout(&service_target)?;
+            if unloaded {
+                let wait_gone = Instant::now() + Duration::from_secs(3);
+                while Instant::now() < wait_gone && UnixStream::connect(&socket_path).is_ok() {
+                    std::thread::sleep(POLL_INTERVAL);
+                }
+            }
+            let removed = match fs::remove_file(&plist_path) {
+                Ok(()) => true,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+                Err(e) => return Err(format!("remove {}: {e}", plist_path.display())),
+            };
+            let inspect = inspect_launchd(&service_target);
+            let daemon_pid = read_daemon_pid(&pid_path);
+            let daemon_pid_alive = daemon_pid.is_some_and(unix_pid_alive);
+            let (socket_reachable, health_ok) = probe_socket_and_health(&socket_path);
+
+            Ok(ServiceReport {
+                platform: "macos",
+                manager: "launchd",
+                unit_name: MACOS_LABEL.into(),
+                service_file: plist_path,
+                installed: false,
+                loaded: inspect.loaded,
+                running: inspect.running,
+                service_state: inspect.state,
+                service_pid: inspect.pid,
+                daemon_pid,
+                daemon_pid_alive,
+                socket_path,
+                socket_reachable,
+                health_ok,
+                bin_path: None,
+                stdout_log: Some(stdout_log),
+                stderr_log: Some(stderr_log),
+                removed,
+            })
+        }
+        ServiceAction::Status => {
+            let installed = plist_path.is_file();
+            let inspect = inspect_launchd(&service_target);
+            let daemon_pid = read_daemon_pid(&pid_path);
+            let daemon_pid_alive = daemon_pid.is_some_and(unix_pid_alive);
+            let (socket_reachable, health_ok) = probe_socket_and_health(&socket_path);
+            let bin_path = resolve_service_bin(&home).ok();
+
+            Ok(ServiceReport {
+                platform: "macos",
+                manager: "launchd",
+                unit_name: MACOS_LABEL.into(),
+                service_file: plist_path,
+                installed,
+                loaded: inspect.loaded,
+                running: inspect.running,
+                service_state: inspect.state,
+                service_pid: inspect.pid,
+                daemon_pid,
+                daemon_pid_alive,
+                socket_path,
+                socket_reachable,
+                health_ok,
+                bin_path,
+                stdout_log: Some(stdout_log),
+                stderr_log: Some(stderr_log),
+                removed: false,
+            })
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Linux (systemd --user)
+// ---------------------------------------------------------------------------
+
+#[cfg(any(target_os = "linux", test))]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct SystemdInspect {
+    loaded: bool,
+    running: bool,
+    state: String,
+    pid: Option<i32>,
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn parse_systemctl_show(stdout: &str) -> SystemdInspect {
+    let mut load_state = String::new();
+    let mut active_state = String::new();
+    let mut sub_state = String::new();
+    let mut pid = None;
+
+    for line in stdout.lines() {
+        let Some((k, v)) = line.split_once('=') else {
+            continue;
+        };
+        let v = v.trim();
+        match k.trim() {
+            "LoadState" => load_state = v.to_string(),
+            "ActiveState" => active_state = v.to_string(),
+            "SubState" => sub_state = v.to_string(),
+            "MainPID" => {
+                if let Ok(p) = v.parse::<i32>() {
+                    if p > 0 {
+                        pid = Some(p);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let loaded = !load_state.is_empty() && load_state != "not-found";
+    let running = active_state == "active";
+    let state = match (active_state.as_str(), sub_state.as_str()) {
+        ("", _) => "unknown".into(),
+        (a, "") => a.to_string(),
+        (a, s) => format!("{a} ({s})"),
+    };
+    SystemdInspect {
+        loaded,
+        running,
+        state,
+        pid,
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn systemd_unit_path(home: &Path) -> PathBuf {
+    let cfg_home = std::env::var("XDG_CONFIG_HOME")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home.join(".config"));
+    cfg_home.join("systemd").join("user").join(LINUX_UNIT_NAME)
+}
+
+#[cfg(target_os = "linux")]
+fn inspect_systemd() -> SystemdInspect {
+    let Ok(out) = Command::new("systemctl")
+        .args([
+            "--user",
+            "show",
+            LINUX_UNIT_NAME,
+            "--property=LoadState,ActiveState,SubState,MainPID",
+            "--no-pager",
+        ])
+        .output()
+    else {
+        return SystemdInspect {
+            loaded: false,
+            running: false,
+            state: "unavailable".into(),
+            pid: None,
+        };
+    };
+    if !out.status.success() {
+        return SystemdInspect {
+            loaded: false,
+            running: false,
+            state: "unloaded".into(),
+            pid: None,
+        };
+    }
+    parse_systemctl_show(&String::from_utf8_lossy(&out.stdout))
+}
+
+#[cfg(target_os = "linux")]
+fn run_systemctl(args: &[&str]) -> Result<(), String> {
+    let out = Command::new("systemctl")
+        .args(args)
+        .output()
+        .map_err(|e| format!("run systemctl {}: {e}", args.join(" ")))?;
+    if out.status.success() {
+        return Ok(());
+    }
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    Err(format!(
+        "systemctl {} failed ({}): {}",
+        args.join(" "),
+        out.status,
+        stderr.trim()
+    ))
+}
+
+#[cfg(target_os = "linux")]
+fn execute_linux(action: ServiceAction) -> Result<ServiceReport, String> {
+    let home = home_dir()?;
+    let state_dir = paths::state_dir();
+    let socket_path = paths::socket_path();
+    let pid_path = paths::pid_path();
+    let unit_path = systemd_unit_path(&home);
+
+    match action {
+        ServiceAction::Install => {
+            fs::create_dir_all(&state_dir)
+                .map_err(|e| format!("create {}: {e}", state_dir.display()))?;
+            let bin_path = resolve_service_bin(&home)?;
+            let path_env = build_service_path(&home);
+            let service_env = collect_service_env();
+            let unit = render_systemd_unit(&bin_path, &home, &path_env, &service_env);
+            write_file_0644_atomic(&unit_path, &unit, None)?;
+
+            let _ = Command::new("systemctl")
+                .args(["--user", "stop", LINUX_UNIT_NAME])
+                .output();
+            stop_existing_daemon(&socket_path, &pid_path)?;
+            run_systemctl(&["--user", "daemon-reload"])?;
+            run_systemctl(&["--user", "enable", "--now", LINUX_UNIT_NAME])?;
+
+            wait_for_daemon_ready(&socket_path, None)?;
+            let inspect = inspect_systemd();
+            let daemon_pid = read_daemon_pid(&pid_path);
+            let daemon_pid_alive = daemon_pid.is_some_and(unix_pid_alive);
+            let (socket_reachable, health_ok) = probe_socket_and_health(&socket_path);
+
+            Ok(ServiceReport {
+                platform: "linux",
+                manager: "systemd",
+                unit_name: LINUX_UNIT_NAME.into(),
+                service_file: unit_path,
+                installed: true,
+                loaded: inspect.loaded,
+                running: inspect.running || health_ok,
+                service_state: inspect.state,
+                service_pid: inspect.pid.or(daemon_pid.filter(|_| daemon_pid_alive)),
+                daemon_pid,
+                daemon_pid_alive,
+                socket_path,
+                socket_reachable,
+                health_ok,
+                bin_path: Some(bin_path),
+                stdout_log: None,
+                stderr_log: None,
+                removed: false,
+            })
+        }
+        ServiceAction::Uninstall => {
+            let _ = Command::new("systemctl")
+                .args(["--user", "disable", "--now", LINUX_UNIT_NAME])
+                .output();
+            let removed = match fs::remove_file(&unit_path) {
+                Ok(()) => true,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+                Err(e) => return Err(format!("remove {}: {e}", unit_path.display())),
+            };
+            let _ = Command::new("systemctl")
+                .args(["--user", "daemon-reload"])
+                .output();
+            let inspect = inspect_systemd();
+            let daemon_pid = read_daemon_pid(&pid_path);
+            let daemon_pid_alive = daemon_pid.is_some_and(unix_pid_alive);
+            let (socket_reachable, health_ok) = probe_socket_and_health(&socket_path);
+
+            Ok(ServiceReport {
+                platform: "linux",
+                manager: "systemd",
+                unit_name: LINUX_UNIT_NAME.into(),
+                service_file: unit_path,
+                installed: false,
+                loaded: inspect.loaded,
+                running: inspect.running,
+                service_state: inspect.state,
+                service_pid: inspect.pid,
+                daemon_pid,
+                daemon_pid_alive,
+                socket_path,
+                socket_reachable,
+                health_ok,
+                bin_path: None,
+                stdout_log: None,
+                stderr_log: None,
+                removed,
+            })
+        }
+        ServiceAction::Status => {
+            let installed = unit_path.is_file();
+            let inspect = inspect_systemd();
+            let daemon_pid = read_daemon_pid(&pid_path);
+            let daemon_pid_alive = daemon_pid.is_some_and(unix_pid_alive);
+            let (socket_reachable, health_ok) = probe_socket_and_health(&socket_path);
+            let bin_path = resolve_service_bin(&home).ok();
+
+            Ok(ServiceReport {
+                platform: "linux",
+                manager: "systemd",
+                unit_name: LINUX_UNIT_NAME.into(),
+                service_file: unit_path,
+                installed,
+                loaded: inspect.loaded,
+                running: inspect.running,
+                service_state: inspect.state,
+                service_pid: inspect.pid,
+                daemon_pid,
+                daemon_pid_alive,
+                socket_path,
+                socket_reachable,
+                health_ok,
+                bin_path,
+                stdout_log: None,
+                stderr_log: None,
+                removed: false,
+            })
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn make_temp_dir(label: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "starfane_service_test_{label}_{}_{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn make_exec(path: &Path) {
+        if let Some(p) = path.parent() {
+            fs::create_dir_all(p).unwrap();
+        }
+        fs::write(path, "#!/bin/sh\nexit 0\n").unwrap();
+        #[cfg(unix)]
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    #[test]
+    fn render_macos_plist_includes_path_proxy_and_non_crashing_keepalive() {
+        let plist = render_macos_plist(
+            Path::new("/Users/demo/.local/bin/starfane"),
+            Path::new("/Users/demo"),
+            Path::new("/Users/demo/.local/state/starfane"),
+            "/opt/homebrew/bin:/Users/demo/.nvm/versions/node/v22.23.1/bin:/usr/bin:/bin",
+            &[
+                ("HTTPS_PROXY".into(), "http://127.0.0.1:7890".into()),
+                ("http_proxy".into(), "http://127.0.0.1:7890".into()),
+                ("NO_PROXY".into(), "localhost,127.0.0.1".into()),
+            ],
+        );
+
+        assert!(plist.contains("<key>Label</key>\n    <string>io.starfane.daemon</string>"));
+        assert!(plist.contains("<string>/Users/demo/.local/bin/starfane</string>\n        <string>daemon</string>\n        <string>--foreground</string>"));
+        assert!(plist.contains("<key>RunAtLoad</key>\n    <true/>"));
+        assert!(plist.contains(
+            "<key>KeepAlive</key>\n    <dict>\n        <key>SuccessfulExit</key>\n        <false/>\n    </dict>"
+        ));
+        assert!(plist.contains("<key>ProcessType</key>\n    <string>Interactive</string>"));
+        assert!(plist.contains("<key>WorkingDirectory</key>\n    <string>/Users/demo</string>"));
+        assert!(plist.contains(
+            "<key>StandardOutPath</key>\n    <string>/Users/demo/.local/state/starfane/launchd.stdout.log</string>"
+        ));
+        assert!(plist.contains(
+            "<key>StandardErrorPath</key>\n    <string>/Users/demo/.local/state/starfane/launchd.stderr.log</string>"
+        ));
+        assert!(plist.contains(
+            "<key>PATH</key>\n        <string>/opt/homebrew/bin:/Users/demo/.nvm/versions/node/v22.23.1/bin:/usr/bin:/bin</string>"
+        ));
+        assert!(plist
+            .contains("<key>HTTPS_PROXY</key>\n        <string>http://127.0.0.1:7890</string>"));
+        assert!(
+            plist.contains("<key>http_proxy</key>\n        <string>http://127.0.0.1:7890</string>")
+        );
+        assert!(plist.contains("<key>NO_PROXY</key>\n        <string>localhost,127.0.0.1</string>"));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn render_macos_plist_passes_plutil_lint() {
+        let plist = render_macos_plist(
+            Path::new("/Users/demo/.local/bin/starfane"),
+            Path::new("/Users/demo"),
+            Path::new("/Users/demo/.local/state/starfane"),
+            "/opt/homebrew/bin:/usr/bin:/bin",
+            &[
+                ("HTTPS_PROXY".into(), "http://127.0.0.1:7890".into()),
+                ("NO_PROXY".into(), "localhost,127.0.0.1".into()),
+            ],
+        );
+        let mut child = Command::new("plutil")
+            .args(["-lint", "-"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn plutil");
+        child
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(plist.as_bytes())
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(
+            out.status.success(),
+            "plutil -lint failed: {} {}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    #[test]
+    fn render_macos_plist_escapes_xml_special_chars() {
+        let plist = render_macos_plist(
+            Path::new("/Users/a&b/<bin>'\"/starfane"),
+            Path::new("/Users/a&b"),
+            Path::new("/Users/a&b/.local/state/starfane"),
+            "/usr/bin:/dir&1/<x>",
+            &[(
+                "HTTPS_PROXY".into(),
+                "http://u:p&q=\"1\"'<2>@127.0.0.1:7890".into(),
+            )],
+        );
+
+        assert!(plist.contains("/Users/a&amp;b/&lt;bin&gt;&apos;&quot;/starfane"));
+        assert!(plist.contains("/usr/bin:/dir&amp;1/&lt;x&gt;"));
+        assert!(plist.contains("http://u:p&amp;q=&quot;1&quot;&apos;&lt;2&gt;@127.0.0.1:7890"));
+    }
+
+    #[test]
+    fn render_systemd_unit_formats_path_and_exec() {
+        let unit = render_systemd_unit(
+            Path::new("/home/demo/.local/bin/starfane"),
+            Path::new("/home/demo"),
+            "/home/demo/.local/bin:/usr/local/bin:/usr/bin:/bin",
+            &[("HTTPS_PROXY".into(), "http://127.0.0.1:7890".into())],
+        );
+
+        assert!(unit.contains("WorkingDirectory=/home/demo\n"));
+        assert!(unit.contains("ExecStart=/home/demo/.local/bin/starfane daemon --foreground\n"));
+        assert!(unit.contains("Restart=on-failure\n"));
+        assert!(unit
+            .contains("Environment=\"PATH=/home/demo/.local/bin:/usr/local/bin:/usr/bin:/bin\"\n"));
+        assert!(unit.contains("Environment=\"HTTPS_PROXY=http://127.0.0.1:7890\"\n"));
+        assert!(unit.contains("WantedBy=default.target\n"));
+
+        let spaced = render_systemd_unit(
+            Path::new("/home/my user/bin/starfane"),
+            Path::new("/home/my user"),
+            "/usr/bin:/bin",
+            &[],
+        );
+        assert!(spaced.contains("WorkingDirectory=\"/home/my user\"\n"));
+        assert!(spaced.contains("ExecStart=\"/home/my user/bin/starfane\" daemon --foreground\n"));
+    }
+
+    #[test]
+    fn resolve_service_bin_prefers_local_bin_starfane() {
+        let tmp = make_temp_dir("bin_pref");
+        let preferred = tmp.join(".local/bin/starfane");
+        let fallback = tmp.join("target/release/starfane");
+        make_exec(&fallback);
+
+        let r1 = resolve_service_bin_with(Some(&tmp), Some(fallback.clone())).unwrap();
+        assert_eq!(r1, fallback);
+
+        make_exec(&preferred);
+        let r2 = resolve_service_bin_with(Some(&tmp), Some(fallback)).unwrap();
+        assert_eq!(r2, preferred);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn build_service_path_deduplicates_and_discovers_nvm_tools() {
+        let tmp = make_temp_dir("path_disc");
+        let nvm_dir = tmp.join("nvm");
+        let v20 = nvm_dir.join("versions/node/v20.11.0/bin");
+        let v22 = nvm_dir.join("versions/node/v22.23.1/bin");
+        make_exec(&v20.join("node"));
+        make_exec(&v22.join("lark-cli"));
+        make_exec(&v22.join("codex"));
+        make_exec(&v22.join("node"));
+        let custom_tool_dir = tmp.join("custom/bin");
+        make_exec(&custom_tool_dir.join("agy"));
+
+        let built = build_service_path_with(
+            Some("/usr/local/bin/:/usr/bin:/usr/local/bin"),
+            Some(&tmp),
+            Some(&nvm_dir),
+            None,
+            std::slice::from_ref(&custom_tool_dir),
+        );
+        let entries: Vec<&str> = built.split(':').collect();
+        let uniq: HashSet<&str> = entries.iter().copied().collect();
+        assert_eq!(
+            entries.len(),
+            uniq.len(),
+            "PATH entries must be deduplicated: {built}"
+        );
+        assert!(entries.contains(&"/opt/homebrew/bin"));
+        assert!(entries.contains(&"/usr/local/bin"));
+        assert!(entries.contains(&tmp.join(".local/bin").to_string_lossy().as_ref()));
+        assert!(entries.contains(&tmp.join(".cargo/bin").to_string_lossy().as_ref()));
+        assert!(entries.contains(&v22.to_string_lossy().as_ref()));
+        assert!(entries.contains(&custom_tool_dir.to_string_lossy().as_ref()));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn collect_proxy_env_preserves_upper_and_lower() {
+        let mut map = HashMap::new();
+        map.insert("HTTPS_PROXY", "http://127.0.0.1:7890");
+        map.insert("https_proxy", "http://127.0.0.1:7890");
+        map.insert("NO_PROXY", "localhost,127.0.0.1");
+        map.insert("HTTP_PROXY", "  ");
+
+        let collected = collect_proxy_env_with(&|k| map.get(k).map(|v| (*v).to_string()));
+        assert_eq!(
+            collected,
+            vec![
+                ("HTTPS_PROXY".into(), "http://127.0.0.1:7890".into()),
+                ("NO_PROXY".into(), "localhost,127.0.0.1".into()),
+                ("https_proxy".into(), "http://127.0.0.1:7890".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn collect_locale_env_preserves_utf8_and_injects_fallback_when_unset() {
+        let empty = HashMap::<&str, &str>::new();
+        let fallback = collect_locale_env_with(&|k| empty.get(k).map(|v| (*v).to_string()));
+        assert_eq!(
+            fallback,
+            vec![("LANG".into(), default_utf8_locale().to_string())]
+        );
+
+        let mut c_only = HashMap::new();
+        c_only.insert("LC_ALL", "C");
+        c_only.insert("LANG", "C");
+        let fixed_c = collect_locale_env_with(&|k| c_only.get(k).map(|v| (*v).to_string()));
+        assert_eq!(
+            fixed_c,
+            vec![("LANG".into(), default_utf8_locale().to_string())]
+        );
+
+        let mut utf8 = HashMap::new();
+        utf8.insert("LANG", "zh_CN.UTF-8");
+        utf8.insert("LC_CTYPE", "zh_CN.UTF-8");
+        let kept = collect_locale_env_with(&|k| utf8.get(k).map(|v| (*v).to_string()));
+        assert_eq!(
+            kept,
+            vec![
+                ("LANG".into(), "zh_CN.UTF-8".into()),
+                ("LC_CTYPE".into(), "zh_CN.UTF-8".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn parses_launchctl_and_systemctl_outputs() {
+        let print_out = "\
+gui/501/io.starfane.daemon = {
+    active count = 1
+    state = running
+    pid = 54015
+}
+";
+        let lp = parse_launchctl_print(print_out);
+        assert!(lp.loaded);
+        assert!(lp.running);
+        assert_eq!(lp.state, "running");
+        assert_eq!(lp.pid, Some(54015));
+
+        let list_out = "{\n\t\"Label\" = \"io.starfane.daemon\";\n\t\"PID\" = 4242;\n};\n";
+        let ll = parse_launchctl_list_entry(list_out).unwrap();
+        assert!(ll.loaded);
+        assert!(ll.running);
+        assert_eq!(ll.pid, Some(4242));
+
+        let sys_out = "LoadState=loaded\nActiveState=active\nSubState=running\nMainPID=7788\n";
+        let si = parse_systemctl_show(sys_out);
+        assert!(si.loaded);
+        assert!(si.running);
+        assert_eq!(si.state, "active (running)");
+        assert_eq!(si.pid, Some(7788));
+    }
+}

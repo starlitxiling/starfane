@@ -37,17 +37,18 @@ use starfane_proto::{
     SessionMetrics, SessionRecord, SessionState, LOCAL_HOST_ID, PROTO_VERSION,
 };
 use starfane_tmux::{
-    adaptive_paste_settle_ms, cap_page_bytes, classify_panes_with_git_lookup,
-    detect_blocking_startup_prompt, detect_codex_update_prompt, detect_folder_trust_prompt,
-    detect_interactive_permission_prompt, detect_interactive_question_prompt,
-    is_paste_stuck_in_prompt, is_user_watching, is_zellij_pane_id, parse_clients, parse_panes,
-    parse_zellij_clients_text, parse_zellij_pane_id, parse_zellij_panes_json,
-    parse_zellij_tabs_json, qualify_host_pane, qualify_host_session, shell_single_quote,
-    trim_and_cap_tail, validate_interactive_key, validate_interactive_text, CaptureRequest,
-    ClientInfo, ConduitLane, DiscoverOptions, DiscoveredPane, ExecTransport, FocusOutcome,
-    GateConfig, PaneInfo, PanePreview, PaneStatus, SshConduitPool, SshExec, SuspendPaneReq,
-    TerminalMux, Tmux, TmuxError, WakePaneReq, ZellijMux, MAX_CAPTURE_BYTES, MAX_CAPTURE_LINES,
-    MAX_FULL_CAPTURE_BYTES, MAX_FULL_CAPTURE_LINES,
+    adaptive_paste_settle_ms, build_snapshot, cap_page_bytes, capture_zellij_backup_sessions,
+    classify_panes_with_git_lookup, detect_blocking_startup_prompt, detect_codex_update_prompt,
+    detect_folder_trust_prompt, detect_interactive_permission_prompt,
+    detect_interactive_question_prompt, is_paste_stuck_in_prompt, is_user_watching,
+    is_zellij_pane_id, parse_clients, parse_panes, parse_zellij_clients_text, parse_zellij_pane_id,
+    parse_zellij_panes_json, parse_zellij_tabs_json, qualify_host_pane, qualify_host_session,
+    restore_zellij_sessions, shell_single_quote, split_host_prefix, trim_and_cap_tail,
+    validate_interactive_key, validate_interactive_text, CaptureRequest, ClientInfo, ConduitLane,
+    DiscoverOptions, DiscoveredPane, ExecTransport, FocusOutcome, GateConfig, PaneAgentHint,
+    PaneInfo, PanePreview, PaneStatus, RestoreOptions, RestoreReport, SshConduitPool, SshExec,
+    SuspendPaneReq, TerminalMux, Tmux, TmuxBackupSnapshot, TmuxError, WakePaneReq, ZellijMux,
+    MAX_CAPTURE_BYTES, MAX_CAPTURE_LINES, MAX_FULL_CAPTURE_BYTES, MAX_FULL_CAPTURE_LINES,
 };
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::{Hash, Hasher};
@@ -95,14 +96,8 @@ const WATCH_DIGEST_ACTIVE_MS: u64 = 1_000;
 const WATCH_DIGEST_IDLE_MS: u64 = 3_000;
 const WATCH_MAX_LINE_KEEP_BYTES: usize = 4 * 1024;
 
-/// Remote non-interactive `$PATH` bootstrap prepended to SSH POSIX `/bin/sh` scripts so
-/// user-installed `claude`, `codex`, `agy`, and `tmux` binaries are found even when login
-/// profiles are skipped.
-const REMOTE_PATH_BOOTSTRAP: &str = r#"for _d in "$HOME/.local/bin" "$HOME/.cargo/bin" "$HOME/.npm-global/bin" "$HOME/bin" /opt/homebrew/bin /usr/local/bin; do
-  [ -d "$_d" ] && case ":$PATH:" in *":$_d:"*) ;; *) PATH="$PATH:$_d" ;; esac
-done
-export PATH
-"#;
+/// Remote non-interactive `$PATH` + UTF-8 locale bootstrap prepended to SSH POSIX `/bin/sh` scripts.
+use starfane_tmux::REMOTE_SHELL_ENV_BOOTSTRAP as REMOTE_PATH_BOOTSTRAP;
 
 /// Portable POSIX `stat` wrapper honoring `SF_STAT_MODE` (`bsd` / `gnu`) detected once by
 /// `PersistentSshConduit` (falling back cleanly to auto-detect on one-shot `SshExec`).
@@ -782,6 +777,37 @@ pub trait NodeProvider: Send + Sync {
     ) -> BoxFuture<'a, bool> {
         let _ = (local_pane, inactive_secs);
         Box::pin(async { true })
+    }
+
+    fn capture_backup_snapshot<'a>(
+        &'a self,
+        hints: &'a HashMap<PaneId, PaneAgentHint>,
+        exclude: &'a [String],
+        now_ms: u64,
+    ) -> BoxFuture<'a, Result<TmuxBackupSnapshot, ApiError>> {
+        let _ = (hints, exclude, now_ms);
+        Box::pin(async {
+            Err(ApiError::bad_request(
+                "host does not support backup capture",
+            ))
+        })
+    }
+
+    fn restore_backup_snapshot<'a>(
+        &'a self,
+        snap: &'a TmuxBackupSnapshot,
+        opts: &'a RestoreOptions,
+    ) -> BoxFuture<'a, Result<RestoreReport, ApiError>> {
+        let _ = (snap, opts);
+        Box::pin(async {
+            Err(ApiError::bad_request(
+                "host does not support backup restore",
+            ))
+        })
+    }
+
+    fn auto_restore_on_reboot(&self) -> bool {
+        false
     }
 }
 
@@ -3314,6 +3340,7 @@ pub struct SshMuxNodeProvider {
     include_shell_panes: bool,
     push_watch: bool,
     auto_suspend_idle_mins: Option<u64>,
+    auto_restore_on_reboot: bool,
     #[allow(dead_code)]
     tmux: Tmux,
     transport: Arc<SshExec>,
@@ -3449,6 +3476,7 @@ impl SshMuxNodeProvider {
             include_shell_panes: cfg.include_shell_panes,
             push_watch: cfg.push_watch,
             auto_suspend_idle_mins: cfg.auto_suspend_idle_mins.filter(|&m| m > 0),
+            auto_restore_on_reboot: cfg.auto_restore_on_reboot,
             tmux,
             transport,
             conduit_pool,
@@ -3479,6 +3507,16 @@ impl SshMuxNodeProvider {
     #[cfg(test)]
     fn with_zellij_transport(mut self, transport: Arc<dyn ExecTransport>) -> Self {
         self.zellij = ZellijMux::with_transport(PathBuf::from(&self.zellij_bin), transport);
+        self
+    }
+
+    #[cfg(test)]
+    fn with_tmux_transport(mut self, transport: Arc<dyn ExecTransport>) -> Self {
+        self.tmux = Tmux::with_transport(
+            PathBuf::from(&self.tmux_bin),
+            self.tmux_socket.clone(),
+            transport,
+        );
         self
     }
 
@@ -9624,6 +9662,221 @@ printf 'STATUS:OK\n'
             parse_ssh_watch_probe(&out.stdout, local_pane, inactive_secs)
         })
     }
+
+    fn auto_restore_on_reboot(&self) -> bool {
+        self.auto_restore_on_reboot
+    }
+
+    fn capture_backup_snapshot<'a>(
+        &'a self,
+        hints: &'a HashMap<PaneId, PaneAgentHint>,
+        exclude: &'a [String],
+        now_ms: u64,
+    ) -> BoxFuture<'a, Result<TmuxBackupSnapshot, ApiError>> {
+        let mut local_hints: HashMap<PaneId, PaneAgentHint> = HashMap::with_capacity(hints.len());
+        for (pane, hint) in hints {
+            let (prefix, local) = split_host_prefix(pane.as_str());
+            if let Some(p_host) = prefix {
+                if p_host != self.host_id.as_str() {
+                    continue;
+                }
+            }
+            if !local.is_empty() {
+                local_hints.insert(PaneId::new(local), hint.clone());
+            }
+        }
+        let exclude_owned = exclude.to_vec();
+        Box::pin(async move {
+            {
+                let cb = self.circuit.lock().unwrap_or_else(|p| p.into_inner());
+                cb.fast_fail_if_offline(&self.host_id, id::now_ms())?;
+            }
+            let _permit = self
+                .io_sem
+                .clone()
+                .acquire_owned()
+                .await
+                .map_err(|_| ApiError::internal("ssh semaphore closed"))?;
+
+            let tmux = self.tmux.clone();
+            let zellij = self.zellij.clone();
+            let zellij_enabled = self.zellij_enabled;
+            let host_id = self.host_id.clone();
+
+            let res =
+                tokio::task::spawn_blocking(move || -> Result<TmuxBackupSnapshot, TmuxError> {
+                    let tmux_res = (|| -> Result<_, TmuxError> {
+                        let windows = tmux.list_windows()?;
+                        let panes = tmux.list_panes()?;
+                        let clients = tmux.list_clients()?;
+                        Ok((windows, panes, clients))
+                    })();
+                    let (windows, panes, clients, tmux_ok) = match tmux_res {
+                        Ok((w, p, c)) => (w, p, c, true),
+                        Err(e) if zellij_enabled && !is_ssh_transport_tmux_error(&e) => {
+                            log::warn!(
+                                "ssh {} tmux backup capture skipped (zellij enabled): {e}",
+                                host_id
+                            );
+                            (Vec::new(), Vec::new(), Vec::new(), false)
+                        }
+                        Err(e) => return Err(e),
+                    };
+
+                    let mut snap = build_snapshot(
+                        &windows,
+                        &panes,
+                        &clients,
+                        &local_hints,
+                        &exclude_owned,
+                        now_ms,
+                    );
+                    if zellij_enabled {
+                        match capture_zellij_backup_sessions(&zellij, &local_hints) {
+                            Ok(mut zj_sessions) => {
+                                if !exclude_owned.is_empty() {
+                                    let exclude_set: HashSet<&str> = exclude_owned
+                                        .iter()
+                                        .map(|s| s.trim())
+                                        .filter(|s| !s.is_empty())
+                                        .collect();
+                                    zj_sessions.retain(|s| !exclude_set.contains(s.name.as_str()));
+                                }
+                                snap.zellij_sessions = zj_sessions;
+                            }
+                            Err(e) if is_ssh_transport_tmux_error(&e) => return Err(e),
+                            Err(e) if !tmux_ok => return Err(e),
+                            Err(e) => {
+                                log::debug!(
+                                    "ssh {} zellij backup capture skipped (tmux succeeded): {e}",
+                                    host_id
+                                );
+                            }
+                        }
+                    }
+                    Ok(snap)
+                })
+                .await
+                .map_err(|e| ApiError::internal(format!("ssh backup capture join: {e}")))?;
+
+            match res {
+                Ok(snap) => {
+                    self.circuit
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .record_success();
+                    Ok(snap)
+                }
+                Err(err) => {
+                    if is_ssh_transport_tmux_error(&err) {
+                        self.circuit
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .record_failure(id::now_ms(), err.to_string());
+                    }
+                    Err(ApiError::new(
+                        ErrorCode::Unavailable,
+                        format!("ssh {} backup capture: {err}", self.host_id),
+                    ))
+                }
+            }
+        })
+    }
+
+    fn restore_backup_snapshot<'a>(
+        &'a self,
+        snap: &'a TmuxBackupSnapshot,
+        opts: &'a RestoreOptions,
+    ) -> BoxFuture<'a, Result<RestoreReport, ApiError>> {
+        let snap_owned = snap.clone();
+        let mut remote_opts = opts.clone();
+        remote_opts.claude_bin = self.claude_bin.clone();
+        remote_opts.codex_bin = self.codex_bin.clone();
+        remote_opts.agy_bin = self.agy_bin.clone();
+        Box::pin(async move {
+            {
+                let cb = self.circuit.lock().unwrap_or_else(|p| p.into_inner());
+                cb.fast_fail_if_offline(&self.host_id, id::now_ms())?;
+            }
+            let _permit = self
+                .interactive_sem
+                .clone()
+                .acquire_owned()
+                .await
+                .map_err(|_| ApiError::internal("ssh interactive semaphore closed"))?;
+
+            let tmux = self.tmux.clone();
+            let zellij = self.zellij.clone();
+            let zellij_enabled = self.zellij_enabled;
+            let host_id = self.host_id.clone();
+
+            let res = tokio::task::spawn_blocking(move || -> Result<RestoreReport, TmuxError> {
+                let mut rep =
+                    if snap_owned.sessions.is_empty() && !snap_owned.zellij_sessions.is_empty() {
+                        match tmux.restore_snapshot(&snap_owned, &remote_opts) {
+                            Ok(r) => r,
+                            Err(e) if zellij_enabled && !is_ssh_transport_tmux_error(&e) => {
+                                log::debug!(
+                                "ssh {} tmux restore skipped (no tmux sessions in snapshot): {e}",
+                                host_id
+                            );
+                                RestoreReport {
+                                    dry_run: remote_opts.dry_run,
+                                    ..Default::default()
+                                }
+                            }
+                            Err(e) => return Err(e),
+                        }
+                    } else {
+                        tmux.restore_snapshot(&snap_owned, &remote_opts)?
+                    };
+
+                if !snap_owned.zellij_sessions.is_empty() {
+                    if zellij_enabled {
+                        let (restored, skipped, warnings) = restore_zellij_sessions(
+                            &zellij,
+                            &snap_owned.zellij_sessions,
+                            &remote_opts,
+                        );
+                        rep.restored_zellij_sessions = restored;
+                        rep.skipped_zellij_sessions = skipped;
+                        rep.zellij_warnings = warnings;
+                    } else {
+                        rep.zellij_warnings.push(format!(
+                            "skipped {} zellij session(s): zellij is disabled on ssh node {}",
+                            snap_owned.zellij_sessions.len(),
+                            host_id
+                        ));
+                    }
+                }
+                Ok(rep)
+            })
+            .await
+            .map_err(|e| ApiError::internal(format!("ssh backup restore join: {e}")))?;
+
+            match res {
+                Ok(rep) => {
+                    self.circuit
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .record_success();
+                    Ok(rep)
+                }
+                Err(err) => {
+                    if is_ssh_transport_tmux_error(&err) {
+                        self.circuit
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .record_failure(id::now_ms(), err.to_string());
+                    }
+                    Err(ApiError::new(
+                        ErrorCode::Unavailable,
+                        format!("ssh {} backup restore: {err}", self.host_id),
+                    ))
+                }
+            }
+        })
+    }
 }
 
 const SSH_TMUX_CLIENT_FORMAT: &str =
@@ -13656,6 +13909,230 @@ exit 1
         assert_eq!(err.code, ErrorCode::Unavailable);
         assert_eq!(provider.circuit_status(), HostStatus::Degraded);
         assert!(provider.is_pane_user_watching(&zj_pane, 30).await);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn ssh_provider_backup_capture_and_restore_override_bins_and_tolerate_zellij_only() {
+        #[derive(Debug, Default)]
+        struct MockBackupTmuxTransport {
+            fail_tmux: AtomicBool,
+            fail_transport: AtomicBool,
+            calls: Mutex<Vec<Vec<String>>>,
+        }
+
+        impl ExecTransport for MockBackupTmuxTransport {
+            fn run(
+                &self,
+                _bin: &Path,
+                args: &[String],
+                _stdin: Option<&[u8]>,
+            ) -> Result<starfane_tmux::ExecOutput, TmuxError> {
+                self.calls.lock().unwrap().push(args.to_vec());
+                if self.fail_transport.load(Ordering::Acquire) {
+                    return Err(TmuxError::Command {
+                        args: args.join(" "),
+                        code: Some(255),
+                        stderr: "ssh mux broken pipe".into(),
+                    });
+                }
+                if self.fail_tmux.load(Ordering::Acquire) {
+                    return Err(TmuxError::Command {
+                        args: args.join(" "),
+                        code: Some(127),
+                        stderr: "tmux: command not found".into(),
+                    });
+                }
+                let sub = args.first().map(String::as_str).unwrap_or("");
+                let stdout = match sub {
+                    "list-windows" => "work\t0\tmain\tlayout-0\t1\n".to_string(),
+                    "list-panes" => {
+                        "%7\twork\t@0\t0\t0\t4321\tagy\t/srv/remote\t1\t1\t0\t0\t0\t0\t0\t0\t0\tmain\t\t10\t24\n"
+                            .to_string()
+                    }
+                    "list-clients" | "list-sessions" => String::new(),
+                    "new-session" => "%21\n".to_string(),
+                    _ => String::new(),
+                };
+                Ok(starfane_tmux::ExecOutput {
+                    stdout,
+                    stderr: String::new(),
+                    success: true,
+                    code: Some(0),
+                })
+            }
+
+            fn run_shell(&self, _script: &str) -> Result<starfane_tmux::ExecOutput, TmuxError> {
+                unreachable!()
+            }
+
+            fn run_shell_bytes(
+                &self,
+                _script: &str,
+                _stdin: Option<&[u8]>,
+                _timeout: Duration,
+            ) -> Result<starfane_tmux::ExecBytesOutput, TmuxError> {
+                unreachable!()
+            }
+
+            fn is_local(&self) -> bool {
+                false
+            }
+        }
+
+        #[derive(Debug, Default)]
+        struct MockBackupZjTransport;
+        impl ExecTransport for MockBackupZjTransport {
+            fn run(
+                &self,
+                _bin: &Path,
+                args: &[String],
+                _stdin: Option<&[u8]>,
+            ) -> Result<starfane_tmux::ExecOutput, TmuxError> {
+                let stdout = match args.first().map(String::as_str).unwrap_or("") {
+                    "list-sessions" => "zj-dev [Created 1m ago]\n".to_string(),
+                    "--session" if args.get(3).map(String::as_str) == Some("dump-layout") => {
+                        "layout {\n  tab name=\"t\" {\n    pane\n  }\n}\n".to_string()
+                    }
+                    "-s" if args.get(3).map(String::as_str) == Some("list-panes") => {
+                        r#"[{"id":4,"is_plugin":false,"is_focused":true,"title":"cx","exited":false,"pane_command":"codex","pane_cwd":"/srv/zj","tab_id":0,"tab_position":0,"tab_name":"t"}]"#.to_string()
+                    }
+                    _ => String::new(),
+                };
+                Ok(starfane_tmux::ExecOutput {
+                    stdout,
+                    stderr: String::new(),
+                    success: true,
+                    code: Some(0),
+                })
+            }
+
+            fn run_shell(&self, _script: &str) -> Result<starfane_tmux::ExecOutput, TmuxError> {
+                unreachable!()
+            }
+
+            fn run_shell_bytes(
+                &self,
+                _script: &str,
+                _stdin: Option<&[u8]>,
+                _timeout: Duration,
+            ) -> Result<starfane_tmux::ExecBytesOutput, TmuxError> {
+                unreachable!()
+            }
+
+            fn is_local(&self) -> bool {
+                false
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("starfane-ssh-bk-{}", id::new_id("T")));
+        std::fs::create_dir_all(&dir).unwrap();
+        let tm_mock = Arc::new(MockBackupTmuxTransport::default());
+        let zj_mock = Arc::new(MockBackupZjTransport);
+        let cfg = NodeConfig {
+            id: "mac-xiling".into(),
+            kind: NodeKindConfig::Ssh,
+            enabled: true,
+            ssh_target: "xiling@mac".into(),
+            claude_bin: "/opt/remote/claude".into(),
+            codex_bin: "/opt/remote/codex".into(),
+            agy_bin: "/opt/remote/agy".into(),
+            auto_restore_on_reboot: true,
+            ..NodeConfig::default()
+        };
+        let provider = SshMuxNodeProvider::with_shared_caches(
+            &cfg,
+            &dir,
+            Arc::new(RemoteTranscriptMirror::new(dir.clone())),
+            Arc::new(Mutex::new(TranscriptIndexCache::default())),
+        )
+        .with_tmux_transport(tm_mock.clone())
+        .with_zellij_transport(zj_mock);
+
+        assert!(provider.auto_restore_on_reboot());
+
+        let mut hints = HashMap::new();
+        hints.insert(
+            PaneId::new("mac-xiling:%7"),
+            PaneAgentHint {
+                agent: AgentKind::Agy,
+                resume_id: Some("agy-uuid-77".into()),
+                model: Some("gemini-3-pro".into()),
+                effort: Some("high".into()),
+                suspended: true,
+            },
+        );
+        hints.insert(
+            PaneId::new("other-host:%7"),
+            PaneAgentHint {
+                agent: AgentKind::Claude,
+                resume_id: Some("wrong-host".into()),
+                ..Default::default()
+            },
+        );
+        hints.insert(
+            PaneId::new("mac-xiling:zj:zj-dev/4"),
+            PaneAgentHint {
+                agent: AgentKind::Codex,
+                resume_id: Some("cx-uuid-44".into()),
+                model: Some("gpt-5".into()),
+                effort: Some("medium".into()),
+                suspended: false,
+            },
+        );
+
+        let snap = provider
+            .capture_backup_snapshot(&hints, &[], 55_000)
+            .await
+            .unwrap();
+        assert_eq!(snap.sessions.len(), 1);
+        assert_eq!(
+            snap.sessions[0].windows[0].panes[0].agent,
+            Some(AgentKind::Agy)
+        );
+        assert_eq!(
+            snap.sessions[0].windows[0].panes[0].resume_id.as_deref(),
+            Some("agy-uuid-77")
+        );
+        assert!(snap.sessions[0].windows[0].panes[0].suspended);
+        assert_eq!(snap.zellij_sessions.len(), 1);
+        assert_eq!(
+            snap.zellij_sessions[0].panes[0].resume_id.as_deref(),
+            Some("cx-uuid-44")
+        );
+
+        // Restore with dry_run=true checks remote_opts overrides (`agy_bin = "/opt/remote/agy"`).
+        let opts = RestoreOptions {
+            dry_run: true,
+            agy_bin: "local-agy".into(),
+            ..Default::default()
+        };
+        let rep = provider
+            .restore_backup_snapshot(&snap, &opts)
+            .await
+            .unwrap();
+        assert_eq!(rep.resumed_agents.len(), 1);
+        assert!(rep.resumed_agents[0].command.contains("'/opt/remote/agy'"));
+        assert!(rep.resumed_agents[0].restored_suspended);
+
+        // Tolerates missing tmux binary when zellij_enabled=true (Zellij-only SSH host).
+        tm_mock.fail_tmux.store(true, Ordering::Release);
+        let zj_only_snap = provider
+            .capture_backup_snapshot(&hints, &[], 56_000)
+            .await
+            .unwrap();
+        assert!(zj_only_snap.sessions.is_empty());
+        assert_eq!(zj_only_snap.zellij_sessions.len(), 1);
+
+        // Transport failure (exit 255) records circuit failure.
+        tm_mock.fail_transport.store(true, Ordering::Release);
+        let err = provider
+            .capture_backup_snapshot(&hints, &[], 57_000)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::Unavailable);
+        assert_eq!(provider.circuit_status(), HostStatus::Degraded);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

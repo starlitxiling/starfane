@@ -4630,6 +4630,16 @@ impl Adapter {
             .lark
             .send_card(spec.chat, spec.card, &anchor_key)
             .await?;
+        let resume_id = self.core.session_resume_id(&spec.target.session_id);
+        let host_id = spec
+            .target
+            .host_id
+            .as_deref()
+            .unwrap_or(starfane_proto::LOCAL_HOST_ID);
+        let tmux_target = spec.target.tmux_target.as_deref().and_then(|raw| {
+            let s = crate::core::strip_host_colon_prefix(raw, host_id);
+            (!s.is_empty()).then(|| s.to_string())
+        });
         self.core.upsert_notifier_thread(NotifierThreadEntry {
             notifier_id: "feishu".into(),
             thread_key: spec.thread_key.to_string(),
@@ -4638,6 +4648,8 @@ impl Adapter {
             external_thread_id: None,
             active_session_id: spec.target.session_id.clone(),
             pane_id: spec.target.pane_id.clone(),
+            tmux_target,
+            resume_id,
             anchor_sig: spec.sig.to_string(),
             created_ms: spec.now,
             updated_ms: spec.now,
@@ -4654,13 +4666,31 @@ impl Adapter {
         spec: &TopicAnchorSpec<'_>,
         notice_key: &str,
     ) -> Result<String, String> {
+        let resume_id = self.core.session_resume_id(&spec.target.session_id);
+        let host_id = spec
+            .target
+            .host_id
+            .as_deref()
+            .unwrap_or(starfane_proto::LOCAL_HOST_ID);
+        let normalized_target = spec.target.tmux_target.as_deref().and_then(|raw| {
+            let s = crate::core::strip_host_colon_prefix(raw, host_id);
+            (!s.is_empty()).then(|| s.to_string())
+        });
         if let Some(mut entry) = self
             .core
-            .notifier_thread("feishu", spec.thread_key)
+            .find_or_migrate_notifier_thread(
+                "feishu",
+                spec.thread_key,
+                host_id,
+                normalized_target.as_deref(),
+                &spec.target.session_id,
+                resume_id.as_deref(),
+            )
             .filter(|e| e.chat_id == spec.chat)
         {
-            let needs_patch =
-                entry.anchor_sig != spec.sig || entry.active_session_id != spec.target.session_id;
+            let needs_patch = entry.anchor_sig != spec.sig
+                || entry.active_session_id != spec.target.session_id
+                || entry.pane_id != spec.target.pane_id;
             if needs_patch && spec.now.saturating_sub(entry.created_ms) < MAX_ANCHOR_PATCH_AGE_MS {
                 match self
                     .lark
@@ -4671,6 +4701,12 @@ impl Adapter {
                         entry.anchor_sig = spec.sig.to_string();
                         entry.active_session_id = spec.target.session_id.clone();
                         entry.pane_id = spec.target.pane_id.clone();
+                        if normalized_target.is_some() {
+                            entry.tmux_target = normalized_target;
+                        }
+                        if resume_id.is_some() {
+                            entry.resume_id = resume_id;
+                        }
                         entry.updated_ms = spec.now;
                         let root_mid = entry.root_message_id.clone();
                         self.core.upsert_notifier_thread(entry);
@@ -4698,9 +4734,19 @@ impl Adapter {
                     }
                 }
             } else {
-                if entry.active_session_id != spec.target.session_id {
+                let changed = entry.active_session_id != spec.target.session_id
+                    || entry.pane_id != spec.target.pane_id
+                    || (normalized_target.is_some() && entry.tmux_target != normalized_target)
+                    || (resume_id.is_some() && entry.resume_id != resume_id);
+                if changed {
                     entry.active_session_id = spec.target.session_id.clone();
                     entry.pane_id = spec.target.pane_id.clone();
+                    if normalized_target.is_some() {
+                        entry.tmux_target = normalized_target;
+                    }
+                    if resume_id.is_some() {
+                        entry.resume_id = resume_id;
+                    }
                     entry.updated_ms = spec.now;
                     self.core.upsert_notifier_thread(entry.clone());
                 }
@@ -10244,6 +10290,76 @@ echo "{{\"data\":{{\"message_id\":\"om_msg_${{n}}\"}}}}"
             .attention
             .iter()
             .any(|a| a.kind == starfane_proto::attention::FEISHU_UNREAD));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn topic_mode_preserves_anchor_root_when_pane_id_changes_after_reboot() {
+        let (dir, log_file, _, core, mut adapter) =
+            setup_mock_topic_adapter("topic-reboot-mig", |_| {});
+
+        let mut target_pre = crate::notice::SessionReplyTarget::basic(
+            SessionId::new("res-reboot-1"),
+            Some(PaneId::new("%11")),
+            Some("main-agy".into()),
+            AgentKind::Agy,
+        );
+        target_pre.host_id = Some("local".into());
+        target_pre.cwd = Some("/tmp/repo".into());
+        target_pre.tmux_target = Some("main:0.0".into());
+        target_pre.state_label = Some("空闲".into());
+
+        let mk = |key: &str, t: &crate::notice::SessionReplyTarget, body: &str| Notice {
+            key: key.into(),
+            kind: NoticeKind::TurnComplete,
+            title: "✅ agy · main-agy 本轮完成".into(),
+            body_md: format!(
+                "**窗口**：main-agy\n**状态**：回合结束\n\n**最后一轮输出**：\n{body}"
+            ),
+            pipeline_id: None,
+            session_id: Some(t.session_id.clone()),
+            review_id: None,
+            actions: vec![],
+            binding_form: vec![],
+            reply_session: Some(t.clone()),
+            target_chat_override: None,
+            interactive_prompt: None,
+        };
+
+        // Pre-reboot turn creates anchor `om_t_1` (`pane:local:%11`) with tmux_target.
+        adapter
+            .on_notice(mk("pre-1", &target_pre, "关机前完成"))
+            .await;
+        let pre_entry = core
+            .notifier_thread("feishu", "pane:local:%11")
+            .expect("pre-reboot anchor stored");
+        assert_eq!(pre_entry.root_message_id, "om_t_1");
+        assert_eq!(pre_entry.tmux_target.as_deref(), Some("main:0.0"));
+
+        // Post-reboot: same restored conversation lands in new `%88`, same `tmux_target` / `session_id`.
+        let mut target_post = target_pre.clone();
+        target_post.pane_id = Some(PaneId::new("%88"));
+        adapter
+            .on_notice(mk("post-1", &target_post, "重启后继续完成"))
+            .await;
+
+        assert!(core.notifier_thread("feishu", "pane:local:%11").is_none());
+        let post_entry = core
+            .notifier_thread("feishu", "pane:local:%88")
+            .expect("migrated anchor stored under new pane");
+        assert_eq!(post_entry.root_message_id, "om_t_1");
+        assert_eq!(post_entry.pane_id, Some(PaneId::new("%88")));
+
+        let calls = std::fs::read_to_string(&log_file).unwrap();
+        let send_count = calls
+            .lines()
+            .filter(|l| l.contains("+messages-send"))
+            .count();
+        assert_eq!(
+            send_count, 1,
+            "must reuse anchor om_t_1 without creating a duplicate topic:\n{calls}"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

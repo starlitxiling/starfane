@@ -90,6 +90,10 @@ pub(crate) struct NotifierThreadEntry {
     pub active_session_id: SessionId,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pane_id: Option<PaneId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tmux_target: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume_id: Option<String>,
     #[serde(default)]
     pub anchor_sig: String,
     #[serde(default)]
@@ -1023,5 +1027,45 @@ mod tests {
         let snap_json = serde_json::to_string(&st.persistent_snapshot()).unwrap();
         let loaded: State = serde_json::from_str(&snap_json).unwrap();
         assert_eq!(loaded.feishu_unread_inbox, st.feishu_unread_inbox);
+    }
+
+    #[test]
+    fn notifier_thread_entry_continuity_metadata_backcompat_and_roundtrip() {
+        let legacy_json = r#"{
+            "notifier_id": "feishu",
+            "thread_key": "pane:local:%12",
+            "chat_id": "oc_chat_1",
+            "root_message_id": "om_root_1",
+            "active_session_id": "sess-1",
+            "pane_id": "%12",
+            "anchor_sig": "sig-1",
+            "created_ms": 100,
+            "updated_ms": 200
+        }"#;
+        let legacy: NotifierThreadEntry = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(legacy.tmux_target, None);
+        assert_eq!(legacy.resume_id, None);
+        let legacy_val = serde_json::to_value(&legacy).unwrap();
+        assert!(legacy_val.get("tmux_target").is_none());
+        assert!(legacy_val.get("resume_id").is_none());
+
+        let mut st = State::default();
+        let enriched = NotifierThreadEntry {
+            tmux_target: Some("work:0.1".into()),
+            resume_id: Some("res-abc-123".into()),
+            ..legacy
+        };
+        st.notifier_threads
+            .insert("feishu|pane:local:%12".into(), enriched.clone());
+
+        let snap_json = serde_json::to_string(&st.persistent_snapshot()).unwrap();
+        let loaded: State = serde_json::from_str(&snap_json).unwrap();
+        let roundtripped = loaded
+            .notifier_threads
+            .get("feishu|pane:local:%12")
+            .expect("roundtripped notifier thread entry");
+        assert_eq!(roundtripped, &enriched);
+        assert_eq!(roundtripped.tmux_target.as_deref(), Some("work:0.1"));
+        assert_eq!(roundtripped.resume_id.as_deref(), Some("res-abc-123"));
     }
 }

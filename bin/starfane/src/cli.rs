@@ -42,6 +42,11 @@ enum Cmd {
     },
     /// Run the control-plane daemon.
     Daemon(DaemonArgs),
+    /// Install, uninstall, or inspect OS auto-start daemon service (launchd / systemd).
+    Service {
+        #[command(subcommand)]
+        cmd: ServiceCmd,
+    },
     /// Read-only environment / hook / trust checks.
     Doctor,
     /// Install starfane hooks + MCP registration (dry-run first, backups always).
@@ -121,26 +126,56 @@ struct MigrateArgs {
 }
 
 #[derive(Debug, Subcommand)]
+enum ServiceCmd {
+    /// Install and start the OS auto-start service (`launchd` on macOS / `systemd --user` on Linux).
+    Install,
+    /// Stop and remove the OS auto-start service.
+    Uninstall,
+    /// Inspect OS auto-start service registration and daemon health.
+    Status,
+}
+
+#[derive(Debug, Subcommand)]
 enum TmuxCmd {
-    /// Capture a tmux layout snapshot (uses live daemon state if running, else inspects tmux directly).
+    /// Capture a tmux/Zellij layout snapshot (uses live daemon state if running, else inspects local tmux/Zellij).
     Backup {
+        /// Target host ID (`local` or remote host ID; uses daemon when running).
+        #[arg(long)]
+        host: Option<String>,
+        /// Capture snapshots across all configured online hosts via running daemon.
+        #[arg(long, conflicts_with = "host")]
+        all_hosts: bool,
         /// Write a snapshot even when layout/sessions match the latest saved snapshot.
         #[arg(long)]
         force: bool,
     },
-    /// Restore tmux sessions from the latest (or specified) snapshot without touching existing sessions.
+    /// Restore tmux/Zellij sessions from the latest (or specified) snapshot without touching existing sessions.
     Restore {
+        /// Target host ID (`local` or remote host ID; requires running daemon for remote hosts).
+        #[arg(long)]
+        host: Option<String>,
+        /// Snapshot filename or path (defaults to latest.json).
         #[arg(long)]
         file: Option<PathBuf>,
-        /// Recreate sessions/windows/panes without re-launching `claude` / `codex` resume commands.
+        /// Agent launch mode on restore: preserve | suspended | active.
+        #[arg(long, value_parser = ["preserve", "suspended", "active"])]
+        mode: Option<String>,
+        /// Recreate sessions/windows/panes without re-launching `claude` / `codex` / `agy` resume commands.
         #[arg(long)]
         no_agents: bool,
         /// Show what would be restored without creating any tmux sessions.
         #[arg(long)]
         dry_run: bool,
     },
-    /// List saved tmux layout snapshots.
-    Backups,
+    /// List saved tmux/Zellij layout snapshots (or inspect multi-host status with `--all-hosts`).
+    Backups {
+        /// Target host ID (`local` or remote host ID).
+        #[arg(long)]
+        host: Option<String>,
+        /// Show latest backup readiness across all hosts via running daemon.
+        #[arg(long, conflicts_with = "host")]
+        all_hosts: bool,
+    },
 }
 
 #[derive(Debug, Args)]
@@ -315,6 +350,14 @@ pub fn run() -> i32 {
     let result = match cli.command {
         Cmd::Emit { .. } => Ok(()), // unreachable: handled in main before clap
         Cmd::Daemon(a) => daemon(&ctx, a),
+        Cmd::Service { cmd } => {
+            let action = match cmd {
+                ServiceCmd::Install => crate::service::ServiceAction::Install,
+                ServiceCmd::Uninstall => crate::service::ServiceAction::Uninstall,
+                ServiceCmd::Status => crate::service::ServiceAction::Status,
+            };
+            return crate::service::run_service(action, ctx.json);
+        }
         Cmd::Doctor => doctor(&ctx),
         Cmd::Install(a) => install(&ctx, a, false),
         Cmd::Uninstall(a) => install(&ctx, a, true),
@@ -1372,19 +1415,54 @@ fn offline_zellij(cfg: &StarfaneConfig) -> Option<starfane_tmux::ZellijMux> {
     zj.available().then_some(zj)
 }
 
+fn normalize_opt_arg(raw: Option<String>) -> Option<String> {
+    raw.as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+use starfane_daemon::core::{AllHostsBackupReport, HostBackupOutcome, HostBackupStatus};
+
 fn tmux_cmd(ctx: &Ctx, cmd: TmuxCmd) -> R<()> {
     match cmd {
-        TmuxCmd::Backup { force } => {
-            if let Ok(mut c) = DaemonClient::connect(&ctx.socket, false) {
-                let v = c.call(DaemonCommand::TmuxBackup { force })?;
-                if ctx.json {
-                    print_json(&v);
-                } else {
-                    let out: starfane_tmux::BackupSaveOutcome = serde_json::from_value(v)
-                        .map_err(|e| err(format!("parse backup response: {e}")))?;
-                    print_backup_outcome(&out);
+        TmuxCmd::Backup {
+            host,
+            all_hosts,
+            force,
+        } => {
+            let host_id = normalize_opt_arg(host);
+            let requires_daemon = all_hosts || host_id.as_deref().is_some_and(|h| h != "local");
+            match DaemonClient::connect(&ctx.socket, false) {
+                Ok(mut c) => {
+                    let v = c.call(DaemonCommand::TmuxBackup {
+                        force,
+                        host_id: host_id.clone(),
+                        all_hosts,
+                    })?;
+                    if ctx.json {
+                        print_json(&v);
+                    } else if all_hosts {
+                        let rep: AllHostsBackupReport = serde_json::from_value(v)
+                            .map_err(|e| err(format!("parse multi-host backup response: {e}")))?;
+                        for line in format_all_hosts_backup_lines(&rep) {
+                            println!("{line}");
+                        }
+                    } else if host_id.is_some() {
+                        let out: HostBackupOutcome = serde_json::from_value(v)
+                            .map_err(|e| err(format!("parse host backup response: {e}")))?;
+                        for line in format_host_backup_outcome_lines(&out) {
+                            println!("{line}");
+                        }
+                    } else {
+                        let out: starfane_tmux::BackupSaveOutcome = serde_json::from_value(v)
+                            .map_err(|e| err(format!("parse backup response: {e}")))?;
+                        print_backup_outcome(&out);
+                    }
+                    return Ok(());
                 }
-                return Ok(());
+                Err(e) if requires_daemon => return Err(e.into()),
+                Err(_) => {}
             }
             let cfg = load_config()?;
             let tmux = offline_tmux(&cfg);
@@ -1418,6 +1496,7 @@ fn tmux_cmd(ctx: &Ctx, cmd: TmuxCmd) -> R<()> {
                             agent: dp.agent,
                             resume_id: dp.codex_resume_id,
                             model: dp.model,
+                            ..Default::default()
                         },
                     );
                 }
@@ -1438,6 +1517,7 @@ fn tmux_cmd(ctx: &Ctx, cmd: TmuxCmd) -> R<()> {
                                     agent: dp.agent,
                                     resume_id: dp.codex_resume_id,
                                     model: dp.model,
+                                    ..Default::default()
                                 });
                         }
                     }
@@ -1468,13 +1548,50 @@ fn tmux_cmd(ctx: &Ctx, cmd: TmuxCmd) -> R<()> {
                 }
             }
             let dir = paths::tmux_backups_dir();
-            let out = starfane_tmux::save_snapshot_to_dir(
-                &dir,
-                &snap,
-                cfg.tmux.backup.max_snapshots,
-                force,
-            )
-            .map_err(|e| err(format!("save snapshot: {e}")))?;
+            let out = if !force && snap.sessions.is_empty() && snap.zellij_sessions.is_empty() {
+                if let Ok(Some((latest_path, prev))) = starfane_tmux::load_latest_snapshot(&dir) {
+                    if !prev.sessions.is_empty() || !prev.zellij_sessions.is_empty() {
+                        starfane_tmux::BackupSaveOutcome {
+                            saved: false,
+                            skipped_reason: Some("empty_live_preserves_existing".into()),
+                            path: None,
+                            latest_path,
+                            session_count: prev.sessions.len(),
+                            window_count: prev.window_count(),
+                            pane_count: prev.pane_count(),
+                            resumable_agent_count: prev.resumable_agent_count(),
+                            suspended_agent_count: prev.suspended_agent_count(),
+                            active_agent_count: prev.active_agent_count(),
+                            non_resumable_agent_count: prev.non_resumable_agent_count(),
+                            zellij_session_count: prev.zellij_sessions.len(),
+                        }
+                    } else {
+                        starfane_tmux::save_snapshot_to_dir(
+                            &dir,
+                            &snap,
+                            cfg.tmux.backup.max_snapshots,
+                            force,
+                        )
+                        .map_err(|e| err(format!("save snapshot: {e}")))?
+                    }
+                } else {
+                    starfane_tmux::save_snapshot_to_dir(
+                        &dir,
+                        &snap,
+                        cfg.tmux.backup.max_snapshots,
+                        force,
+                    )
+                    .map_err(|e| err(format!("save snapshot: {e}")))?
+                }
+            } else {
+                starfane_tmux::save_snapshot_to_dir(
+                    &dir,
+                    &snap,
+                    cfg.tmux.backup.max_snapshots,
+                    force,
+                )
+                .map_err(|e| err(format!("save snapshot: {e}")))?
+            };
             if ctx.json {
                 print_json(&serde_json::to_value(&out).unwrap_or_default());
             } else {
@@ -1483,26 +1600,41 @@ fn tmux_cmd(ctx: &Ctx, cmd: TmuxCmd) -> R<()> {
             Ok(())
         }
         TmuxCmd::Restore {
+            host,
             file,
+            mode,
             no_agents,
             dry_run,
         } => {
+            let host_id = normalize_opt_arg(host);
+            let parsed_mode = mode
+                .as_deref()
+                .map(|m| m.parse::<starfane_tmux::RestoreMode>().map_err(err))
+                .transpose()?;
             let restore_agents_override = no_agents.then_some(false);
-            if !no_agents && !dry_run {
-                if let Ok(mut c) = DaemonClient::connect(&ctx.socket, false) {
-                    let v = c.call(DaemonCommand::TmuxRestore {
-                        file: file.as_ref().map(|p| p.to_string_lossy().into_owned()),
-                        restore_agents: restore_agents_override,
-                        dry_run,
-                    })?;
-                    if ctx.json {
-                        print_json(&v);
-                    } else {
-                        let rep: starfane_tmux::RestoreReport = serde_json::from_value(v)
-                            .map_err(|e| err(format!("parse restore response: {e}")))?;
-                        print_restore_report(&rep);
+            let should_try_daemon = host_id.is_some() || (!no_agents && !dry_run);
+            let requires_daemon = host_id.as_deref().is_some_and(|h| h != "local");
+            if should_try_daemon {
+                match DaemonClient::connect(&ctx.socket, false) {
+                    Ok(mut c) => {
+                        let v = c.call(DaemonCommand::TmuxRestore {
+                            file: file.as_ref().map(|p| p.to_string_lossy().into_owned()),
+                            restore_agents: restore_agents_override,
+                            restore_mode: mode,
+                            dry_run,
+                            host_id,
+                        })?;
+                        if ctx.json {
+                            print_json(&v);
+                        } else {
+                            let rep: starfane_tmux::RestoreReport = serde_json::from_value(v)
+                                .map_err(|e| err(format!("parse restore response: {e}")))?;
+                            print_restore_report(&rep);
+                        }
+                        return Ok(());
                     }
-                    return Ok(());
+                    Err(e) if requires_daemon => return Err(e.into()),
+                    Err(_) => {}
                 }
             }
             let cfg = load_config()?;
@@ -1531,10 +1663,12 @@ fn tmux_cmd(ctx: &Ctx, cmd: TmuxCmd) -> R<()> {
             let zellij = offline_zellij(&cfg);
             let opts = starfane_tmux::RestoreOptions {
                 restore_agents: restore_agents_override.unwrap_or(cfg.tmux.backup.restore_agents),
+                restore_mode: parsed_mode.unwrap_or(cfg.tmux.backup.restore_mode),
                 restore_bypass_permissions: cfg.tmux.backup.restore_bypass_permissions,
                 dry_run,
                 claude_bin: cfg.agent_bin(AgentKind::Claude),
                 codex_bin: cfg.agent_bin(AgentKind::Codex),
+                agy_bin: cfg.agent_bin(AgentKind::Agy),
             };
             let mut rep = if snap.sessions.is_empty() && !snap.zellij_sessions.is_empty() {
                 match tmux.restore_snapshot(&snap, &opts) {
@@ -1580,7 +1714,49 @@ fn tmux_cmd(ctx: &Ctx, cmd: TmuxCmd) -> R<()> {
             }
             Ok(())
         }
-        TmuxCmd::Backups => {
+        TmuxCmd::Backups { host, all_hosts } => {
+            let host_id = normalize_opt_arg(host);
+            let requires_daemon = all_hosts || host_id.as_deref().is_some_and(|h| h != "local");
+            match DaemonClient::connect(&ctx.socket, false) {
+                Ok(mut c) => {
+                    let v = c.call(DaemonCommand::ListTmuxBackups {
+                        host_id: host_id.clone(),
+                        all_hosts,
+                    })?;
+                    if ctx.json {
+                        print_json(&v);
+                        return Ok(());
+                    }
+                    if all_hosts {
+                        let hosts_val = v.get("hosts").cloned().unwrap_or(v);
+                        let list: Vec<HostBackupStatus> = serde_json::from_value(hosts_val)
+                            .map_err(|e| {
+                                err(format!("parse multi-host backup status response: {e}"))
+                            })?;
+                        for line in format_host_backups_status_lines(&list) {
+                            println!("{line}");
+                        }
+                        return Ok(());
+                    }
+                    let backups_val = v.get("backups").cloned().unwrap_or(v);
+                    let list: Vec<starfane_tmux::SnapshotSummary> =
+                        serde_json::from_value(backups_val)
+                            .map_err(|e| err(format!("parse backups list response: {e}")))?;
+                    if list.is_empty() {
+                        println!(
+                            "no tmux snapshots for host {}",
+                            host_id.as_deref().unwrap_or("local")
+                        );
+                        return Ok(());
+                    }
+                    for line in format_backups_table(&list) {
+                        println!("{line}");
+                    }
+                    return Ok(());
+                }
+                Err(e) if requires_daemon => return Err(e.into()),
+                Err(_) => {}
+            }
             let dir = paths::tmux_backups_dir();
             let list = starfane_tmux::list_snapshots(&dir)
                 .map_err(|e| err(format!("list snapshots: {e}")))?;
@@ -1609,39 +1785,90 @@ fn now_ms_cli() -> u64 {
 
 fn format_backups_table(list: &[starfane_tmux::SnapshotSummary]) -> Vec<String> {
     let show_zellij = list.iter().any(|item| item.zellij_session_count > 0);
+    let show_breakdown = list.iter().any(|item| {
+        item.suspended_agent_count > 0
+            || item.active_agent_count > 0
+            || item.non_resumable_agent_count > 0
+    });
     let mut lines = Vec::with_capacity(list.len() + 1);
-    if show_zellij {
-        lines.push(format!(
-            "{:<28} {:<15} {:<8} {:<8} {:<6} {:<10} ZJ_SESS",
-            "FILE", "CREATED_MS", "SESS", "WIN", "PANE", "RESUMABLE"
-        ));
-        for item in list {
+    match (show_breakdown, show_zellij) {
+        (true, true) => {
             lines.push(format!(
-                "{:<28} {:<15} {:<8} {:<8} {:<6} {:<10} {}",
-                item.file_name,
-                item.created_ms,
-                item.session_count,
-                item.window_count,
-                item.pane_count,
-                item.resumable_agent_count,
-                item.zellij_session_count
+                "{:<28} {:<15} {:<8} {:<8} {:<6} {:<10} {:<11} {:<8} ZJ_SESS",
+                "FILE", "CREATED_MS", "SESS", "WIN", "PANE", "RESUMABLE", "SUSP/ACT", "NON_RES"
             ));
+            for item in list {
+                let susp_act =
+                    format!("{}/{}", item.suspended_agent_count, item.active_agent_count);
+                lines.push(format!(
+                    "{:<28} {:<15} {:<8} {:<8} {:<6} {:<10} {:<11} {:<8} {}",
+                    item.file_name,
+                    item.created_ms,
+                    item.session_count,
+                    item.window_count,
+                    item.pane_count,
+                    item.resumable_agent_count,
+                    susp_act,
+                    item.non_resumable_agent_count,
+                    item.zellij_session_count
+                ));
+            }
         }
-    } else {
-        lines.push(format!(
-            "{:<28} {:<15} {:<8} {:<8} {:<6} RESUMABLE",
-            "FILE", "CREATED_MS", "SESS", "WIN", "PANE"
-        ));
-        for item in list {
+        (true, false) => {
             lines.push(format!(
-                "{:<28} {:<15} {:<8} {:<8} {:<6} {}",
-                item.file_name,
-                item.created_ms,
-                item.session_count,
-                item.window_count,
-                item.pane_count,
-                item.resumable_agent_count
+                "{:<28} {:<15} {:<8} {:<8} {:<6} {:<10} {:<11} NON_RES",
+                "FILE", "CREATED_MS", "SESS", "WIN", "PANE", "RESUMABLE", "SUSP/ACT"
             ));
+            for item in list {
+                let susp_act =
+                    format!("{}/{}", item.suspended_agent_count, item.active_agent_count);
+                lines.push(format!(
+                    "{:<28} {:<15} {:<8} {:<8} {:<6} {:<10} {:<11} {}",
+                    item.file_name,
+                    item.created_ms,
+                    item.session_count,
+                    item.window_count,
+                    item.pane_count,
+                    item.resumable_agent_count,
+                    susp_act,
+                    item.non_resumable_agent_count
+                ));
+            }
+        }
+        (false, true) => {
+            lines.push(format!(
+                "{:<28} {:<15} {:<8} {:<8} {:<6} {:<10} ZJ_SESS",
+                "FILE", "CREATED_MS", "SESS", "WIN", "PANE", "RESUMABLE"
+            ));
+            for item in list {
+                lines.push(format!(
+                    "{:<28} {:<15} {:<8} {:<8} {:<6} {:<10} {}",
+                    item.file_name,
+                    item.created_ms,
+                    item.session_count,
+                    item.window_count,
+                    item.pane_count,
+                    item.resumable_agent_count,
+                    item.zellij_session_count
+                ));
+            }
+        }
+        (false, false) => {
+            lines.push(format!(
+                "{:<28} {:<15} {:<8} {:<8} {:<6} RESUMABLE",
+                "FILE", "CREATED_MS", "SESS", "WIN", "PANE"
+            ));
+            for item in list {
+                lines.push(format!(
+                    "{:<28} {:<15} {:<8} {:<8} {:<6} {}",
+                    item.file_name,
+                    item.created_ms,
+                    item.session_count,
+                    item.window_count,
+                    item.pane_count,
+                    item.resumable_agent_count
+                ));
+            }
         }
     }
     lines
@@ -1679,8 +1906,143 @@ fn format_backup_outcome(out: &starfane_tmux::BackupSaveOutcome) -> String {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn format_backup_readiness_lines(
+    resumable_agent_count: usize,
+    suspended_agent_count: usize,
+    active_agent_count: usize,
+    non_resumable_agent_count: usize,
+    working_count: usize,
+    non_resumable_sessions: &[String],
+    working_sessions: &[String],
+) -> Vec<String> {
+    let mut lines = Vec::new();
+    lines.push(format!(
+        "  ✅ 可恢复 {}（休眠 {} / 活跃 {}）",
+        resumable_agent_count, suspended_agent_count, active_agent_count
+    ));
+    if working_count > 0 {
+        let sess_suffix = if working_sessions.is_empty() {
+            String::new()
+        } else {
+            format!(": {}", working_sessions.join(", "))
+        };
+        lines.push(format!(
+            "  ⚠ {} 个会话正在运行中（建议等待完成或先休眠后再重启）{}",
+            working_count, sess_suffix
+        ));
+    }
+    if non_resumable_agent_count > 0 {
+        let sess_suffix = if non_resumable_sessions.is_empty() {
+            String::new()
+        } else {
+            format!(": {}", non_resumable_sessions.join(", "))
+        };
+        lines.push(format!(
+            "  ⚠ {} 个会话缺少 resume_id 不可自动续聊{}",
+            non_resumable_agent_count, sess_suffix
+        ));
+    }
+    lines
+}
+
+fn format_host_backup_outcome_lines(out: &HostBackupOutcome) -> Vec<String> {
+    let label = if out.display_name.is_empty() || out.display_name == out.host_id {
+        out.host_id.clone()
+    } else {
+        format!("{} ({})", out.display_name, out.host_id)
+    };
+    let status = if out.online { "online" } else { "offline" };
+    let mut lines = vec![format!("[{label} · {status}]")];
+    if let Some(ref e) = out.error {
+        lines.push(format!("  ✗ error: {e}"));
+    } else {
+        lines.push(format!("  {}", format_backup_outcome(&out.outcome)));
+        lines.extend(format_backup_readiness_lines(
+            out.outcome.resumable_agent_count,
+            out.outcome.suspended_agent_count,
+            out.outcome.active_agent_count,
+            out.outcome.non_resumable_agent_count,
+            out.working_count,
+            &out.non_resumable_sessions,
+            &[],
+        ));
+    }
+    lines
+}
+
+fn format_all_hosts_backup_lines(rep: &AllHostsBackupReport) -> Vec<String> {
+    let mut lines = vec![format!(
+        "multi-host backup: {} host(s), saved={}, failed={}",
+        rep.hosts.len(),
+        rep.saved_count,
+        rep.failed_count
+    )];
+    for host in &rep.hosts {
+        lines.extend(format_host_backup_outcome_lines(host));
+    }
+    lines
+}
+
+fn format_host_backups_status_lines(list: &[HostBackupStatus]) -> Vec<String> {
+    if list.is_empty() {
+        return vec!["no host backup status available".into()];
+    }
+    let mut lines = Vec::new();
+    for h in list {
+        let label = if h.display_name.is_empty() || h.display_name == h.host_id {
+            h.host_id.clone()
+        } else {
+            format!("{} ({})", h.display_name, h.host_id)
+        };
+        let status = if h.online { "online" } else { "offline" };
+        let rec_tag = if h.reboot_restore_recommended {
+            " · ⚡ REBOOT RESTORE RECOMMENDED"
+        } else {
+            ""
+        };
+        lines.push(format!(
+            "[{label} · {} · {status}] live={}, working={}{rec_tag}",
+            h.kind, h.live_session_count, h.working_count
+        ));
+        if h.has_snapshot {
+            lines.push(format!(
+                "  snapshot: sessions={}, windows={}, panes={}, zellij_sessions={}, auto_restore={}",
+                h.session_count,
+                h.window_count,
+                h.pane_count,
+                h.zellij_session_count,
+                h.auto_restore_on_reboot
+            ));
+            lines.extend(format_backup_readiness_lines(
+                h.resumable_agent_count,
+                h.suspended_agent_count,
+                h.active_agent_count,
+                h.non_resumable_agent_count,
+                h.working_count,
+                &h.non_resumable_sessions,
+                &h.working_sessions,
+            ));
+        } else {
+            lines.push("  snapshot: none".into());
+        }
+    }
+    lines
+}
+
 fn print_backup_outcome(out: &starfane_tmux::BackupSaveOutcome) {
     println!("{}", format_backup_outcome(out));
+    for line in format_backup_readiness_lines(
+        out.resumable_agent_count,
+        out.suspended_agent_count,
+        out.active_agent_count,
+        out.non_resumable_agent_count,
+        0,
+        &[],
+        &[],
+    ) {
+        println!("{line}");
+    }
 }
 
 fn format_restore_report_lines(rep: &starfane_tmux::RestoreReport) -> Vec<String> {
@@ -1714,9 +2076,14 @@ fn format_restore_report_lines(rep: &starfane_tmux::RestoreReport) -> Vec<String
         rep.resumed_agents.len()
     ));
     for a in &rep.resumed_agents {
+        let mode_tag = if a.restored_suspended {
+            "suspended"
+        } else {
+            "active"
+        };
         lines.push(format!(
-            "    - {}:{} ({}) -> {}",
-            a.session_name, a.window_name, a.agent, a.command
+            "    - {}:{} ({}) [{}] -> {}",
+            a.session_name, a.window_name, a.agent, mode_tag, a.command
         ));
     }
     if !rep.restored_zellij_sessions.is_empty() {
@@ -2010,6 +2377,7 @@ mod tests {
             pane_count: 3,
             resumable_agent_count: 1,
             zellij_session_count: 0,
+            ..Default::default()
         };
         let plain = format_backup_outcome(&out);
         assert!(!plain.contains("zellij_sessions"));
@@ -2056,9 +2424,177 @@ mod tests {
             pane_count: 3,
             resumable_agent_count: 1,
             zellij_session_count: 2,
+            ..Default::default()
         };
         let tbl = format_backups_table(&[sum]);
         assert!(tbl[0].contains("ZJ_SESS"));
         assert!(tbl[1].ends_with(" 2"));
+    }
+
+    #[test]
+    fn cli_parses_service_and_multi_host_tmux_flags() {
+        let c1 = Cli::try_parse_from(["starfane", "service", "install", "--json"]).unwrap();
+        assert!(c1.json);
+        assert!(matches!(
+            c1.command,
+            Cmd::Service {
+                cmd: ServiceCmd::Install
+            }
+        ));
+
+        let c2 = Cli::try_parse_from(["starfane", "service", "uninstall"]).unwrap();
+        assert!(matches!(
+            c2.command,
+            Cmd::Service {
+                cmd: ServiceCmd::Uninstall
+            }
+        ));
+
+        let c3 = Cli::try_parse_from(["starfane", "service", "status", "--json"]).unwrap();
+        assert!(c3.json);
+        assert!(matches!(
+            c3.command,
+            Cmd::Service {
+                cmd: ServiceCmd::Status
+            }
+        ));
+
+        let b1 = Cli::try_parse_from(["starfane", "tmux", "backup", "--host", "gpu-1", "--force"])
+            .unwrap();
+        assert!(matches!(
+            b1.command,
+            Cmd::Tmux {
+                cmd: TmuxCmd::Backup {
+                    host: Some(ref h),
+                    all_hosts: false,
+                    force: true,
+                }
+            } if h == "gpu-1"
+        ));
+
+        let b2 = Cli::try_parse_from(["starfane", "tmux", "backup", "--all-hosts"]).unwrap();
+        assert!(matches!(
+            b2.command,
+            Cmd::Tmux {
+                cmd: TmuxCmd::Backup {
+                    host: None,
+                    all_hosts: true,
+                    force: false,
+                }
+            }
+        ));
+        assert!(Cli::try_parse_from([
+            "starfane",
+            "tmux",
+            "backup",
+            "--host",
+            "local",
+            "--all-hosts"
+        ])
+        .is_err());
+
+        let r1 = Cli::try_parse_from([
+            "starfane",
+            "tmux",
+            "restore",
+            "--host",
+            "gpu-1",
+            "--mode",
+            "suspended",
+            "--dry-run",
+        ])
+        .unwrap();
+        assert!(matches!(
+            r1.command,
+            Cmd::Tmux {
+                cmd: TmuxCmd::Restore {
+                    host: Some(ref h),
+                    mode: Some(ref m),
+                    dry_run: true,
+                    no_agents: false,
+                    ..
+                }
+            } if h == "gpu-1" && m == "suspended"
+        ));
+        assert!(Cli::try_parse_from(["starfane", "tmux", "restore", "--mode", "invalid"]).is_err());
+
+        let l1 = Cli::try_parse_from(["starfane", "tmux", "backups", "--all-hosts"]).unwrap();
+        assert!(matches!(
+            l1.command,
+            Cmd::Tmux {
+                cmd: TmuxCmd::Backups {
+                    host: None,
+                    all_hosts: true,
+                }
+            }
+        ));
+    }
+
+    #[test]
+    fn host_backup_readiness_and_restore_mode_tags_format_cleanly() {
+        let rep: AllHostsBackupReport = serde_json::from_value(serde_json::json!({
+            "saved_count": 1,
+            "failed_count": 0,
+            "hosts": [{
+                "host_id": "local",
+                "display_name": "办公 Mac",
+                "online": true,
+                "working_count": 1,
+                "non_resumable_sessions": ["work:shell-1"],
+                "saved": true,
+                "latest_path": "/tmp/latest.json",
+                "session_count": 2,
+                "window_count": 3,
+                "pane_count": 4,
+                "resumable_agent_count": 3,
+                "suspended_agent_count": 2,
+                "active_agent_count": 1,
+                "non_resumable_agent_count": 1,
+                "zellij_session_count": 0
+            }]
+        }))
+        .unwrap();
+        let lines = format_all_hosts_backup_lines(&rep);
+        assert!(lines
+            .iter()
+            .any(|l| l.contains("✅ 可恢复 3（休眠 2 / 活跃 1）")));
+        assert!(lines.iter().any(|l| l.contains("1 个会话正在运行中")));
+        assert!(lines
+            .iter()
+            .any(|l| l.contains("1 个会话缺少 resume_id") && l.contains("work:shell-1")));
+
+        let restore_rep = starfane_tmux::RestoreReport {
+            dry_run: true,
+            snapshot_path: Some(PathBuf::from("/tmp/latest.json")),
+            restored_sessions: vec!["main".into()],
+            resumed_agents: vec![
+                starfane_tmux::ResumedAgentInfo {
+                    session_name: "main".into(),
+                    window_name: "cl".into(),
+                    pane_id: Some("%1".into()),
+                    agent: AgentKind::Claude,
+                    resume_id: "r1".into(),
+                    command: "claude --resume r1".into(),
+                    restored_suspended: true,
+                },
+                starfane_tmux::ResumedAgentInfo {
+                    session_name: "main".into(),
+                    window_name: "cx".into(),
+                    pane_id: Some("%2".into()),
+                    agent: AgentKind::Codex,
+                    resume_id: "r2".into(),
+                    command: "codex resume r2".into(),
+                    restored_suspended: false,
+                },
+            ],
+            ..Default::default()
+        };
+        let rep_lines = format_restore_report_lines(&restore_rep);
+        assert!(rep_lines
+            .iter()
+            .any(|l| l.contains("(claude) [suspended] -> claude --resume r1")));
+        assert!(rep_lines
+            .iter()
+            .any(|l| l.contains("(codex) [active] -> codex resume r2")));
     }
 }

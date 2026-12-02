@@ -17,11 +17,12 @@ mod resolve;
 mod zellij;
 
 pub use backup::{
-    build_resume_command, build_snapshot, capture_zellij_backup_sessions, list_snapshots,
+    build_resume_argv, build_resume_command, build_resume_command_for_pane, build_snapshot,
+    build_suspend_waiter_script, capture_zellij_backup_sessions, list_snapshots,
     load_latest_snapshot, load_snapshot_file, restore_zellij_sessions, save_snapshot_to_dir,
-    shell_single_quote, validate_resume_id, BackupSaveOutcome, PaneAgentHint, RestoreOptions,
-    RestoreReport, ResumedAgentInfo, SavedPane, SavedSession, SavedWindow, SavedZellijPaneHint,
-    SavedZellijSession, SnapshotSummary, TmuxBackupSnapshot, BACKUP_VERSION,
+    shell_single_quote, validate_resume_id, BackupSaveOutcome, PaneAgentHint, RestoreMode,
+    RestoreOptions, RestoreReport, ResumedAgentInfo, SavedPane, SavedSession, SavedWindow,
+    SavedZellijPaneHint, SavedZellijSession, SnapshotSummary, TmuxBackupSnapshot, BACKUP_VERSION,
 };
 pub use conduit::{
     ConduitLane, ConduitMeta, PersistentSshConduit, RemoteStatMode, SshConduitPool,
@@ -36,7 +37,7 @@ pub use discover::{
 pub use error::TmuxError;
 pub use exec::{
     ssh_universal_quote, ExecBytesOutput, ExecOutput, ExecTransport, LocalExec, SshExec,
-    DEFAULT_SSH_CONNECT_TIMEOUT_SECS, DEFAULT_SSH_TIMEOUT, SSH_BIN_ENV,
+    DEFAULT_SSH_CONNECT_TIMEOUT_SECS, DEFAULT_SSH_TIMEOUT, REMOTE_SHELL_ENV_BOOTSTRAP, SSH_BIN_ENV,
 };
 pub use gate::{
     adaptive_paste_settle_ms, check_injection_gate, check_injection_gate_with_screen,
