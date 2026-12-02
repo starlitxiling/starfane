@@ -65,4 +65,7 @@
 
 - [ ] **便捷移动接入**：Web 控制台一次性扫码 / 短码快速配对绑定，提升远程访问初始化体验。
 - [x] **远程 `Zellij` 纳管与布局备份**：在 `nodes.rs` 落地零额外 RTT 的远端 SSH `Zellij (0.44+)` 发现与全量控制对等（支持 `[[nodes]]` 配置 `zellij_enabled` / `zellij_bin`），并在 `backup.rs` 补齐本机 `Zellij` KDL 布局快照保存与重启自动恢复（`starfane tmux backup | restore | backups`）。
+- [ ] **泛用远程打洞与远控软件传输生态适配（超越 Tailscale / EasyTier）**：面向不使用 Tailscale / EasyTier 的用户扩展异构组网与远控接入能力：
+  - 组网/隧道类：支持 **ZeroTier** 节点发现与自动对端建连，兼容 **WireGuard**、**Headscale**、**frp / Cloudflare Tunnel** 等通用内网穿透入口。
+  - 消费级远控终端传输适配器：探索对接 **ToDesk**、**向日葵（Sunlogin）**、**UU远程** 等远控客户端提供的终端/文件传输与会话桥接能力，将其纳管为可调度的 `HostProvider` 传输通道。
 - [ ] **无编译一键分发与扩展接口**：提供 GitHub Releases 预编译包与 Homebrew Tap，并开放面向社区 CLI 的可扩展适配器协议。
