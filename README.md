@@ -22,6 +22,7 @@
 </p>
 
 <p align="center">
+  <a href="#feature-verification-status">🧪 Verification Status</a> ·
   <a href="#one-prompt-interactive-agent-setup-recommended">🤖 Interactive AI Setup (Top)</a> ·
   <a href="#manual-installation">🛠 Manual Install</a> ·
   <a href="#why-starfane">✨ Why starfane</a> ·
@@ -37,6 +38,41 @@
 <p align="center">
   <img src="assets/preview.png" width="100%" alt="starfane embedded Web console showing Claude Code, Codex CLI, AGY, and shell sessions inside tmux" />
 </p>
+
+---
+
+<a id="feature-verification-status"></a>
+
+## Feature Verification Status
+
+> To set accurate expectations, this table clearly separates features **verified in daily real-machine use** from those **covered only by automated tests / CI** or **mock-only / unverified against real external services**:
+>
+> - **✅ Live Verified**: End-to-end verified in real-world daily workflows on Apple Silicon macOS (local host + remote macOS SSH host) with real coding CLIs, `tmux`, browser UI, and live Feishu traffic, plus automated tests.
+> - **🧪 Test-Covered**: Covered by Rust unit/integration tests and GitHub Actions CI (`ubuntu-24.04` / `macos-15`), **not yet battle-tested** across long-running real deployments or the target OS.
+> - **🚧 Unverified Live**: Implemented and tested only against local mocks, stubs, or unit tests — **not yet verified against real third-party APIs, external daemons, or target OSes**. Expect edge cases; issues and PRs are welcome.
+
+| Capability Area | Feature / Module | Status | Verification Basis & Honest Caveats |
+| :--- | :--- | :--- | :--- |
+| **Platforms & Auto-Start** | macOS Apple Silicon (`aarch64-apple-darwin`) + `starfane service install` (`LaunchAgent`) | **✅ Live Verified** | Built, installed, auto-started via `LaunchAgent`, and used daily on Apple Silicon Macs |
+| **Platforms & Auto-Start** | Linux (`x86_64` / `aarch64`) build & test suite | **🧪 Test-Covered** | Verified in GitHub Actions CI (`ubuntu-24.04`) only; not live-tested on a real Linux desktop or server |
+| **Platforms & Auto-Start** | Linux `systemd --user` (`starfane service install`) & macOS Intel (`x86_64`) | **🚧 Unverified Live** | Unit generation tests only; not tested live on `systemd --user` or Intel Macs |
+| **Multiplexers & Agents** | `tmux` (local & SSH remote) + `agy`, `claude`, `codex`, `shell` panes | **✅ Live Verified** | Daily discovery, 7-point gate, suspend/wake, interactive multi-choice & Write-in, transcript/scrollback |
+| **Multiplexers & Agents** | `zellij` (`>= 0.44`, local, remote SSH & KDL layout backup/restore) | **🧪 Test-Covered** | Unit and mock CLI tests pass; not yet battle-tested in daily `zellij` workflows |
+| **Storage & Reboot Survival** | Single-file SQLite WAL (`~/.local/state/starfane/starfane.db`) | **✅ Live Verified** | Auto-migrates legacy `state.json` / `usage_daily.json` / `audit.jsonl` / `tmux-backups` + retention pruning |
+| **Storage & Reboot Survival** | Multi-host `tmux` layout & agent backup/restore (`preserve` / `suspended` / `active`, `--all-hosts`) | **✅ Live Verified** | Empty-live protection + Feishu topic continuity verified across local & remote SSH restarts |
+| **Web Console & Quotas** | Embedded Web UI (desktop/mobile, themes, TOC, image paste, Nerd Font/PUA compat, SSE, usage analytics, **AGY** quota) | **✅ Live Verified** | Verified across desktop/mobile browsers, headless Playwright checks, and daily live use |
+| **Web Console & Quotas** | Claude & Codex on-demand account quota | **🚧 Unverified Live** | Stub / interface reserved in `QuotaProvider`; only **AGY** quota fetching is implemented |
+| **Federation & Networking** | Zero-install SSH `ControlMaster` (`kind = "ssh"`, discovery, log mirror, suspend/wake, remote backup) | **✅ Live Verified** | Daily live multi-host orchestration and circuit-breaker recovery over SSH |
+| **Federation & Networking** | EasyTier private mesh (`allow_easytier` / `presets = ["easytier"]`) & `AccessGate` | **✅ Live Verified** | Daily remote Web console access & Feishu card deep-links over EasyTier + `AccessGate` tests |
+| **Federation & Networking** | Tailscale (`presets = ["tailscale"]`) & reverse-proxy `allowed_hosts` / `scoped_tokens` | **🧪 Test-Covered** | Automated CIDR/Host/token tests only; not live-tested on a Tailscale tailnet or external reverse proxy |
+| **Federation & Networking** | Peer `starfaned` federation (`kind = "peer"`, Split Ownership, multi-endpoint failover) | **🧪 Test-Covered** | Verified in integration/loopback tests (`ssh_conduit_v2.rs`); not live-tested across WAN |
+| **Federation & Networking** | Cross-host session migration (`starfane migrate` — Native Protobuf rewrite & Handoff) | **🧪 Test-Covered** | Automated unit/migration tests pass; limited real cross-machine production mileage |
+| **Federation & Networking** | Mutagen bidirectional file sync (`[sync]`) | **🚧 Unverified Live** | Not live-tested against a real `mutagen` CLI/daemon |
+| **Notifications & Mobile** | Feishu / Lark (`[feishu]` via `lark-cli`: Topic-Per-Pane, Card 2.0 approvals, `/snap`/`/stop`/`/suspend`/`/wake`/`/quota`/`/spawn`, P2P fallback, `overflow_mode = "web"`) | **✅ Live Verified** | Daily live interactive usage over `lark-cli` Bot & Card 2.0 WebSocket callbacks |
+| **Notifications & Mobile** | Feishu `overflow_mode = "doc"` / `"attachment"` / `"cards"` | **🧪 Test-Covered** | Automated tests pass; `"web"` is the primary live-verified overflow path |
+| **Notifications & Mobile** | Slack, Discord, Telegram, WeCom, QQ (OneBot v11), Generic Webhook, macOS native notifications | **🚧 Unverified Live** | Tested against local mock HTTP servers in `notify_channels.rs` only — not verified against live external bots/webhooks/macOS |
+| **Hooks, MCP & Playbooks** | `starfane emit` (`<10ms`), `install`/`uninstall`/`doctor`, stdio MCP (`list_sessions`, `spawn_session`, etc.) | **✅ Live Verified** | Daily production use across `claude`, `codex`, and `agy` |
+| **Hooks, MCP & Playbooks** | Feature Pipeline (`starfane pipeline`), Two-Speed Debug (`starfane debug`), `handoff`/`review` Evidence Gate | **🧪 Test-Covered** | Verified via `tools/fake-agent` & integration tests; limited daily production mileage |
 
 ---
 
@@ -59,45 +95,45 @@ Inspect and summarize (without modifying any files):
 Present these 6 choice groups cleanly (marking recommended defaults) and wait for me to reply with my selections or custom requirements:
 
 1. **Install Method**
-   - [A] Homebrew (Recommended for macOS & Linux: brew install starlitxiling/tap/starfane)
-   - [B] Prebuilt GitHub Release binary (zero compilation: https://github.com/starlitxiling/starfane/releases/latest)
-   - [C] Build from source (clone to ~/starfane, build, symlink ~/.local/bin/starfane; ask permission before installing Rust 1.82+ if missing)
+   - [A] Build from source on `main` (Recommended today for newest features like SQLite state, reboot survival, and Feishu Phase 2: clone to ~/starfane, `cargo build --release --bin starfane`, install ~/.local/bin/starfane; ask permission before installing Rust 1.82+ if missing)
+   - [B] Prebuilt GitHub Release binary (`v0.1.0` — older snapshot predating SQLite state/reboot survival/Feishu Phase 2: https://github.com/starlitxiling/starfane/releases/latest)
+   - [C] Homebrew Tap (`brew install starlitxiling/tap/starfane` — planned, not yet published)
    - [Custom] Custom install prefix or `release-fast` local build
 
 2. **Agent Scope & Session Persistence** (multi-select; default = all detected CLIs)
-   - [A] Hook & register official stdio MCP for detected claude / codex / agy CLIs
+   - [A] Hook & register official stdio MCP for detected claude / codex / agy CLIs [Live Verified in tmux; Zellij is Test-Covered]
    - [B] Also surface plain shell / monitor / script panes ([discovery] include_shell_panes = true)
-   - [C] Enable periodic tmux layout backup & auto-restore on restart ([tmux.backup] enabled + auto_restore_on_start)
+   - [C] Enable periodic tmux layout backup & auto-restore on restart ([tmux.backup] enabled + auto_restore_on_start) [Live Verified]
    - [Custom] Selected agents only or repo-scoped install (`--scope project`)
 
 3. **Web Console Access, Port & UI Language**
-   - [A] Loopback only (Safest default: 127.0.0.1:27418 + per-boot token auth, zero network exposure)
-   - [B] Private mesh access (bind 0.0.0.0 with detected EasyTier / Tailscale presets & optional custom port)
+   - [A] Loopback only (Safest default: 127.0.0.1:27418 + per-boot token auth, zero network exposure) [Live Verified]
+   - [B] Private mesh access (bind 0.0.0.0 with detected EasyTier [Live Verified] or Tailscale [Test-Covered] presets & optional custom port)
    - [Custom] Custom port / allowed_cidrs / reverse-proxy allowed_hosts / read-only scoped_tokens
    - UI Language: `lang = "zh"` (Simplified Chinese default) or `lang = "en"` (English)
 
 4. **Notification & Mobile Interaction Channels** (single, multi-select combination like `1+2` / `1+7`, skip, or custom)
    - [0] None (zero outbound connections, completely silent default)
-   - [1] Feishu / Lark (Flagship two-way console: private Topic-Per-Pane group with live `patch` anchor cards, `@bot` / card-form replies, and P2P fallback assistant)
-   - [2] Slack (Incoming Webhook or Bot Web API Block Kit)
-   - [3] Discord (Rich Embed Webhook, optional Forum `thread_id`)
-   - [4] Telegram (Bot API, optional Forum Topic `thread_id` & custom API base)
-   - [5] WeCom / Enterprise WeChat (Group Robot Webhook)
-   - [6] QQ (OneBot v11: NapCat / Lagrange / LLOneBot group/private)
-   - [7] macOS Native Notification and/or Custom Webhook
+   - [1] Feishu / Lark [Live Verified] (Flagship two-way console: private Topic-Per-Pane group with live `patch` anchor cards, `@bot` / card-form replies, and P2P fallback assistant)
+   - [2] Slack [Unverified Live — mock tested] (Incoming Webhook or Bot Web API Block Kit)
+   - [3] Discord [Unverified Live — mock tested] (Rich Embed Webhook, optional Forum `thread_id`)
+   - [4] Telegram [Unverified Live — mock tested] (Bot API, optional Forum Topic `thread_id` & custom API base)
+   - [5] WeCom / Enterprise WeChat [Unverified Live — mock tested] (Group Robot Webhook)
+   - [6] QQ [Unverified Live — mock tested] (OneBot v11: NapCat / Lagrange / LLOneBot group/private)
+   - [7] macOS Native Notification and/or Custom Webhook [Unverified Live — mock tested]
    - [Custom] Multi-channel per-project/per-host routing (`[[notify_routes]]`), multi-profile Feishu, or custom mute/digest timers
 
 5. **Oversized Output Strategy** (only if notifications are enabled; choose based on private-mesh access)
-   - [A] web (Recommended with EasyTier/Tailscale/LAN: short inline, medium collapsed, oversized in-card pagination + Web Console `open_url` button)
-   - [B] doc (Recommended without LAN/mesh: auto-creates Feishu Cloud Doc + falls back cleanly to `.md` attachment on error)
-   - [C] attachment (Uploads full `.md` file directly in-thread)
-   - [D] cards (Sequential multi-card continuation)
+   - [A] web [Live Verified] (Recommended with EasyTier/Tailscale/LAN: short inline, medium collapsed, oversized in-card pagination + Web Console `open_url` button)
+   - [B] doc [Test-Covered] (Recommended without LAN/mesh: auto-creates Feishu Cloud Doc + falls back cleanly to `.md` attachment on error)
+   - [C] attachment [Test-Covered] (Uploads full `.md` file directly in-thread)
+   - [D] cards [Test-Covered] (Sequential multi-card continuation)
    - (If Feishu is chosen: ask whether I want you to run `lark-cli` to create a private Topic Group `"Starfane 控制台"` and enable the P2P fallback assistant.)
 
 6. **Multi-Host Federation** (optional)
    - [A] Local host only (Default)
-   - [B] Zero-install SSH remote hosts (`kind = "ssh"` reusing ~/.ssh/config ControlMaster)
-   - [C] Peer `starfaned` hosts (`kind = "peer"` with Split Ownership local credential isolation)
+   - [B] Zero-install SSH remote hosts [Live Verified] (`kind = "ssh"` reusing ~/.ssh/config ControlMaster)
+   - [C] Peer `starfaned` hosts [Test-Covered] (`kind = "peer"` with Split Ownership local credential isolation)
    - [Custom] Mixed SSH + Peer fleet and custom host display names
 
 ### Step 3: Manual Authorization Links & Secret Hygiene
@@ -119,15 +155,15 @@ Whenever a chosen integration requires manual portal setup, bot permissions, or 
 <details>
 <summary>🔗 Direct Authorization & Setup Links (Feishu/Lark, Slack, Discord, Telegram, WeCom, QQ, Mesh)</summary>
 
-| Platform | Direct Official Link | Required Setup Notes |
+| Platform | Direct Official Link | Verification & Required Setup Notes |
 | :--- | :--- | :--- |
-| **Feishu / Lark** | [open.feishu.cn/app](https://open.feishu.cn/app) · [Lark](https://open.larksuite.com/app) | Enable Bot capability; minimal scopes `im:message`, `im:chat:create`, `cardkit:card:write` (plus user `docx:document` if using `overflow_mode = "doc"`); pair with `lark-cli` |
-| **Slack** | [api.slack.com/apps](https://api.slack.com/apps) | Enable Incoming Webhooks or Bot Token (`STARFANE_SLACK_WEBHOOK` / `STARFANE_SLACK_BOT_TOKEN`) |
-| **Discord** | [discord.com/developers/applications](https://discord.com/developers/applications) | Channel Settings → Integrations → Webhooks (`STARFANE_DISCORD_WEBHOOK`); supports forum `thread_id` |
-| **Telegram** | [t.me/BotFather](https://t.me/BotFather) | Create bot via `/newbot` (`STARFANE_TG_TOKEN`); supports forum `thread_id` |
-| **WeCom** | [work.weixin.qq.com](https://work.weixin.qq.com/wework_admin/frame) | Add Group Robot in chat and copy Webhook URL (`STARFANE_WECOM_WEBHOOK`) |
-| **QQ (OneBot v11)** | [github.com/NapNeko/NapCatQQ](https://github.com/NapNeko/NapCatQQ) | Expose local/LAN OneBot v11 HTTP API (e.g. `http://127.0.0.1:3000`) with `group_id` / `user_id` |
-| **Private Mesh** | [easytier.cn](https://easytier.cn/) · [tailscale.com/download](https://tailscale.com/download) | Enable `presets = ["easytier"]` or `["tailscale"]` for private mobile Web console & card deep-links |
+| **Feishu / Lark** | [open.feishu.cn/app](https://open.feishu.cn/app) · [Lark](https://open.larksuite.com/app) | **Live Verified.** Enable Bot capability; minimal scopes `im:message`, `im:chat:create`, `cardkit:card:write` (plus user `docx:document` if using `overflow_mode = "doc"`); pair with `lark-cli` |
+| **Slack** | [api.slack.com/apps](https://api.slack.com/apps) | **Unverified Live (mock-tested only).** Enable Incoming Webhooks or Bot Token (`STARFANE_SLACK_WEBHOOK` / `STARFANE_SLACK_BOT_TOKEN`) |
+| **Discord** | [discord.com/developers/applications](https://discord.com/developers/applications) | **Unverified Live (mock-tested only).** Channel Settings → Integrations → Webhooks (`STARFANE_DISCORD_WEBHOOK`); supports forum `thread_id` |
+| **Telegram** | [t.me/BotFather](https://t.me/BotFather) | **Unverified Live (mock-tested only).** Create bot via `/newbot` (`STARFANE_TG_TOKEN`); supports forum `thread_id` |
+| **WeCom** | [work.weixin.qq.com](https://work.weixin.qq.com/wework_admin/frame) | **Unverified Live (mock-tested only).** Add Group Robot in chat and copy Webhook URL (`STARFANE_WECOM_WEBHOOK`) |
+| **QQ (OneBot v11)** | [github.com/NapNeko/NapCatQQ](https://github.com/NapNeko/NapCatQQ) | **Unverified Live (mock-tested only).** Expose local/LAN OneBot v11 HTTP API (e.g. `http://127.0.0.1:3000`) with `group_id` / `user_id` |
+| **Private Mesh** | [easytier.cn](https://easytier.cn/) · [tailscale.com/download](https://tailscale.com/download) | **EasyTier: Live Verified · Tailscale: Test-Covered.** Enable `presets = ["easytier"]` or `["tailscale"]` for private mobile Web console & card deep-links |
 
 </details>
 
@@ -137,14 +173,15 @@ Whenever a chosen integration requires manual portal setup, bot permissions, or 
 
 Most coding-agent orchestrators wrap providers in one-shot headless `exec` / `-p` subprocesses or lock you into a heavy desktop Electron shell. `starfane` takes the opposite approach:
 
-- **Zero Headless, BYO-`tmux` & `zellij` (0.44+)**: Keep your real, long-lived interactive `claude`, `codex`, and `agy` panes running in `tmux` or `zellij >= 0.44` via a unified `TerminalMux` abstraction—plus opt-in plain `shell` panes (monitors, scripts, dev terminals) via `[discovery] include_shell_panes = true`. `starfane` attaches unobtrusively via official hooks and stdio MCP, and spawns new interactive panes cleanly inside `~/.agent_session` (or any path you specify).
+- **Zero Headless, BYO-`tmux` & `zellij` (0.44+)**: Keep your real, long-lived interactive `claude`, `codex`, and `agy` panes running in `tmux` *(live verified)* or `zellij >= 0.44` *(test-covered)* via a unified `TerminalMux` abstraction—plus opt-in plain `shell` panes (monitors, scripts, dev terminals) via `[discovery] include_shell_panes = true`. `starfane` attaches unobtrusively via official hooks and stdio MCP, and spawns new interactive panes cleanly inside `~/.agent_session` (or any path you specify).
 - **Sub-10ms Hook Hot Path**: `starfane emit` is pure `std` Rust with zero async runtime startup overhead, posting events over a local Unix socket (`starfaned.sock`) and falling back to an on-disk spool if the daemon is restarting.
+- **Single-File SQLite WAL Storage (`starfane.db`)**: Persists daemon state, daily token ledger, audit logs, hook events, and multi-host `tmux` snapshots in `<state_dir>/starfane.db` with automatic one-time migration from legacy JSON/JSONL files and built-in retention pruning.
 - **Full History, Bilingual UI & Glyph-Safe Embedded Web Console**: Zero-build native ES Modules (`web/app.js` + `web/js/*.js`) with ETag `304` static serving, deployment-time UI language selection (`[web] lang = "zh" | "en"` or `starfane daemon --lang zh|en`, defaulting to `"zh"` with no in-UI switch clutter), cursor-paginated full conversation transcript (load earlier pages / load all), full terminal scrollback capture (`tmux capture-pane -S -` / `zellij dump-screen --full`) rendered in 200-line `content-visibility: auto` chunks, Prompt TOC, image paste dispatch, slash-command autocomplete, and automatic offscreen `<canvas>` Nerd Font probing + PUA compatibility glyph mapping (plus custom `[web] terminal_font` or `~/.config/starfane/fonts/terminal.woff2` / `.ttf` loading) to eliminate missing-glyph tofu boxes.
-- **Multi-Host Federation (`[[nodes]]`)**: Mix zero-install **SSH ControlMaster** hosts (`kind = "ssh"`, including zero-extra-RTT remote `zellij >= 0.44` discovery & control via `zellij_enabled` / `zellij_bin`) with full **Peer `starfaned`** federation (`kind = "peer"`, multi-candidate outbound `endpoints` failover & transcript proxying) in one host-grouped sidebar with runtime host renaming (`POST /api/hosts/{id}/rename`).
-- **Opt-In Pluggable Notification Routing & Split Ownership**: Silent by default on fresh installs, 100% compatible with two-way `[feishu]` Card 2.0 via `lark-cli` (including interactive permission/multi-choice/Write-in approval cards, topic shortcut commands `/snap`/`/stop`/`/suspend`/`/wake`/`/quota`/`/spawn` + anchor quick actions, inbound `image`/`file`/`post`-image staging, and Web console consumer diagnostics), and extensible via `[[notifiers]]` (`feishu` multi-profile, `telegram` with forum topics, `discord` rich embeds, `slack` Incoming Webhook & Bot API Block Kit, `wecom` Group Robot, `qq` OneBot v11 / webhook gateway, `webhook`, `macos`) and `[[notify_routes]]` (plus secret-free project routing in `.starfane/team.toml`). **Split Ownership** (`node_local` vs `hub`) keeps work credentials isolated on local/peer hosts and prevents duplicate alerts.
-- **Native `tmux` & `Zellij` Backup & Reboot Restore**: Built-in `[tmux.backup]` periodically saves deduplicated `tmux` session/window/split-layout and local `Zellij` KDL layout snapshots, can auto-restore missing sessions on daemon start (`auto_restore_on_start = true`), and optionally re-launches `claude --resume` / `codex resume` sessions (`starfane tmux backup | restore | backups`).
-- **Swarm, Subagents & Evidence-Gated Playbooks**: Automatically folds native subagents and Swarm workers under parent sessions, surfaces live context-window utilization and generation throughput (`tok/s`), and provides **Feature Pipeline** (`Plan → Implement → Test & Review → Report`) and **Two-Speed Debug** (`Triage → Deep RCA`) with deterministic G1/G2/G3 verification.
-- **Network-Agnostic `AccessGate`**: Precompiled IPv4/IPv6 `allowed_cidrs`, exact & `*.suffix` wildcard `allowed_hosts` (reverse-proxy friendly), named `presets` (`easytier`, `tailscale`), and `[[web.scoped_tokens]]` (`read_only` viewer or peer federation tokens) while strictly rejecting untrusted LAN and public traffic with `403 Forbidden`.
+- **Multi-Host Federation (`[[nodes]]`)**: Mix zero-install **SSH ControlMaster** hosts (`kind = "ssh"`, *live verified*; optional remote `zellij >= 0.44` support is *test-covered*) with **Peer `starfaned`** federation (`kind = "peer"`, *test-covered*, multi-candidate outbound `endpoints` failover & transcript proxying) in one host-grouped sidebar with runtime host renaming (`POST /api/hosts/{id}/rename`).
+- **Opt-In Pluggable Notification Routing & Split Ownership**: Silent by default on fresh installs, **live verified** with two-way `[feishu]` Card 2.0 via `lark-cli` (including interactive permission/multi-choice/Write-in approval cards, topic shortcut commands `/snap`/`/stop`/`/suspend`/`/wake`/`/quota`/`/spawn` + anchor quick actions, inbound `image`/`file`/`post`-image staging, Web read-receipts & unread-to-Inbox escalation, and consumer diagnostics). Pluggable `[[notifiers]]` adapters (`telegram`, `discord`, `slack`, `wecom`, `qq` OneBot v11, `webhook`, `macos`) and `[[notify_routes]]` / `.starfane/team.toml` routing exist and pass mock integration tests *(🚧 unverified live against real external services)*. **Split Ownership** (`node_local` vs `hub`) keeps work credentials isolated on local/peer hosts and prevents duplicate alerts.
+- **Native `tmux` & `Zellij` Backup & Reboot Restore**: Built-in `[tmux.backup]` saves deduplicated multi-host `tmux` session/window/split-layout and local `Zellij` KDL layout snapshots into `starfane.db`, can auto-restore missing sessions on daemon start (`auto_restore_on_start = true`), preserves/suspends/resumes `agy --resume` / `claude --resume` / `codex resume` sessions (`--mode preserve|suspended|active`), and integrates with `starfane service install` (`LaunchAgent` *live verified* on macOS; `systemd --user` *unverified live*).
+- **Swarm, Subagents & Evidence-Gated Playbooks**: Automatically folds native subagents and Swarm workers under parent sessions, surfaces live context-window utilization and generation throughput (`tok/s`), and provides **Feature Pipeline** (`Plan → Implement → Test & Review → Report`) and **Two-Speed Debug** (`Triage → Deep RCA`) with deterministic G1/G2/G3 verification *(test-covered)*.
+- **Network-Agnostic `AccessGate`**: Precompiled IPv4/IPv6 `allowed_cidrs`, exact & `*.suffix` wildcard `allowed_hosts` (reverse-proxy friendly), named `presets` (`easytier` *live verified*, `tailscale` *test-covered*), and `[[web.scoped_tokens]]` (*test-covered*) while strictly rejecting untrusted LAN and public traffic with `403 Forbidden`.
 
 ---
 
@@ -178,30 +215,16 @@ Most coding-agent orchestrators wrap providers in one-shot headless `exec` / `-p
 
 #### Prerequisites
 
-- **Rust `1.82+`** and Cargo
-- **`tmux`** and/or **`zellij` `>= 0.44`** *(optional; auto-detected when installed)*
+- **Rust `1.82+`** and Cargo *(currently verified live on macOS Apple Silicon; CI checks Linux `ubuntu-24.04`)*
+- **`tmux`** *(live verified)* and/or **`zellij` `>= 0.44`** *(optional; test-covered)*
 - One or more interactive coding CLIs installed and authenticated: [`claude`](https://docs.anthropic.com/en/docs/claude-code), [`codex`](https://developers.openai.com/codex/cli), or `agy`
 - *(Optional)* `lark-cli` if you enable two-way Feishu notifications & quote-reply commands
 
 #### 1. Install
 
-**Homebrew (macOS & Linux)** *(recommended)*:
+> **Note on Prebuilt Releases**: The published [`v0.1.0`](https://github.com/starlitxiling/starfane/releases/latest) GitHub Release predates several major features on `main` (SQLite WAL state, reboot survival & `starfane service`, Feishu Phase 2 interactive cards, and remote Zellij support). **Building from `main` is strongly recommended** until a newer release is tagged; the Homebrew Tap is planned and not yet published.
 
-```bash
-brew install starlitxiling/tap/starfane
-```
-
-**Prebuilt Binaries (GitHub Releases)**:
-
-Download `starfane-<tag>-<target>.tar.gz` from [GitHub Releases](https://github.com/starlitxiling/starfane/releases/latest) (macOS ARM64/Intel & Linux x86_64/ARM64):
-
-```bash
-tar -xzf starfane-*.tar.gz
-mkdir -p ~/.local/bin
-install -m 755 starfane-*/starfane ~/.local/bin/starfane
-```
-
-**Build from Source (Rust `1.82+`)**:
+**Build from Source on `main` (Rust `1.82+`, recommended)**:
 
 ```bash
 git clone https://github.com/starlitxiling/starfane.git
@@ -209,7 +232,24 @@ cd starfane
 cargo build --release --bin starfane
 
 mkdir -p ~/.local/bin
-ln -sf "$(pwd)/target/release/starfane" ~/.local/bin/starfane
+install -m 755 ./target/release/starfane ~/.local/bin/starfane
+```
+
+**Prebuilt Binaries (GitHub Releases — `v0.1.0` snapshot)**:
+
+Download `starfane-<tag>-<target>.tar.gz` from [GitHub Releases](https://github.com/starlitxiling/starfane/releases/latest) (`macos-15` ARM64 / Linux targets):
+
+```bash
+tar -xzf starfane-*.tar.gz
+mkdir -p ~/.local/bin
+install -m 755 starfane-*/starfane ~/.local/bin/starfane
+```
+
+**Homebrew (Planned, Not Yet Published)**:
+
+```bash
+# Planned — formula tap not yet live:
+# brew install starlitxiling/tap/starfane
 ```
 
 Verify `~/.local/bin` is on your `PATH`, then inspect your environment:
@@ -281,7 +321,7 @@ paste_settle_ms = 250
 ack_timeout_ms = 4000
 max_pointer_len = 300
 
-# Feishu Topic-Per-Pane Console & Two-Way Cards (synthesizes logical notifier "feishu-default")
+# Feishu Topic-Per-Pane Console & Two-Way Cards (synthesizes logical notifier "feishu-default"; Live Verified via lark-cli)
 [feishu]
 enabled = false
 lark_cli = "lark-cli"
@@ -290,7 +330,7 @@ allow_open_ids = []
 allow_chat_ids = []             # Include both topic group and P2P chat IDs
 topic_mode = true               # Update per-pane topic root anchor cards in place via `im messages patch`
 thread_scope = "pane"           # Grouping scope: "pane" (default) | "window" | "session"
-overflow_mode = "web"           # Oversized output: "web" | "doc" | "attachment" | "cards"
+overflow_mode = "web"           # Oversized output: "web" (live verified) | "doc" | "attachment" | "cards" (others test-covered)
 web_base_url = ""               # Optional reachable Web console URL (e.g. "http://10.144.144.2:27418")
 doc_parent_token = ""           # Optional destination folder/wiki token for `overflow_mode = "doc"`
 p2p_fallback_enabled = true     # Route free-text P2P messages to a dedicated local agent and reply in P2P
@@ -300,7 +340,7 @@ p2p_fallback_tmux_session = "starfane-p2p"
 mention_in_topic_replies = true # Prepend <at user_id="...">...</at> in topic replies for mobile push notifications
 mention_open_ids = []           # Explicit recipient open_ids (empty auto-uses topic/operator or allow_open_ids)
 
-# Opt-in pluggable notifiers (`feishu`, `telegram`, `discord`, `slack`, `wecom`, `qq`, `webhook`, `macos`)
+# Opt-in pluggable notifiers (non-Feishu adapters are mock-tested only / unverified live: telegram / discord / slack / wecom / qq / webhook / macos)
 # [[notifiers]]
 # id = "feishu-work"
 # kind = "feishu"
@@ -383,28 +423,29 @@ include_shell_panes = false     # Set true to include plain tmux/zellij shell/sc
 socket_name = ""                # Optional `tmux -L <name>`
 
 [tmux.backup]
-enabled = false                 # Enable periodic tmux layout & agent-resume snapshots
+enabled = false                 # Enable periodic tmux layout & agent-resume snapshots (persisted in starfane.db)
 interval_secs = 300             # Minimum 10s when enabled
-max_snapshots = 20              # Rolling snapshot-*.json retention count
-auto_restore_on_start = false   # Restore latest.json on daemon startup when tmux is empty
-restore_agents = true           # Re-launch saved `claude --resume` / `codex resume` sessions
+max_snapshots = 20              # Rolling per-host snapshot retention count in <state_dir>/starfane.db
+auto_restore_on_start = false   # Restore latest snapshot on daemon startup when tmux is empty
+restore_agents = true           # Re-launch saved `agy` / `claude --resume` / `codex resume` sessions
 restore_bypass_permissions = false
+restore_mode = "preserve"       # "preserve" (pre-shutdown state) | "suspended" | "active"
 exclude_sessions = []
 
 [zellij]
-enabled = true                  # Auto-discover Zellij (>= 0.44) sessions alongside tmux (skipped if absent)
+enabled = true                  # Auto-discover Zellij (>= 0.44) sessions alongside tmux (test-covered only; not live battle-tested)
 
 [node]
 id = "local"
 display_name = "Local"          # Mutable at runtime via POST /api/hosts/{id}/rename
 
-# Multi-host federation: mix zero-install SSH ControlMaster & peer starfaned daemons
+# Multi-host federation: mix zero-install SSH ControlMaster (live verified) & peer starfaned daemons (test-covered)
 # [[nodes]]
 # id = "gpu-box"
 # display_name = "GPU Server"
 # kind = "ssh"
 # ssh_target = "ubuntu@gpu-box" # user@host or ~/.ssh/config alias
-# zellij_enabled = true         # Default true: zero-extra-RTT remote Zellij (>= 0.44) discovery/control
+# zellij_enabled = true         # Default true: remote Zellij (>= 0.44) discovery/control (test-covered)
 # zellij_bin = "zellij"         # Optional remote zellij binary override (default: "zellij")
 # include_shell_panes = true
 # notify_ownership = "hub"      # Default for SSH nodes
@@ -415,10 +456,12 @@ display_name = "Local"          # Mutable at runtime via POST /api/hosts/{id}/re
 # kind = "peer"
 # endpoints = ["http://10.144.144.2:27418", "http://100.64.0.2:27418"]
 # token_env = "STARFANE_MAC_WORK_TOKEN"
-# notify_ownership = "node_local" # Default for Peer nodes (Split Ownership: peer notifies locally)
+# notify_ownership = "node_local" # Peer node Split Ownership (integration/loopback tests only; unverified across WAN)
 ```
 
 ### Single Overseas VPS for Claude Code (`[agents.claude]` + Auto-Suspend + Mutagen Sync)
+
+> **Verification Note**: `kind = "ssh"` routing and idle suspend/wake are **✅ Live Verified**. Peer mode (`kind = "peer"`) is **🧪 Test-Covered** only, and `[sync]` (Mutagen bidirectional file sync) is currently **🚧 Unverified Live** (not yet tested with a live `mutagen` CLI/daemon).
 
 To pin Claude Code sessions to a single overseas VPS while keeping `codex`/`agy` local, automatically reclaim VPS RAM when sessions sit idle, and optionally mirror project directories over SSH:
 
@@ -446,7 +489,7 @@ auto_suspend_idle_mins = 60       # Opt-in: suspend idle sessions after 60m (whe
 # ssh_target = "ubuntu@us-vps"    # Enables outbound Mutagen sync from local starfaned
 # auto_suspend_idle_mins = 60
 
-# Optional local Mutagen bidirectional file sync (requires local `mutagen` CLI; hidden when absent)
+# Optional local Mutagen bidirectional file sync (🚧 Unverified Live; requires local `mutagen` CLI)
 [sync]
 mutagen_bin = "mutagen"           # Or set `[paths].mutagen`; empty falls back to "mutagen" in $PATH
 sync_mode = "two-way-resolved"
@@ -469,17 +512,18 @@ timeout_secs = 20
 | `starfane doctor` | Read-only check of CLIs, hooks, MCP, Codex trust hashes, `tmux` (`history-limit`), `zellij` (`>= 0.44`), daemon, and config |
 | `starfane install [--all \| --agent X]` | Install marked hooks & MCP registrations with automatic backups (`--dry-run` supported) |
 | `starfane uninstall [--all \| --agent X]` | Cleanly revert starfane-managed hook and MCP entries |
-| `starfane daemon [--detach \| --foreground]` | Run the `starfaned` control-plane daemon (`--port`, `--lang zh\|en`, `--web-dir` for UI hot-reload) |
+| `starfane daemon [--detach \| --foreground]` | Run the `starfaned` control-plane daemon (`--port`, `--lang zh\|en`, `--web-dir`; stores state in `<state_dir>/starfane.db`) |
+| `starfane service <install\|uninstall\|status>` | Install, remove, or inspect OS auto-start service (macOS `LaunchAgent` **live verified**; Linux `systemd --user` **unverified live**) |
 | `starfane web [--print-url] [--no-open]` | Open or print the Web console URL |
 | `starfane ls [--all] [--project P]` | List active tmux/zellij/remote sessions, models, context usage, throughput, and pipelines |
-| `starfane tmux backup [--force]` | Capture a `tmux` + local `Zellij` KDL layout snapshot (`latest.json` + rolling archive, online or offline) |
-| `starfane tmux restore [--file P] [--no-agents] [--dry-run]` | Recreate missing `tmux` & `Zellij` sessions/layouts and resume saved agent sessions |
-| `starfane tmux backups` | List saved `tmux` / `Zellij` layout snapshots |
-| `starfane migrate <session> --to <host> [--dir P] [--mode native\|handoff] [--sync rsync\|none] [--no-suspend] [--dry-run]` | Migrate a live or suspended session across hosts (Native state rewrite or Handoff + optional `rsync`) |
-| `starfane handoff --from A --to B` | Hand off a compact structured context packet between sessions |
-| `starfane pipeline new "<utterance>"` | Parse natural-language stage/model bindings and launch a `feature` pipeline |
-| `starfane debug "<symptom; bindings>"` | Launch a Two-Speed Debug pipeline (`continue <id>` / `stop <id>`) |
-| `starfane review <show\|feedback\|verdict\|precision>` | Inspect evidence-gated `review.v1` findings and historical precision |
+| `starfane tmux backup [--host ID \| --all-hosts] [--force]` | Capture local or all-hosts `tmux` + local `Zellij` KDL layout snapshots into `starfane.db` (works offline for `local`) |
+| `starfane tmux restore [--host ID] [--file P] [--mode preserve\|suspended\|active] [--no-agents] [--dry-run]` | Recreate missing `tmux` & `Zellij` sessions/layouts and resume saved agent sessions |
+| `starfane tmux backups [--host ID \| --all-hosts]` | List saved `tmux` / `Zellij` layout snapshots or multi-host restore readiness |
+| `starfane migrate <session> --to <host> [--dir P] [--mode native\|handoff] [--sync rsync\|none] [--no-suspend] [--dry-run]` | Migrate a live or suspended session across hosts (test-covered; Native state rewrite or Handoff + optional `rsync`) |
+| `starfane handoff --from A --to B` | Hand off a compact structured context packet between sessions (test-covered) |
+| `starfane pipeline new "<utterance>"` | Parse natural-language stage/model bindings and launch a `feature` pipeline (test-covered) |
+| `starfane debug "<symptom; bindings>"` | Launch a Two-Speed Debug pipeline (`continue <id>` / `stop <id>`; test-covered) |
+| `starfane review <show\|feedback\|verdict\|precision>` | Inspect evidence-gated `review.v1` findings and historical precision (test-covered) |
 | `starfane mcp --agent <claude\|codex\|agy>` | Run stdio MCP server (invoked automatically by registered agents) |
 | `starfane emit --agent X` | Sub-10ms synchronous hook event forwarder (invoked by agent hooks) |
 
@@ -533,23 +577,25 @@ cargo test -p starfane-tmux -- --include-ignored
 
 ## Roadmap
 
-See [docs/roadmap.md](docs/roadmap.md) for the full milestone breakdown. The current primary track focuses on the **Feishu Topic-Per-Pane flagship experience and unified multi-platform threaded notifications**.
+See [docs/roadmap.md](docs/roadmap.md) for the full milestone breakdown. The current primary track focuses on the **Feishu Topic-Per-Pane flagship experience and unified multi-platform threaded notifications**. For exact real-world validation vs test-only coverage per capability, see [Feature Verification Status](#feature-verification-status).
 
-### v0.1 – v0.3 Phase 1 — Control Plane, Federation & Feishu Topic Console *(Shipped)*
-- [x] BYO-`tmux` & `Zellij (0.44+)` pane discovery, 7-point safety injection gate, and official `claude` / `codex` / `agy` hooks + stdio MCP (`starfane emit` `<10ms`)
-- [x] Multi-host federation (`[[nodes]]`): zero-install SSH `ControlMaster` with byte-offset incremental log mirroring, multi-endpoint Peer `starfaned`, runtime host renaming, and circuit-breaker pause/probe
-- [x] Web console enhancements: full transcript/terminal chunking, Prompt TOC, suspend/wake (`--resume`), multi-choice & Write-in interactive prompts, daily/session token & cache-hit analytics, on-demand AGY account quota (`claude` / `codex` stubs ready), and Light/Dark/System theme switching
-- [x] **Feishu Topic-Per-Pane Console (`1 pane = 1 topic`)**: in-place `patch` anchor status card (reused across `/clear` or restarts), 3-tier progressive output (short inline / medium collapsed / oversized configurable `web` pagination + console deep-link, `doc` cloud document, `.md` attachment, or `cards`), plus dedicated P2P fallback assistant & topic `@bot`/card-form replies
+### v0.1 – v0.3 Phase 1 — Control Plane, Federation & Feishu Topic Console *(Core Live-Verified)*
+- [x] BYO-`tmux` pane discovery, 7-point safety injection gate, and official `claude` / `codex` / `agy` hooks + stdio MCP (`starfane emit` `<10ms`) *(`Zellij 0.44+` support is test-covered only)*
+- [x] Single-file SQLite WAL (`starfane.db`) metadata storage & multi-host `tmux` reboot survival (`starfane service install` `LaunchAgent` and multi-host layout/agent backup/restore *live verified* on macOS; Linux `systemd --user` *unverified live*)
+- [x] Multi-host federation (`[[nodes]]`): zero-install SSH `ControlMaster` with incremental log mirroring and circuit-breaker pause/probe *(live verified)*; Peer `starfaned` multi-endpoint failover & transcript proxy *(test-covered only)*
+- [x] Web console enhancements: full transcript/terminal scrollback chunking, Prompt TOC, suspend/wake (`--resume`), multi-choice & Write-in interactive prompts, daily/session token & cache-hit analytics, on-demand **AGY** quota (`claude` / `codex` quota stubs only), and Light/Dark/System theme switching
+- [x] **Feishu Topic-Per-Pane Console (`1 pane = 1 topic`)**: in-place `patch` anchor status card (reused across `/clear` or restarts), 3-tier progressive output (`web` mode *live verified*; `doc` / `attachment` / `cards` *test-covered*), plus dedicated P2P fallback assistant & topic `@bot`/card-form replies
 
 ### v0.3 Phase 2 — Interactive Mobile Approvals & 6-Platform Thread Parity *(Current Main Track)*
-- [x] **Interactive Feishu Approvals, Controls & Rich Media** — Card 2.0 permission/multi-choice/Write-in callbacks, topic controls (`/snap`, `/stop`, `/suspend`, `/wake`, `/quota`, `/spawn`) + anchor quick actions, inbound `image`/`file`/`post` staging across local/SSH/Peer hosts, and Web console `lark-cli` consumer & delivery diagnostics
-- [ ] **Unified Thread & Overflow Model Across 6 Platforms** — Bring the same anchor + 3-tier + pagination/attachment model to **QQ (OneBot quote/forward-msg/file)**, **WeCom**, **Telegram (Forum Topics)**, **Discord (Forum/Text Threads)**, and **Slack (Channel Threads)**
+- [x] **Interactive Feishu Approvals, Controls & Rich Media** — Card 2.0 permission/multi-choice/Write-in callbacks, topic controls (`/snap`, `/stop`, `/suspend`, `/wake`, `/quota`, `/spawn`), Web read-receipts & unread-to-Inbox escalation, inbound `image`/`file`/`post` staging across local/SSH/Peer hosts, and Web console `lark-cli` consumer diagnostics *(live verified)*
+- [ ] **Unified Thread & Overflow Model Across 6 Platforms** — Bring and live-verify the same anchor + 3-tier + pagination/attachment model across **QQ (OneBot v11)**, **WeCom**, **Telegram (Forum Topics)**, **Discord (Threads)**, and **Slack (Channel Threads)** *(currently implemented and unit-tested against local mock servers only; unverified live)*
 
-### v0.4 – v0.5+ — Cross-Host Migration, Remote Zellij & Ecosystem *(In Progress / Planned)*
-- [x] **Cross-Host Session Migration** — Clean Handoff resume plus lossless Protobuf wire-format path re-encoding for native session transfer across machines (`starfane migrate` + Web UI Session Details -> Migrate wizard)
-- [x] **Remote SSH `Zellij (0.44+)` & KDL Layout Backup** — Zero-extra-RTT SSH `Zellij` discovery/control (`[[nodes]]` `zellij_enabled` / `zellij_bin`) and local `Zellij` KDL layout snapshot & reboot restore (`starfane tmux backup | restore`)
+### v0.4 – v0.5+ — Cross-Host Migration, Remote Zellij & Ecosystem *(Test-Covered / Planned)*
+- [x] **Cross-Host Session Migration** — Handoff resume plus Protobuf wire-format path re-encoding (`starfane migrate` + Web UI Session Details -> Migrate wizard; *test-covered only*)
+- [x] **Remote SSH `Zellij (0.44+)` & KDL Layout Backup** — SSH `Zellij` discovery/control and local `Zellij` KDL layout snapshot & reboot restore *(test-covered only)*
+- [ ] **Broader Hole-Punching & Remote-Desktop Transports** — Extend beyond Tailscale / EasyTier to **ZeroTier**, **WireGuard**, **Headscale / frp / Cloudflare Tunnel**, plus terminal/file transport exploration for **ToDesk**, **Sunlogin (向日葵)**, and **UU Remote** (see [docs/roadmap.md](docs/roadmap.md))
 - [ ] **Claude & Codex On-Demand Quota Providers** — Wire account quota fetchers into the existing `QuotaProvider` interface
-- [ ] **Web Git Diff Review, `@file` Autocomplete, Cross-Host Search**, QR pairing, and pre-built binaries (see [docs/roadmap.md](docs/roadmap.md))
+- [ ] **Web Git Diff Review, `@file` Autocomplete, Cross-Host Search**, QR pairing, and Homebrew / updated release artifacts (see [docs/roadmap.md](docs/roadmap.md))
 
 ---
 
