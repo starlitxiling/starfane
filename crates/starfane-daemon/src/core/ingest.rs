@@ -58,6 +58,9 @@ impl Core {
             }
         };
         if is_codex_memory_task(ev.agent, ev.cwd.as_deref(), ev.transcript_path.as_deref()) {
+            if matches!(ev.kind, EventKind::TurnComplete | EventKind::SessionEnd) {
+                self.request_local_memory_sync();
+            }
             log::debug!(
                 "ignoring codex internal memory task {} (cwd={:?})",
                 ev.session_id,
@@ -163,6 +166,9 @@ impl Core {
         }
         if ev.kind == EventKind::SessionEnd {
             self.on_session_ended_recovery(&ev.session_id);
+        }
+        if matches!(ev.kind, EventKind::TurnComplete | EventKind::SessionEnd) {
+            self.request_local_memory_sync();
         }
         if matches!(
             ev.kind,

@@ -26,7 +26,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-pub const SCHEMA_VERSION: i64 = 2;
+pub const SCHEMA_VERSION: i64 = 3;
 pub const DB_FILE_NAME: &str = "starfane.db";
 pub const DB_LOCATOR_MARKER: &str = "#tmux_snapshots/";
 
@@ -498,6 +498,16 @@ CREATE TRIGGER IF NOT EXISTS memories_au AFTER UPDATE ON memories BEGIN
 END;
 "#;
 
+const SCHEMA_V3_MEMORY_SYNC_DDL: &str = r#"
+ALTER TABLE memories ADD COLUMN source_mtime_ms INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE memories ADD COLUMN sync_locked INTEGER NOT NULL DEFAULT 0;
+CREATE TABLE IF NOT EXISTS memory_sync_tombstones (
+    source_path TEXT PRIMARY KEY,
+    source_hash TEXT,
+    deleted_ms INTEGER NOT NULL
+);
+"#;
+
 impl SqliteDb {
     /// Open or initialize `<db_path>` in WAL mode with v1 schema and restricted permissions (`0600`).
     pub fn open(db_path: impl Into<PathBuf>) -> io::Result<Self> {
@@ -542,6 +552,10 @@ impl SqliteDb {
             if user_ver < 2 {
                 tx.execute_batch(SCHEMA_V2_MEMORY_DDL)
                     .map_err(map_sql_err("apply schema v2"))?;
+            }
+            if user_ver < 3 {
+                tx.execute_batch(SCHEMA_V3_MEMORY_SYNC_DDL)
+                    .map_err(map_sql_err("apply schema v3"))?;
             }
             tx.pragma_update(None, "user_version", SCHEMA_VERSION)
                 .map_err(map_sql_err("set user_version"))?;
@@ -2073,16 +2087,30 @@ pub(crate) struct MemorySaveParams {
     pub source: MemorySource,
     pub source_agent: Option<AgentKind>,
     pub source_path: Option<String>,
+    pub source_mtime_ms: u64,
+    pub created_ms: Option<u64>,
     pub pinned: bool,
     pub now_ms: u64,
     pub upsert_by_title: bool,
     pub overwrite_same_path: bool,
+    pub respect_lock_and_archive: bool,
+    pub clear_tombstone: bool,
 }
 
 #[derive(Debug, Clone)]
+pub(crate) struct MemorySourceEntry {
+    pub id: String,
+    pub source_hash: Option<String>,
+    pub source_mtime_ms: u64,
+    pub archived: bool,
+    pub sync_locked: bool,
+}
+
+#[derive(Debug, Clone, Default)]
 pub(crate) struct MemorySourceLookup {
-    pub by_path: HashMap<String, (String, Option<String>)>,
+    pub by_path: HashMap<String, MemorySourceEntry>,
     pub by_hash: HashMap<String, String>,
+    pub tombstones: HashSet<String>,
 }
 
 pub(crate) fn compute_memory_content_hash(content: &str) -> String {
@@ -2298,6 +2326,7 @@ fn memory_row_from_sql(row: &rusqlite::Row<'_>) -> rusqlite::Result<MemoryRecord
             });
     let pinned_i: i64 = row.get(10)?;
     let archived_i: i64 = row.get(11)?;
+    let sync_locked_i: i64 = row.get(16)?;
     Ok(MemoryRecord {
         id: row.get(0)?,
         scope,
@@ -2309,6 +2338,8 @@ fn memory_row_from_sql(row: &rusqlite::Row<'_>) -> rusqlite::Result<MemoryRecord
         source_agent,
         source_path: row.get(8)?,
         source_hash: row.get(9)?,
+        source_mtime_ms: i64_to_u64(row.get(15)?),
+        sync_locked: sync_locked_i != 0,
         pinned: pinned_i != 0,
         archived: archived_i != 0,
         created_ms: i64_to_u64(row.get(12)?),
@@ -2319,7 +2350,8 @@ fn memory_row_from_sql(row: &rusqlite::Row<'_>) -> rusqlite::Result<MemoryRecord
 
 const MEMORY_SELECT_COLS: &str = "m.id, m.scope, m.project, m.title, m.content, m.tags_json, \
     m.source, m.source_agent, m.source_path, m.source_hash, m.pinned, m.archived, \
-    m.created_ms, m.updated_ms, m.last_accessed_ms";
+    m.created_ms, m.updated_ms, m.last_accessed_ms, m.source_mtime_ms, m.sync_locked";
+const MEMORY_COL_COUNT: usize = 17;
 
 fn memory_get_tx(conn: &Connection, id: &str) -> io::Result<Option<MemoryRecord>> {
     let sql = format!("SELECT {MEMORY_SELECT_COLS} FROM memories m WHERE m.id = ?1");
@@ -2397,18 +2429,81 @@ impl SqliteDb {
             .map_err(map_sql_err("begin memory save tx"))?;
 
         if let Some(ref spath) = source_path {
+            if params_in.clear_tombstone {
+                tx.execute(
+                    "DELETE FROM memory_sync_tombstones WHERE source_path = ?1",
+                    params![spath],
+                )
+                .map_err(map_sql_err("clear memory tombstone"))?;
+            } else if params_in.respect_lock_and_archive {
+                let tombstoned: Option<i64> = tx
+                    .query_row(
+                        "SELECT 1 FROM memory_sync_tombstones WHERE source_path = ?1 LIMIT 1",
+                        params![spath],
+                        |r| r.get(0),
+                    )
+                    .optional()
+                    .map_err(map_sql_err("check memory tombstone"))?;
+                if tombstoned.is_some() {
+                    return Err(io_err("memory_save_or_upsert", "source_path is tombstoned"));
+                }
+            }
             let sql = format!(
                 "SELECT {MEMORY_SELECT_COLS} FROM memories m WHERE m.source_path = ?1 LIMIT 1"
             );
-            if let Some(existing) = tx
+            if let Some(mut existing) = tx
                 .query_row(&sql, params![spath], memory_row_from_sql)
                 .optional()
                 .map_err(map_sql_err("lookup memory by source_path"))?
             {
+                if params_in.respect_lock_and_archive && (existing.archived || existing.sync_locked)
+                {
+                    return Ok((existing, true));
+                }
                 if existing.source_hash.as_deref() == Some(source_hash.as_str()) {
+                    let mut touched = false;
+                    if params_in.source_mtime_ms > 0
+                        && existing.source_mtime_ms != params_in.source_mtime_ms
+                    {
+                        tx.execute(
+                            "UPDATE memories SET source_mtime_ms = ?2 WHERE id = ?1",
+                            params![existing.id, u64_to_i64(params_in.source_mtime_ms)],
+                        )
+                        .map_err(map_sql_err("touch source_mtime_ms"))?;
+                        existing.source_mtime_ms = params_in.source_mtime_ms;
+                        touched = true;
+                    }
+                    if params_in.clear_tombstone && existing.archived {
+                        tx.execute(
+                            "UPDATE memories SET archived = 0, updated_ms = ?2 WHERE id = ?1",
+                            params![existing.id, u64_to_i64(params_in.now_ms)],
+                        )
+                        .map_err(map_sql_err("unarchive imported memory"))?;
+                        existing.archived = false;
+                        existing.updated_ms = params_in.now_ms;
+                        touched = true;
+                    }
+                    if touched {
+                        tx.commit().map_err(map_sql_err("commit memory touch tx"))?;
+                    }
                     return Ok((existing, true));
                 }
                 if params_in.overwrite_same_path {
+                    let next_archived = if params_in.clear_tombstone {
+                        false
+                    } else {
+                        existing.archived
+                    };
+                    let next_locked = if params_in.clear_tombstone {
+                        false
+                    } else {
+                        existing.sync_locked
+                    };
+                    let next_mtime = if params_in.source_mtime_ms > 0 {
+                        params_in.source_mtime_ms
+                    } else {
+                        existing.source_mtime_ms
+                    };
                     tx.execute(
                         "UPDATE memories SET
                             scope = ?2,
@@ -2420,7 +2515,9 @@ impl SqliteDb {
                             cjk_terms = ?8,
                             source_hash = ?9,
                             updated_ms = ?10,
-                            archived = 0
+                            archived = ?11,
+                            sync_locked = ?12,
+                            source_mtime_ms = ?13
                          WHERE id = ?1",
                         params![
                             existing.id,
@@ -2433,6 +2530,9 @@ impl SqliteDb {
                             cjk_terms,
                             source_hash,
                             u64_to_i64(params_in.now_ms),
+                            i64::from(next_archived),
+                            i64::from(next_locked),
+                            u64_to_i64(next_mtime),
                         ],
                     )
                     .map_err(map_sql_err("update existing memory by source_path"))?;
@@ -2521,12 +2621,13 @@ impl SqliteDb {
 
         let new_id = starfane_proto::id::new_id("mem");
         let agent_s = params_in.source_agent.map(|a| a.as_str().to_string());
+        let created_ts = params_in.created_ms.unwrap_or(params_in.now_ms);
         tx.execute(
             "INSERT INTO memories (
                 id, scope, project, title, content, tags_json, tags_text, cjk_terms,
-                source, source_agent, source_path, source_hash,
+                source, source_agent, source_path, source_hash, source_mtime_ms, sync_locked,
                 pinned, archived, created_ms, updated_ms, last_accessed_ms
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, 0, ?14, ?14, ?14)",
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, 0, ?14, 0, ?15, ?16, ?16)",
             params![
                 new_id,
                 params_in.scope.as_str(),
@@ -2540,7 +2641,9 @@ impl SqliteDb {
                 agent_s,
                 source_path,
                 source_hash,
+                u64_to_i64(params_in.source_mtime_ms),
                 i64::from(params_in.pinned),
+                u64_to_i64(created_ts),
                 u64_to_i64(params_in.now_ms),
             ],
         )
@@ -2595,6 +2698,19 @@ impl SqliteDb {
         if let Some(archived) = patch.archived {
             rec.archived = archived;
         }
+        let edited_body_or_meta = patch.scope.is_some()
+            || patch.project.is_some()
+            || patch.title.is_some()
+            || patch.content.is_some()
+            || patch.tags.is_some();
+        if let Some(explicit_lock) = patch.sync_locked {
+            rec.sync_locked = explicit_lock;
+            if !explicit_lock {
+                rec.source_mtime_ms = 0;
+            }
+        } else if edited_body_or_meta && rec.source_path.is_some() {
+            rec.sync_locked = true;
+        }
 
         let tags_json = to_json(&rec.tags)?;
         let tags_text = rec.tags.join(" | ");
@@ -2617,7 +2733,9 @@ impl SqliteDb {
                 source_hash = ?9,
                 pinned = ?10,
                 archived = ?11,
-                updated_ms = ?12
+                updated_ms = ?12,
+                sync_locked = ?13,
+                source_mtime_ms = ?14
              WHERE id = ?1",
             params![
                 id,
@@ -2632,6 +2750,8 @@ impl SqliteDb {
                 i64::from(rec.pinned),
                 i64::from(rec.archived),
                 u64_to_i64(now_ms),
+                i64::from(rec.sync_locked),
+                u64_to_i64(rec.source_mtime_ms),
             ],
         )
         .map_err(map_sql_err("update memory"))?;
@@ -2651,10 +2771,18 @@ impl SqliteDb {
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(map_sql_err("begin memory forget tx"))?;
-        if memory_get_tx(&tx, id)?.is_none() {
+        let Some(existing) = memory_get_tx(&tx, id)? else {
             return Ok(None);
-        }
+        };
         if hard_delete {
+            if let Some(ref spath) = existing.source_path {
+                tx.execute(
+                    "INSERT OR REPLACE INTO memory_sync_tombstones (source_path, source_hash, deleted_ms)
+                     VALUES (?1, ?2, ?3)",
+                    params![spath, existing.source_hash, u64_to_i64(now_ms)],
+                )
+                .map_err(map_sql_err("insert memory delete tombstone"))?;
+            }
             tx.execute("DELETE FROM memories WHERE id = ?1", params![id])
                 .map_err(map_sql_err("hard delete memory"))?;
             tx.commit()
@@ -2713,7 +2841,7 @@ impl SqliteDb {
                 let rows = stmt
                     .query_map(params_from_iter(args.iter()), |row| {
                         let rec = memory_row_from_sql(row)?;
-                        let score: f64 = row.get(15)?;
+                        let score: f64 = row.get(MEMORY_COL_COUNT)?;
                         Ok(MemorySearchHit { memory: rec, score })
                     })
                     .map_err(map_sql_err("run memory FTS5 search"))?;
@@ -2837,7 +2965,7 @@ impl SqliteDb {
         let mut projects = BTreeMap::<String, String>::new();
         let mut tags = BTreeMap::<String, String>::new();
         let mut stmt = conn
-            .prepare("SELECT scope, project, tags_json, source, pinned, archived FROM memories")
+            .prepare("SELECT scope, project, tags_json, source, pinned, archived, sync_locked FROM memories")
             .map_err(map_sql_err("prepare memory stats"))?;
         let rows = stmt
             .query_map([], |row| {
@@ -2848,12 +2976,13 @@ impl SqliteDb {
                     row.get::<_, String>(3)?,
                     row.get::<_, i64>(4)? != 0,
                     row.get::<_, i64>(5)? != 0,
+                    row.get::<_, i64>(6)? != 0,
                 ))
             })
             .map_err(map_sql_err("query memory stats"))?;
 
         for r in rows {
-            let (scope, project, tags_json, source, pinned, archived) =
+            let (scope, project, tags_json, source, pinned, archived, sync_locked) =
                 r.map_err(map_sql_err("read memory stats row"))?;
             stats.total += 1;
             if archived {
@@ -2862,6 +2991,9 @@ impl SqliteDb {
                 stats.active += 1;
                 if pinned {
                     stats.pinned += 1;
+                }
+                if sync_locked {
+                    stats.sync_locked += 1;
                 }
                 match MemoryScope::parse(&scope).unwrap_or(MemoryScope::Note) {
                     MemoryScope::Global => stats.global_count += 1,
@@ -2888,12 +3020,25 @@ impl SqliteDb {
         Ok(stats)
     }
 
+    pub(crate) fn memory_touch_source_mtime(&self, id: &str, mtime_ms: u64) -> io::Result<()> {
+        let conn = self.conn.lock().unwrap_or_else(|p| p.into_inner());
+        conn.execute(
+            "UPDATE memories SET source_mtime_ms = ?2 WHERE id = ?1",
+            params![id, u64_to_i64(mtime_ms)],
+        )
+        .map_err(map_sql_err("touch memory source_mtime_ms"))?;
+        Ok(())
+    }
+
     pub(crate) fn memory_source_index(&self) -> io::Result<MemorySourceLookup> {
         let conn = self.conn.lock().unwrap_or_else(|p| p.into_inner());
         let mut by_path = HashMap::new();
         let mut by_hash = HashMap::new();
+        let mut tombstones = HashSet::new();
         let mut stmt = conn
-            .prepare("SELECT id, source_path, source_hash FROM memories")
+            .prepare(
+                "SELECT id, source_path, source_hash, source_mtime_ms, archived, sync_locked FROM memories",
+            )
             .map_err(map_sql_err("prepare memory source index"))?;
         let rows = stmt
             .query_map([], |row| {
@@ -2901,19 +3046,50 @@ impl SqliteDb {
                     row.get::<_, String>(0)?,
                     row.get::<_, Option<String>>(1)?,
                     row.get::<_, Option<String>>(2)?,
+                    i64_to_u64(row.get(3)?),
+                    row.get::<_, i64>(4)? != 0,
+                    row.get::<_, i64>(5)? != 0,
                 ))
             })
             .map_err(map_sql_err("query memory source index"))?;
         for r in rows {
-            let (id, path, hash) = r.map_err(map_sql_err("read memory source index row"))?;
+            let (id, path, hash, mtime_ms, archived, sync_locked) =
+                r.map_err(map_sql_err("read memory source index row"))?;
             if let Some(p) = path.filter(|s| !s.is_empty()) {
-                by_path.insert(p, (id.clone(), hash.clone()));
+                by_path.insert(
+                    p,
+                    MemorySourceEntry {
+                        id: id.clone(),
+                        source_hash: hash.clone(),
+                        source_mtime_ms: mtime_ms,
+                        archived,
+                        sync_locked,
+                    },
+                );
             }
-            if let Some(h) = hash.filter(|s| !s.is_empty()) {
-                by_hash.entry(h).or_insert(id);
+            if !archived {
+                if let Some(h) = hash.filter(|s| !s.is_empty()) {
+                    by_hash.entry(h).or_insert(id);
+                }
             }
         }
-        Ok(MemorySourceLookup { by_path, by_hash })
+        let mut tstmt = conn
+            .prepare("SELECT source_path FROM memory_sync_tombstones")
+            .map_err(map_sql_err("prepare memory tombstones index"))?;
+        let trows = tstmt
+            .query_map([], |row| row.get::<_, String>(0))
+            .map_err(map_sql_err("query memory tombstones index"))?;
+        for tr in trows {
+            let sp = tr.map_err(map_sql_err("read memory tombstone row"))?;
+            if !sp.is_empty() {
+                tombstones.insert(sp);
+            }
+        }
+        Ok(MemorySourceLookup {
+            by_path,
+            by_hash,
+            tombstones,
+        })
     }
 
     pub(crate) fn memory_list_for_export(
@@ -3330,7 +3506,7 @@ mod tests {
             let ver: i64 = conn
                 .query_row("PRAGMA user_version", [], |r| r.get(0))
                 .unwrap();
-            assert_eq!(ver, 2);
+            assert_eq!(ver, SCHEMA_VERSION);
         }
 
         // Save Chinese + English records across scopes.
@@ -3345,10 +3521,14 @@ mod tests {
                 source: MemorySource::Mcp,
                 source_agent: Some(AgentKind::Claude),
                 source_path: None,
+                source_mtime_ms: 0,
+                created_ms: None,
                 pinned: true,
                 now_ms: 1_000,
                 upsert_by_title: true,
                 overwrite_same_path: false,
+                respect_lock_and_archive: false,
+                clear_tombstone: false,
             })
             .unwrap();
         assert!(!dup1);
@@ -3364,10 +3544,14 @@ mod tests {
                 source: MemorySource::Manual,
                 source_agent: None,
                 source_path: None,
+                source_mtime_ms: 0,
+                created_ms: None,
                 pinned: false,
                 now_ms: 2_000,
                 upsert_by_title: false,
                 overwrite_same_path: false,
+                respect_lock_and_archive: false,
+                clear_tombstone: false,
             })
             .unwrap();
         assert!(!dup2);
@@ -3385,10 +3569,14 @@ mod tests {
                 source: MemorySource::ImportClaude,
                 source_agent: Some(AgentKind::Claude),
                 source_path: None,
+                source_mtime_ms: 0,
+                created_ms: None,
                 pinned: false,
                 now_ms: 3_000,
                 upsert_by_title: false,
                 overwrite_same_path: false,
+                respect_lock_and_archive: false,
+                clear_tombstone: false,
             })
             .unwrap();
         assert!(dup_again);

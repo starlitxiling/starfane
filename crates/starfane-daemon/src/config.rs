@@ -1578,6 +1578,35 @@ pub struct DiscoveryConfig {
     pub auto_suspend_idle_mins: u64,
 }
 
+fn default_true_flag() -> bool {
+    true
+}
+
+fn default_memory_sync_interval_secs() -> u64 {
+    45
+}
+
+/// Configuration for local native core-memory auto-sync (`[memory]` in `config.toml`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MemoryConfig {
+    /// Read-only background sync of local Claude Code, Codex, and AGY core memory files into `starfane.db`.
+    #[serde(default = "default_true_flag")]
+    pub auto_sync: bool,
+    /// Polling interval in seconds (clamped to >= 10s when enabled).
+    #[serde(default = "default_memory_sync_interval_secs")]
+    pub sync_interval_secs: u64,
+}
+
+impl Default for MemoryConfig {
+    fn default() -> Self {
+        Self {
+            auto_sync: true,
+            sync_interval_secs: default_memory_sync_interval_secs(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct StarfaneConfig {
@@ -1592,6 +1621,8 @@ pub struct StarfaneConfig {
     pub tmux: TmuxConfig,
     pub zellij: ZellijConfig,
     pub discovery: DiscoveryConfig,
+    #[serde(default)]
+    pub memory: MemoryConfig,
     pub recovery: RecoveryConfig,
     pub agents: AgentsConfig,
     pub notifiers: Vec<NotifierConfig>,

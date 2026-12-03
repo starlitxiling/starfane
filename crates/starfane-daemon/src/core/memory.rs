@@ -1,30 +1,105 @@
 //! Cross-agent unified memory service (`Claude Code` / `Codex` / `AGY`) backed by
 //! `<state_dir>/starfane.db` (`memories` + CJK-aware `memories_fts` FTS5).
 //!
-//! Legacy importers strictly read `~/.claude`, `~/.codex`, and `~/.gemini` and NEVER
-//! modify or delete source files on disk.
+//! Native local core memories (`~/.claude/projects/*/memory/*.md`, `~/.claude/CLAUDE.md`,
+//! `~/.codex/memories*/memory_summary.md`, `~/.codex/AGENTS.md`, `~/.gemini/{AGENTS,GEMINI}.md`,
+//! `~/.gemini/config/{AGENTS,GEMINI}.md`, `~/.gemini/config/rules/*.md`,
+//! `~/.gemini/antigravity*/knowledge/**/*.md`, and `<repo>/.agents/rules/*.md`) are watched
+//! strictly read-only via incremental `mtime_ms + content_hash` sync, respecting user archive/delete
+//! tombstones and manual-edit locks (`sync_locked`), and NEVER modifying or deleting files on disk.
 
+use crate::config::MemoryConfig;
 use crate::core::{lock, Core};
 use crate::db::{
     compute_memory_content_hash, normalize_memory_tags, MemorySaveParams, MemorySourceLookup,
+    SqliteDb,
 };
 use starfane_proto::{
-    id::now_ms, AgentKind, ApiError, ErrorCode, MemoryCreateInput, MemoryImportApplyResult,
-    MemoryImportCandidate, MemoryImportScanCounts, MemoryImportScanReport, MemoryImportStatus,
-    MemoryQuery, MemoryRecord, MemoryScope, MemorySearchHit, MemorySource, MemoryStats,
-    MemoryUpdateInput, SessionId,
+    id::now_ms, AgentKind, ApiError, DaemonEvent, ErrorCode, MemoryAutoSyncStatus,
+    MemoryCreateInput, MemoryImportApplyResult, MemoryImportCandidate, MemoryImportScanCounts,
+    MemoryImportScanReport, MemoryImportStatus, MemoryQuery, MemoryRecord, MemoryScope,
+    MemorySearchHit, MemorySource, MemoryStats, MemorySyncResult, MemoryUpdateInput, SessionId,
 };
 use std::collections::HashSet;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::UNIX_EPOCH;
+use tokio::sync::Notify;
 
 const MAX_IMPORT_FILE_BYTES: u64 = 512 * 1024;
 const MAX_IMPORT_SCAN_CANDIDATES: usize = 600;
 const MCP_SEARCH_TOUCH_CAP: usize = 25;
 
+pub(crate) struct MemorySyncRuntime {
+    pub active_count: usize,
+    pub status: MemoryAutoSyncStatus,
+    pub wake: Arc<Notify>,
+}
+
+impl MemorySyncRuntime {
+    pub fn new(cfg: &MemoryConfig, initial_active_count: usize) -> Self {
+        Self {
+            active_count: initial_active_count,
+            status: MemoryAutoSyncStatus {
+                enabled: cfg.auto_sync,
+                interval_secs: cfg.sync_interval_secs.max(10),
+                ..Default::default()
+            },
+            wake: Arc::new(Notify::new()),
+        }
+    }
+}
+
 impl Core {
+    pub(crate) fn memory_active_count(&self) -> usize {
+        lock(&self.inner.memory_sync).active_count
+    }
+
+    pub(crate) fn memory_sync_status(&self) -> MemoryAutoSyncStatus {
+        lock(&self.inner.memory_sync).status.clone()
+    }
+
+    pub(crate) fn memory_sync_wake(&self) -> Arc<Notify> {
+        lock(&self.inner.memory_sync).wake.clone()
+    }
+
+    /// Coalesced wakeup for background local core-memory sync (e.g. after a local agent turn ends).
+    pub(crate) fn request_local_memory_sync(&self) {
+        let rt = lock(&self.inner.memory_sync);
+        if rt.status.enabled {
+            rt.wake.notify_one();
+        }
+    }
+
+    pub(crate) fn refresh_memory_runtime_stats(&self, publish_sse: bool) {
+        let Ok(db) = self.inner.store.db() else {
+            return;
+        };
+        let Ok(stats) = db.memory_stats() else {
+            return;
+        };
+        let tombstoned_count = db
+            .memory_source_index()
+            .map(|idx| idx.tombstones.len() + stats.archived)
+            .unwrap_or(stats.archived);
+        let (active_count, status_snap) = {
+            let mut rt = lock(&self.inner.memory_sync);
+            rt.active_count = stats.active;
+            rt.status.locked_count = stats.sync_locked;
+            rt.status.tombstoned_count = tombstoned_count;
+            (rt.active_count, rt.status.clone())
+        };
+        if publish_sse {
+            self.publish(|seq| DaemonEvent::Memories {
+                seq,
+                active_count,
+                sync: status_snap,
+            });
+        }
+    }
+
     /// Search or browse unified memories stored in `starfane.db`.
     pub(crate) fn list_or_search_memories(
         &self,
@@ -61,6 +136,11 @@ impl Core {
         let stats = db
             .memory_stats()
             .map_err(|e| ApiError::internal(format!("memory_stats: {e}")))?;
+        {
+            let mut rt = lock(&self.inner.memory_sync);
+            rt.active_count = stats.active;
+            rt.status.locked_count = stats.sync_locked;
+        }
         Ok((hits, stats))
     }
 
@@ -140,21 +220,28 @@ impl Core {
             .store
             .db()
             .map_err(|e| ApiError::internal(e.to_string()))?;
-        db.memory_save_or_upsert(&MemorySaveParams {
-            scope,
-            project,
-            title,
-            content,
-            tags: input.tags,
-            source: input.source.unwrap_or(MemorySource::Manual),
-            source_agent: inferred_agent,
-            source_path: input.source_path,
-            pinned: input.pinned,
-            now_ms: now_ms(),
-            upsert_by_title,
-            overwrite_same_path: false,
-        })
-        .map_err(|e| ApiError::internal(format!("save_memory: {e}")))
+        let out = db
+            .memory_save_or_upsert(&MemorySaveParams {
+                scope,
+                project,
+                title,
+                content,
+                tags: input.tags,
+                source: input.source.unwrap_or(MemorySource::Manual),
+                source_agent: inferred_agent,
+                source_path: input.source_path,
+                source_mtime_ms: 0,
+                created_ms: None,
+                pinned: input.pinned,
+                now_ms: now_ms(),
+                upsert_by_title,
+                overwrite_same_path: false,
+                respect_lock_and_archive: false,
+                clear_tombstone: false,
+            })
+            .map_err(|e| ApiError::internal(format!("save_memory: {e}")))?;
+        self.refresh_memory_runtime_stats(true);
+        Ok(out)
     }
 
     /// Update an existing memory record by id.
@@ -188,17 +275,24 @@ impl Core {
                 ));
             }
         }
+        let unlocked = patch.sync_locked == Some(false);
         let db = self
             .inner
             .store
             .db()
             .map_err(|e| ApiError::internal(e.to_string()))?;
-        db.memory_update(clean_id, &patch, now_ms())
+        let updated = db
+            .memory_update(clean_id, &patch, now_ms())
             .map_err(|e| ApiError::internal(format!("update_memory: {e}")))?
-            .ok_or_else(|| ApiError::not_found(format!("memory not found: {clean_id}")))
+            .ok_or_else(|| ApiError::not_found(format!("memory not found: {clean_id}")))?;
+        self.refresh_memory_runtime_stats(true);
+        if unlocked && updated.source_path.is_some() {
+            self.request_local_memory_sync();
+        }
+        Ok(updated)
     }
 
-    /// Soft-archive or hard-delete a memory record by id.
+    /// Soft-archive or hard-delete a memory record by id (recording a tombstone on hard-delete of file-backed entries).
     pub(crate) fn forget_memory(
         &self,
         id: &str,
@@ -219,6 +313,7 @@ impl Core {
         else {
             return Err(ApiError::not_found(format!("memory not found: {clean_id}")));
         };
+        self.refresh_memory_runtime_stats(true);
         Ok(serde_json::json!({
             "id": clean_id,
             "archived": archived,
@@ -244,7 +339,84 @@ impl Core {
         Ok(format_memories_markdown(&items))
     }
 
-    /// Strictly read-only scan of `~/.claude`, `~/.codex`, and `~/.gemini` legacy memory files.
+    fn local_session_workspace_roots(&self) -> Vec<PathBuf> {
+        let st = lock(&self.inner.state);
+        let mut out = Vec::new();
+        for s in st.sessions.values() {
+            if !s.is_local_host() {
+                continue;
+            }
+            if let Some(ref gr) = s.git_root {
+                let t = gr.trim();
+                if !t.is_empty() {
+                    out.push(PathBuf::from(t));
+                }
+            } else if let Some(ref cwd) = s.cwd {
+                let t = cwd.trim();
+                if !t.is_empty() {
+                    out.push(PathBuf::from(t));
+                }
+            }
+        }
+        out
+    }
+
+    /// Read-only incremental sync of local Claude Code, Codex, and AGY core memories into `starfane.db`.
+    /// Excludes `rollout_summaries` and never modifies or deletes source files on disk.
+    pub(crate) fn sync_local_native_memories(&self) -> Result<MemorySyncResult, ApiError> {
+        let home = current_home_dir().ok_or_else(|| {
+            ApiError::new(
+                ErrorCode::Unavailable,
+                "cannot resolve HOME directory for memory sync",
+            )
+        })?;
+        let extra_roots = self.local_session_workspace_roots();
+        let db = self
+            .inner
+            .store
+            .db()
+            .map_err(|e| ApiError::internal(e.to_string()))?;
+        let ts = now_ms();
+        match sync_native_core_memories_in(&home, &extra_roots, &db, ts) {
+            Ok(res) => {
+                let changed = res.inserted > 0 || res.updated > 0;
+                let (active_count, status_snap) = {
+                    let mut rt = lock(&self.inner.memory_sync);
+                    rt.active_count = res.active_total;
+                    rt.status.last_sync_ms = res.synced_ms;
+                    rt.status.watched_candidates = res.watched_candidates;
+                    rt.status.last_inserted = res.inserted;
+                    rt.status.last_updated = res.updated;
+                    rt.status.inserted_total =
+                        rt.status.inserted_total.saturating_add(res.inserted);
+                    rt.status.updated_total = rt.status.updated_total.saturating_add(res.updated);
+                    rt.status.locked_count = res.skipped_locked;
+                    rt.status.tombstoned_count = res.skipped_tombstoned;
+                    rt.status.last_error = None;
+                    if changed {
+                        rt.status.last_change_ms = res.synced_ms;
+                    }
+                    (rt.active_count, rt.status.clone())
+                };
+                if changed {
+                    self.publish(|seq| DaemonEvent::Memories {
+                        seq,
+                        active_count,
+                        sync: status_snap,
+                    });
+                }
+                Ok(res)
+            }
+            Err(e) => {
+                let msg = format!("sync_local_native_memories: {e}");
+                lock(&self.inner.memory_sync).status.last_error = Some(msg.clone());
+                Err(ApiError::internal(msg))
+            }
+        }
+    }
+
+    /// Strictly read-only scan of `~/.claude`, `~/.codex`, `~/.gemini`, and local `.agents/rules` files
+    /// (including optional Codex rollout summaries for manual preview/import).
     pub(crate) fn scan_legacy_memories(&self) -> Result<MemoryImportScanReport, ApiError> {
         let home = current_home_dir().ok_or_else(|| {
             ApiError::new(
@@ -252,6 +424,7 @@ impl Core {
                 "cannot resolve HOME directory for scan",
             )
         })?;
+        let extra_roots = self.local_session_workspace_roots();
         let db = self
             .inner
             .store
@@ -260,12 +433,12 @@ impl Core {
         let lookup = db
             .memory_source_index()
             .map_err(|e| ApiError::internal(format!("memory_source_index: {e}")))?;
-        scan_legacy_memories_in(&home, &lookup)
+        scan_legacy_memories_with_roots(&home, &extra_roots, &lookup)
             .map_err(|e| ApiError::internal(format!("scan_legacy_memories: {e}")))
     }
 
     /// Import user-selected legacy candidates from a fresh read-only scan into `starfane.db`.
-    /// Never modifies or removes source files on disk.
+    /// Explicitly importing a previously tombstoned/archived candidate clears its tombstone.
     pub(crate) fn apply_legacy_memory_import(
         &self,
         candidate_ids: &[String],
@@ -287,6 +460,7 @@ impl Core {
                 "cannot resolve HOME directory for import",
             )
         })?;
+        let extra_roots = self.local_session_workspace_roots();
         let db = self
             .inner
             .store
@@ -295,26 +469,32 @@ impl Core {
         let lookup = db
             .memory_source_index()
             .map_err(|e| ApiError::internal(format!("memory_source_index: {e}")))?;
-        let report = scan_legacy_memories_in(&home, &lookup)
+        let report = scan_legacy_memories_with_roots(&home, &extra_roots, &lookup)
             .map_err(|e| ApiError::internal(format!("rescan before import: {e}")))?;
 
         let mut res = MemoryImportApplyResult::default();
-        let ts = now_ms();
+        let fallback_ts = now_ms();
         for cand in report.candidates {
             if !selected.contains(cand.candidate_id.as_str()) {
                 res.skipped_unselected += 1;
                 continue;
             }
-            if cand.status == MemoryImportStatus::Duplicate {
+            if cand.status == MemoryImportStatus::Duplicate && !cand.tombstoned {
                 res.skipped_duplicate += 1;
                 continue;
             }
-            if cand.status == MemoryImportStatus::Updated && !overwrite_updated {
+            if cand.status == MemoryImportStatus::Updated && !overwrite_updated && !cand.tombstoned
+            {
                 res.skipped_unselected += 1;
                 continue;
             }
 
             let was_updated = cand.status == MemoryImportStatus::Updated;
+            let effective_ts = if cand.updated_ms > 0 {
+                cand.updated_ms
+            } else {
+                fallback_ts
+            };
             let (rec, dedup) = db
                 .memory_save_or_upsert(&MemorySaveParams {
                     scope: cand.scope,
@@ -325,14 +505,22 @@ impl Core {
                     source: cand.source,
                     source_agent: Some(cand.source_agent),
                     source_path: Some(cand.source_path.clone()),
+                    source_mtime_ms: cand.updated_ms,
+                    created_ms: Some(effective_ts),
                     pinned: cand.source_kind.ends_with("_rules"),
-                    now_ms: ts,
+                    now_ms: if was_updated {
+                        fallback_ts
+                    } else {
+                        effective_ts
+                    },
                     upsert_by_title: false,
-                    overwrite_same_path: overwrite_updated,
+                    overwrite_same_path: overwrite_updated || cand.tombstoned,
+                    respect_lock_and_archive: false,
+                    clear_tombstone: true,
                 })
                 .map_err(|e| ApiError::internal(format!("import candidate {}: {e}", cand.title)))?;
 
-            if dedup {
+            if dedup && !cand.tombstoned {
                 res.skipped_duplicate += 1;
             } else if was_updated {
                 res.updated += 1;
@@ -342,6 +530,7 @@ impl Core {
                 res.records.push(rec);
             }
         }
+        self.refresh_memory_runtime_stats(true);
         Ok(res)
     }
 
@@ -593,15 +782,114 @@ fn read_text_file_safe(path: &Path) -> Option<String> {
     Some(text)
 }
 
-/// Scan `~/.claude`, `~/.codex`, and `~/.gemini` purely read-only to produce a deduped import plan.
-pub(crate) fn scan_legacy_memories_in(
+#[derive(Debug, Clone)]
+enum DiscoveredFileParser {
+    ClaudeTopic {
+        inferred_project: Option<String>,
+        skip_if_pure_index: bool,
+    },
+    FixedGlobalRule {
+        title: String,
+        tags: Vec<String>,
+    },
+    CodexSummary {
+        tags: Vec<String>,
+    },
+    CodexRollout,
+    CodexTaskCatalog,
+    AgyRuleOrKnowledge {
+        scope: MemoryScope,
+        project: Option<String>,
+        tags: Vec<String>,
+    },
+}
+
+#[derive(Debug, Clone)]
+struct DiscoveredMemoryFile {
+    path: PathBuf,
+    source: MemorySource,
+    source_agent: AgentKind,
+    source_kind: &'static str,
+    is_rollout_summary: bool,
+    pinned_default: bool,
+    parser: DiscoveredFileParser,
+}
+
+#[derive(Debug, Clone)]
+struct ParsedMemoryCandidateData {
+    scope: MemoryScope,
+    project: Option<String>,
+    title: String,
+    content: String,
+    tags: Vec<String>,
+}
+
+fn collect_local_workspace_roots(home: &Path, extra_roots: &[PathBuf]) -> Vec<PathBuf> {
+    let mut seen = HashSet::<PathBuf>::new();
+    let mut roots = Vec::new();
+    let mut push_dir = |p: PathBuf| {
+        if !p.is_dir() {
+            return;
+        }
+        let canon = fs::canonicalize(&p).unwrap_or_else(|_| p.clone());
+        if seen.insert(canon) {
+            roots.push(p);
+        }
+    };
+
+    let work_dir = home.join("Work");
+    if let Ok(rd) = fs::read_dir(&work_dir) {
+        let mut entries: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
+        entries.sort();
+        for p in entries {
+            push_dir(p);
+        }
+    }
+    let anyverse = home.join("anyverse");
+    if anyverse.is_dir() {
+        push_dir(anyverse);
+    }
+    for r in extra_roots {
+        push_dir(r.clone());
+    }
+    roots
+}
+
+fn is_codex_internal_scratch(rel_path: &str) -> bool {
+    let norm = rel_path.replace('\\', "/");
+    if matches!(
+        norm.as_str(),
+        "raw_memories.md" | "phase2_workspace_diff.md"
+    ) {
+        return true;
+    }
+    norm.starts_with("extensions/") && norm.ends_with("/instructions.md")
+}
+
+fn discover_native_memory_files(
     home: &Path,
-    lookup: &MemorySourceLookup,
-) -> io::Result<MemoryImportScanReport> {
+    extra_workspace_roots: &[PathBuf],
+    include_rollouts: bool,
+) -> (Vec<String>, Vec<DiscoveredMemoryFile>) {
     let mut scanned_roots = Vec::new();
-    let mut candidates = Vec::new();
-    let mut seen_canon_paths = HashSet::<PathBuf>::new();
-    let mut seen_hashes = HashSet::<String>::new();
+    let mut files_out = Vec::new();
+    let mut seen_canon = HashSet::<PathBuf>::new();
+
+    let mut push_file = |spec: DiscoveredMemoryFile| {
+        if files_out.len() >= MAX_IMPORT_SCAN_CANDIDATES {
+            return;
+        }
+        let Ok(meta) = fs::metadata(&spec.path) else {
+            return;
+        };
+        if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_IMPORT_FILE_BYTES {
+            return;
+        }
+        let canon = fs::canonicalize(&spec.path).unwrap_or_else(|_| spec.path.clone());
+        if seen_canon.insert(canon) {
+            files_out.push(spec);
+        }
+    };
 
     // 1. Claude Code: ~/.claude/projects/*/memory/*.md + ~/.claude/CLAUDE.md
     let claude_dir = home.join(".claude");
@@ -636,184 +924,174 @@ pub(crate) fn scan_legacy_memories_in(
                     .iter()
                     .any(|p| p.file_name().and_then(|n| n.to_str()) != Some("MEMORY.md"));
                 for fp in md_files {
-                    if candidates.len() >= MAX_IMPORT_SCAN_CANDIDATES {
-                        break;
-                    }
-                    let fname = fp.file_name().and_then(|s| s.to_str()).unwrap_or("");
-                    let Some(raw) = read_text_file_safe(&fp) else {
-                        continue;
-                    };
-                    if fname == "MEMORY.md" && has_siblings && is_pure_claude_index_memory_md(&raw)
-                    {
-                        continue;
-                    }
-                    let parsed = parse_frontmatter_and_body(&raw);
-                    if parsed.body.is_empty() {
-                        continue;
-                    }
-                    let scope = match parsed.kind.as_deref() {
-                        Some("user") | Some("feedback") | Some("global")
-                            if inferred_proj.is_none() =>
-                        {
-                            MemoryScope::Global
-                        }
-                        Some("project") | Some("reference") if inferred_proj.is_some() => {
-                            MemoryScope::Project
-                        }
-                        _ if inferred_proj.is_some() => MemoryScope::Project,
-                        _ => MemoryScope::Global,
-                    };
-                    let title = parsed
-                        .name
-                        .clone()
-                        .or(parsed.description.clone())
-                        .unwrap_or_else(|| extract_heading_or_fallback(&parsed.body, &fp));
-                    let mut tags = vec!["claude".to_string()];
-                    if let Some(ref kind) = parsed.kind {
-                        tags.push(kind.clone());
-                    }
-                    push_candidate(
-                        &fp,
-                        MemorySource::ImportClaude,
-                        AgentKind::Claude,
-                        "claude_memory",
-                        false,
-                        scope,
-                        inferred_proj.clone(),
-                        title,
-                        parsed.body,
-                        tags,
-                        lookup,
-                        &mut seen_canon_paths,
-                        &mut seen_hashes,
-                        &mut candidates,
-                    );
+                    let is_index_name =
+                        fp.file_name().and_then(|n| n.to_str()) == Some("MEMORY.md");
+                    push_file(DiscoveredMemoryFile {
+                        path: fp,
+                        source: MemorySource::ImportClaude,
+                        source_agent: AgentKind::Claude,
+                        source_kind: "claude_memory",
+                        is_rollout_summary: false,
+                        pinned_default: false,
+                        parser: DiscoveredFileParser::ClaudeTopic {
+                            inferred_project: inferred_proj.clone(),
+                            skip_if_pure_index: is_index_name && has_siblings,
+                        },
+                    });
                 }
             }
         }
-        let claude_md = claude_dir.join("CLAUDE.md");
-        if let Some(raw) = read_text_file_safe(&claude_md) {
-            let parsed = parse_frontmatter_and_body(&raw);
-            if !parsed.body.is_empty() {
-                push_candidate(
-                    &claude_md,
-                    MemorySource::ImportClaude,
-                    AgentKind::Claude,
-                    "claude_rules",
-                    false,
-                    MemoryScope::Global,
-                    None,
-                    "Claude 全局指令 (CLAUDE.md)".into(),
-                    parsed.body,
-                    vec!["global-rules".into(), "claude".into()],
-                    lookup,
-                    &mut seen_canon_paths,
-                    &mut seen_hashes,
-                    &mut candidates,
-                );
-            }
-        }
+        push_file(DiscoveredMemoryFile {
+            path: claude_dir.join("CLAUDE.md"),
+            source: MemorySource::ImportClaude,
+            source_agent: AgentKind::Claude,
+            source_kind: "claude_rules",
+            is_rollout_summary: false,
+            pinned_default: true,
+            parser: DiscoveredFileParser::FixedGlobalRule {
+                title: "Claude 全局指令 (CLAUDE.md)".into(),
+                tags: vec!["global-rules".into(), "claude".into()],
+            },
+        });
     }
 
-    // 2. Codex: ~/.codex/memories_v2/, ~/.codex/memories/, ~/.codex/AGENTS.md
+    // 2. Codex CLI: newest ~/.codex/memories*/memory_summary.md + ~/.codex/AGENTS.md
+    //    (plus optional rollout_summaries/*.md when `include_rollouts == true`).
     let codex_dir = home.join(".codex");
     if codex_dir.is_dir() {
         scanned_roots.push(codex_dir.display().to_string());
-        for sub in ["memories_v2", "memories"] {
-            let dir = codex_dir.join(sub);
-            if !dir.is_dir() {
-                continue;
-            }
-            let mut files = Vec::new();
-            collect_markdown_files(&dir, 0, 3, &mut files);
-            files.sort();
-            for fp in files {
-                if candidates.len() >= MAX_IMPORT_SCAN_CANDIDATES {
-                    break;
+
+        let mut newest_summary: Option<(u64, PathBuf, &'static str)> = None;
+        for sub in ["memories", "memories_v2"] {
+            let summary_fp = codex_dir.join(sub).join("memory_summary.md");
+            if summary_fp.is_file() {
+                let mt = mtime_ms_of(&summary_fp);
+                if newest_summary
+                    .as_ref()
+                    .is_none_or(|(best, _, _)| mt > *best)
+                {
+                    newest_summary = Some((mt, summary_fp, sub));
                 }
-                let rel = fp.strip_prefix(&dir).unwrap_or(&fp);
-                let rel_s = rel.to_string_lossy();
-                // Skip raw_memories dump if memory_summary.md exists, to avoid noisy duplicates.
-                if rel_s == "raw_memories.md" && dir.join("MEMORY.md").is_file() {
-                    continue;
-                }
-                let Some(raw) = read_text_file_safe(&fp) else {
-                    continue;
-                };
-                let is_rollout = rel_s.starts_with("rollout_summaries/");
-                let (scope, project, title, body, tags) = if is_rollout {
-                    parse_codex_rollout_summary(home, &fp, &raw)
-                } else {
-                    let parsed = parse_frontmatter_and_body(&raw);
-                    let t = parsed
-                        .name
-                        .unwrap_or_else(|| extract_heading_or_fallback(&parsed.body, &fp));
-                    let scope = if rel_s == "memory_summary.md" || rel_s == "MEMORY.md" {
-                        MemoryScope::Global
-                    } else {
-                        MemoryScope::Note
-                    };
-                    (
-                        scope,
-                        None,
-                        t,
-                        parsed.body,
-                        vec!["codex".into(), sub.into()],
-                    )
-                };
-                if body.trim().is_empty() {
-                    continue;
-                }
-                push_candidate(
-                    &fp,
-                    MemorySource::ImportCodex,
-                    AgentKind::Codex,
-                    if is_rollout {
-                        "codex_rollout"
-                    } else {
-                        "codex_summary"
-                    },
-                    is_rollout,
-                    scope,
-                    project,
-                    title,
-                    body,
-                    tags,
-                    lookup,
-                    &mut seen_canon_paths,
-                    &mut seen_hashes,
-                    &mut candidates,
-                );
             }
         }
-        let codex_agents = codex_dir.join("AGENTS.md");
-        if let Some(raw) = read_text_file_safe(&codex_agents) {
-            let parsed = parse_frontmatter_and_body(&raw);
-            if !parsed.body.is_empty() {
-                push_candidate(
-                    &codex_agents,
-                    MemorySource::ImportCodex,
-                    AgentKind::Codex,
-                    "codex_rules",
-                    false,
-                    MemoryScope::Global,
-                    None,
-                    "Codex 全局指令 (AGENTS.md)".into(),
-                    parsed.body,
-                    vec!["global-rules".into(), "codex".into()],
-                    lookup,
-                    &mut seen_canon_paths,
-                    &mut seen_hashes,
-                    &mut candidates,
-                );
+        if let Some((_, summary_fp, sub)) = newest_summary {
+            push_file(DiscoveredMemoryFile {
+                path: summary_fp,
+                source: MemorySource::ImportCodex,
+                source_agent: AgentKind::Codex,
+                source_kind: "codex_summary",
+                is_rollout_summary: false,
+                pinned_default: false,
+                parser: DiscoveredFileParser::CodexSummary {
+                    tags: vec!["codex".into(), "auto-memory".into(), sub.into()],
+                },
+            });
+        }
+
+        push_file(DiscoveredMemoryFile {
+            path: codex_dir.join("AGENTS.md"),
+            source: MemorySource::ImportCodex,
+            source_agent: AgentKind::Codex,
+            source_kind: "codex_rules",
+            is_rollout_summary: false,
+            pinned_default: true,
+            parser: DiscoveredFileParser::FixedGlobalRule {
+                title: "Codex 全局指令 (AGENTS.md)".into(),
+                tags: vec!["global-rules".into(), "codex".into()],
+            },
+        });
+
+        if include_rollouts {
+            for sub in ["memories_v2", "memories"] {
+                let dir = codex_dir.join(sub);
+                if !dir.is_dir() {
+                    continue;
+                }
+                let mut sub_files = Vec::new();
+                collect_markdown_files(&dir, 0, 3, &mut sub_files);
+                sub_files.sort();
+                for fp in sub_files {
+                    let rel = fp.strip_prefix(&dir).unwrap_or(&fp);
+                    let rel_s = rel.to_string_lossy();
+                    if rel_s == "memory_summary.md" || is_codex_internal_scratch(&rel_s) {
+                        continue;
+                    }
+                    if rel_s.starts_with("rollout_summaries/") {
+                        push_file(DiscoveredMemoryFile {
+                            path: fp,
+                            source: MemorySource::ImportCodex,
+                            source_agent: AgentKind::Codex,
+                            source_kind: "codex_rollout",
+                            is_rollout_summary: true,
+                            pinned_default: false,
+                            parser: DiscoveredFileParser::CodexRollout,
+                        });
+                    } else if rel_s == "MEMORY.md" {
+                        push_file(DiscoveredMemoryFile {
+                            path: fp,
+                            source: MemorySource::ImportCodex,
+                            source_agent: AgentKind::Codex,
+                            source_kind: "codex_rollout",
+                            is_rollout_summary: true,
+                            pinned_default: false,
+                            parser: DiscoveredFileParser::CodexTaskCatalog,
+                        });
+                    }
+                }
             }
         }
     }
 
-    // 3. AGY / Gemini: ~/.gemini/antigravity-cli/knowledge/, ~/.gemini/antigravity/knowledge/, ~/.gemini/AGENTS.md
+    // 3. AGY / Antigravity:
+    //    - ~/.gemini/{AGENTS,GEMINI}.md & ~/.gemini/config/{AGENTS,GEMINI}.md
+    //    - ~/.gemini/config/rules/*.md (excludes ~/.gemini/config/plugins/)
+    //    - ~/.gemini/antigravity-cli/knowledge/**/*.md & ~/.gemini/antigravity/knowledge/**/*.md
+    //    - <local_workspace>/.agents/{AGENTS.md,GEMINI.md,rules/*.md}
     let gemini_dir = home.join(".gemini");
     if gemini_dir.is_dir() {
         scanned_roots.push(gemini_dir.display().to_string());
+        for (rel, label) in [
+            ("AGENTS.md", "AGY 全局指令 (AGENTS.md)"),
+            ("GEMINI.md", "AGY 全局指令 (GEMINI.md)"),
+            ("config/AGENTS.md", "AGY 全局配置规则 (config/AGENTS.md)"),
+            ("config/GEMINI.md", "AGY 全局配置规则 (config/GEMINI.md)"),
+        ] {
+            push_file(DiscoveredMemoryFile {
+                path: gemini_dir.join(rel),
+                source: MemorySource::ImportAgy,
+                source_agent: AgentKind::Agy,
+                source_kind: "agy_rules",
+                is_rollout_summary: false,
+                pinned_default: true,
+                parser: DiscoveredFileParser::FixedGlobalRule {
+                    title: label.into(),
+                    tags: vec!["global-rules".into(), "agy".into()],
+                },
+            });
+        }
+
+        let cfg_rules_dir = gemini_dir.join("config").join("rules");
+        if cfg_rules_dir.is_dir() {
+            let mut rfiles = Vec::new();
+            collect_markdown_files(&cfg_rules_dir, 0, 2, &mut rfiles);
+            rfiles.sort();
+            for fp in rfiles {
+                push_file(DiscoveredMemoryFile {
+                    path: fp,
+                    source: MemorySource::ImportAgy,
+                    source_agent: AgentKind::Agy,
+                    source_kind: "agy_rules",
+                    is_rollout_summary: false,
+                    pinned_default: false,
+                    parser: DiscoveredFileParser::AgyRuleOrKnowledge {
+                        scope: MemoryScope::Global,
+                        project: None,
+                        tags: vec!["agy".into(), "rule".into()],
+                    },
+                });
+            }
+        }
+
         for knowledge_dir in [
             gemini_dir.join("antigravity-cli").join("knowledge"),
             gemini_dir.join("antigravity").join("knowledge"),
@@ -821,63 +1099,417 @@ pub(crate) fn scan_legacy_memories_in(
             if !knowledge_dir.is_dir() {
                 continue;
             }
-            let mut files = Vec::new();
-            collect_markdown_files(&knowledge_dir, 0, 4, &mut files);
-            files.sort();
-            for fp in files {
-                if candidates.len() >= MAX_IMPORT_SCAN_CANDIDATES {
-                    break;
+            let mut kfiles = Vec::new();
+            collect_markdown_files(&knowledge_dir, 0, 4, &mut kfiles);
+            kfiles.sort();
+            for fp in kfiles {
+                push_file(DiscoveredMemoryFile {
+                    path: fp,
+                    source: MemorySource::ImportAgy,
+                    source_agent: AgentKind::Agy,
+                    source_kind: "agy_knowledge",
+                    is_rollout_summary: false,
+                    pinned_default: false,
+                    parser: DiscoveredFileParser::AgyRuleOrKnowledge {
+                        scope: MemoryScope::Note,
+                        project: None,
+                        tags: vec!["agy".into(), "knowledge".into()],
+                    },
+                });
+            }
+        }
+    }
+
+    for repo in collect_local_workspace_roots(home, extra_workspace_roots) {
+        let proj = infer_project_from_cwd_path(home, &repo.to_string_lossy());
+        for agent_dir_name in [".agents", ".agent"] {
+            let adir = repo.join(agent_dir_name);
+            if !adir.is_dir() {
+                continue;
+            }
+            for top_rule in ["AGENTS.md", "GEMINI.md"] {
+                let fp = adir.join(top_rule);
+                if fp.is_file() {
+                    push_file(DiscoveredMemoryFile {
+                        path: fp,
+                        source: MemorySource::ImportAgy,
+                        source_agent: AgentKind::Agy,
+                        source_kind: "agy_project_rule",
+                        is_rollout_summary: false,
+                        pinned_default: false,
+                        parser: DiscoveredFileParser::AgyRuleOrKnowledge {
+                            scope: if proj.is_some() {
+                                MemoryScope::Project
+                            } else {
+                                MemoryScope::Note
+                            },
+                            project: proj.clone(),
+                            tags: vec!["agy".into(), "project-rule".into()],
+                        },
+                    });
                 }
-                let Some(raw) = read_text_file_safe(&fp) else {
-                    continue;
+            }
+            let rules_sub = adir.join("rules");
+            if rules_sub.is_dir() {
+                let mut pfiles = Vec::new();
+                collect_markdown_files(&rules_sub, 0, 2, &mut pfiles);
+                pfiles.sort();
+                for fp in pfiles {
+                    push_file(DiscoveredMemoryFile {
+                        path: fp,
+                        source: MemorySource::ImportAgy,
+                        source_agent: AgentKind::Agy,
+                        source_kind: "agy_project_rule",
+                        is_rollout_summary: false,
+                        pinned_default: false,
+                        parser: DiscoveredFileParser::AgyRuleOrKnowledge {
+                            scope: if proj.is_some() {
+                                MemoryScope::Project
+                            } else {
+                                MemoryScope::Note
+                            },
+                            project: proj.clone(),
+                            tags: vec!["agy".into(), "project-rule".into()],
+                        },
+                    });
+                }
+            }
+        }
+    }
+
+    (scanned_roots, files_out)
+}
+
+fn parse_discovered_memory_file(
+    home: &Path,
+    spec: &DiscoveredMemoryFile,
+    raw: &str,
+) -> Option<ParsedMemoryCandidateData> {
+    match &spec.parser {
+        DiscoveredFileParser::ClaudeTopic {
+            inferred_project,
+            skip_if_pure_index,
+        } => {
+            if *skip_if_pure_index && is_pure_claude_index_memory_md(raw) {
+                return None;
+            }
+            let parsed = parse_frontmatter_and_body(raw);
+            if parsed.body.is_empty() {
+                return None;
+            }
+            let scope = match parsed.kind.as_deref() {
+                Some("user") | Some("feedback") | Some("global") if inferred_project.is_none() => {
+                    MemoryScope::Global
+                }
+                Some("project") | Some("reference") if inferred_project.is_some() => {
+                    MemoryScope::Project
+                }
+                _ if inferred_project.is_some() => MemoryScope::Project,
+                _ => MemoryScope::Global,
+            };
+            let title = parsed
+                .name
+                .or(parsed.description)
+                .unwrap_or_else(|| extract_heading_or_fallback(&parsed.body, &spec.path));
+            let mut tags = vec!["claude".to_string(), "auto-memory".to_string()];
+            if let Some(kind) = parsed.kind {
+                tags.push(kind);
+            }
+            Some(ParsedMemoryCandidateData {
+                scope,
+                project: if scope == MemoryScope::Global {
+                    None
+                } else {
+                    inferred_project.clone()
+                },
+                title,
+                content: parsed.body,
+                tags,
+            })
+        }
+        DiscoveredFileParser::FixedGlobalRule { title, tags } => {
+            let parsed = parse_frontmatter_and_body(raw);
+            if parsed.body.is_empty() {
+                return None;
+            }
+            Some(ParsedMemoryCandidateData {
+                scope: MemoryScope::Global,
+                project: None,
+                title: title.clone(),
+                content: parsed.body,
+                tags: tags.clone(),
+            })
+        }
+        DiscoveredFileParser::CodexSummary { tags } => {
+            let parsed = parse_frontmatter_and_body(raw);
+            let clean_body = parsed
+                .body
+                .strip_prefix("v1\n")
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&parsed.body)
+                .to_string();
+            if clean_body.is_empty() {
+                return None;
+            }
+            Some(ParsedMemoryCandidateData {
+                scope: MemoryScope::Global,
+                project: None,
+                title: "Codex 自动归纳记忆摘要 (memory_summary.md)".into(),
+                content: clean_body,
+                tags: tags.clone(),
+            })
+        }
+        DiscoveredFileParser::CodexRollout => {
+            let (scope, project, title, body, tags) =
+                parse_codex_rollout_summary(home, &spec.path, raw);
+            if body.trim().is_empty() {
+                return None;
+            }
+            Some(ParsedMemoryCandidateData {
+                scope,
+                project,
+                title,
+                content: body,
+                tags,
+            })
+        }
+        DiscoveredFileParser::CodexTaskCatalog => {
+            let parsed = parse_frontmatter_and_body(raw);
+            if parsed.body.is_empty() {
+                return None;
+            }
+            Some(ParsedMemoryCandidateData {
+                scope: MemoryScope::Note,
+                project: None,
+                title: "Codex 任务归档索引 (MEMORY.md)".into(),
+                content: parsed.body,
+                tags: vec!["codex".into(), "rollout-summary".into()],
+            })
+        }
+        DiscoveredFileParser::AgyRuleOrKnowledge {
+            scope,
+            project,
+            tags,
+        } => {
+            let parsed = parse_frontmatter_and_body(raw);
+            if parsed.body.is_empty() {
+                return None;
+            }
+            let title = parsed
+                .name
+                .or(parsed.description)
+                .unwrap_or_else(|| extract_heading_or_fallback(&parsed.body, &spec.path));
+            Some(ParsedMemoryCandidateData {
+                scope: *scope,
+                project: if *scope == MemoryScope::Global {
+                    None
+                } else {
+                    project.clone()
+                },
+                title,
+                content: parsed.body,
+                tags: tags.clone(),
+            })
+        }
+    }
+}
+
+/// Incremental read-only sync of local core memories (`!is_rollout_summary`) into `starfane.db`.
+pub(crate) fn sync_native_core_memories_in(
+    home: &Path,
+    extra_workspace_roots: &[PathBuf],
+    db: &SqliteDb,
+    synced_ms: u64,
+) -> io::Result<MemorySyncResult> {
+    let lookup = db.memory_source_index()?;
+    let (_, specs) = discover_native_memory_files(home, extra_workspace_roots, false);
+    let mut res = MemorySyncResult {
+        synced_ms,
+        ..Default::default()
+    };
+    let mut seen_hashes_this_pass = HashSet::<String>::new();
+
+    for spec in specs {
+        if spec.is_rollout_summary {
+            continue;
+        }
+        let source_path = spec.path.display().to_string();
+        if lookup.tombstones.contains(&source_path) {
+            res.watched_candidates += 1;
+            res.skipped_tombstoned += 1;
+            continue;
+        }
+        let existing = lookup.by_path.get(&source_path);
+        if let Some(ent) = existing {
+            if ent.archived {
+                res.watched_candidates += 1;
+                res.skipped_tombstoned += 1;
+                continue;
+            }
+            if ent.sync_locked {
+                res.watched_candidates += 1;
+                res.skipped_locked += 1;
+                continue;
+            }
+        }
+
+        let file_mtime_ms = mtime_ms_of(&spec.path);
+        if let Some(ent) = existing {
+            if file_mtime_ms > 0 && ent.source_mtime_ms == file_mtime_ms {
+                res.watched_candidates += 1;
+                res.unchanged += 1;
+                continue;
+            }
+        }
+
+        let Some(raw) = read_text_file_safe(&spec.path) else {
+            continue;
+        };
+        let Some(parsed) = parse_discovered_memory_file(home, &spec, &raw) else {
+            continue;
+        };
+        res.watched_candidates += 1;
+
+        let content_hash = compute_memory_content_hash(&parsed.content);
+        if !seen_hashes_this_pass.insert(content_hash.clone()) {
+            res.unchanged += 1;
+            continue;
+        }
+
+        if let Some(ent) = existing {
+            if ent.source_hash.as_deref() == Some(content_hash.as_str()) {
+                if file_mtime_ms > 0 && ent.source_mtime_ms != file_mtime_ms {
+                    let _ = db.memory_touch_source_mtime(&ent.id, file_mtime_ms);
+                }
+                res.unchanged += 1;
+                continue;
+            }
+        }
+
+        let effective_ts = if file_mtime_ms > 0 {
+            file_mtime_ms
+        } else {
+            synced_ms
+        };
+        let was_existing = existing.is_some();
+        match db.memory_save_or_upsert(&MemorySaveParams {
+            scope: parsed.scope,
+            project: parsed.project,
+            title: truncate_chars(parsed.title.trim(), 160),
+            content: parsed.content,
+            tags: parsed.tags,
+            source: spec.source,
+            source_agent: Some(spec.source_agent),
+            source_path: Some(source_path),
+            source_mtime_ms: file_mtime_ms,
+            created_ms: Some(effective_ts),
+            pinned: spec.pinned_default,
+            now_ms: effective_ts,
+            upsert_by_title: false,
+            overwrite_same_path: true,
+            respect_lock_and_archive: true,
+            clear_tombstone: false,
+        }) {
+            Ok((rec, dedup)) => {
+                if rec.archived {
+                    res.skipped_tombstoned += 1;
+                } else if rec.sync_locked {
+                    res.skipped_locked += 1;
+                } else if dedup {
+                    res.unchanged += 1;
+                } else if was_existing {
+                    res.updated += 1;
+                } else {
+                    res.inserted += 1;
+                }
+            }
+            Err(_) => {
+                res.skipped_tombstoned += 1;
+            }
+        }
+    }
+
+    res.active_total = db.memory_stats().map(|s| s.active).unwrap_or(0);
+    Ok(res)
+}
+
+/// Scan `~/.claude`, `~/.codex`, and `~/.gemini` purely read-only to produce a deduped import plan.
+#[cfg(test)]
+pub(crate) fn scan_legacy_memories_in(
+    home: &Path,
+    lookup: &MemorySourceLookup,
+) -> io::Result<MemoryImportScanReport> {
+    scan_legacy_memories_with_roots(home, &[], lookup)
+}
+
+pub(crate) fn scan_legacy_memories_with_roots(
+    home: &Path,
+    extra_workspace_roots: &[PathBuf],
+    lookup: &MemorySourceLookup,
+) -> io::Result<MemoryImportScanReport> {
+    let (scanned_roots, specs) = discover_native_memory_files(home, extra_workspace_roots, true);
+    let mut candidates = Vec::new();
+    let mut seen_hashes = HashSet::<String>::new();
+
+    for spec in specs {
+        if candidates.len() >= MAX_IMPORT_SCAN_CANDIDATES {
+            break;
+        }
+        let Some(raw) = read_text_file_safe(&spec.path) else {
+            continue;
+        };
+        let Some(parsed) = parse_discovered_memory_file(home, &spec, &raw) else {
+            continue;
+        };
+        let content_hash = compute_memory_content_hash(&parsed.content);
+        if !seen_hashes.insert(content_hash.clone()) {
+            continue;
+        }
+        let source_path = spec.path.display().to_string();
+        let in_tombstones = lookup.tombstones.contains(&source_path);
+        let (status, existing_id, tombstoned, sync_locked) =
+            if let Some(ent) = lookup.by_path.get(&source_path) {
+                let tomb = in_tombstones || ent.archived;
+                let st = if ent.source_hash.as_deref() == Some(content_hash.as_str()) {
+                    MemoryImportStatus::Duplicate
+                } else {
+                    MemoryImportStatus::Updated
                 };
-                let parsed = parse_frontmatter_and_body(&raw);
-                if parsed.body.is_empty() {
-                    continue;
-                }
-                let title = parsed
-                    .name
-                    .unwrap_or_else(|| extract_heading_or_fallback(&parsed.body, &fp));
-                push_candidate(
-                    &fp,
-                    MemorySource::ImportAgy,
-                    AgentKind::Agy,
-                    "agy_knowledge",
+                (st, Some(ent.id.clone()), tomb, ent.sync_locked)
+            } else if in_tombstones {
+                (MemoryImportStatus::New, None, true, false)
+            } else if let Some(id) = lookup.by_hash.get(&content_hash) {
+                (
+                    MemoryImportStatus::Duplicate,
+                    Some(id.clone()),
                     false,
-                    MemoryScope::Note,
-                    None,
-                    title,
-                    parsed.body,
-                    vec!["agy".into(), "knowledge".into()],
-                    lookup,
-                    &mut seen_canon_paths,
-                    &mut seen_hashes,
-                    &mut candidates,
-                );
-            }
-        }
-        let gemini_agents = gemini_dir.join("AGENTS.md");
-        if let Some(raw) = read_text_file_safe(&gemini_agents) {
-            let parsed = parse_frontmatter_and_body(&raw);
-            if !parsed.body.is_empty() {
-                push_candidate(
-                    &gemini_agents,
-                    MemorySource::ImportAgy,
-                    AgentKind::Agy,
-                    "agy_rules",
                     false,
-                    MemoryScope::Global,
-                    None,
-                    "AGY 全局指令 (AGENTS.md)".into(),
-                    parsed.body,
-                    vec!["global-rules".into(), "agy".into()],
-                    lookup,
-                    &mut seen_canon_paths,
-                    &mut seen_hashes,
-                    &mut candidates,
-                );
-            }
-        }
+                )
+            } else {
+                (MemoryImportStatus::New, None, false, false)
+            };
+
+        candidates.push(MemoryImportCandidate {
+            candidate_id: candidate_id_for(spec.source, &source_path),
+            source: spec.source,
+            source_agent: spec.source_agent,
+            source_kind: spec.source_kind.into(),
+            is_rollout_summary: spec.is_rollout_summary,
+            scope: parsed.scope,
+            project: parsed.project,
+            title: truncate_chars(parsed.title.trim(), 160),
+            preview: make_preview(&parsed.content),
+            content: parsed.content,
+            tags: normalize_memory_tags(&parsed.tags),
+            source_path,
+            source_hash: content_hash,
+            updated_ms: mtime_ms_of(&spec.path),
+            status,
+            tombstoned,
+            sync_locked,
+            existing_id,
+        });
     }
 
     // Sort core non-rollout items and new items toward the top for pleasant review.
@@ -889,6 +1521,7 @@ pub(crate) fn scan_legacy_memories_in(
         };
         status_rank(a.status)
             .cmp(&status_rank(b.status))
+            .then_with(|| a.tombstoned.cmp(&b.tombstoned))
             .then_with(|| a.is_rollout_summary.cmp(&b.is_rollout_summary))
             .then_with(|| b.updated_ms.cmp(&a.updated_ms))
             .then_with(|| a.title.cmp(&b.title))
@@ -1004,65 +1637,6 @@ fn parse_codex_rollout_summary(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
-fn push_candidate(
-    path: &Path,
-    source: MemorySource,
-    source_agent: AgentKind,
-    source_kind: &str,
-    is_rollout_summary: bool,
-    scope: MemoryScope,
-    project: Option<String>,
-    title: String,
-    content: String,
-    tags: Vec<String>,
-    lookup: &MemorySourceLookup,
-    seen_canon_paths: &mut HashSet<PathBuf>,
-    seen_hashes: &mut HashSet<String>,
-    candidates: &mut Vec<MemoryImportCandidate>,
-) {
-    let canon = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    if !seen_canon_paths.insert(canon) {
-        return;
-    }
-    let content_hash = compute_memory_content_hash(&content);
-    if !seen_hashes.insert(content_hash.clone()) {
-        return;
-    }
-    let source_path = path.display().to_string();
-    let (status, existing_id) = if let Some((id, existing_hash)) = lookup.by_path.get(&source_path)
-    {
-        if existing_hash.as_deref() == Some(content_hash.as_str()) {
-            (MemoryImportStatus::Duplicate, Some(id.clone()))
-        } else {
-            (MemoryImportStatus::Updated, Some(id.clone()))
-        }
-    } else if let Some(id) = lookup.by_hash.get(&content_hash) {
-        (MemoryImportStatus::Duplicate, Some(id.clone()))
-    } else {
-        (MemoryImportStatus::New, None)
-    };
-
-    candidates.push(MemoryImportCandidate {
-        candidate_id: candidate_id_for(source, &source_path),
-        source,
-        source_agent,
-        source_kind: source_kind.into(),
-        is_rollout_summary,
-        scope,
-        project,
-        title: truncate_chars(title.trim(), 160),
-        preview: make_preview(&content),
-        content,
-        tags: normalize_memory_tags(&tags),
-        source_path,
-        source_hash: content_hash,
-        updated_ms: mtime_ms_of(path),
-        status,
-        existing_id,
-    });
-}
-
 fn format_memories_markdown(items: &[MemoryRecord]) -> String {
     let mut out = String::from(
         "# Starfane Unified Memories\n\n> Exported from `<state_dir>/starfane.db` (read-only snapshot)\n\n",
@@ -1097,7 +1671,6 @@ fn format_memories_markdown(items: &[MemoryRecord]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::HashMap;
 
     fn mk_temp_home(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
@@ -1128,6 +1701,22 @@ mod tests {
         )
         .unwrap();
 
+        let codex_mem = home.join(".codex/memories");
+        fs::create_dir_all(codex_mem.join("extensions/skysight")).unwrap();
+        fs::write(
+            codex_mem.join("memory_summary.md"),
+            "v1\n\n## User Profile\nWorks on robotics.\n",
+        )
+        .unwrap();
+        // Scratch / extension system prompt files MUST be ignored.
+        fs::write(codex_mem.join("raw_memories.md"), "huge raw dump").unwrap();
+        fs::write(codex_mem.join("phase2_workspace_diff.md"), "diff dump").unwrap();
+        fs::write(
+            codex_mem.join("extensions/skysight/instructions.md"),
+            "# Internal extension prompt",
+        )
+        .unwrap();
+
         let codex_roll = home.join(".codex/memories_v2/rollout_summaries");
         fs::create_dir_all(&codex_roll).unwrap();
         fs::write(
@@ -1152,14 +1741,18 @@ mod tests {
         )
         .unwrap();
         fs::write(home.join(".gemini/AGENTS.md"), "Keep local target clean.\n").unwrap();
+        let proj_agy_rules = work_repo.join(".agents/rules");
+        fs::create_dir_all(&proj_agy_rules).unwrap();
+        fs::write(
+            proj_agy_rules.join("bag-sync.md"),
+            "---\ntrigger: always_on\nname: Bag Sync Guard\n---\n\nVerify bag checksums.\n",
+        )
+        .unwrap();
 
-        let lookup = MemorySourceLookup {
-            by_path: HashMap::new(),
-            by_hash: HashMap::new(),
-        };
+        let lookup = MemorySourceLookup::default();
         let report = scan_legacy_memories_in(&home, &lookup).unwrap();
-        assert_eq!(report.counts.total, 4);
-        assert_eq!(report.counts.new_count, 4);
+        assert_eq!(report.counts.total, 6);
+        assert_eq!(report.counts.new_count, 6);
         assert_eq!(report.counts.duplicate_count, 0);
 
         let claude_cand = report
@@ -1171,23 +1764,201 @@ mod tests {
         assert_eq!(claude_cand.scope, MemoryScope::Project);
         assert_eq!(claude_cand.title, "teleop-layout");
 
-        let codex_cand = report
+        let codex_summary = report
             .candidates
             .iter()
-            .find(|c| c.source_agent == AgentKind::Codex)
-            .expect("codex candidate");
-        assert!(codex_cand.is_rollout_summary);
-        assert_eq!(codex_cand.project.as_deref(), Some("unit-collect-teleop"));
+            .find(|c| c.source_kind == "codex_summary")
+            .expect("codex summary candidate");
+        assert!(!codex_summary.is_rollout_summary);
+        assert_eq!(codex_summary.scope, MemoryScope::Global);
 
-        // Verify pure index MEMORY.md was skipped cleanly and source files remain intact.
+        let codex_roll_cand = report
+            .candidates
+            .iter()
+            .find(|c| c.source_kind == "codex_rollout")
+            .expect("codex rollout candidate");
+        assert!(codex_roll_cand.is_rollout_summary);
+        assert_eq!(
+            codex_roll_cand.project.as_deref(),
+            Some("unit-collect-teleop")
+        );
+
+        let agy_proj = report
+            .candidates
+            .iter()
+            .find(|c| c.source_kind == "agy_project_rule")
+            .expect("agy project rule");
+        assert_eq!(agy_proj.project.as_deref(), Some("unit-collect-teleop"));
+        assert_eq!(agy_proj.title, "Bag Sync Guard");
+
+        // Verify pure index MEMORY.md and internal scratch files were skipped cleanly.
         assert!(!report
             .candidates
             .iter()
-            .any(|c| c.source_path.ends_with("/MEMORY.md")));
+            .any(|c| c.source_path.ends_with("/MEMORY.md")
+                || c.source_path.ends_with("raw_memories.md")
+                || c.source_path.ends_with("phase2_workspace_diff.md")
+                || c.source_path.ends_with("instructions.md")));
         assert_eq!(
             fs::read_to_string(claude_mem.join("teleop-layout.md")).unwrap(),
             claude_rule_body
         );
+
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn incremental_sync_respects_rollout_exclusion_edit_lock_and_tombstones() {
+        let home = mk_temp_home("autosync");
+        let db = SqliteDb::open(home.join("starfane.db")).unwrap();
+        let work_repo = home.join("Work/sparc");
+        fs::create_dir_all(&work_repo).unwrap();
+
+        let home_slug = home.to_string_lossy().replace(['/', '.'], "-");
+        let claude_mem = home
+            .join(".claude/projects")
+            .join(format!("{home_slug}-Work-sparc/memory"));
+        fs::create_dir_all(&claude_mem).unwrap();
+        let claude_fp = claude_mem.join("stage3.md");
+        fs::write(
+            &claude_fp,
+            "---\nname: stage3-rule\ntype: project\n---\n\nInitial Claude memory v1.\n",
+        )
+        .unwrap();
+
+        let codex_mem = home.join(".codex/memories");
+        fs::create_dir_all(codex_mem.join("rollout_summaries")).unwrap();
+        let codex_summary_fp = codex_mem.join("memory_summary.md");
+        fs::write(&codex_summary_fp, "v1\n\n## User Profile\nSummary v1.\n").unwrap();
+        fs::write(
+            codex_mem.join("rollout_summaries/r1.md"),
+            "thread_id: t1\n\n## Ignored rollout\nShould not auto-sync.\n",
+        )
+        .unwrap();
+
+        let agy_fp = home.join(".gemini/AGENTS.md");
+        fs::create_dir_all(agy_fp.parent().unwrap()).unwrap();
+        fs::write(&agy_fp, "Global AGY rule v1.\n").unwrap();
+
+        // 1. Initial sync inserts 3 core files and excludes rollout_summaries.
+        let r1 = sync_native_core_memories_in(&home, &[], &db, 10_000).unwrap();
+        assert_eq!(r1.inserted, 3);
+        assert_eq!(r1.updated, 0);
+        assert_eq!(r1.active_total, 3);
+
+        // 2. Second pass with unchanged mtime fast-skips all 3 files.
+        let r2 = sync_native_core_memories_in(&home, &[], &db, 11_000).unwrap();
+        assert_eq!(r2.inserted, 0);
+        assert_eq!(r2.updated, 0);
+        assert_eq!(r2.unchanged, 3);
+
+        // 3. Pin Claude memory in Starfane, then simulate Claude auto-updating the file on disk.
+        let hits = db
+            .memory_search(&MemoryQuery {
+                query: Some("Initial".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(hits.len(), 1);
+        let claude_id = hits[0].memory.id.clone();
+        db.memory_update(
+            &claude_id,
+            &MemoryUpdateInput {
+                pinned: Some(true),
+                ..Default::default()
+            },
+            12_000,
+        )
+        .unwrap();
+        // Force source_mtime_ms=1 so even within the same filesystem second the change is detected.
+        db.memory_touch_source_mtime(&claude_id, 1).unwrap();
+        fs::write(
+            &claude_fp,
+            "---\nname: stage3-rule\ntype: project\n---\n\nAuto-updated Claude memory v2.\n",
+        )
+        .unwrap();
+        let r3 = sync_native_core_memories_in(&home, &[], &db, 13_000).unwrap();
+        assert_eq!(r3.updated, 1);
+        let refreshed = db
+            .memory_search(&MemoryQuery {
+                query: Some("Auto-updated".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(refreshed.len(), 1);
+        assert!(
+            refreshed[0].memory.pinned,
+            "pinned flag must survive disk update"
+        );
+        assert!(!refreshed[0].memory.sync_locked);
+
+        // 4. Editing body in Starfane locks the record against future disk overwrites; unlocking restores sync.
+        let edited = db
+            .memory_update(
+                &claude_id,
+                &MemoryUpdateInput {
+                    content: Some("User curated override in Web UI.".into()),
+                    ..Default::default()
+                },
+                14_000,
+            )
+            .unwrap()
+            .unwrap();
+        assert!(edited.sync_locked);
+        db.memory_touch_source_mtime(&claude_id, 1).unwrap();
+        fs::write(
+            &claude_fp,
+            "---\nname: stage3-rule\ntype: project\n---\n\nClaude disk v3 should not overwrite.\n",
+        )
+        .unwrap();
+        let r4 = sync_native_core_memories_in(&home, &[], &db, 15_000).unwrap();
+        assert_eq!(r4.updated, 0);
+        assert_eq!(r4.skipped_locked, 1);
+
+        // Unlock -> next sync picks up disk v3.
+        db.memory_update(
+            &claude_id,
+            &MemoryUpdateInput {
+                sync_locked: Some(false),
+                ..Default::default()
+            },
+            16_000,
+        )
+        .unwrap();
+        let r5 = sync_native_core_memories_in(&home, &[], &db, 17_000).unwrap();
+        assert_eq!(r5.updated, 1);
+
+        // 5. Soft-archive & hard-delete both prevent resurrection on subsequent sync passes.
+        let codex_id = db
+            .memory_search(&MemoryQuery {
+                source: Some(MemorySource::ImportCodex),
+                ..Default::default()
+            })
+            .unwrap()[0]
+            .memory
+            .id
+            .clone();
+        db.memory_forget(&codex_id, false, 18_000).unwrap();
+        fs::write(&codex_summary_fp, "v1\n\n## User Profile\nSummary v2.\n").unwrap();
+        db.memory_touch_source_mtime(&codex_id, 1).unwrap();
+
+        let agy_id = db
+            .memory_search(&MemoryQuery {
+                source: Some(MemorySource::ImportAgy),
+                ..Default::default()
+            })
+            .unwrap()[0]
+            .memory
+            .id
+            .clone();
+        db.memory_forget(&agy_id, true, 18_500).unwrap();
+        fs::write(&agy_fp, "Global AGY rule v2.\n").unwrap();
+
+        let r6 = sync_native_core_memories_in(&home, &[], &db, 19_000).unwrap();
+        assert_eq!(r6.inserted, 0);
+        assert_eq!(r6.updated, 0);
+        assert_eq!(r6.skipped_tombstoned, 2);
+        assert_eq!(r6.active_total, 1);
 
         let _ = fs::remove_dir_all(&home);
     }

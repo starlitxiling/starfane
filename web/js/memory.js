@@ -5,6 +5,7 @@ import {
   deleteMemoryApi,
   loadMemories,
   scanMemoryImportApi,
+  syncLocalMemoriesApi,
   updateMemoryApi,
 } from './api.js';
 import {
@@ -32,13 +33,26 @@ function scopeLabel(scope) {
   }[scope] || String(scope || 'note');
 }
 
-function sourceLabel(src, agent) {
+function sourceLabel(src, agent, tags = []) {
+  const tagSet = new Set(Array.isArray(tags) ? tags : []);
+  if (src === 'import_claude') {
+    return tagSet.has('global-rules')
+      ? L('Claude 全局规则', 'Claude Global Rules')
+      : L('Claude 自动记忆', 'Claude Auto-Memory');
+  }
+  if (src === 'import_codex') {
+    if (tagSet.has('global-rules')) return L('Codex 全局规则', 'Codex Global Rules');
+    if (tagSet.has('rollout-summary')) return L('Codex 会话摘要', 'Codex Rollout Summary');
+    return L('Codex 自动归纳', 'Codex Auto-Summary');
+  }
+  if (src === 'import_agy') {
+    if (tagSet.has('global-rules')) return L('AGY 全局规则', 'AGY Global Rules');
+    if (tagSet.has('project-rule')) return L('AGY 项目规则', 'AGY Project Rule');
+    return L('AGY 规则/知识', 'AGY Knowledge');
+  }
   const base = {
     manual: L('手动创建', 'Manual'),
     mcp: 'MCP',
-    import_claude: L('Claude 导入', 'Claude Import'),
-    import_codex: L('Codex 导入', 'Codex Import'),
-    import_agy: L('AGY 导入', 'AGY Import'),
   }[src] || String(src || 'manual');
   if (src === 'mcp' && agent) return `MCP · ${String(agent).toUpperCase()}`;
   return base;
@@ -115,11 +129,29 @@ function renderMemoryCard(hit) {
         span(`mem-scope-pill is-${m.scope || 'note'}`, scopeLabel(m.scope)),
         m.project ? span('tag mem-proj-pill', m.project) : null,
         m.source_agent ? agentTag(m.source_agent) : null,
-        span('tag mem-src-pill', sourceLabel(m.source, m.source_agent)),
+        span('tag mem-src-pill', sourceLabel(m.source, m.source_agent, m.tags)),
         m.pinned ? span('tag ok mem-pin-pill', L('📌 已置顶', '📌 Pinned')) : null,
+        m.sync_locked && m.source_path
+          ? h('span', {
+            class: 'tag warn mem-lock-pill',
+            title: L('已在 Starfane 手动修改，后台磁盘同步不会覆盖此条目', 'Edited in Starfane — protected from disk auto-sync overwrite'),
+          }, L('🔒 手改锁定', '🔒 Edit-locked'))
+          : null,
         m.archived ? span('tag muted', L('已归档', 'Archived')) : null),
       h('h3', { class: 'mem-card-title' }, m.title)),
     h('div', { class: 'mem-card-actions' },
+      m.sync_locked && m.source_path
+        ? btn(L('解锁跟随原文件', 'Unlock sync'), {
+          cls: 'xs ghost',
+          busyKey: `mem-upd:${m.id}`,
+          title: L('解除手改锁定并重新跟随本机原文件自动更新', 'Unlock and resume syncing updates from the local file'),
+          onclick: () => updateMemoryApi(
+            m.id,
+            { sync_locked: false },
+            L('已解锁，将重新跟随本机原文件更新', 'Unlocked — will follow local file updates'),
+          ),
+        })
+        : null,
       btn(m.pinned ? L('取消置顶', 'Unpin') : L('置顶', 'Pin'), {
         cls: 'xs ghost',
         busyKey: `mem-upd:${m.id}`,
@@ -149,7 +181,7 @@ function renderMemoryCard(hit) {
             busyKey: `mem-del:${m.id}`,
             onclick: () => {
               UI.memConfirmDeleteId = null;
-              deleteMemoryApi(m.id, true);
+              deleteMemoryApi(m.id, true, Boolean(m.source_path));
             },
           }),
           btn(L('取消', 'Cancel'), {
@@ -227,11 +259,11 @@ export function viewMemory() {
     },
   },
   h('option', { value: '' }, L('全部来源', 'All sources')),
-  h('option', { value: 'manual', selected: UI.memSource === 'manual' }, L('手动创建', 'Manual')),
-  h('option', { value: 'mcp', selected: UI.memSource === 'mcp' }, L('MCP 写入', 'MCP')),
-  h('option', { value: 'import_claude', selected: UI.memSource === 'import_claude' }, L('Claude 导入', 'Claude')),
-  h('option', { value: 'import_codex', selected: UI.memSource === 'import_codex' }, L('Codex 导入', 'Codex')),
-  h('option', { value: 'import_agy', selected: UI.memSource === 'import_agy' }, L('AGY 导入', 'AGY')));
+  h('option', { value: 'import_claude', selected: UI.memSource === 'import_claude' }, L(`Claude 自动记忆 (${st.by_source?.import_claude || 0})`, `Claude (${st.by_source?.import_claude || 0})`)),
+  h('option', { value: 'import_codex', selected: UI.memSource === 'import_codex' }, L(`Codex 自动归纳 (${st.by_source?.import_codex || 0})`, `Codex (${st.by_source?.import_codex || 0})`)),
+  h('option', { value: 'import_agy', selected: UI.memSource === 'import_agy' }, L(`AGY 规则/知识 (${st.by_source?.import_agy || 0})`, `AGY (${st.by_source?.import_agy || 0})`)),
+  h('option', { value: 'mcp', selected: UI.memSource === 'mcp' }, L(`MCP 写入 (${st.by_source?.mcp || 0})`, `MCP (${st.by_source?.mcp || 0})`)),
+  h('option', { value: 'manual', selected: UI.memSource === 'manual' }, L(`手动创建 (${st.by_source?.manual || 0})`, `Manual (${st.by_source?.manual || 0})`)));
 
   const projectSelect = h('select', {
     class: 'inp sm mem-filter-sel',
@@ -264,10 +296,10 @@ export function viewMemory() {
         : L('你可以直接「扫描导入三端历史记忆」（只读扫描，确认后再写入 starfane.db），或点击「新建记忆」，也可以直接让 Claude / Codex / AGY 通过 MCP memory_save 写入。', 'Run "Scan & Import Legacy Memories" (read-only preview) or create a memory directly; Claude, Codex & AGY can also write via MCP memory_save.'),
       h('div', { class: 'row mem-empty-acts' },
         hasFilter ? btn(L('重置筛选', 'Reset filters'), { cls: 'sm', onclick: resetFilters }) : null,
-        btn(L('扫描导入三端历史记忆', 'Scan & Import Legacy Memories'), {
+        btn(L('立即同步本机记忆', 'Sync Local Memories'), {
           cls: 'primary sm',
-          busyKey: 'mem-scan',
-          onclick: openImportScannerModal,
+          busyKey: 'mem-sync',
+          onclick: syncLocalMemoriesApi,
         }),
         btn(L('+ 新建记忆', '+ New Memory'), {
           cls: 'sm',
@@ -278,26 +310,48 @@ export function viewMemory() {
     listNode = h('div', { class: 'mem-list' }, ...S.memories.map(renderMemoryCard));
   }
 
+  const sync = S.memorySync;
+  const syncTone = sync?.last_error ? 'warn' : (sync?.enabled !== false ? 'ok' : 'muted');
+  const syncText = sync?.enabled === false
+    ? L('本机自动同步已关闭', 'Local auto-sync disabled')
+    : sync?.last_sync_ms
+      ? L(
+        `本机核心记忆自动同步 · 检查于 ${ago(sync.last_sync_ms)}（监听 ${sync.watched_candidates || 0} 项）`,
+        `Local auto-sync · checked ${ago(sync.last_sync_ms)} (${sync.watched_candidates || 0} watched)`,
+      )
+      : L('本机核心记忆自动同步中…', 'Local core-memory auto-sync active…');
+  const syncTip = L(
+    '只读监听本机 ~/.claude/projects/*/memory、~/.codex/memories/memory_summary.md、~/.gemini 规则/知识及项目 .agents/rules（排除 rollout_summaries，绝不改写原文件）',
+    'Read-only incremental sync of local Claude auto-memory, Codex memory_summary.md, and AGY rules/knowledge (rollout_summaries excluded; never writes back to disk)',
+  );
+
   return h('div', { class: 'mem-shell' },
     h('div', { class: 'view-head mem-head' },
       h('div', null,
         h('h1', null, L('统一记忆中心', 'Unified Memory')),
         h('p', { class: 'muted mem-sub' }, L(
-          '单库双写索引存于 ~/.local/state/starfane/starfane.db（SQLite WAL + FTS5 中文检索），Claude Code · Codex · AGY 通过 MCP 实时读写共享。',
-          'Backed by ~/.local/state/starfane/starfane.db (SQLite WAL + FTS5), shared live across Claude Code, Codex, and AGY via MCP.',
+          '自动只读同步本机 Claude Code 自动记忆、Codex 后台归纳摘要与 AGY 规则/知识（手改自动锁定、归档/删除记墓碑防复活），并通过 MCP 跨三端实时检索读写。',
+          'Read-only auto-sync of local Claude auto-memory, Codex consolidated summaries, and AGY rules/knowledge into starfane.db (SQLite WAL + FTS5), shared across all agents via MCP.',
         ))),
       h('div', { class: 'mem-head-actions' },
         btn(L('+ 新建记忆', '+ New Memory'), {
           cls: 'primary sm',
           onclick: () => openCreateMemoryModal(),
         }),
-        btn(L('扫描导入三端历史记忆', 'Scan Legacy Memories'), {
+        btn(L('立即同步本机记忆', 'Sync Local Now'), {
           cls: 'sm',
+          busyKey: 'mem-sync',
+          title: syncTip,
+          onclick: syncLocalMemoriesApi,
+        }),
+        btn(L('高级扫描导入', 'Advanced Import'), {
+          cls: 'sm ghost',
           busyKey: 'mem-scan',
+          title: L('预览全部候选文件（含可选 Codex 单会话 rollout_summaries 或恢复已忽略墓碑条目）', 'Preview all files including optional Codex rollout_summaries or tombstoned entries'),
           onclick: openImportScannerModal,
         }),
         h('a', {
-          class: 'btn sm',
+          class: 'btn sm ghost',
           href: '/api/memories/export',
           download: 'starfane-memories.md',
         }, L('⬇ 导出 Markdown', '⬇ Export Markdown')),
@@ -306,11 +360,14 @@ export function viewMemory() {
           onclick: () => { UI.modal = 'memory-guide'; APP.rerender(); },
         }))),
     h('div', { class: 'mem-stats-bar' },
+      h('span', { class: `tag ${syncTone} mem-sync-pill tabular`, title: sync?.last_error || syncTip },
+        h('i', { class: `dot ${sync?.last_error ? 'warn' : (sync?.enabled !== false ? 'ok' : 'muted')}` }),
+        syncText),
       span('tag mem-stat-pill', L(`有效 ${st.active || 0} 条`, `${st.active || 0} active`)),
       span('tag mem-stat-pill', L(`置顶 ${st.pinned || 0}`, `${st.pinned || 0} pinned`)),
+      st.sync_locked ? span('tag mem-stat-pill warn', L(`手改锁定 ${st.sync_locked}`, `${st.sync_locked} locked`)) : null,
       span('tag mem-stat-pill', L(`项目 ${projects.length} 个`, `${projects.length} projects`)),
-      st.archived ? span('tag mem-stat-pill muted', L(`已归档 ${st.archived}`, `${st.archived} archived`)) : null,
-      span('tag mem-stat-pill ok', 'SQLite WAL · FTS5')),
+      st.archived ? span('tag mem-stat-pill muted', L(`已归档 ${st.archived}`, `${st.archived} archived`)) : null),
     h('div', { class: 'card mem-toolbar' },
       h('div', { class: 'mem-search-row' },
         h('input', {
@@ -599,14 +656,16 @@ function buildImportModalBody() {
             ? emptyState(L('当前分组下暂无候选项', 'No candidates in this filter'), L('可切换其他 Agent 来源查看。', 'Switch tabs to inspect other sources.'))
             : h('div', { class: 'mem-import-list' }, filtered.map((c) => {
               const checked = UI.memImportSelected.has(c.candidate_id);
-              const disabled = c.status === 'duplicate' || (c.status === 'updated' && !UI.memImportOverwrite);
+              const disabled = (c.status === 'duplicate' && !c.tombstoned) || (c.status === 'updated' && !UI.memImportOverwrite && !c.tombstoned);
               const expanded = UI.memImportExpanded.has(c.candidate_id);
-              const statusLbl = c.status === 'new'
-                ? L('新增', 'New')
-                : c.status === 'updated'
-                  ? L('已更新', 'Updated')
-                  : L('已存在/重复', 'Duplicate');
-              const statusCls = c.status === 'new' ? 'ok' : c.status === 'updated' ? 'warn' : 'muted';
+              const statusLbl = c.tombstoned
+                ? L('已归档/墓碑（可恢复）', 'Tombstoned (restorable)')
+                : c.status === 'new'
+                  ? L('新增', 'New')
+                  : c.status === 'updated'
+                    ? L('已更新', 'Updated')
+                    : L('已存在/重复', 'Duplicate');
+              const statusCls = c.tombstoned ? 'warn' : c.status === 'new' ? 'ok' : c.status === 'updated' ? 'warn' : 'muted';
               return h('div', { class: `mem-imp-item${checked ? ' is-sel' : ''}${disabled ? ' is-dis' : ''}` },
                 h('div', { class: 'mem-imp-top' },
                   h('input', {
@@ -625,6 +684,7 @@ function buildImportModalBody() {
                       agentTag(c.source_agent),
                       span(`mem-scope-pill is-${c.scope}`, scopeLabel(c.scope)),
                       c.project ? span('tag mem-proj-pill', c.project) : null,
+                      c.sync_locked ? span('tag warn', L('🔒 手改锁定', '🔒 Edit-locked')) : null,
                       c.is_rollout_summary ? span('tag muted', L('Codex 会话摘要', 'Rollout Summary')) : null),
                     h('div', { class: 'mem-imp-title' }, c.title),
                     h('div', { class: 'mem-imp-path mono trunc', title: c.source_path }, c.source_path)),

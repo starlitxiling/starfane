@@ -1652,7 +1652,8 @@
 .mem-search-inp{flex:1 1 auto;min-width:0}
 .mem-filter-row{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap}
 .mem-filter-extras{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
-.mem-filter-sel{max-width:168px}
+.mem-filter-sel{max-width:196px}
+.mem-sync-pill{display:inline-flex;align-items:center;gap:6px}
 .mem-arch-chk{display:inline-flex;align-items:center;gap:6px;font-size:12.5px;color:var(--ink-2);cursor:pointer;user-select:none}
 .mem-list{display:flex;flex-direction:column;gap:12px}
 .mem-card{padding:16px 20px;display:flex;flex-direction:column;gap:10px;transition:border-color var(--ease)}
@@ -1669,7 +1670,7 @@
 .mem-scope-pill.is-project{background:var(--green-soft);color:var(--green)}
 .mem-scope-pill.is-note{background:var(--amber-soft);color:var(--amber)}
 .mem-proj-pill{font-family:var(--mono);font-size:11.5px;background:var(--blue-soft);color:var(--blue)}
-.mem-card-body{font-size:13.5px;line-height:1.6;color:var(--ink);word-break:break-word}
+.mem-card-body{max-width:none;font-size:13.5px;line-height:1.6;color:var(--ink);word-break:break-word}
 .mem-card-body > :first-child{margin-top:0}
 .mem-card-body > :last-child{margin-bottom:0}
 .mem-expand-row{display:flex;justify-content:flex-start}

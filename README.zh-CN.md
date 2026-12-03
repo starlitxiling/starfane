@@ -60,7 +60,7 @@
 | **终端复用与 Agent** | 多 Agent 瞬时 `401` / `404` / `429` / `5xx` / 断流自动容错（`[recovery]`） | **✅ 已实机跑通** | 7 重安全门禁守卫自动 `continue`、行内满意度问卷自动按 `0` 跳过、指数退避与每小时熔断转人工 |
 | **终端复用与 Agent** | `zellij`（`>= 0.44`，本机、远端 SSH 与 KDL 布局备份恢复） | **🧪 自动化测试通过（实机未充分验证）** | 已通过单元测试与模拟 CLI 校验，尚未在日常高频 Zellij 工作流中长期实机验证 |
 | **存储与重启保持** | 单文件 SQLite WAL（`~/.local/state/starfane/starfane.db`） | **✅ 已实机跑通** | 自动迁移旧 `state.json` / `usage_daily.json` / `audit.jsonl` / `tmux-backups` 并定期清理过期数据 |
-| **存储与重启保持** | 跨 Agent 统一记忆管理（`starfane.db` v2 中英文 FTS5 全文索引、Web「记忆」视图与历史只读扫描导入） | **✅ 已实机跑通** | 通过 `memory_search`/`save`/`update`/`forget` 4 个原生 MCP 工具打通 Claude Code / Codex / AGY 共享记忆 |
+| **存储与重启保持** | 跨 Agent 统一记忆管理（`starfane.db` v3 中英文 FTS5 全文索引、本机核心记忆只读自动同步、墓碑防复活与手改锁定） | **✅ 已实机跑通** | 自动监听本机 Claude 自动记忆、Codex 后台归纳摘要与 AGY 规则/知识，并通过 `memory_search`/`save`/`update`/`forget` 4 个 MCP 工具跨三端共享 |
 | **存储与重启保持** | 多机 `tmux` 布局与多 Agent 备份恢复（`preserve` / `suspended` / `active`、`--all-hosts`） | **✅ 已实机跑通** | 空列表防覆盖与飞书话题锚点跨重启自动续接均已在本机 + 远端 SSH 实机跑通 |
 | **Web 控制台与观测** | 内嵌 Web 控制台（桌面/移动端、明暗主题、TOC、贴图、Nerd Font/PUA、单 Leader SSE、跨端端到端 RTT 延迟、用量统计、**AGY** 配额） | **✅ 已实机跑通** | 已通过真实桌面/手机/Windows 浏览器、无头 Playwright 截图校验及日常多机实机运行 |
 | **Web 控制台与观测** | 会话级通用「关联文档」面板（`[docs]`）+ 反引号网址新标签页跳转 & 本机/远端 `file://` 打开方式与 SSH 只读预览 | **✅ 已实机跑通** | 内置飞书/Lark（按需 `lark-cli` 标题回填已实机跑通）、企微/腾讯文档、钉钉、Notion、语雀、Google Docs、Confluence 与私有域名识别；远端 `file://` 支持新标签页按需 SSH 预览、VS Code/Cursor Remote-SSH 与 `scp` |

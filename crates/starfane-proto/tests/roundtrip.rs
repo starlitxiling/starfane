@@ -659,6 +659,8 @@ fn memory_protocol_records_roundtrip() {
         source_agent: Some(AgentKind::Agy),
         source_path: None,
         source_hash: Some("deadbeef".into()),
+        source_mtime_ms: 0,
+        sync_locked: false,
         pinned: true,
         archived: false,
         created_ms: 1_700_000_000_000,

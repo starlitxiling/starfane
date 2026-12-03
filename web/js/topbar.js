@@ -753,7 +753,8 @@ export function renderTop() {
     (n, r) => n + (r.findings || []).filter((f) => f.falsifier?.verdict === 'needs_human' && !f.feedback).length,
     0,
   );
-  const counts = { workspace: liveSessions, inbox: alerts, pipelines: activePipes, reviews: pendingVerdicts };
+  const memCount = S.memoriesStats?.active || S.memoryActiveCount || 0;
+  const counts = { workspace: liveSessions, inbox: alerts, pipelines: activePipes, reviews: pendingVerdicts, memory: memCount };
   const connTxt = {
     live: L('实时已连接', 'Live'),
     connecting: L('重连中…', 'Reconnecting…'),
@@ -877,7 +878,7 @@ export function renderTop() {
     },
     h('span', { class: 'mnav-ico-wrap' },
       mobileTabIcon(v),
-      counts[v] ? span(`mnav-badge${v === 'inbox' ? ' attn' : ''}`, counts[v] > 99 ? '99+' : String(counts[v])) : null),
+      counts[v] && v !== 'memory' ? span(`mnav-badge${v === 'inbox' ? ' attn' : ''}`, counts[v] > 99 ? '99+' : String(counts[v])) : null),
     span('mnav-lbl', mobileViewLabel(v)))));
   }
   TOP.connPill.className = `status-ind pill-soft conn-pill is-${cs}`;

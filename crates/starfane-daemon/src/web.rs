@@ -236,6 +236,7 @@ pub fn router(core: Core) -> Router {
         .route("/api/files/open", post(file_open))
         .route("/api/files/view", get(file_view))
         .route("/api/memories", get(list_memories).post(create_memory))
+        .route("/api/memories/sync", post(sync_memories))
         .route("/api/memories/export", get(export_memories))
         .route("/api/memories/import/scan", post(scan_memory_import))
         .route("/api/memories/import/apply", post(apply_memory_import))
@@ -1906,7 +1907,8 @@ async fn list_memories(
             offset,
         };
         let (items, stats) = core.list_or_search_memories(mq, None, false)?;
-        serde_json::to_value(serde_json::json!({ "items": items, "stats": stats }))
+        let sync = core.memory_sync_status();
+        serde_json::to_value(serde_json::json!({ "items": items, "stats": stats, "sync": sync }))
             .map_err(|e| ApiError::internal(e.to_string()))
     };
     respond(r.await)
@@ -1993,6 +1995,22 @@ async fn scan_memory_import(State(core): State<Core>) -> Response {
         .and_then(|report| {
             serde_json::to_value(report).map_err(|e| ApiError::internal(e.to_string()))
         });
+    respond(r)
+}
+
+async fn sync_memories(State(core): State<Core>) -> Response {
+    let r = tokio::task::spawn_blocking(move || {
+        let res = core.sync_local_native_memories()?;
+        let sync = core.memory_sync_status();
+        serde_json::to_value(serde_json::json!({
+            "result": res,
+            "sync": sync,
+        }))
+        .map_err(|e| ApiError::internal(e.to_string()))
+    })
+    .await
+    .map_err(|e| ApiError::internal(e.to_string()))
+    .and_then(|res| res);
     respond(r)
 }
 
@@ -4603,6 +4621,7 @@ exit 1
                 "/api/memories",
                 Some(r#"{"title":"x","content":"y"}"#),
             ),
+            ("POST", "/api/memories/sync", Some("{}")),
             ("POST", "/api/memories/import/scan", Some("{}")),
             (
                 "POST",

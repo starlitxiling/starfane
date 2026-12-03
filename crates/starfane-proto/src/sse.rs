@@ -5,6 +5,7 @@
 use crate::api::{AttentionItem, DeliveryReport, DispatchTarget};
 use crate::event::NormalizedEvent;
 use crate::id::{ArtifactId, PipelineId, ReviewId, SessionId};
+use crate::memory::MemoryAutoSyncStatus;
 use crate::pipeline::{ArtifactKind, PipelineSpec};
 use crate::session::{HostRecord, SessionMetrics, SessionRecord};
 use serde::{Deserialize, Serialize};
@@ -77,6 +78,11 @@ pub enum DaemonEvent {
         seq: u64,
         job: serde_json::Value,
     },
+    Memories {
+        seq: u64,
+        active_count: usize,
+        sync: MemoryAutoSyncStatus,
+    },
 }
 
 impl DaemonEvent {
@@ -92,7 +98,8 @@ impl DaemonEvent {
             | DaemonEvent::Host { seq, .. }
             | DaemonEvent::Notifiers { seq, .. }
             | DaemonEvent::Output { seq, .. }
-            | DaemonEvent::Migration { seq, .. } => *seq,
+            | DaemonEvent::Migration { seq, .. }
+            | DaemonEvent::Memories { seq, .. } => *seq,
         }
     }
 
@@ -110,6 +117,7 @@ impl DaemonEvent {
             DaemonEvent::Notifiers { .. } => "notifiers",
             DaemonEvent::Output { .. } => "output",
             DaemonEvent::Migration { .. } => "migration",
+            DaemonEvent::Memories { .. } => "memories",
         }
     }
 

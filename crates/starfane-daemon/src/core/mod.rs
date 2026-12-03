@@ -154,6 +154,7 @@ pub(crate) struct Inner {
     pub(crate) sync_client: crate::sync::MutagenClient,
     pub(crate) migrations: Mutex<HashMap<String, crate::migrate::MigrateJobRecord>>,
     pub(crate) remote_auto_restored: Mutex<HashSet<(HostId, u64)>>,
+    pub(crate) memory_sync: Mutex<memory::MemorySyncRuntime>,
 }
 
 /// Level-triggered shutdown waiter whose future is unconditionally `Send`
@@ -542,6 +543,16 @@ impl Core {
         let feishu_diag = Arc::new(crate::feishu_diag::FeishuDiagnosticsTracker::new());
         feishu_diag.set_enabled(cfg.config.feishu.enabled);
         let web_token = id::new_id("W").to_lowercase().replace('-', "");
+        let initial_mem_active = store
+            .db()
+            .ok()
+            .and_then(|d| d.memory_stats().ok())
+            .map(|s| s.active)
+            .unwrap_or(0);
+        let memory_sync = Mutex::new(memory::MemorySyncRuntime::new(
+            &cfg.config.memory,
+            initial_mem_active,
+        ));
         Ok(Core {
             inner: Arc::new(Inner {
                 cfg: cfg.config.clone(),
@@ -585,6 +596,7 @@ impl Core {
                 sync_client: crate::sync::MutagenClient::new(cfg.config.effective_sync_config()),
                 migrations: Mutex::new(HashMap::new()),
                 remote_auto_restored: Mutex::new(HashSet::new()),
+                memory_sync,
             }),
         })
     }
@@ -2437,7 +2449,8 @@ impl Core {
             | DaemonEvent::Artifact { .. }
             | DaemonEvent::Review { .. }
             | DaemonEvent::Notifiers { .. }
-            | DaemonEvent::Migration { .. } => {}
+            | DaemonEvent::Migration { .. }
+            | DaemonEvent::Memories { .. } => {}
         }
     }
 
@@ -3119,6 +3132,14 @@ impl Core {
             obj.insert(
                 "today_usage".into(),
                 serde_json::to_value(self.today_usage()).unwrap_or(serde_json::Value::Null),
+            );
+            obj.insert(
+                "memory_count".into(),
+                serde_json::Value::from(self.memory_active_count()),
+            );
+            obj.insert(
+                "memory_sync".into(),
+                serde_json::to_value(self.memory_sync_status()).unwrap_or(serde_json::Value::Null),
             );
             obj.insert(
                 "ui_hash".into(),
@@ -4224,6 +4245,7 @@ impl Core {
                         tags,
                         pinned,
                         archived,
+                        sync_locked: None,
                     },
                 )
                 .map(|memory| serde_json::json!({ "memory": memory })),
@@ -4726,6 +4748,52 @@ pub(crate) async fn run(cfg: DaemonConfig) -> Result<(), DaemonError> {
     if !core.inner.remote_nodes.is_empty() {
         core.spawn_remote_host_supervisors();
     }
+    if core.config().memory.auto_sync {
+        let c = core.clone();
+        let interval_secs = core.config().memory.sync_interval_secs.max(10);
+        let wake = core.memory_sync_wake();
+        tokio::spawn(async move {
+            let mut shut = c.subscribe_shutdown();
+            let run_once = |core_ref: Core| async move {
+                match tokio::task::spawn_blocking(move || core_ref.sync_local_native_memories())
+                    .await
+                {
+                    Ok(Ok(res)) => {
+                        if res.inserted > 0 || res.updated > 0 {
+                            log::info!(
+                                "local core memories auto-synced: inserted={} updated={} unchanged={} active={}",
+                                res.inserted,
+                                res.updated,
+                                res.unchanged,
+                                res.active_total
+                            );
+                        }
+                    }
+                    Ok(Err(e)) => log::warn!("local core memory auto-sync failed: {}", e.message),
+                    Err(e) => log::warn!("local core memory auto-sync task panicked: {e}"),
+                }
+            };
+
+            run_once(c.clone()).await;
+            let mut tick = tokio::time::interval(Duration::from_secs(interval_secs));
+            tick.tick().await;
+            loop {
+                tokio::select! {
+                    _ = wait_shutdown(&mut shut) => return,
+                    _ = tick.tick() => {
+                        run_once(c.clone()).await;
+                    }
+                    _ = wake.notified() => {
+                        tokio::select! {
+                            _ = wait_shutdown(&mut shut) => return,
+                            _ = tokio::time::sleep(Duration::from_millis(2500)) => {}
+                        }
+                        run_once(c.clone()).await;
+                    }
+                }
+            }
+        });
+    }
     {
         let c = core.clone();
         tokio::spawn(async move {
@@ -4932,6 +5000,7 @@ pub(crate) fn build_core_with_mock_provider<P: NodeProvider + 'static>(
             sync_client: crate::sync::MutagenClient::new(base.inner.cfg.effective_sync_config()),
             migrations: Mutex::new(HashMap::new()),
             remote_auto_restored: Mutex::new(HashSet::new()),
+            memory_sync: Mutex::new(memory::MemorySyncRuntime::new(&base.inner.cfg.memory, 0)),
         }),
     }
 }
@@ -5273,6 +5342,7 @@ mod push_tests {
                 ),
                 migrations: Mutex::new(HashMap::new()),
                 remote_auto_restored: Mutex::new(HashSet::new()),
+                memory_sync: Mutex::new(memory::MemorySyncRuntime::new(&base.inner.cfg.memory, 0)),
             }),
         };
         (core, hid, wake)
@@ -5761,6 +5831,7 @@ mod push_tests {
                 ),
                 migrations: Mutex::new(HashMap::new()),
                 remote_auto_restored: Mutex::new(HashSet::new()),
+                memory_sync: Mutex::new(memory::MemorySyncRuntime::new(&base.inner.cfg.memory, 0)),
             }),
         };
 
@@ -6094,6 +6165,7 @@ mod push_tests {
                 ),
                 migrations: Mutex::new(HashMap::new()),
                 remote_auto_restored: Mutex::new(HashSet::new()),
+                memory_sync: Mutex::new(memory::MemorySyncRuntime::new(&base.inner.cfg.memory, 0)),
             }),
         };
 

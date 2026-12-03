@@ -252,7 +252,12 @@ export async function syncStateSilent({ refreshActive = false } = {}) {
     const prevTodayTok = S.todayUsage?.total_tokens ?? null;
     S.todayUsage = st.today_usage || null;
     const nextTodayTok = S.todayUsage?.total_tokens ?? null;
-    const changed = prevSig !== nextSig || prevHostsSig !== nextHostsSig || prevPolSig !== nextPolSig || prevPipe !== nextPipe || prevAttnSig !== nextAttnSig || notifyChanged || prevTodayTok !== nextTodayTok;
+    const prevMemCount = S.memoryActiveCount;
+    const prevMemChangeMs = S.memorySync?.last_change_ms || 0;
+    if (typeof st.memory_count === 'number') S.memoryActiveCount = st.memory_count;
+    if (st.memory_sync && typeof st.memory_sync === 'object') S.memorySync = st.memory_sync;
+    const memChanged = prevMemCount !== S.memoryActiveCount || prevMemChangeMs !== (S.memorySync?.last_change_ms || 0);
+    const changed = prevSig !== nextSig || prevHostsSig !== nextHostsSig || prevPolSig !== nextPolSig || prevPipe !== nextPipe || prevAttnSig !== nextAttnSig || notifyChanged || prevTodayTok !== nextTodayTok || memChanged;
     S.lastSeq = Math.max(S.lastSeq, st.event_seq || 0);
     if (st.terminal_font || st.has_user_term_font) applyTerminalFontConfig(st.terminal_font || '', !!st.has_user_term_font);
     if (changed) {
@@ -272,6 +277,9 @@ export async function syncStateSilent({ refreshActive = false } = {}) {
     const nextBackupTrigSig = hostBackupTriggerSig(S.hosts, S.sessions);
     if (prevBackupTrigSig !== nextBackupTrigSig) {
       loadHostBackupsStatus({ silent: true });
+    }
+    if (memChanged && (UI.view === 'memory' || S.memoriesState === 'ok')) {
+      loadMemories({ silent: true });
     }
     const nextCur = currentSession();
     if (
@@ -318,6 +326,8 @@ export async function loadAll() {
     (st.pipelines || []).forEach(upsertPipeline);
     S.attention = st.attention || [];
     S.todayUsage = st.today_usage || null;
+    if (typeof st.memory_count === 'number') S.memoryActiveCount = st.memory_count;
+    if (st.memory_sync && typeof st.memory_sync === 'object') S.memorySync = st.memory_sync;
     applyNotifiersSnapshot(st);
     S.loaded = true;
     S.loadError = null;
@@ -2296,6 +2306,14 @@ function handleEvent(type, d) {
       }
       break;
     }
+    case 'memories': {
+      if (typeof d?.active_count === 'number') S.memoryActiveCount = d.active_count;
+      if (d?.sync && typeof d.sync === 'object') S.memorySync = d.sync;
+      if (!document.hidden && (UI.view === 'memory' || S.memoriesState === 'ok')) {
+        loadMemories({ silent: true });
+      }
+      break;
+    }
     case 'resync':
       if (document.hidden) pendingFullReloadOnVisible = true;
       else syncStateSilent({ refreshActive: true });
@@ -3007,6 +3025,10 @@ export async function loadMemories({ silent = false } = {}) {
     S.memories = Array.isArray(d?.items) ? d.items : [];
     if (d?.stats && typeof d.stats === 'object') {
       S.memoriesStats = d.stats;
+      if (typeof d.stats.active === 'number') S.memoryActiveCount = d.stats.active;
+    }
+    if (d?.sync && typeof d.sync === 'object') {
+      S.memorySync = d.sync;
     }
     S.memoriesState = 'ok';
     S.memoriesErr = null;
@@ -3037,12 +3059,35 @@ export function updateMemoryApi(id, patch, okMsg = L('记忆已更新', 'Memory 
   }, okMsg);
 }
 
-export function deleteMemoryApi(id, hard = true) {
+export function deleteMemoryApi(id, hard = true, hasSourceFile = false) {
   return act(`mem-del:${id}`, async () => {
     const res = await api('DELETE', `/api/memories/${enc(id)}?hard=${hard ? 1 : 0}`);
     await loadMemories({ silent: true });
     return res;
-  }, hard ? L('记忆已永久删除', 'Memory deleted') : L('记忆已归档', 'Memory archived'));
+  }, hard
+    ? (hasSourceFile
+      ? L('已删除并记录墓碑（原磁盘文件保留，后台不再重复导入）', 'Deleted & tombstoned (source file untouched)')
+      : L('记忆已永久删除', 'Memory deleted'))
+    : L('记忆已归档', 'Memory archived'));
+}
+
+export function syncLocalMemoriesApi() {
+  return act('mem-sync', async () => {
+    const d = await api('POST', '/api/memories/sync', {});
+    if (d?.sync && typeof d.sync === 'object') S.memorySync = d.sync;
+    await loadMemories({ silent: true });
+    return d?.result || {};
+  }, (res) => (
+    (res?.inserted || res?.updated)
+      ? L(
+        `本机核心记忆同步完成：新增 ${res.inserted || 0} 条，更新 ${res.updated || 0} 条`,
+        `Synced local memories: ${res.inserted || 0} new, ${res.updated || 0} updated`,
+      )
+      : L(
+        `本机核心记忆已是最新（监听 ${res?.watched_candidates || 0} 个记忆源）`,
+        `Local memories up to date (${res?.watched_candidates || 0} sources watched)`,
+      )
+  ));
 }
 
 export function scanMemoryImportApi() {

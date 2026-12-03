@@ -119,6 +119,10 @@ pub struct MemoryRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_hash: Option<String>,
     #[serde(default)]
+    pub source_mtime_ms: u64,
+    #[serde(default)]
+    pub sync_locked: bool,
+    #[serde(default)]
     pub pinned: bool,
     #[serde(default)]
     pub archived: bool,
@@ -166,6 +170,8 @@ pub struct MemoryUpdateInput {
     pub pinned: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub archived: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sync_locked: Option<bool>,
 }
 
 /// Query parameters for FTS5 + structured filtering across `memories`.
@@ -230,6 +236,8 @@ pub struct MemoryStats {
     pub active: usize,
     pub archived: usize,
     pub pinned: usize,
+    #[serde(default)]
+    pub sync_locked: usize,
     pub global_count: usize,
     pub project_count: usize,
     pub note_count: usize,
@@ -262,6 +270,10 @@ pub struct MemoryImportCandidate {
     pub source_hash: String,
     pub updated_ms: u64,
     pub status: MemoryImportStatus,
+    #[serde(default)]
+    pub tombstoned: bool,
+    #[serde(default)]
+    pub sync_locked: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub existing_id: Option<String>,
 }
@@ -306,4 +318,35 @@ pub struct MemoryImportApplyResult {
     pub skipped_unselected: usize,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub records: Vec<MemoryRecord>,
+}
+
+/// Live status of local native core-memory auto-sync (`~/.claude`, `~/.codex`, `~/.gemini`, `.agents/rules`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemoryAutoSyncStatus {
+    pub enabled: bool,
+    pub interval_secs: u64,
+    pub last_sync_ms: u64,
+    pub last_change_ms: u64,
+    pub watched_candidates: usize,
+    pub inserted_total: usize,
+    pub updated_total: usize,
+    pub last_inserted: usize,
+    pub last_updated: usize,
+    pub locked_count: usize,
+    pub tombstoned_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
+}
+
+/// Outcome of a single incremental local core-memory sync pass (`POST /api/memories/sync`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemorySyncResult {
+    pub watched_candidates: usize,
+    pub inserted: usize,
+    pub updated: usize,
+    pub unchanged: usize,
+    pub skipped_locked: usize,
+    pub skipped_tombstoned: usize,
+    pub active_total: usize,
+    pub synced_ms: u64,
 }
