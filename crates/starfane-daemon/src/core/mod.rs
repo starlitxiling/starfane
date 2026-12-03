@@ -5,16 +5,22 @@ pub use backup::{AllHostsBackupReport, HostBackupOutcome, HostBackupStatus};
 mod delivery;
 pub(crate) mod discover;
 mod engine;
+pub mod git_diff;
 mod ingest;
 pub(crate) mod linked_docs;
 pub(crate) mod local_files;
 pub(crate) mod memory;
 pub(crate) mod metrics;
 pub(crate) mod models;
+pub mod net_probe;
+pub mod pairing;
+pub mod ports;
+pub mod qr_svg;
 pub(crate) mod quota;
 pub(crate) mod recovery;
 mod review;
 pub(crate) mod router;
+pub(crate) mod session_search;
 pub(crate) mod slash;
 pub(crate) mod state;
 mod tasks;
@@ -23,6 +29,7 @@ pub use transcript::TranscriptQuery;
 pub(crate) mod uploads;
 pub(crate) mod usage;
 pub(crate) mod util;
+pub(crate) mod workspace_files;
 
 use crate::access::AccessGate;
 use crate::config::{StarfaneConfig, TeamConfig};
@@ -155,6 +162,8 @@ pub(crate) struct Inner {
     pub(crate) migrations: Mutex<HashMap<String, crate::migrate::MigrateJobRecord>>,
     pub(crate) remote_auto_restored: Mutex<HashSet<(HostId, u64)>>,
     pub(crate) memory_sync: Mutex<memory::MemorySyncRuntime>,
+    pub(crate) pairing: pairing::PairingService,
+    pub(crate) ports_cache: Mutex<ports::PortsCache>,
 }
 
 /// Level-triggered shutdown waiter whose future is unconditionally `Send`
@@ -416,7 +425,8 @@ impl Core {
         let tmux = starfane_tmux::Tmux::new(
             PathBuf::from(cfg.config.tmux_bin()),
             cfg.config.tmux_socket(),
-        );
+        )
+        .with_custom_agents(cfg.config.custom_process_matchers());
         let mux = LocalMuxPool::new(
             tmux.clone(),
             PathBuf::from(cfg.config.zellij_bin()),
@@ -597,6 +607,8 @@ impl Core {
                 migrations: Mutex::new(HashMap::new()),
                 remote_auto_restored: Mutex::new(HashSet::new()),
                 memory_sync,
+                pairing: pairing::PairingService::new(),
+                ports_cache: Mutex::new(ports::PortsCache::default()),
             }),
         })
     }
@@ -610,6 +622,9 @@ impl Core {
     }
     pub fn access_gate(&self) -> &AccessGate {
         &self.inner.access_gate
+    }
+    pub fn pairing(&self) -> &pairing::PairingService {
+        &self.inner.pairing
     }
     pub fn notify_router(&self) -> &NotifyRouter {
         &self.inner.notify_router
@@ -1788,6 +1803,14 @@ impl Core {
             b_local.cmp(&a_local).then_with(|| a.id.cmp(&b.id))
         });
         out
+    }
+
+    /// Read-only overlay & remote-desktop bridge probe (`GET /api/network/probe`).
+    pub async fn network_probe(
+        &self,
+        force_refresh: bool,
+    ) -> Result<net_probe::NetworkProbeReport, ApiError> {
+        net_probe::probe_network_cached(&self.inner.cfg.web, force_refresh).await
     }
 
     /// Rename a host's mutable human-friendly display name (immutable `HostId` stays stable).
@@ -3114,6 +3137,11 @@ impl Core {
                 "agent_policies".into(),
                 serde_json::to_value(&self.inner.cfg.agents)
                     .unwrap_or_else(|_| serde_json::json!({})),
+            );
+            obj.insert(
+                "custom_agents".into(),
+                serde_json::to_value(self.inner.cfg.resolved_custom_agents())
+                    .unwrap_or(serde_json::Value::Array(Vec::new())),
             );
             if !self.inner.cfg.web.terminal_font.trim().is_empty() {
                 obj.insert(
@@ -5001,6 +5029,8 @@ pub(crate) fn build_core_with_mock_provider<P: NodeProvider + 'static>(
             migrations: Mutex::new(HashMap::new()),
             remote_auto_restored: Mutex::new(HashSet::new()),
             memory_sync: Mutex::new(memory::MemorySyncRuntime::new(&base.inner.cfg.memory, 0)),
+            pairing: pairing::PairingService::new(),
+            ports_cache: Mutex::new(ports::PortsCache::default()),
         }),
     }
 }
@@ -5041,6 +5071,7 @@ mod push_tests {
                     &SessionId::new(raw_sid),
                 ),
                 agent: AgentKind::Claude,
+                custom_agent: None,
                 pane: Some(starfane_tmux::qualify_host_pane(
                     &self.host_id,
                     &PaneId::new(raw_pane),
@@ -5343,6 +5374,8 @@ mod push_tests {
                 migrations: Mutex::new(HashMap::new()),
                 remote_auto_restored: Mutex::new(HashSet::new()),
                 memory_sync: Mutex::new(memory::MemorySyncRuntime::new(&base.inner.cfg.memory, 0)),
+                pairing: pairing::PairingService::new(),
+                ports_cache: Mutex::new(ports::PortsCache::default()),
             }),
         };
         (core, hid, wake)
@@ -5548,6 +5581,7 @@ mod push_tests {
                         &SessionId::new(raw_sid),
                     ),
                     agent: AgentKind::Claude,
+                    custom_agent: None,
                     pane: Some(starfane_tmux::qualify_host_pane(
                         &self.host_id,
                         &PaneId::new(raw_pane),
@@ -5832,6 +5866,8 @@ mod push_tests {
                 migrations: Mutex::new(HashMap::new()),
                 remote_auto_restored: Mutex::new(HashSet::new()),
                 memory_sync: Mutex::new(memory::MemorySyncRuntime::new(&base.inner.cfg.memory, 0)),
+                pairing: pairing::PairingService::new(),
+                ports_cache: Mutex::new(ports::PortsCache::default()),
             }),
         };
 
@@ -6166,6 +6202,8 @@ mod push_tests {
                 migrations: Mutex::new(HashMap::new()),
                 remote_auto_restored: Mutex::new(HashSet::new()),
                 memory_sync: Mutex::new(memory::MemorySyncRuntime::new(&base.inner.cfg.memory, 0)),
+                pairing: pairing::PairingService::new(),
+                ports_cache: Mutex::new(ports::PortsCache::default()),
             }),
         };
 

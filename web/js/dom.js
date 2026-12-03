@@ -1,7 +1,7 @@
 // starfane web console — DOM builders, formatters, and shared UI primitives
-import { TOAST_MS, levelLabel } from './constants.js';
+import { AGENTS, TOAST_MS, levelLabel } from './constants.js';
 import { L, localeTag } from './i18n.js';
-import { UI, APP, stageName, stateText } from './store.js';
+import { UI, APP, customAgentSpec, sessionAgentId, stageName, stateText } from './store.js';
 
 export const $ = (s, r = document) => r.querySelector(s);
 
@@ -461,7 +461,13 @@ export const statusInd = (state, text, soft = false) => span(
   h('i', { class: `dot dot-${state}` }),
   text || stateText(state),
 );
-export const agentTag = (a) => span(`tag a-${a || 'x'}`, a || '?');
+export const agentTag = (a) => {
+  const id = typeof a === 'object' && a ? sessionAgentId(a) : String(a || '');
+  const isBuiltin = AGENTS.includes(id) || id === 'shell';
+  const cls = isBuiltin ? id : (id ? 'custom' : 'x');
+  const spec = !isBuiltin && id ? customAgentSpec(id) : null;
+  return span(`tag a-${cls}`, spec?.display_name || id || '?');
+};
 export const modelTag = (m) => (m ? span('tag mono', m) : null);
 export const bar = (x, cls = '') => h('span', { class: `bar ${cls}` }, h('i', { style: `width:${Math.max(0, Math.min(1, x || 0)) * 100}%` }));
 

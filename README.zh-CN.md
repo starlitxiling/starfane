@@ -56,7 +56,9 @@
 | **平台与自启服务** | macOS Apple Silicon（`aarch64-apple-darwin`）与 `starfane service install`（`LaunchAgent`） | **✅ 已实机跑通** | 已在本机及远端 Apple Silicon Mac 长期编译、安装并配置 `LaunchAgent` 自启 |
 | **平台与自启服务** | Linux（`x86_64` / `aarch64`）编译与自动化测试 | **🧪 自动化测试通过（实机未充分验证）** | 仅通过 GitHub Actions `ubuntu-24.04` CI 全量测试，尚未在真实 Linux 桌面/服务器实机跑通 |
 | **平台与自启服务** | Linux `systemd --user`（`starfane service install`）与 macOS Intel（`x86_64`） | **🚧 仅代码与 Mock 单测（未实机接通）** | 仅做了配置生成单元测试，未在真实 `systemd --user` 或 Intel Mac 上实机跑通 |
+| **平台与自启服务** | Homebrew Tap 一键安装（`brew install starlitxiling/tap/starfane`） | **✅ 已实机跑通** | `Formula/starfane.rb` 已锚定 GitHub Releases 四架构校验值并同步至 `starlitxiling/homebrew-tap`（`service do` 段已通过语法检查；macOS 日常自启推荐 `starfane service install` `LaunchAgent`） |
 | **终端复用与 Agent** | `tmux`（本机 & 远端 SSH）+ `agy` / `claude` / `codex` / `shell` 窗格 | **✅ 已实机跑通** | 日常实机跑通发现、7 重安全门禁、休眠/唤醒、多选/Write-in 交互、对话与滚动历史 |
+| **终端复用与 Agent** | 声明式外部编码 CLI 适配器（`[[custom_agents]]` / `adapters/*.toml`，含 `aider` / `opencode` / `goose` / `qwen-code` 预设） | **🧪 自动化测试通过（实机未充分验证）** | 已覆盖预设展开、交互启动/休眠恢复、进程发现与 JSON Hook 归一化集成测试 |
 | **终端复用与 Agent** | 多 Agent 瞬时 `401` / `404` / `429` / `5xx` / 断流自动容错（`[recovery]`） | **✅ 已实机跑通** | 7 重安全门禁守卫自动 `continue`、行内满意度问卷自动按 `0` 跳过、指数退避与每小时熔断转人工 |
 | **终端复用与 Agent** | `zellij`（`>= 0.44`，本机、远端 SSH 与 KDL 布局备份恢复） | **🧪 自动化测试通过（实机未充分验证）** | 已通过单元测试与模拟 CLI 校验，尚未在日常高频 Zellij 工作流中长期实机验证 |
 | **存储与重启保持** | 单文件 SQLite WAL（`~/.local/state/starfane/starfane.db`） | **✅ 已实机跑通** | 自动迁移旧 `state.json` / `usage_daily.json` / `audit.jsonl` / `tmux-backups` 并定期清理过期数据 |
@@ -64,10 +66,12 @@
 | **存储与重启保持** | 多机 `tmux` 布局与多 Agent 备份恢复（`preserve` / `suspended` / `active`、`--all-hosts`） | **✅ 已实机跑通** | 空列表防覆盖与飞书话题锚点跨重启自动续接均已在本机 + 远端 SSH 实机跑通 |
 | **Web 控制台与观测** | 内嵌 Web 控制台（桌面/移动端、明暗主题、TOC、贴图、Nerd Font/PUA、单 Leader SSE、跨端端到端 RTT 延迟、用量统计、**AGY** 配额） | **✅ 已实机跑通** | 已通过真实桌面/手机/Windows 浏览器、无头 Playwright 截图校验及日常多机实机运行 |
 | **Web 控制台与观测** | 会话级通用「关联文档」面板（`[docs]`）+ 反引号网址新标签页跳转 & 本机/远端 `file://` 打开方式与 SSH 只读预览 | **✅ 已实机跑通** | 内置飞书/Lark（按需 `lark-cli` 标题回填已实机跑通）、企微/腾讯文档、钉钉、Notion、语雀、Google Docs、Confluence 与私有域名识别；远端 `file://` 支持新标签页按需 SSH 预览、VS Code/Cursor Remote-SSH 与 `scp` |
+| **Web 控制台与观测** | 跨主机会话正文全局搜索（`⌘K`）、输入框 `@file` 自动补全、内置 Git Diff 逐行批注回传、开发监听端口探测预览、移动端扫码 / 6 位短码配对 | **✅ 已实机跑通** | 已在本机守护进程 + 桌面/移动端浏览器实机端到端验证并含完整单元/HTTP 集成测试 |
 | **Web 控制台与观测** | Claude & Codex 账号配额实时查询 | **🚧 仅代码与 Mock 单测（未实机接通）** | 目前仅预留 `QuotaProvider` 接口/Stub，实际仅实现了 **AGY** 配额查询 |
 | **多机联邦与组网** | 免安装 SSH `ControlMaster`（`kind = "ssh"`、窗格发现、增量日志镜像、休眠/唤醒、远端快照） | **✅ 已实机跑通** | 已在真实局域网多台 macOS 主机间日常长期运行并验证熔断恢复 |
-| **多机联邦与组网** | EasyTier 私有组网（`allow_easytier` / `presets = ["easytier"]`）与 `AccessGate` | **✅ 已实机跑通** | 已长期用于手机/多机经 EasyTier 访问控制台与飞书卡片直达链接，含测试覆盖 |
-| **多机联邦与组网** | Tailscale（`presets = ["tailscale"]`）与反向代理 `allowed_hosts` / `scoped_tokens` | **🧪 自动化测试通过（实机未充分验证）** | 仅通过 `AccessGate` HTTP/CIDR/Host 自动化测试，未接入真实 Tailscale 或外部反代实测 |
+| **多机联邦与组网** | EasyTier 私有组网（`allow_easytier` / `presets = ["easytier"]`）、只读组网环境探测（`GET /api/network/probe`）与 `AccessGate` | **✅ 已实机跑通** | 已长期用于手机/多机经 EasyTier 访问控制台与飞书卡片直达链接，含测试覆盖 |
+| **多机联邦与组网** | Tailscale / ZeroTier / WireGuard / Headscale / frp / Cloudflare Tunnel 预设（`[web].presets`）与 `scoped_tokens` | **🧪 自动化测试通过（实机未充分验证）** | 已通过 `AccessGate` CIDR/Host 与反向隧道强制鉴权校验测试，尚未在真实公网隧道长期实测 |
+| **多机联邦与组网** | 泛用远控与隧道桥接节点（`kind = "bridge"`：ToDesk / 向日葵 / UU远程 / `cloudflared` / `frp` / 自定义命令） | **🧪 自动化测试通过（实机未充分验证）** | 已通过非 stdin 模拟桥接器发现、7 重门禁与分块 Base64+SHA256 文件往返测试，未接真实商用远控客户端长期实测 |
 | **多机联邦与组网** | 对等 Peer `starfaned` 联邦（`kind = "peer"`、Split Ownership、多端点切换） | **🧪 自动化测试通过（实机未充分验证）** | 仅通过 `ssh_conduit_v2.rs` 等本地回环集成测试，未在跨机公网/内网对等节点实机部署 |
 | **多机联邦与组网** | 跨主机对话转移（`starfane migrate` — Native Protobuf 重编码与 Handoff） | **🧪 自动化测试通过（实机未充分验证）** | 已通过单元及临时目录迁移测试，尚未在异构真实机器间高频实战 |
 | **多机联邦与组网** | Mutagen 双向文件同步（`[sync]`） | **🚧 仅代码与 Mock 单测（未实机接通）** | 测试主机未安装 `mutagen` CLI，尚未接通真实 `mutagen` 守护进程验证 |
@@ -101,7 +105,7 @@ Agent 会先**只读体检本机环境**，再像安装向导一样逐项**给�
 1. **安装方式**
    - [A] 下载 GitHub Releases 预编译包（`v0.3.0` 推荐：支持 macOS Apple Silicon/Intel 与 Linux x86_64/ARM64：https://github.com/starlitxiling/starfane/releases/latest）
    - [B] 通过 Cargo 安装或从 `main` 源码编译（`cargo install starfane` 或克隆后 `cargo build --release --bin starfane`；若无 Rust 1.82+ 先请求授权再装）
-   - [C] Homebrew 安装（规划中，Tap 尚未发布：`brew install starlitxiling/tap/starfane`）
+   - [C] Homebrew Tap 一键安装（`brew install starlitxiling/tap/starfane`，macOS / Linux 推荐）
    - [自定义] 例如自定义安装目录或使用 release-fast 本地构建
 
 2. **Agent 纳管与终端持久化**（可多选，默认开启已检测到的全部 CLI）
@@ -248,11 +252,11 @@ mkdir -p ~/.local/bin
 install -m 755 ./target/release/starfane ~/.local/bin/starfane
 ```
 
-**Homebrew（规划中，暂未发布）**：
+**Homebrew Tap（macOS Apple Silicon / Intel & Linux）**：
 
 ```bash
-# 规划中，Formula Tap 尚未开放：
-# brew install starlitxiling/tap/starfane
+brew tap starlitxiling/tap
+brew install starlitxiling/tap/starfane
 ```
 
 确认 `~/.local/bin` 已在 `PATH` 中，并执行自检：
@@ -297,7 +301,10 @@ lang = "zh"                     # 部署期网页界面语言："zh"（默认中
 auth_enabled = true             # 默认开启 Token 鉴权（含 scoped_tokens）；仅在可信组网 CIDR 下可设为 false
 allowed_cidrs = []              # 组网无关 IPv4/IPv6 白名单，如 ["10.88.0.0/16", "fd00::/8"]
 allowed_hosts = []              # 精确或 *.suffix 域名白名单，如 ["console.example.com", "*.ts.net"]
-presets = []                    # 可选具名预设：["easytier", "tailscale"]
+presets = []                    # 可选具名预设：["easytier", "tailscale", "zerotier", "wireguard", "headscale", "frp", "cloudflare_tunnel"]
+                                # 注：启用 "frp" 或 "cloudflare_tunnel" 时强制要求 auth_enabled = true
+zerotier_cidrs = []             # 可选 ZeroTier 网段（配合 presets = ["zerotier"]，亦自动识别本机 zt* 网卡）
+wireguard_cidrs = []            # 可选 WireGuard 网段（配合 presets = ["wireguard"]，亦自动识别本机 wg* 网卡）
 allow_easytier = true           # 旧版预设开关（完全兼容）
 easytier_cidrs = ["10.144.144.0/24"]
 allow_tailscale = false         # 旧版 Tailscale 开关（放行 100.64.0.0/10、fd7a:115c:a1e0::/48 与 *.ts.net）
@@ -458,6 +465,19 @@ display_name = "Local"          # 运行期可通过 Web 弹窗或 POST /api/hos
 # endpoints = ["http://10.144.144.2:27418", "http://100.64.0.2:27418"]
 # token_env = "STARFANE_MAC_WORK_TOKEN"
 # notify_ownership = "node_local" # Peer 节点默认 Split Ownership：仅集成测试覆盖，未跨机实测
+#
+# # 可选：泛用远控 / 隧道命令桥接节点（ToDesk / 向日葵 / UU远程 / cloudflared / frp / custom）
+# [[nodes]]
+# id = "office-pc"
+# display_name = "办公室工作站"
+# kind = "bridge"
+# bridge_provider = "cloudflared" # "todesk" | "sunlogin" | "uuremote" | "cloudflared" | "frp" | "custom"
+# exec_cmd = ["ssh", "-o", "ProxyCommand=cloudflared access ssh --hostname %h", "dev@ssh.example.com"]
+#
+# # 可选：声明式注册外部编码 CLI（亦可拆分为独立文件放入 ~/.config/starfane/adapters/*.toml）
+# [[custom_agents]]
+# id = "aider"
+# preset = "aider"                # 内置预设："aider" | "opencode" | "goose" | "qwen-code"
 ```
 
 > **Mutagen 双向同步说明（`[sync]`）**：仓库同时支持可选的 `[sync]` Mutagen 双向同步配置，但该模块目前处于**未实机验证**状态（测试主机尚未安装 `mutagen` CLI/守护进程，详见上方状态表）。
@@ -552,12 +572,13 @@ cargo test -p starfane-tmux -- --include-ignored
 - [x] **飞书交互审批、快捷控制与富媒体** — Card 2.0 权限确认/多选题/Write-in 回调、话题快捷指令（`/snap`、`/stop`、`/suspend`、`/wake`、`/quota`、`/spawn`）、Web 已读回执与未读转 Inbox 升级、图片/文件跨机暂存转发及 Web 诊断面板 *（已实机跑通）*
 - [ ] **全平台统一话题与超长策略对齐** — 将「锚点卡 + 三档输出 + 原地分页/附件」模型扩展并**实机接通** **QQ（OneBot v11）**、**企业微信**、**Telegram（Forum Topics）**、**Discord（Threads）** 与 **Slack（Channel Threads）** *（目前其余平台仅完成基础 Webhook/Bot API 代码与本地 Mock 单测，尚未实机验证）*
 
-### v0.4 – v0.5+ — 跨机转移、远程 Zellij 与生态扩展 *(测试覆盖 / 规划中)*
+### v0.4 – v0.5+ — 跨机转移、编码效率、异构组网与扩展生态 *(大部分已交付)*
 - [x] **跨主机对话转移（Session Migration）** — 支持 Handoff 续聊与 Protobuf Wire Format 路径无损重编码迁移（`starfane migrate` + Web 向导，*仅单元/迁移测试覆盖*）
 - [x] **远程 SSH `Zellij (0.44+)` 纳管与 KDL 布局备份** — 远端 SSH `Zellij` 发现控制与本机 KDL 快照恢复（*仅自动化测试覆盖*）
-- [ ] **泛用远程打洞与远控软件传输生态适配** — 在 Tailscale / EasyTier 之外扩展 **ZeroTier**、**WireGuard**、**Headscale / frp / Cloudflare Tunnel**，以及 **ToDesk**、**向日葵（Sunlogin）**、**UU远程** 终端与文件传输桥接（详情见 [docs/roadmap.md](docs/roadmap.md)）
+- [x] **Web 编码效率套件与移动端扫码配对** — 跨主机会话正文全局搜索（`⌘K`）、输入框 `@file` 路径自动补全、内置只读 Git Diff 视图与行内批注一键回传、本机/远端开发端口自动探测预览、以及纯 Rust QR SVG / 6 位短码一次性安全配对 *（已实机验证）*
+- [x] **泛用远程打洞与远控软件传输生态适配** — `[web].presets` 扩展 **ZeroTier**、**WireGuard**、**Headscale**、**frp / Cloudflare Tunnel**（强制鉴权保护），内置只读组网探测面板（`/api/network/probe`）与 `kind = "bridge"` 远控/隧道桥接节点（适配 **ToDesk**、**向日葵**、**UU远程** 与 `cloudflared`）
+- [x] **Homebrew Tap 一键分发与外部 CLI 适配器协议** — 官方 `starlitxiling/tap/starfane` Formula 自动发布同步，以及零改代码的声明式 `[[custom_agents]]` / `adapters/*.toml` 扩展协议（内置 `aider` / `opencode` / `goose` / `qwen-code` 预设）
 - [ ] **Claude & Codex 额度查询接入** — 接入 `QuotaProvider` 后端实测实现
-- [ ] **Web Diff 批注 / `@file` 补全 / 全局检索** 与预编译包/Homebrew Tap 分发（详情见 [docs/roadmap.md](docs/roadmap.md)）
 
 ---
 

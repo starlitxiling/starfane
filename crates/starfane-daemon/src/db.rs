@@ -3151,6 +3151,7 @@ mod tests {
         SessionRecord {
             session_id: SessionId::new(sid),
             agent: AgentKind::Claude,
+            custom_agent: None,
             pane: Some(PaneId::new(pane)),
             pane_resolution: PaneResolution::Env,
             cwd: Some("/tmp/repo".into()),
@@ -3430,6 +3431,7 @@ mod tests {
             id: EventId::new("E1"),
             ts_ms,
             agent: AgentKind::Codex,
+            custom_agent: None,
             kind: EventKind::TurnComplete,
             confidence: Confidence::Exact,
             session_id: SessionId::new("s1"),

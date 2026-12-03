@@ -176,6 +176,7 @@ async fn close_single_pane_window_kills_pane_marks_ended_persists_and_emits_sse(
     core.ingest(EmitRequest {
         v: 1,
         agent: AgentKind::Claude,
+        custom_agent: None,
         hook_event: Some("Stop".into()),
         payload: json!({
             "session_id": "s-keep",
@@ -193,6 +194,7 @@ async fn close_single_pane_window_kills_pane_marks_ended_persists_and_emits_sse(
     core.ingest(EmitRequest {
         v: 1,
         agent: AgentKind::Claude,
+        custom_agent: None,
         hook_event: Some("PermissionRequest".into()),
         payload: json!({
             "session_id": "s-target",
@@ -440,6 +442,7 @@ async fn close_rejects_unknown_subagent_and_paneless_sessions() {
     core.ingest(EmitRequest {
         v: 1,
         agent: AgentKind::Claude,
+        custom_agent: None,
         hook_event: Some("Stop".into()),
         payload: json!({
             "session_id": "no-pane-root",
@@ -464,6 +467,7 @@ async fn close_rejects_unknown_subagent_and_paneless_sessions() {
     core.ingest(EmitRequest {
         v: 1,
         agent: AgentKind::Claude,
+        custom_agent: None,
         hook_event: Some("SubagentStart".into()),
         payload: json!({
             "session_id": "parent-1",

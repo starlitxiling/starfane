@@ -402,6 +402,7 @@ fn synthetic_error_event(s: &SessionRecord, error_text: &str, now_ms: u64) -> No
         id: EventId::new(id::new_id(id::prefix::EVENT)),
         ts_ms: now_ms,
         agent: s.agent,
+        custom_agent: s.custom_agent.clone(),
         kind: EventKind::Error,
         confidence: if s.discovered_only {
             Confidence::Heuristic

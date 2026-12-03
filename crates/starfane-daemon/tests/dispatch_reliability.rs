@@ -73,6 +73,7 @@ fn emit_agy_stop(pane: &str, conv_id: &str, cwd: &str) -> EmitRequest {
     EmitRequest {
         v: 1,
         agent: AgentKind::Agy,
+        custom_agent: None,
         hook_event: Some("Stop".into()),
         payload: json!({
             "conversationId": conv_id,

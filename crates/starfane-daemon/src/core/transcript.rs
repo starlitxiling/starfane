@@ -2043,6 +2043,9 @@ pub(crate) fn resolve_transcript_path_with_home(
 }
 
 pub(crate) fn resolve_transcript_path_in(home: &Path, session: &SessionRecord) -> Option<PathBuf> {
+    if session.custom_agent.is_some() {
+        return None;
+    }
     let sid = session.session_id.as_str();
     if sid.is_empty() || sid.contains("..") {
         return None;
@@ -2994,6 +2997,7 @@ not valid json at all
         let cl_rec = SessionRecord {
             session_id: SessionId::new("root-uuid/a123"),
             agent: AgentKind::Claude,
+            custom_agent: None,
             pane: None,
             pane_resolution: starfane_proto::PaneResolution::Unknown,
             cwd: Some(cwd.into()),
@@ -3304,6 +3308,7 @@ not valid json at all
         let rec = SessionRecord {
             session_id: SessionId::new("tr-more-1"),
             agent: AgentKind::Claude,
+            custom_agent: None,
             pane: None,
             pane_resolution: starfane_proto::PaneResolution::Unknown,
             cwd: Some(dir.to_string_lossy().into_owned()),
@@ -4666,6 +4671,37 @@ not valid json at all
             elapsed < std::time::Duration::from_millis(500),
             "giant line scan took too long: {elapsed:?}"
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolve_transcript_path_in_does_not_probe_claude_dir_for_custom_agents() {
+        let dir = std::env::temp_dir().join(format!(
+            "starfane-tr-custom-{}",
+            starfane_proto::id::new_id("T")
+        ));
+        let proj = dir.join(".claude/projects/-tmp-work");
+        std::fs::create_dir_all(&proj).unwrap();
+        let claude_file = proj.join("sess-123.jsonl");
+        std::fs::write(&claude_file, "{}\n").unwrap();
+
+        let mut sess: SessionRecord = serde_json::from_value(serde_json::json!({
+            "session_id": "sess-123",
+            "agent": "claude",
+            "state": "idle",
+            "cwd": "/tmp/work",
+        }))
+        .unwrap();
+        // Built-in Claude resolves `~/.claude/projects/-tmp-work/sess-123.jsonl`.
+        assert_eq!(
+            resolve_transcript_path_in(&dir, &sess).as_deref(),
+            Some(claude_file.as_path())
+        );
+
+        // Custom adapter with `agent == Claude` + `custom_agent == Some("aider")` must NOT fall back to `~/.claude/projects`.
+        sess.custom_agent = Some("aider".into());
+        assert_eq!(resolve_transcript_path_in(&dir, &sess), None);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

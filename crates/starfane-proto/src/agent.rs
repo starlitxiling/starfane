@@ -52,6 +52,22 @@ impl AgentKind {
     }
 }
 
+/// Validate a custom external CLI adapter slug: lowercase ASCII `[a-z0-9_-]{2,32}`,
+/// not starting with `'-'`, and not colliding with built-in `claude` / `codex` / `agy` / `shell`.
+pub fn is_valid_custom_agent_id(id: &str) -> bool {
+    let bytes = id.as_bytes();
+    if !(2..=32).contains(&bytes.len()) || bytes[0] == b'-' {
+        return false;
+    }
+    if !bytes
+        .iter()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'_' || *b == b'-')
+    {
+        return false;
+    }
+    !matches!(id, "claude" | "codex" | "agy" | "shell")
+}
+
 impl fmt::Display for AgentKind {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.as_str())

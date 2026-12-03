@@ -4,6 +4,7 @@
 //! Contracts: `docs/crate-contracts.md` §7.
 
 pub mod access;
+pub mod bridge_node;
 pub mod client;
 pub mod config;
 pub mod core;

@@ -66,6 +66,19 @@ impl CaptureRequest {
     }
 }
 
+/// Declarative process-matching rule for a custom external CLI adapter (`[[custom_agents]]`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CustomProcessMatcher {
+    pub id: String,
+    pub process_names: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_flag: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort_flag: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume_flag: Option<String>,
+}
+
 /// Metadata for an active coding-agent pane discovered in tmux.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct DiscoveredPane {
@@ -75,6 +88,9 @@ pub struct DiscoveredPane {
     /// Human-friendly label `<session_name>-<window_name>`.
     pub tmux_label: String,
     pub agent: AgentKind,
+    /// Set when matched against a configured [`CustomProcessMatcher`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_agent: Option<String>,
     pub cwd: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub git_root: Option<String>,
@@ -173,7 +189,13 @@ impl Tmux {
             .map(|o| if o.success { o.stdout } else { String::new() })
             .unwrap_or_default();
 
-        classify_panes_with_git_lookup(panes, &ps_out, opts, self.transport.is_local())
+        classify_panes_with_custom(
+            panes,
+            &ps_out,
+            opts,
+            self.transport.is_local(),
+            &self.custom_agents,
+        )
     }
 
     /// Discover running `claude`, `codex`, and `agy` panes from an already-fetched pane list.
@@ -428,6 +450,17 @@ pub fn classify_panes_with_git_lookup(
     opts: DiscoverOptions,
     resolve_local_git: bool,
 ) -> Vec<DiscoveredPane> {
+    classify_panes_with_custom(panes, ps_output, opts, resolve_local_git, &[])
+}
+
+/// Pure classifier combining `list-panes` rows with `ps` output and declarative custom CLI matchers.
+pub fn classify_panes_with_custom(
+    panes: &[PaneInfo],
+    ps_output: &str,
+    opts: DiscoverOptions,
+    resolve_local_git: bool,
+    custom_agents: &[CustomProcessMatcher],
+) -> Vec<DiscoveredPane> {
     let mut by_pid: HashMap<u32, String> = HashMap::new();
     let mut children: HashMap<u32, Vec<u32>> = HashMap::new();
 
@@ -455,7 +488,7 @@ pub fn classify_panes_with_git_lookup(
             "{}:{}.{}",
             pane.session_name, pane.window_index, pane.pane_index
         );
-        if let Some(det) = detect_pane_agent(pane, &by_pid, &children) {
+        if let Some(det) = detect_pane_agent(pane, &by_pid, &children, custom_agents) {
             let git_root = if resolve_local_git && !pane.current_path.is_empty() {
                 find_git_root(Path::new(&pane.current_path))
             } else {
@@ -471,6 +504,7 @@ pub fn classify_panes_with_git_lookup(
                 tmux_target,
                 tmux_label: pane.tmux_label(),
                 agent: det.agent,
+                custom_agent: det.custom_agent,
                 cwd: pane.current_path.clone(),
                 git_root,
                 model: det.model,
@@ -507,6 +541,7 @@ pub fn classify_panes_with_git_lookup(
                 tmux_target,
                 tmux_label: pane.tmux_label(),
                 agent: AgentKind::Shell,
+                custom_agent: None,
                 cwd: pane.current_path.clone(),
                 git_root,
                 model,
@@ -567,6 +602,7 @@ fn after_two_tokens(s: &str) -> &str {
 
 struct DetectedAgent {
     agent: AgentKind,
+    custom_agent: Option<String>,
     model: Option<String>,
     effort: Option<String>,
     pid: Option<u32>,
@@ -652,7 +688,11 @@ fn unquote_shell_words(s: &str) -> Vec<String> {
     out
 }
 
-fn parse_suspend_waiter_cmdline(args: &str, pid: u32) -> Option<DetectedAgent> {
+fn parse_suspend_waiter_cmdline(
+    args: &str,
+    pid: u32,
+    custom_agents: &[CustomProcessMatcher],
+) -> Option<DetectedAgent> {
     if !is_starfane_waiter_cmdline(args) {
         return None;
     }
@@ -663,24 +703,29 @@ fn parse_suspend_waiter_cmdline(args: &str, pid: u32) -> Option<DetectedAgent> {
         return None;
     }
     let normalized = words.join(" ");
-    let agent = classify_cmdline(&normalized)?;
-    let model = extract_model_flag(&normalized);
-    let effort = extract_effort_flag(agent, &normalized);
-    let codex_resume_id = extract_cli_resume_id(agent, &normalized);
-    Some(DetectedAgent {
-        agent,
-        model,
-        effort,
-        pid: Some(pid),
-        codex_resume_id,
-        suspended_waiter: true,
-    })
+    if let Some(agent) = classify_cmdline(&normalized) {
+        let model = extract_model_flag(&normalized);
+        let effort = extract_effort_flag(agent, &normalized);
+        let codex_resume_id = extract_cli_resume_id(agent, &normalized);
+        return Some(DetectedAgent {
+            agent,
+            custom_agent: None,
+            model,
+            effort,
+            pid: Some(pid),
+            codex_resume_id,
+            suspended_waiter: true,
+        });
+    }
+    let matcher = classify_custom_words(&words, custom_agents)?;
+    Some(build_custom_detected(matcher, &words, Some(pid), true))
 }
 
 fn detect_pane_agent(
     pane: &PaneInfo,
     by_pid: &HashMap<u32, String>,
     children: &HashMap<u32, Vec<u32>>,
+    custom_agents: &[CustomProcessMatcher],
 ) -> Option<DetectedAgent> {
     // BFS over pane_pid and descendants up to depth 3 so shells wrapping agent CLIs are detected,
     // while avoiding deep grandchildren such as `starfane mcp --agent agy`.
@@ -689,7 +734,7 @@ fn detect_pane_agent(
 
     while let Some((pid, depth)) = queue.pop_front() {
         if let Some(args) = by_pid.get(&pid) {
-            if let Some(waiter_det) = parse_suspend_waiter_cmdline(args, pid) {
+            if let Some(waiter_det) = parse_suspend_waiter_cmdline(args, pid, custom_agents) {
                 return Some(waiter_det);
             }
             if let Some(agent) = classify_cmdline(args) {
@@ -698,12 +743,19 @@ fn detect_pane_agent(
                 let codex_resume_id = extract_cli_resume_id(agent, args);
                 return Some(DetectedAgent {
                     agent,
+                    custom_agent: None,
                     model,
                     effort,
                     pid: Some(pid),
                     codex_resume_id,
                     suspended_waiter: false,
                 });
+            }
+            if !custom_agents.is_empty() {
+                let words = unquote_shell_words(args);
+                if let Some(matcher) = classify_custom_words(&words, custom_agents) {
+                    return Some(build_custom_detected(matcher, &words, Some(pid), false));
+                }
             }
         }
         if depth < 3 {
@@ -724,6 +776,7 @@ fn detect_pane_agent(
         let codex_resume_id = extract_cli_resume_id(agent, cmd);
         return Some(DetectedAgent {
             agent,
+            custom_agent: None,
             model,
             effort,
             pid: None,
@@ -734,6 +787,7 @@ fn detect_pane_agent(
     if let Some(agent) = classify_command_name(cmd) {
         return Some(DetectedAgent {
             agent,
+            custom_agent: None,
             model: None,
             effort: None,
             pid: None,
@@ -744,6 +798,7 @@ fn detect_pane_agent(
     if looks_like_claude_version(cmd) {
         return Some(DetectedAgent {
             agent: AgentKind::Claude,
+            custom_agent: None,
             model: None,
             effort: None,
             pid: None,
@@ -751,7 +806,125 @@ fn detect_pane_agent(
             suspended_waiter: false,
         });
     }
+    if !custom_agents.is_empty() {
+        let words = unquote_shell_words(cmd);
+        if let Some(matcher) = classify_custom_words(&words, custom_agents) {
+            return Some(build_custom_detected(matcher, &words, None, false));
+        }
+    }
     None
+}
+
+fn classify_custom_words<'a>(
+    words: &[String],
+    custom_agents: &'a [CustomProcessMatcher],
+) -> Option<&'a CustomProcessMatcher> {
+    let first = words.first()?.as_str();
+    let base = first
+        .rsplit('/')
+        .next()
+        .unwrap_or(first)
+        .to_ascii_lowercase();
+    if base == "starfane" || base == "baton" {
+        return None;
+    }
+    for m in custom_agents {
+        if m.process_names
+            .iter()
+            .any(|p| p.trim().eq_ignore_ascii_case(&base))
+        {
+            return Some(m);
+        }
+    }
+    // Python / Node wrapper scripts (e.g. `/usr/bin/python3 /opt/homebrew/bin/aider --model ...`)
+    if matches!(
+        base.as_str(),
+        "node" | "python" | "python3" | "bun" | "deno"
+    ) {
+        for arg in words.iter().skip(1) {
+            if arg.starts_with('-') {
+                continue;
+            }
+            let sbase = arg
+                .rsplit('/')
+                .next()
+                .unwrap_or(arg.as_str())
+                .trim_end_matches(".js")
+                .trim_end_matches(".mjs")
+                .trim_end_matches(".py")
+                .to_ascii_lowercase();
+            for m in custom_agents {
+                if m.process_names
+                    .iter()
+                    .any(|p| p.trim().eq_ignore_ascii_case(&sbase))
+                {
+                    return Some(m);
+                }
+            }
+            break;
+        }
+    }
+    None
+}
+
+fn extract_custom_flag_from_words(words: &[String], flag: &str) -> Option<String> {
+    let f = flag.trim().trim_end_matches('=');
+    if f.is_empty() {
+        return None;
+    }
+    let eq_prefix = format!("{f}=");
+    let mut i = 1;
+    while i < words.len() {
+        let tok = words[i].as_str();
+        if let Some(val) = tok.strip_prefix(&eq_prefix) {
+            let v = val.trim();
+            if !v.is_empty() && !v.starts_with('-') && !v.chars().any(char::is_control) {
+                return Some(v.to_string());
+            }
+        } else if tok == f {
+            if let Some(next) = words.get(i + 1) {
+                let v = next.trim();
+                if !v.is_empty() && !v.starts_with('-') && !v.chars().any(char::is_control) {
+                    return Some(v.to_string());
+                }
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn build_custom_detected(
+    matcher: &CustomProcessMatcher,
+    words: &[String],
+    pid: Option<u32>,
+    suspended_waiter: bool,
+) -> DetectedAgent {
+    let joined = words.join(" ");
+    let model = matcher
+        .model_flag
+        .as_deref()
+        .and_then(|f| extract_custom_flag_from_words(words, f))
+        .or_else(|| extract_model_flag(&joined));
+    let effort = matcher
+        .effort_flag
+        .as_deref()
+        .and_then(|f| extract_custom_flag_from_words(words, f))
+        .map(|s| s.to_ascii_lowercase());
+    let codex_resume_id = matcher
+        .resume_flag
+        .as_deref()
+        .and_then(|f| extract_custom_flag_from_words(words, f))
+        .filter(|v| v.chars().count() <= 128 && !v.chars().any(char::is_whitespace));
+    DetectedAgent {
+        agent: AgentKind::Claude,
+        custom_agent: Some(matcher.id.clone()),
+        model,
+        effort,
+        pid,
+        codex_resume_id,
+        suspended_waiter,
+    }
 }
 
 fn is_valid_cli_resume_id(cand: &str) -> bool {
@@ -1170,7 +1343,7 @@ mod tests {
         assert!(extract_cli_resume_id(AgentKind::Codex, "codex resume 01a1").is_none());
 
         let waiter_cmd = "/bin/sh -lc printf '\\n[starfane] %s 会话已休眠 (ID: %s)\\n> ' 'AGY' '66fac8b3'; while IFS= read -r _sf_key; do case \"$_sf_key\" in s|S) exec \"${SHELL:-/bin/sh}\" -l ;; *) exec '/Users/wujie/.local/bin/agy' '--resume' '66fac8b3-93ac-4c7d-814c-b79bb0ec9c28' '--model' 'gemini-4-neon-high' '--effort' 'high' ;; esac; done";
-        let waiter_det = parse_suspend_waiter_cmdline(waiter_cmd, 4242).unwrap();
+        let waiter_det = parse_suspend_waiter_cmdline(waiter_cmd, 4242, &[]).unwrap();
         assert_eq!(waiter_det.agent, AgentKind::Agy);
         assert!(waiter_det.suspended_waiter);
         assert_eq!(
@@ -1179,6 +1352,64 @@ mod tests {
         );
         assert_eq!(waiter_det.model.as_deref(), Some("gemini-4-neon-high"));
         assert_eq!(waiter_det.effort.as_deref(), Some("high"));
+    }
+
+    #[test]
+    fn discovers_custom_cli_processes_wrappers_and_suspended_waiters() {
+        let matchers = vec![
+            CustomProcessMatcher {
+                id: "opencode".into(),
+                process_names: vec!["opencode".into()],
+                model_flag: Some("--model".into()),
+                effort_flag: None,
+                resume_flag: Some("--session".into()),
+            },
+            CustomProcessMatcher {
+                id: "aider".into(),
+                process_names: vec!["aider".into()],
+                model_flag: Some("--model".into()),
+                effort_flag: Some("--reasoning-effort".into()),
+                resume_flag: Some("--chat-history-file".into()),
+            },
+        ];
+
+        let panes = vec![
+            mk_pane("%51", "dev", 1, 0, 5001, "opencode", "/tmp"),
+            mk_pane("%52", "dev", 2, 0, 5010, "python3", "/tmp"),
+            mk_pane("%53", "dev", 3, 0, 5020, "sh", "/tmp"),
+        ];
+        let ps = "\
+5001    1 /bin/zsh
+5002 5001 /usr/local/bin/opencode --model=anthropic/claude-sonnet --session ses_live_88
+5010    1 /bin/zsh
+5011 5010 /opt/homebrew/bin/python3 /opt/homebrew/bin/aider --model deepseek/deepseek-chat --reasoning-effort high --chat-history-file .aider.session1.md
+5020    1 /bin/sh -lc printf '\\n[starfane] %s 会话已休眠 (ID: %s)\\n> ' 'OpenCode' 'ses_wait_99'; while IFS= read -r _sf_key; do case \"$_sf_key\" in s|S) exec \"${SHELL:-/bin/sh}\" -l ;; *) exec 'opencode' '--session' 'ses_wait_99' '--model' 'gpt-5' ;; esac; done
+";
+
+        let found =
+            classify_panes_with_custom(&panes, ps, DiscoverOptions::default(), false, &matchers);
+        assert_eq!(found.len(), 3);
+
+        assert_eq!(found[0].pane_id.as_str(), "%51");
+        assert_eq!(found[0].custom_agent.as_deref(), Some("opencode"));
+        assert_eq!(found[0].model.as_deref(), Some("anthropic/claude-sonnet"));
+        assert_eq!(found[0].codex_resume_id.as_deref(), Some("ses_live_88"));
+        assert!(!found[0].suspended_waiter);
+
+        assert_eq!(found[1].pane_id.as_str(), "%52");
+        assert_eq!(found[1].custom_agent.as_deref(), Some("aider"));
+        assert_eq!(found[1].model.as_deref(), Some("deepseek/deepseek-chat"));
+        assert_eq!(found[1].effort.as_deref(), Some("high"));
+        assert_eq!(
+            found[1].codex_resume_id.as_deref(),
+            Some(".aider.session1.md")
+        );
+
+        assert_eq!(found[2].pane_id.as_str(), "%53");
+        assert_eq!(found[2].custom_agent.as_deref(), Some("opencode"));
+        assert!(found[2].suspended_waiter);
+        assert_eq!(found[2].codex_resume_id.as_deref(), Some("ses_wait_99"));
+        assert_eq!(found[2].model.as_deref(), Some("gpt-5"));
     }
 
     #[test]

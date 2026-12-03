@@ -477,6 +477,7 @@ fn all_41_fixtures_are_covered_and_normalized_accurately() {
         let req = EmitRequest {
             v: PROTO_VERSION,
             agent: case.agent,
+            custom_agent: None,
             hook_event: None,
             payload,
             env: env.clone(),

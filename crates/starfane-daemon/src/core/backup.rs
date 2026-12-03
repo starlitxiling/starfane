@@ -1839,6 +1839,7 @@ exit 1
                 SessionRecord {
                     session_id: SessionId::new("mac-xiling:agy-conv-1"),
                     agent: AgentKind::Agy,
+                    custom_agent: None,
                     pane: Some(PaneId::new("mac-xiling:%12")),
                     pane_resolution: PaneResolution::Env,
                     cwd: Some("/srv/repo".into()),
@@ -1876,6 +1877,7 @@ exit 1
                 SessionRecord {
                     session_id: SessionId::new("mac-xiling:tmux-%13"),
                     agent: AgentKind::Claude,
+                    custom_agent: None,
                     pane: Some(PaneId::new("mac-xiling:%13")),
                     pane_resolution: PaneResolution::Env,
                     cwd: Some("/srv/repo".into()),

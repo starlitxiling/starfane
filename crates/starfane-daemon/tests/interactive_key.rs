@@ -307,6 +307,7 @@ async fn validation_auth_and_session_guards_reject_invalid_requests() {
     core.ingest(EmitRequest {
         v: 1,
         agent: AgentKind::Claude,
+        custom_agent: None,
         hook_event: Some("PermissionRequest".into()),
         payload: json!({
             "session_id": "s-live",
@@ -325,6 +326,7 @@ async fn validation_auth_and_session_guards_reject_invalid_requests() {
     core.ingest(EmitRequest {
         v: 1,
         agent: AgentKind::Claude,
+        custom_agent: None,
         hook_event: Some("Stop".into()),
         payload: json!({
             "session_id": "s-no-pane",
@@ -338,6 +340,7 @@ async fn validation_auth_and_session_guards_reject_invalid_requests() {
     core.ingest(EmitRequest {
         v: 1,
         agent: AgentKind::Claude,
+        custom_agent: None,
         hook_event: Some("SubagentStart".into()),
         payload: json!({
             "session_id": "s-live",
@@ -569,6 +572,7 @@ async fn local_sandbox_tmux_delivers_menu_keys_cancels_copy_mode_and_selects_opt
     core.ingest(EmitRequest {
         v: 1,
         agent: AgentKind::Claude,
+        custom_agent: None,
         hook_event: Some("PermissionRequest".into()),
         payload: json!({
             "session_id": "s-menu-local",
@@ -1033,6 +1037,7 @@ async fn peer_daemon_node_provider_proxies_send_key_over_http() {
         .ingest(EmitRequest {
             v: 1,
             agent: AgentKind::Claude,
+            custom_agent: None,
             hook_event: Some("PermissionRequest".into()),
             payload: json!({
                 "session_id": "peer-cl-1",

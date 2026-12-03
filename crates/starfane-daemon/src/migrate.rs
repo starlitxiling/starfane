@@ -1589,6 +1589,7 @@ impl HostEndpoint {
         let prefix = match cfg.kind {
             NodeKindConfig::Ssh => "cm",
             NodeKindConfig::Peer => "cm-peer",
+            NodeKindConfig::Bridge => "cm-bridge",
         };
         let control_path = state_dir
             .join("ssh-cm")
@@ -4509,6 +4510,7 @@ async fn launch_native_target(
             let rec = SessionRecord {
                 session_id: sid.clone(),
                 agent,
+                custom_agent: None,
                 pane: Some(pane.clone()),
                 pane_resolution: PaneResolution::Env,
                 cwd: Some(target_dir.to_string()),
@@ -4730,6 +4732,7 @@ printf 'SPAWN_OUT=%s\n' "$OUT"
             let rec = SessionRecord {
                 session_id: qualified_sid.clone(),
                 agent,
+                custom_agent: None,
                 pane: Some(qualified_pane.clone()),
                 pane_resolution: PaneResolution::Env,
                 cwd: Some(target_dir.to_string()),
@@ -5599,6 +5602,7 @@ mod tests {
                 SessionRecord {
                     session_id: sid.clone(),
                     agent: AgentKind::Claude,
+                    custom_agent: None,
                     pane: Some(PaneId::new("%9")),
                     pane_resolution: PaneResolution::Env,
                     cwd: Some(src_dir.to_string_lossy().into_owned()),

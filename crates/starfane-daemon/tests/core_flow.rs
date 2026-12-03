@@ -72,6 +72,7 @@ fn emit(agent: AgentKind, pane: &str, payload: serde_json::Value) -> EmitRequest
     EmitRequest {
         v: 1,
         agent,
+        custom_agent: None,
         hook_event: None,
         payload,
         env: EnvCtx {

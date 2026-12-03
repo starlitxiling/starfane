@@ -46,12 +46,13 @@ pub(crate) fn is_codex_memory_task(
 
 impl Core {
     pub async fn ingest(&self, req: EmitRequest) {
-        let ev = match starfane_adapters::normalize_request(&req) {
+        let custom_specs = self.inner.cfg.resolved_custom_agents();
+        let ev = match starfane_adapters::normalize_request_with_custom(&req, &custom_specs) {
             Ok(ev) => ev,
             Err(e) => {
                 log::warn!(
                     "dropping {} hook {:?}: {e}",
-                    req.agent,
+                    req.custom_agent.as_deref().unwrap_or(req.agent.as_str()),
                     req.event_name().unwrap_or("?")
                 );
                 return;
@@ -340,14 +341,18 @@ fn new_record(
     resolution: PaneResolution,
     git_root: Option<String>,
 ) -> SessionRecord {
-    let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
-    let effort = super::metrics::infer_session_effort(
-        ev.agent,
-        ev.model.as_deref(),
-        None,
-        None,
-        home.as_deref(),
-    );
+    let effort = if ev.custom_agent.is_some() {
+        None
+    } else {
+        let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+        super::metrics::infer_session_effort(
+            ev.agent,
+            ev.model.as_deref(),
+            None,
+            None,
+            home.as_deref(),
+        )
+    };
     let mux_kind = pane.as_ref().map(|p| {
         if p.as_str().starts_with("zj:") {
             "zellij".to_string()
@@ -358,6 +363,7 @@ fn new_record(
     SessionRecord {
         session_id,
         agent: ev.agent,
+        custom_agent: ev.custom_agent.clone(),
         pane,
         pane_resolution: resolution,
         cwd: ev.cwd.clone(),
@@ -422,6 +428,9 @@ fn touch(rec: &mut SessionRecord, ev: &NormalizedEvent, next: SessionState) {
     }
     rec.last_event_id = Some(ev.id.clone());
     rec.last_event_ms = ev.ts_ms;
+    if ev.custom_agent.is_some() {
+        rec.custom_agent = ev.custom_agent.clone();
+    }
     if let Some(m) = &ev.detail.last_message {
         let cleaned = super::transcript::strip_codex_internal_tags(m);
         if !cleaned.is_empty() {
@@ -929,6 +938,7 @@ mod tests {
             id: EventId::new(format!("E-{ts_ms}")),
             ts_ms,
             agent: AgentKind::Agy,
+            custom_agent: None,
             kind: EventKind::TurnComplete,
             confidence: Confidence::Exact,
             session_id: SessionId::new(session_id),
@@ -954,6 +964,7 @@ mod tests {
             SessionRecord {
                 session_id: SessionId::new("767462d7-ghost"),
                 agent: AgentKind::Agy,
+                custom_agent: None,
                 pane: Some(pane.clone()),
                 pane_resolution: PaneResolution::CwdMatch,
                 cwd: Some("/Users/demo".into()),
@@ -1227,6 +1238,7 @@ mod tests {
             id: EventId::new(format!("E-{ts_ms}")),
             ts_ms,
             agent: AgentKind::Codex,
+            custom_agent: None,
             kind,
             confidence: Confidence::Exact,
             session_id: SessionId::new(sid),

@@ -68,6 +68,17 @@ pub fn socket_path() -> PathBuf {
 pub fn config_path() -> PathBuf {
     config_path_with(&env_get)
 }
+/// `<config_dir>/adapters/` (`~/.config/starfane/adapters/`) — declarative external CLI adapter TOMLs.
+pub fn adapters_dir_for_config(config_file: &Path) -> PathBuf {
+    config_file
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join("adapters")
+}
+/// Default `~/.config/starfane/adapters/` directory resolved from process environment.
+pub fn adapters_dir() -> PathBuf {
+    adapters_dir_for_config(&config_path())
+}
 /// `<state>/spool/` — emit fallback JSONL files.
 pub fn spool_dir() -> PathBuf {
     state_dir().join("spool")

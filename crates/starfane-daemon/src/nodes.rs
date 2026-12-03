@@ -97,11 +97,11 @@ const WATCH_DIGEST_IDLE_MS: u64 = 3_000;
 const WATCH_MAX_LINE_KEEP_BYTES: usize = 4 * 1024;
 
 /// Remote non-interactive `$PATH` + UTF-8 locale bootstrap prepended to SSH POSIX `/bin/sh` scripts.
-use starfane_tmux::REMOTE_SHELL_ENV_BOOTSTRAP as REMOTE_PATH_BOOTSTRAP;
+pub(crate) use starfane_tmux::REMOTE_SHELL_ENV_BOOTSTRAP as REMOTE_PATH_BOOTSTRAP;
 
 /// Portable POSIX `stat` wrapper honoring `SF_STAT_MODE` (`bsd` / `gnu`) detected once by
 /// `PersistentSshConduit` (falling back cleanly to auto-detect on one-shot `SshExec`).
-const REMOTE_SF_STAT_FN: &str = r#"if [ -z "${SF_STAT_MODE:-}" ]; then
+pub(crate) const REMOTE_SF_STAT_FN: &str = r#"if [ -z "${SF_STAT_MODE:-}" ]; then
   if stat -c '%s' / >/dev/null 2>&1; then SF_STAT_MODE=gnu
   elif stat -f '%z' / >/dev/null 2>&1; then SF_STAT_MODE=bsd
   else SF_STAT_MODE=unknown; fi
@@ -141,7 +141,7 @@ pub struct LocalMuxPool {
 impl LocalMuxPool {
     pub fn new(tmux: Tmux, zellij_bin: PathBuf, zellij_enabled: bool) -> Self {
         let zellij = if zellij_enabled {
-            let z = ZellijMux::new(zellij_bin);
+            let z = ZellijMux::new(zellij_bin).with_custom_agents(tmux.custom_agents().to_vec());
             if z.available() {
                 log::info!("zellij multiplexer detected ({:?})", z.version());
                 Some(z)
@@ -893,6 +893,14 @@ pub fn build_remote_providers_with_transcript_cache(
             NodeKindConfig::Peer => {
                 Arc::new(PeerDaemonNodeProvider::with_state_dir(cfg, state_dir))
             }
+            NodeKindConfig::Bridge => {
+                Arc::new(crate::bridge_node::BridgeNodeProvider::with_shared_caches(
+                    cfg,
+                    state_dir,
+                    shared_mirror.clone(),
+                    transcript_index.clone(),
+                ))
+            }
         };
         map.insert(host_id, provider);
     }
@@ -904,59 +912,59 @@ pub fn build_remote_providers_with_transcript_cache(
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone)]
-struct SshTailCacheEntry {
-    history_size: u32,
-    cursor_x: u32,
-    cursor_y: u32,
-    in_mode: bool,
-    current_command: String,
-    agent_pid: Option<u32>,
-    tail: String,
+pub(crate) struct SshTailCacheEntry {
+    pub(crate) history_size: u32,
+    pub(crate) cursor_x: u32,
+    pub(crate) cursor_y: u32,
+    pub(crate) in_mode: bool,
+    pub(crate) current_command: String,
+    pub(crate) agent_pid: Option<u32>,
+    pub(crate) tail: String,
 }
 
 #[derive(Debug, Clone)]
-struct SshPaneWatch {
-    last_hash: u64,
-    stable_ticks: u32,
-    state: SessionState,
-    state_since_ms: u64,
-    last_event_ms: u64,
-    last_error: Option<String>,
+pub(crate) struct SshPaneWatch {
+    pub(crate) last_hash: u64,
+    pub(crate) stable_ticks: u32,
+    pub(crate) state: SessionState,
+    pub(crate) state_since_ms: u64,
+    pub(crate) last_event_ms: u64,
+    pub(crate) last_error: Option<String>,
 }
 
 #[derive(Debug, Clone)]
-struct SshSpawnedPaneMeta {
-    remote_spawned_at_ms: u64,
-    hub_spawned_at_ms: u64,
-    agent: AgentKind,
-    cwd: String,
-    git_root: Option<String>,
-    tmux_target: String,
-    tmux_label: String,
-    model: Option<String>,
-    effort: Option<String>,
+pub(crate) struct SshSpawnedPaneMeta {
+    pub(crate) remote_spawned_at_ms: u64,
+    pub(crate) hub_spawned_at_ms: u64,
+    pub(crate) agent: AgentKind,
+    pub(crate) cwd: String,
+    pub(crate) git_root: Option<String>,
+    pub(crate) tmux_target: String,
+    pub(crate) tmux_label: String,
+    pub(crate) model: Option<String>,
+    pub(crate) effort: Option<String>,
 }
 
 #[derive(Debug, Clone)]
-struct ResolvedRemoteTranscript {
-    path: String,
-    external_id: Option<String>,
-    authoritative: bool,
+pub(crate) struct ResolvedRemoteTranscript {
+    pub(crate) path: String,
+    pub(crate) external_id: Option<String>,
+    pub(crate) authoritative: bool,
     /// Non-`None` when bound via Codex live bottom status-bar title (`extract_codex_status_title`).
     /// Used to detect interactive `/resume` thread switches or `/new` blank prompts on later ticks.
-    title_hint: Option<String>,
-    last_stat: Option<RemoteFileStat>,
-    metrics: Option<SessionMetrics>,
-    model: Option<String>,
-    effort: Option<String>,
+    pub(crate) title_hint: Option<String>,
+    pub(crate) last_stat: Option<RemoteFileStat>,
+    pub(crate) metrics: Option<SessionMetrics>,
+    pub(crate) model: Option<String>,
+    pub(crate) effort: Option<String>,
 }
 
 #[derive(Debug, Clone)]
-struct RemoteSessionLookup {
-    agent: AgentKind,
-    remote_path: String,
-    latest_stat: Option<RemoteFileStat>,
-    metrics: Option<SessionMetrics>,
+pub(crate) struct RemoteSessionLookup {
+    pub(crate) agent: AgentKind,
+    pub(crate) remote_path: String,
+    pub(crate) latest_stat: Option<RemoteFileStat>,
+    pub(crate) metrics: Option<SessionMetrics>,
 }
 
 #[derive(Debug, Clone)]
@@ -1009,41 +1017,41 @@ struct RemoteAgyChildRow {
 }
 
 #[derive(Debug, Default)]
-struct SshDiscoveryState {
-    remote_home: Option<String>,
+pub(crate) struct SshDiscoveryState {
+    pub(crate) remote_home: Option<String>,
     /// Monotonic discovery tick counter used to stagger active-pane verification captures.
-    discover_tick: u64,
+    pub(crate) discover_tick: u64,
     /// OS process birth timestamps strictly in the **Remote Host Clock Domain** (`remote_now_ms - etime`).
     pid_birth_remote_ms: HashMap<u32, u64>,
     /// Cached AGY presence locks keyed by live remote `pid -> (birth_remote_s, lock_uuids)` so
     /// macOS `lsof -p` runs once per AGY process lifetime (invalidated on PID death or birth skew).
     resolved_agy_locks: HashMap<u32, (u64, Vec<String>)>,
-    pane_agent_pid: HashMap<PaneId, u32>,
-    pane_agent: HashMap<PaneId, AgentKind>,
-    pane_first_seen_remote_ms: HashMap<PaneId, u64>,
-    pane_birth_remote_ms: HashMap<PaneId, u64>,
-    spawned_panes: HashMap<PaneId, SshSpawnedPaneMeta>,
-    tail_cache: HashMap<PaneId, SshTailCacheEntry>,
-    pane_watch: HashMap<PaneId, SshPaneWatch>,
-    resolved_by_pane: HashMap<PaneId, ResolvedRemoteTranscript>,
+    pub(crate) pane_agent_pid: HashMap<PaneId, u32>,
+    pub(crate) pane_agent: HashMap<PaneId, AgentKind>,
+    pub(crate) pane_first_seen_remote_ms: HashMap<PaneId, u64>,
+    pub(crate) pane_birth_remote_ms: HashMap<PaneId, u64>,
+    pub(crate) spawned_panes: HashMap<PaneId, SshSpawnedPaneMeta>,
+    pub(crate) tail_cache: HashMap<PaneId, SshTailCacheEntry>,
+    pub(crate) pane_watch: HashMap<PaneId, SshPaneWatch>,
+    pub(crate) resolved_by_pane: HashMap<PaneId, ResolvedRemoteTranscript>,
     /// Lookup from unqualified remote `SessionId` (`tmux-%N`, subagent conv id, etc.) -> remote transcript info.
-    session_lookup: HashMap<SessionId, RemoteSessionLookup>,
+    pub(crate) session_lookup: HashMap<SessionId, RemoteSessionLookup>,
     /// Cached remote SQLite DB signatures & rows to skip re-running `sqlite3` on unchanged DBs.
-    agy_db_sig: Option<String>,
+    pub(crate) agy_db_sig: Option<String>,
     agy_roots: Vec<RemoteAgyRootRow>,
     agy_children: Vec<RemoteAgyChildRow>,
-    codex_db_sig: Option<String>,
+    pub(crate) codex_db_sig: Option<String>,
     codex_threads: Vec<RemoteCodexThreadRow>,
     /// Brief tombstone set populated on `close_pane` so an in-flight `sync` cannot re-insert a closed pane.
-    recently_closed_panes: HashMap<PaneId, u64>,
+    pub(crate) recently_closed_panes: HashMap<PaneId, u64>,
     /// Latest stat map from `__SF_SEC_TR_STATS__`.
-    latest_tr_stats: HashMap<String, RemoteFileStat>,
+    pub(crate) latest_tr_stats: HashMap<String, RemoteFileStat>,
     /// Latest complete session snapshot for fast targeted `sync_dirty_panes` patching.
-    last_sessions: Vec<SessionRecord>,
+    pub(crate) last_sessions: Vec<SessionRecord>,
     /// Last emitted transcript watermark per qualified session id (for `DaemonEvent::Output` deltas).
-    last_emitted_watermarks: HashMap<SessionId, TranscriptWatermark>,
+    pub(crate) last_emitted_watermarks: HashMap<SessionId, TranscriptWatermark>,
     /// Last emitted live-tail content hash per local pane id (for `DaemonEvent::Output` `live_tail` updates).
-    last_emitted_tail_hash: HashMap<PaneId, u64>,
+    pub(crate) last_emitted_tail_hash: HashMap<PaneId, u64>,
 }
 
 fn pane_numeric_id(pane: &PaneId) -> u64 {
@@ -1055,7 +1063,7 @@ fn pane_numeric_id(pane: &PaneId) -> u64 {
 
 impl SshDiscoveryState {
     /// Evict per-pane discovery/tail caches without inserting a close tombstone (for live suspend/wake).
-    fn clear_pane_cache(&mut self, local_pane: &PaneId) {
+    pub(crate) fn clear_pane_cache(&mut self, local_pane: &PaneId) {
         self.pane_agent_pid.remove(local_pane);
         self.pane_agent.remove(local_pane);
         self.pane_first_seen_remote_ms.remove(local_pane);
@@ -1096,7 +1104,7 @@ impl SshDiscoveryState {
             .retain(|s| !evicted_sids.contains(&s.session_id));
     }
 
-    fn evict_pane(&mut self, local_pane: &PaneId, now_hub_ms: u64) {
+    pub(crate) fn evict_pane(&mut self, local_pane: &PaneId, now_hub_ms: u64) {
         self.clear_pane_cache(local_pane);
         self.recently_closed_panes
             .insert(local_pane.clone(), now_hub_ms);
@@ -1107,7 +1115,7 @@ impl SshDiscoveryState {
     ///   never suffer a synchronized `TAIL_CACHE_MAX_TICKS` expiry cliff (**0 captures when idle**).
     /// - Active (`Working`/`Starting`/`Needs*`) panes stagger verification via
     ///   `(pane_num + discover_tick) % 4 == 0` so at most 1/4 verify on any given tick.
-    fn cached_tail_fingerprints(&self, tick: u64) -> Vec<String> {
+    pub(crate) fn cached_tail_fingerprints(&self, tick: u64) -> Vec<String> {
         self.tail_cache
             .iter()
             .filter(|(pane, entry)| {
@@ -1141,7 +1149,7 @@ impl SshDiscoveryState {
     }
 
     /// Already-resolved live AGY `(pid, birth_remote_s)` pairs so `lsof -p` runs once per AGY PID.
-    fn resolved_agy_pid_births(&self) -> Vec<(u32, u64)> {
+    pub(crate) fn resolved_agy_pid_births(&self) -> Vec<(u32, u64)> {
         let mut out: Vec<(u32, u64)> = self
             .resolved_agy_locks
             .iter()
@@ -1154,7 +1162,7 @@ impl SshDiscoveryState {
 
     /// Panes that should still be tail-captured even if `include_shell_panes == false`
     /// (e.g. freshly spawned panes within startup grace).
-    fn force_capture_panes(&self, now_hub_ms: u64) -> Vec<String> {
+    pub(crate) fn force_capture_panes(&self, now_hub_ms: u64) -> Vec<String> {
         self.spawned_panes
             .iter()
             .filter(|(_, m)| now_hub_ms.saturating_sub(m.hub_spawned_at_ms) < LEGACY_SPAWN_GRACE_MS)
@@ -1164,7 +1172,7 @@ impl SshDiscoveryState {
 
     /// Select up to `SSH_HOT_CURSOR_MAX` (6) active/`Working` sessions' `(remote_path, ino, synced_offset)`
     /// for inline `<= 64 KiB` hot delta delivery inside `compound_discover_script_v3`.
-    fn hot_transcript_cursors(
+    pub(crate) fn hot_transcript_cursors(
         &self,
         host_id: &HostId,
         mirror: &RemoteTranscriptMirror,
@@ -1228,7 +1236,7 @@ impl SshDiscoveryState {
         })
     }
 
-    fn known_transcript_paths(&self) -> Vec<String> {
+    pub(crate) fn known_transcript_paths(&self) -> Vec<String> {
         let mut seen = HashSet::new();
         let mut paths = Vec::new();
         for r in self.resolved_by_pane.values() {
@@ -1246,17 +1254,17 @@ impl SshDiscoveryState {
 }
 
 #[derive(Debug, Default)]
-struct StagedFileCache {
+pub(crate) struct StagedFileCache {
     entries: HashMap<(String, u64, u64), String>,
     order: VecDeque<(String, u64, u64)>,
 }
 
 impl StagedFileCache {
-    fn get(&self, key: &(String, u64, u64)) -> Option<&str> {
+    pub(crate) fn get(&self, key: &(String, u64, u64)) -> Option<&str> {
         self.entries.get(key).map(String::as_str)
     }
 
-    fn insert(&mut self, key: (String, u64, u64), remote_path: String) {
+    pub(crate) fn insert(&mut self, key: (String, u64, u64), remote_path: String) {
         if let Some(slot) = self.entries.get_mut(&key) {
             *slot = remote_path;
             return;
@@ -1575,7 +1583,7 @@ fn extract_zellij_pane_tab_map_from_json(raw: &str) -> Option<HashMap<String, St
     Some(map)
 }
 
-fn parse_zellij_sessions_into_panes_and_clients(
+pub(crate) fn parse_zellij_sessions_into_panes_and_clients(
     sessions: &[ParsedZellijSessionData],
     now_s: u64,
 ) -> (Vec<PaneInfo>, Vec<ClientInfo>) {
@@ -2006,7 +2014,7 @@ fn same_remote_dir(a: &str, b: &str) -> bool {
     !na.is_empty() && !nb.is_empty() && na == nb
 }
 
-fn hash_tail(text: &str) -> u64 {
+pub(crate) fn hash_tail(text: &str) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     for line in text.lines() {
         let t = line.trim();
@@ -2071,6 +2079,7 @@ fn apply_ssh_pane_tail_watch(
                 id: EventId::new(id::new_id(id::prefix::EVENT)),
                 ts_ms: now_ms,
                 agent,
+                custom_agent: None,
                 kind: ev_kind,
                 confidence: Confidence::Heuristic,
                 session_id: qualified_sid.clone(),
@@ -2178,6 +2187,7 @@ fn apply_ssh_pane_tail_watch(
                 id: EventId::new(id::new_id(id::prefix::EVENT)),
                 ts_ms: now_ms,
                 agent,
+                custom_agent: None,
                 kind: EventKind::Error,
                 confidence: Confidence::Heuristic,
                 session_id: qualified_sid.clone(),
@@ -2218,6 +2228,7 @@ fn apply_ssh_pane_tail_watch(
                     id: EventId::new(id::new_id(id::prefix::EVENT)),
                     ts_ms: now_ms,
                     agent,
+                    custom_agent: None,
                     kind: EventKind::TurnComplete,
                     confidence: Confidence::Heuristic,
                     session_id: qualified_sid.clone(),
@@ -2252,11 +2263,11 @@ fn apply_ssh_pane_tail_watch(
     )
 }
 
-struct SshReconcileResult {
-    sessions: Vec<SessionRecord>,
-    live_pane_ids: HashSet<PaneId>,
-    events: Vec<NormalizedEvent>,
-    need_mirror: Vec<(PaneId, AgentKind, String, Option<RemoteFileStat>)>,
+pub(crate) struct SshReconcileResult {
+    pub(crate) sessions: Vec<SessionRecord>,
+    pub(crate) live_pane_ids: HashSet<PaneId>,
+    pub(crate) events: Vec<NormalizedEvent>,
+    pub(crate) need_mirror: Vec<(PaneId, AgentKind, String, Option<RemoteFileStat>)>,
 }
 
 /// Reconcile a parsed `compound_discover_script_v2` snapshot against `SshDiscoveryState`
@@ -2297,7 +2308,7 @@ fn reconcile_ssh_discovery_v2(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn reconcile_ssh_discovery_inner(
+pub(crate) fn reconcile_ssh_discovery_inner(
     state: &mut SshDiscoveryState,
     host_id: &HostId,
     display_name: &str,
@@ -3013,6 +3024,7 @@ fn reconcile_ssh_discovery_inner(
                     sessions.push(SessionRecord {
                         session_id: qualified_child_sid,
                         agent: AgentKind::Agy,
+                        custom_agent: None,
                         pane: None,
                         pane_resolution: PaneResolution::Unknown,
                         cwd: Some(dp.cwd.clone()),
@@ -3076,6 +3088,7 @@ fn reconcile_ssh_discovery_inner(
         sessions.push(SessionRecord {
             session_id: qualified_sid,
             agent: dp.agent,
+            custom_agent: dp.custom_agent.clone(),
             pane: Some(qualified_pane),
             pane_resolution: PaneResolution::Env,
             cwd: Some(dp.cwd.clone()),
@@ -3138,6 +3151,7 @@ fn reconcile_ssh_discovery_inner(
         sessions.push(SessionRecord {
             session_id: qualified_sid,
             agent: meta.agent,
+            custom_agent: None,
             pane: Some(qualified_pane),
             pane_resolution: PaneResolution::Env,
             cwd: Some(meta.cwd.clone()),
@@ -3818,14 +3832,46 @@ impl SshMuxNodeProvider {
         force_capture_panes: &[String],
         hot_cursors: &[(String, u64, u64)],
     ) -> String {
-        let tmux_cmd = self.tmux_cmd_prefix();
+        build_compound_discover_script_v3(
+            &self.tmux_cmd_prefix(),
+            self.include_shell_panes,
+            self.zellij_enabled,
+            &self.zellij_bin,
+            &self.extra_agent_bin_names(),
+            cached_tail_fps,
+            prev_agy_db_sig,
+            prev_codex_db_sig,
+            known_tr_paths,
+            resolved_agy_pids,
+            force_capture_panes,
+            hot_cursors,
+        )
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_compound_discover_script_v3(
+    tmux_cmd: &str,
+    include_shell_panes: bool,
+    zellij_enabled: bool,
+    zellij_bin: &str,
+    extra_agent_bin_names: &str,
+    cached_tail_fps: &[String],
+    prev_agy_db_sig: Option<&str>,
+    prev_codex_db_sig: Option<&str>,
+    known_tr_paths: &[String],
+    resolved_agy_pids: &[(u32, u64)],
+    force_capture_panes: &[String],
+    hot_cursors: &[(String, u64, u64)],
+) -> String {
+    {
         let pane_fmt = shell_single_quote(starfane_tmux::PANE_FORMAT);
         let prev_agy = shell_single_quote(prev_agy_db_sig.unwrap_or(""));
         let prev_cx = shell_single_quote(prev_codex_db_sig.unwrap_or(""));
-        let include_shells_flag = if self.include_shell_panes { "1" } else { "0" };
-        let zj_enabled_flag = if self.zellij_enabled { "1" } else { "0" };
-        let zj_bin_q = shell_single_quote(&self.zellij_bin);
-        let extra_bins_q = shell_single_quote(&self.extra_agent_bin_names());
+        let include_shells_flag = if include_shell_panes { "1" } else { "0" };
+        let zj_enabled_flag = if zellij_enabled { "1" } else { "0" };
+        let zj_bin_q = shell_single_quote(zellij_bin);
+        let extra_bins_q = shell_single_quote(extra_agent_bin_names);
 
         let skip_agy_str = resolved_agy_pids
             .iter()
@@ -4437,7 +4483,9 @@ fi"#,
             hot_delta_lines = hot_delta_lines,
         )
     }
+}
 
+impl SshMuxNodeProvider {
     /// Build the targeted ~18ms single-RTT script for `sync_dirty_panes`:
     /// captures ONLY the specified dirty panes' metadata + 20-line tails + optional inline `<= 64 KiB`
     /// hot transcript deltas (skipping full `ps`/`sqlite3`/`lsof`).
@@ -6884,6 +6932,7 @@ pub fn parse_ssh_compound_output(
         sessions.push(SessionRecord {
             session_id: qualified_sid,
             agent: dp.agent,
+            custom_agent: dp.custom_agent.clone(),
             pane: Some(qualified_pane),
             pane_resolution: PaneResolution::Env,
             cwd: Some(dp.cwd),
@@ -6924,18 +6973,18 @@ pub fn parse_ssh_compound_output(
 }
 
 #[derive(Debug)]
-struct ParsedPreflight {
-    remote_home: String,
-    lex_cwd: String,
-    canon_cwd: String,
-    git_root: Option<String>,
-    resolved_bin: String,
-    existing_windows: Vec<String>,
-    team_toml: Option<String>,
-    agent_cfg: Option<String>,
+pub(crate) struct ParsedPreflight {
+    pub(crate) remote_home: String,
+    pub(crate) lex_cwd: String,
+    pub(crate) canon_cwd: String,
+    pub(crate) git_root: Option<String>,
+    pub(crate) resolved_bin: String,
+    pub(crate) existing_windows: Vec<String>,
+    pub(crate) team_toml: Option<String>,
+    pub(crate) agent_cfg: Option<String>,
 }
 
-fn parse_spawn_preflight_output(
+pub(crate) fn parse_spawn_preflight_output(
     host_id: &HostId,
     stdout: &str,
 ) -> Result<ParsedPreflight, ApiError> {
@@ -7023,7 +7072,7 @@ fn parse_spawn_preflight_output(
     })
 }
 
-fn resolve_remote_project_arg(
+pub(crate) fn resolve_remote_project_arg(
     project_root: Option<&str>,
     known_host_projects: &[String],
 ) -> Result<String, ApiError> {
@@ -7064,7 +7113,7 @@ fn resolve_remote_project_arg(
     )))
 }
 
-fn build_remote_bare_interactive_cmd(
+pub(crate) fn build_remote_bare_interactive_cmd(
     agent: AgentKind,
     bin: &str,
     cwd: &str,
@@ -7131,7 +7180,7 @@ fn build_remote_bare_interactive_cmd(
     argv
 }
 
-fn has_codex_mcp_env_vars_arg(extra: &[String]) -> bool {
+pub(crate) fn has_codex_mcp_env_vars_arg(extra: &[String]) -> bool {
     let mut it = extra.iter();
     while let Some(arg) = it.next() {
         let a = arg.trim();
@@ -7154,7 +7203,7 @@ fn has_codex_mcp_env_vars_arg(extra: &[String]) -> bool {
     false
 }
 
-fn parse_capture_pane_output(
+pub(crate) fn parse_capture_pane_output(
     host_id: &HostId,
     local_pane: &PaneId,
     req: &CaptureRequest,
@@ -7388,7 +7437,7 @@ fn parse_post_meta(meta: &str) -> Option<(bool, bool, u32)> {
     Some((dead, in_mode, cursor_y))
 }
 
-fn is_ssh_transport_tmux_error(err: &TmuxError) -> bool {
+pub(crate) fn is_ssh_transport_tmux_error(err: &TmuxError) -> bool {
     matches!(
         err,
         TmuxError::Timeout { .. }
@@ -7400,7 +7449,7 @@ fn is_ssh_transport_tmux_error(err: &TmuxError) -> bool {
     )
 }
 
-fn stderr_means_zellij_not_found(stderr: &str) -> bool {
+pub(crate) fn stderr_means_zellij_not_found(stderr: &str) -> bool {
     let lower = stderr.to_ascii_lowercase();
     lower.contains("not found")
         || lower.contains("no such pane")
@@ -7409,7 +7458,7 @@ fn stderr_means_zellij_not_found(stderr: &str) -> bool {
         || lower.contains("does not exist")
 }
 
-fn zellij_suspend_resume_argv(waiter_script: &str) -> Vec<String> {
+pub(crate) fn zellij_suspend_resume_argv(waiter_script: &str) -> Vec<String> {
     let trimmed = waiter_script.trim();
     if let Some((_, tail)) = trimmed.split_once("*) exec ") {
         if let Some(cmd) = tail.strip_suffix(";; esac; done") {
@@ -7430,7 +7479,7 @@ fn zellij_suspend_resume_argv(waiter_script: &str) -> Vec<String> {
     ]
 }
 
-fn validate_tmux_pane_id(pane: &PaneId) -> Result<(), ApiError> {
+pub(crate) fn validate_tmux_pane_id(pane: &PaneId) -> Result<(), ApiError> {
     let s = pane.as_str();
     if s.len() > 1 && s.starts_with('%') && s[1..].bytes().all(|b| b.is_ascii_digit()) {
         Ok(())
@@ -7441,7 +7490,7 @@ fn validate_tmux_pane_id(pane: &PaneId) -> Result<(), ApiError> {
     }
 }
 
-fn validate_stage_filename(raw: &str) -> Result<String, ApiError> {
+pub(crate) fn validate_stage_filename(raw: &str) -> Result<String, ApiError> {
     let name = raw.trim();
     if name.is_empty()
         || name.len() > 128
@@ -7458,7 +7507,7 @@ fn validate_stage_filename(raw: &str) -> Result<String, ApiError> {
     Ok(name.to_string())
 }
 
-fn fnv1a_64(bytes: &[u8]) -> u64 {
+pub(crate) fn fnv1a_64(bytes: &[u8]) -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     for &b in bytes {
         h ^= u64::from(b);
@@ -7891,6 +7940,7 @@ impl NodeProvider for SshMuxNodeProvider {
             let session = SessionRecord {
                 session_id: qualified_sid.clone(),
                 agent: req.agent,
+                custom_agent: None,
                 pane: Some(qualified_pane.clone()),
                 pane_resolution: PaneResolution::Env,
                 cwd: Some(pf.lex_cwd.clone()),
@@ -10111,7 +10161,7 @@ printf 'STATUS:OK\n'
     }
 }
 
-const REMOTE_FILE_READ_PY: &str = r#"import json, os, sys
+pub(crate) const REMOTE_FILE_READ_PY: &str = r#"import json, os, sys
 raw_in = sys.stdin.buffer.read()
 req = json.loads(raw_in.decode("utf-8"))
 target = req.get("path", "")
@@ -10224,7 +10274,10 @@ if chunk:
 sys.stdout.buffer.flush()
 "#;
 
-fn parse_remote_file_read_output(stdout: &[u8], stderr: &str) -> Result<RemoteFileRead, ApiError> {
+pub(crate) fn parse_remote_file_read_output(
+    stdout: &[u8],
+    stderr: &str,
+) -> Result<RemoteFileRead, ApiError> {
     let Some(nl_pos) = stdout.iter().position(|&b| b == b'\n') else {
         let preview = if stderr.trim().is_empty() {
             String::from_utf8_lossy(stdout).trim().to_string()
@@ -10290,7 +10343,11 @@ const SSH_TMUX_CLIENT_FORMAT: &str =
 
 /// Parse output of the lightweight SSH tmux pane+client watch probe.
 /// Fail-closed: returns `true` whenever output is incomplete, errored, or pane cannot be verified.
-fn parse_ssh_watch_probe(stdout: &str, expected_pane: &PaneId, inactive_secs: u64) -> bool {
+pub(crate) fn parse_ssh_watch_probe(
+    stdout: &str,
+    expected_pane: &PaneId,
+    inactive_secs: u64,
+) -> bool {
     use crate::core::quota::extract_delimited_section;
 
     let Some(now_sec) =
@@ -10836,6 +10893,7 @@ impl NodeProvider for PeerDaemonNodeProvider {
             let session = SessionRecord {
                 session_id: qualified_sid,
                 agent: req.agent,
+                custom_agent: None,
                 pane: qualified_pane,
                 pane_resolution: PaneResolution::Env,
                 cwd: data.get("cwd").and_then(Value::as_str).map(str::to_string),
@@ -11558,7 +11616,7 @@ fn decode_chunked(mut src: &[u8]) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
-fn encode_base64(input: &[u8]) -> String {
+pub(crate) fn encode_base64(input: &[u8]) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
     for chunk in input.chunks(3) {
@@ -13231,6 +13289,7 @@ EOF
                 session: SessionRecord {
                     session_id: SessionId::new("other-host:tmux-%9"),
                     agent: AgentKind::Claude,
+                    custom_agent: None,
                     pane: Some(PaneId::new("other-host:%9")),
                     pane_resolution: PaneResolution::Env,
                     cwd: None,

@@ -203,6 +203,7 @@ fn state_snapshot_and_sse_roundtrip() {
     let session = SessionRecord {
         session_id: SessionId::new("root/a1"),
         agent: AgentKind::Claude,
+        custom_agent: None,
         pane: Some(PaneId::new("%2")),
         pane_resolution: PaneResolution::Env,
         cwd: Some("/repo".into()),
@@ -356,6 +357,7 @@ fn emit_request_with_raw_payload() {
     let e = EmitRequest {
         v: 1,
         agent: AgentKind::Claude,
+        custom_agent: None,
         hook_event: Some("Stop".into()),
         payload: json!({"_raw": "not json"}),
         env: EnvCtx {

@@ -179,6 +179,9 @@ pub struct NormalizedEvent {
     pub id: EventId,
     pub ts_ms: u64,
     pub agent: AgentKind,
+    /// Set when normalized from a declarative custom external CLI adapter (`[[custom_agents]]`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_agent: Option<String>,
     pub kind: EventKind,
     pub confidence: Confidence,
     /// Root session: claude/codex `session_id`, agy `conversationId`.
@@ -247,6 +250,7 @@ mod tests {
             id: EventId::new("E-1"),
             ts_ms: 1,
             agent: AgentKind::Claude,
+            custom_agent: None,
             kind: EventKind::NeedsPermission,
             confidence: Confidence::Exact,
             session_id: SessionId::new("s1"),

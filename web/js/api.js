@@ -19,13 +19,16 @@ import { L, setLang } from './i18n.js';
 import {
   APP,
   COMPACT_TRANSCRIPT_THRESHOLD,
+  OPTIMISTIC_EXPIRE_MS,
   S,
   UI,
+  addOptimisticTurn,
   agentPoliciesDiffSig,
   applyNotifiersSnapshot,
   currentSession,
   enc,
   fmtRtt,
+  hasOptimisticTurn,
   hashMessage,
   hashStr,
   hashTranscriptPayload,
@@ -41,6 +44,7 @@ import {
   pvReqSeq,
   reconcileOptimisticTurns,
   recordHubRttSample,
+  removeOptimisticTurn,
   setLiveTailEntry,
   setPreviewEntry,
   setTranscriptEntry,
@@ -48,6 +52,7 @@ import {
   syncOverviewSig,
   trLimitOf,
   trReqSeq,
+  updateOptimisticTurnStatus,
   upsertHosts,
   upsertPipeline,
   upsertSession,
@@ -243,6 +248,9 @@ export async function syncStateSilent({ refreshActive = false } = {}) {
     const nextHostsSig = hostsDiffSig(st.hosts || []);
     const nextPolicies = st.agent_policies && typeof st.agent_policies === 'object' ? st.agent_policies : {};
     const nextPolSig = agentPoliciesDiffSig(nextPolicies);
+    const nextCustomAgents = Array.isArray(st.custom_agents) ? st.custom_agents : [];
+    const prevCustomSig = (S.customAgents || []).map((c) => `${c.id}:${c.display_name || ''}:${c.default_model || ''}`).join('|');
+    const nextCustomSig = nextCustomAgents.map((c) => `${c.id}:${c.display_name || ''}:${c.default_model || ''}`).join('|');
     const nextPipelines = new Map();
     for (const p of st.pipelines || []) if (p && p.id) nextPipelines.set(p.id, p);
     const nextPipe = [...nextPipelines.values()].map((p) => `${p.id}:${p.status}:${p.updated_ms || 0}`).sort().join(',');
@@ -257,7 +265,7 @@ export async function syncStateSilent({ refreshActive = false } = {}) {
     if (typeof st.memory_count === 'number') S.memoryActiveCount = st.memory_count;
     if (st.memory_sync && typeof st.memory_sync === 'object') S.memorySync = st.memory_sync;
     const memChanged = prevMemCount !== S.memoryActiveCount || prevMemChangeMs !== (S.memorySync?.last_change_ms || 0);
-    const changed = prevSig !== nextSig || prevHostsSig !== nextHostsSig || prevPolSig !== nextPolSig || prevPipe !== nextPipe || prevAttnSig !== nextAttnSig || notifyChanged || prevTodayTok !== nextTodayTok || memChanged;
+    const changed = prevSig !== nextSig || prevHostsSig !== nextHostsSig || prevPolSig !== nextPolSig || prevCustomSig !== nextCustomSig || prevPipe !== nextPipe || prevAttnSig !== nextAttnSig || notifyChanged || prevTodayTok !== nextTodayTok || memChanged;
     S.lastSeq = Math.max(S.lastSeq, st.event_seq || 0);
     if (st.terminal_font || st.has_user_term_font) applyTerminalFontConfig(st.terminal_font || '', !!st.has_user_term_font);
     if (changed) {
@@ -270,6 +278,7 @@ export async function syncStateSilent({ refreshActive = false } = {}) {
       S.pipelines = nextPipelines;
       S.attention = nextAttn;
       S.agentPolicies = nextPolicies;
+      S.customAgents = nextCustomAgents;
       if (Array.isArray(st.hosts)) upsertHosts(st.hosts);
       pickDefaultSession();
       APP.schedulePassive();
@@ -321,6 +330,7 @@ export async function loadAll() {
     S.pipelines = new Map();
     if (Array.isArray(st.hosts)) upsertHosts(st.hosts);
     S.agentPolicies = st.agent_policies && typeof st.agent_policies === 'object' ? st.agent_policies : {};
+    S.customAgents = Array.isArray(st.custom_agents) ? st.custom_agents : [];
     applyTerminalFontConfig(st.terminal_font || '', !!st.has_user_term_font);
     (st.sessions || []).forEach(upsertSession);
     (st.pipelines || []).forEach(upsertPipeline);
@@ -2634,8 +2644,8 @@ export async function deleteSyncApi(syncId) {
 }
 
 export async function loadSlashCommands(agent) {
-  if (agent === 'shell') return;
-  const ag = AGENTS.includes(agent) ? agent : 'claude';
+  if (!agent || agent === 'shell' || !AGENTS.includes(agent)) return;
+  const ag = agent;
   if (S.slashCmds.has(ag) || S.slashFetching.has(ag)) return;
   S.slashFetching.add(ag);
   try {
@@ -3122,4 +3132,167 @@ export function applyMemoryImportApi(candidateIds, overwriteUpdated = true) {
     `导入完成：新增 ${res?.inserted || 0} 条，更新 ${res?.updated || 0} 条，跳过重复 ${res?.skipped_duplicate || 0} 条`,
     `Imported ${res?.inserted || 0} new, ${res?.updated || 0} updated, ${res?.skipped_duplicate || 0} duplicate skipped`,
   ));
+}
+
+export async function probeNetworkApi(opts = {}) {
+  const suffix = opts?.refresh ? '?refresh=1' : '';
+  return api('GET', `/api/network/probe${suffix}`);
+}
+
+export function createPairTicketApi({ baseUrl, tokenScope, ttlSecs } = {}) {
+  return api('POST', '/api/pair/create', {
+    ...(baseUrl ? { base_url: baseUrl } : {}),
+    ...(tokenScope ? { token_scope: tokenScope } : {}),
+    ...(Number.isFinite(ttlSecs) ? { ttl_secs: ttlSecs } : {}),
+  });
+}
+
+export async function redeemPairTicketApi({ code, secret } = {}) {
+  const ctl = new AbortController();
+  const timer = setTimeout(() => ctl.abort(), REQUEST_TIMEOUT_MS);
+  let res;
+  try {
+    res = await fetch('/api/pair/redeem', {
+      method: 'POST',
+      credentials: 'same-origin',
+      signal: ctl.signal,
+      headers: {
+        Accept: 'application/json',
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        ...(code ? { code } : {}),
+        ...(secret ? { secret } : {}),
+      }),
+    });
+  } catch (e) {
+    throw new ApiError(
+      'unavailable',
+      e.name === 'AbortError'
+        ? L('配对请求超时', 'Pairing request timed out')
+        : L(`无法连接控制台（${e.message}）`, `Cannot reach console (${e.message})`),
+      0,
+    );
+  } finally {
+    clearTimeout(timer);
+  }
+  let env = null;
+  try {
+    env = await res.json();
+  } catch (err) {
+    console.debug('non-JSON pairing response:', err);
+    env = null;
+  }
+  if (!res.ok || !env || env.ok === false) {
+    throw new ApiError(
+      env?.error?.code || 'internal',
+      env?.error?.message || `HTTP ${res.status}`,
+      res.status,
+    );
+  }
+  return env.data !== undefined ? env.data : env;
+}
+
+// ---------------------------------------------------------------------------
+// Git Diff & Active Dev Ports APIs
+// ---------------------------------------------------------------------------
+
+export async function loadSessionGitDiffApi(sessionId, { file = '', context = 3 } = {}) {
+  const sid = String(sessionId || '').trim();
+  if (!sid) throw new Error('missing sessionId');
+  const query = qs({
+    file: file ? String(file).trim() : undefined,
+    context: Number.isFinite(context) ? context : 3,
+  });
+  return api('GET', `/api/sessions/${enc(sid)}/git-diff${query}`);
+}
+
+export async function loadSessionPortsApi(sessionId, { refresh = false } = {}) {
+  const sid = String(sessionId || '').trim();
+  if (!sid) throw new Error('missing sessionId');
+  const query = qs({ refresh: refresh ? 1 : undefined });
+  return api('GET', `/api/sessions/${enc(sid)}/ports${query}`);
+}
+
+export async function sendInputApi(sessionId, rawText) {
+  const sid = String(sessionId || '').trim();
+  const text = String(rawText || '').trim();
+  if (!sid || !text) return null;
+
+  const s = S.sessions.get(sid);
+  const useOptimistic = Boolean(s && s.agent !== 'shell' && UI.outputMode === 'reading');
+  let optNonce = null;
+  let optEntry = null;
+  if (useOptimistic) {
+    const curTr = S.transcripts.get(sid);
+    const anchorTotal = (curTr?.state === 'ok' && curTr.source === 'transcript')
+      ? Math.max(curTr.totalMessages || 0, (Number.isFinite(curTr.startSeq) ? curTr.startSeq : 0) + (curTr.messages?.length || 0))
+      : 0;
+    optNonce = `opt-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
+    optEntry = addOptimisticTurn(sid, {
+      nonce: optNonce,
+      text,
+      created_ms: Date.now(),
+      anchor_total: anchorTotal,
+      status: 'sending',
+      rawBefore: text,
+      attachments: [],
+      _expireTimer: 0,
+    });
+    APP.notifyOutputUpdated(sid);
+  }
+
+  try {
+    const r = await api('POST', '/api/dispatch', {
+      target: { type: 'session', id: sid },
+      text,
+      interactive: true,
+    });
+    const delivered = Boolean(r && (r.status === 'delivered' || r.status === 'sent'));
+    if (!delivered) {
+      if (optNonce) {
+        removeOptimisticTurn(sid, optNonce);
+        APP.notifyOutputUpdated(sid);
+      }
+      return r;
+    }
+    if (useOptimistic && optNonce) {
+      updateOptimisticTurnStatus(sid, optNonce, 'sent');
+      if (optEntry && hasOptimisticTurn(sid, optNonce)) {
+        optEntry._expireTimer = setTimeout(() => {
+          if (removeOptimisticTurn(sid, optNonce)) APP.notifyOutputUpdated(sid);
+        }, OPTIMISTIC_EXPIRE_MS);
+      }
+      reconcileOptimisticTurns(sid, S.transcripts.get(sid));
+      APP.notifyOutputUpdated(sid);
+    }
+    const refreshLatest = () => {
+      const latest = S.sessions.get(sid) || s;
+      if (latest) loadSessionOutput(latest, { silent: true });
+    };
+    setTimeout(refreshLatest, 650);
+    setTimeout(refreshLatest, 2000);
+    return r;
+  } catch (e) {
+    if (optNonce) {
+      removeOptimisticTurn(sid, optNonce);
+      APP.notifyOutputUpdated(sid);
+    }
+    throw e;
+  }
+}
+
+export function searchSessionsApi({ q = '', hostId = '', agent = '', includeEnded = false, limit = 40 } = {}) {
+  return api('GET', `/api/sessions/search${qs({
+    q,
+    host_id: hostId || undefined,
+    agent: agent || undefined,
+    include_ended: includeEnded ? 1 : 0,
+    limit,
+  })}`);
+}
+
+export function fetchSessionFilesApi(sessionId, { q = '', limit = 40 } = {}) {
+  if (!sessionId) return Promise.resolve({ items: [], total_indexed: 0, truncated: false, source: 'none' });
+  return api('GET', `/api/sessions/${enc(sessionId)}/files${qs({ q, limit })}`, undefined, { timeoutMs: 5000 });
 }

@@ -59,16 +59,16 @@
     - **原生会话无损迁移**：基于 Protobuf Wire Format（Tag + Varint 长度）递归重编码路径字段并同步更新外层长度前缀，避免纯文本替换破坏二进制记录或手工建软链，并内置安全 `rsync` 代码同步与六阶段实时进度回执。
 - [ ] **Claude & Codex 账号额度查询接入**
   - 基于已预留的 `QuotaProvider` 后端插件接口与 Web/API 模型，接入 `Claude` 与 `Codex` 账户的按需额度窗口查询（保持不后台轮询原则）。
-- [ ] **Web 端编码效率与全局检索**
-  - 内置 Git Diff 视图与行内批注打包回传、输入框 `@file` 路径补全、监听端口自动发现与预览，以及跨联邦主机的历史会话全局搜索。
+- [x] **Web 端编码效率与全局检索**
+  - 内置只读 Git Diff 视图（`GET /api/sessions/{id}/git-diff`，支持未跟踪新文件安全预览）与逐行批注一键回传 Agent、输入框 `@file` 跨本机/远端工作区路径自动补全（`GET /api/sessions/{id}/files`）、本机/远端开发监听端口自动探测与一键预览/SSH 隧道复制（`GET /api/sessions/{id}/ports`），以及跨联邦主机的会话正文全局搜索（`GET /api/sessions/search`，`⌘K / Ctrl+K` 快捷唤起）。
 
 ---
 
-## v0.5+ — 多端接入与生态扩展（*长期探索 / 部分已交付*）
+## v0.5+ — 多端接入与生态扩展（*已交付核心能力*）
 
-- [ ] **便捷移动接入**：Web 控制台一次性扫码 / 短码快速配对绑定，提升远程访问初始化体验。
+- [x] **便捷移动接入（扫码 / 6 位短码快速配对）**：纯 Rust 零外部依赖 QR SVG 编码器 + 单次消费配对票据（`POST /api/pair/create` / `POST /api/pair/redeem`），内置恒定时间校验、单 IP 滑窗防爆破限流（`429`）与错输自动销毁保护，支持扫码免输 Token 直连或移动端输入 6 位短码完成认证。
 - [x] **远程 `Zellij` 纳管与布局备份**：在 `nodes.rs` 落地零额外 RTT 的远端 SSH `Zellij (0.44+)` 发现与全量控制对等（支持 `[[nodes]]` 配置 `zellij_enabled` / `zellij_bin`），并在 `backup.rs` 补齐本机 `Zellij` KDL 布局快照保存与重启自动恢复（`starfane tmux backup | restore | backups`）。
-- [ ] **泛用远程打洞与远控软件传输生态适配（超越 Tailscale / EasyTier）**：面向不使用 Tailscale / EasyTier 的用户扩展异构组网与远控接入能力：
-  - 组网/隧道类：支持 **ZeroTier** 节点发现与自动对端建连，兼容 **WireGuard**、**Headscale**、**frp / Cloudflare Tunnel** 等通用内网穿透入口。
-  - 消费级远控终端传输适配器：探索对接 **ToDesk**、**向日葵（Sunlogin）**、**UU远程** 等远控客户端提供的终端/文件传输与会话桥接能力，将其纳管为可调度的 `HostProvider` 传输通道。
-- [ ] **无编译一键分发与扩展接口**：提供 GitHub Releases 预编译包与 Homebrew Tap，并开放面向社区 CLI 的可扩展适配器协议。
+- [x] **泛用远程打洞与远控软件传输生态适配（超越 Tailscale / EasyTier）**：面向不使用 Tailscale / EasyTier 的用户扩展异构组网与远控接入能力：
+  - 组网/隧道类：`[web].presets` 新增 **`zerotier`**、**`wireguard`**、**`headscale`**、**`frp`** 与 **`cloudflare_tunnel`**（反向隧道强制校验 `auth_enabled = true` 防裸奔），并提供只读环境探测面板（`GET /api/network/probe`）。
+  - 消费级远控终端传输适配器（`[[nodes]] kind = "bridge"`）：落地 `BridgeNodeProvider`（`bridge_provider = "todesk" | "sunlogin" | "uuremote" | "cloudflared" | "frp" | "custom"`），支持任意命令桥接复用 `tmux` / `zellij` 发现、7 重安全注入门禁、休眠/唤醒及带 SHA-256 校验的分块 Base64 文件暂存/拉取。
+- [x] **无编译一键分发与声明式外部 CLI 扩展协议**：提供 GitHub Releases 四架构预编译包与官方 Homebrew Tap（`brew install starlitxiling/tap/starfane` + `Formula/starfane.rb` 自动同步流水线），并开放零改 Rust 代码的声明式外部编码 CLI 适配器协议（`[[custom_agents]]` 与 `~/.config/starfane/adapters/*.toml`，内置 `aider` / `opencode` / `goose` / `qwen-code` 预设及 JSON Hook 归一化）。

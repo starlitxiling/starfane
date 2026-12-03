@@ -56,7 +56,9 @@
 | **Platforms & Auto-Start** | macOS Apple Silicon (`aarch64-apple-darwin`) + `starfane service install` (`LaunchAgent`) | **✅ Live Verified** | Built, installed, auto-started via `LaunchAgent`, and used daily on Apple Silicon Macs |
 | **Platforms & Auto-Start** | Linux (`x86_64` / `aarch64`) build & test suite | **🧪 Test-Covered** | Verified in GitHub Actions CI (`ubuntu-24.04`) only; not live-tested on a real Linux desktop or server |
 | **Platforms & Auto-Start** | Linux `systemd --user` (`starfane service install`) & macOS Intel (`x86_64`) | **🚧 Unverified Live** | Unit generation tests only; not tested live on `systemd --user` or Intel Macs |
+| **Platforms & Auto-Start** | Homebrew Tap (`brew install starlitxiling/tap/starfane`) | **✅ Live Verified** | `Formula/starfane.rb` pinned to verified GitHub Release SHA256s and synced to `starlitxiling/homebrew-tap` (`service do` stanza syntax-checked; daily macOS auto-start uses `starfane service install` `LaunchAgent`) |
 | **Multiplexers & Agents** | `tmux` (local & SSH remote) + `agy`, `claude`, `codex`, `shell` panes | **✅ Live Verified** | Daily discovery, 7-point gate, suspend/wake, interactive multi-choice & Write-in, transcript/scrollback |
+| **Multiplexers & Agents** | Declarative External CLI Adapters (`[[custom_agents]]` / `adapters/*.toml`, presets for `aider`, `opencode`, `goose`, `qwen-code`) | **🧪 Test-Covered** | Unit & integration tests cover preset expansion, L4 spawn/suspend/wake, process matching & JSON hook normalization |
 | **Multiplexers & Agents** | Multi-agent transient `401` / `404` / `429` / `5xx` / stream-disconnect fault tolerance (`[recovery]`) | **✅ Live Verified** | Guarded auto-`continue` with 7-point gate, inline CLI feedback survey skip (`0`), backoff & hourly circuit breaker |
 | **Multiplexers & Agents** | `zellij` (`>= 0.44`, local, remote SSH & KDL layout backup/restore) | **🧪 Test-Covered** | Unit and mock CLI tests pass; not yet battle-tested in daily `zellij` workflows |
 | **Storage & Reboot Survival** | Single-file SQLite WAL (`~/.local/state/starfane/starfane.db`) | **✅ Live Verified** | Auto-migrates legacy `state.json` / `usage_daily.json` / `audit.jsonl` / `tmux-backups` + retention pruning |
@@ -64,10 +66,12 @@
 | **Storage & Reboot Survival** | Multi-host `tmux` layout & agent backup/restore (`preserve` / `suspended` / `active`, `--all-hosts`) | **✅ Live Verified** | Empty-live protection + Feishu topic continuity verified across local & remote SSH restarts |
 | **Web Console & Quotas** | Embedded Web UI (desktop/mobile, themes, TOC, image paste, Nerd Font/PUA compat, SSE, client-to-hub & end-to-end RTT, usage analytics, **AGY** quota) | **✅ Live Verified** | Verified across desktop/mobile/Windows browsers, headless Playwright checks, and daily live use |
 | **Web Console & Quotas** | Per-session Linked Docs panel (`[docs]`) + clickable inline URLs & local/remote `file://` chooser & SSH preview | **✅ Live Verified** | Built-in matchers for Feishu/Lark (opt-in `lark-cli` title backfill live-verified), Tencent Docs, DingTalk, Notion, Yuque, Google Docs, Confluence & custom domains; remote `file://` supports new-tab SSH preview, VS Code/Cursor Remote-SSH & `scp` |
+| **Web Console & Quotas** | Cross-host transcript full-text search (`⌘K`), composer `@file` autocomplete, built-in Git Diff inline review, dev port auto-discovery, mobile QR / 6-digit pairing | **✅ Live Verified** | End-to-end verified against live local daemon & headless/desktop/mobile browser checks plus unit/HTTP tests |
 | **Web Console & Quotas** | Claude & Codex on-demand account quota | **🚧 Unverified Live** | Stub / interface reserved in `QuotaProvider`; only **AGY** quota fetching is implemented |
 | **Federation & Networking** | Zero-install SSH `ControlMaster` (`kind = "ssh"`, discovery, log mirror, suspend/wake, remote backup) | **✅ Live Verified** | Daily live multi-host orchestration and circuit-breaker recovery over SSH |
-| **Federation & Networking** | EasyTier private mesh (`allow_easytier` / `presets = ["easytier"]`) & `AccessGate` | **✅ Live Verified** | Daily remote Web console access & Feishu card deep-links over EasyTier + `AccessGate` tests |
-| **Federation & Networking** | Tailscale (`presets = ["tailscale"]`) & reverse-proxy `allowed_hosts` / `scoped_tokens` | **🧪 Test-Covered** | Automated CIDR/Host/token tests only; not live-tested on a Tailscale tailnet or external reverse proxy |
+| **Federation & Networking** | EasyTier private mesh (`allow_easytier` / `presets = ["easytier"]`), read-only network probe (`GET /api/network/probe`) & `AccessGate` | **✅ Live Verified** | Daily remote Web console access & Feishu card deep-links over EasyTier + `AccessGate` tests |
+| **Federation & Networking** | Tailscale / ZeroTier / WireGuard / Headscale / frp / Cloudflare Tunnel presets (`[web].presets`) & `scoped_tokens` | **🧪 Test-Covered** | Automated CIDR/Host & mandatory tunnel `auth_enabled` guard tests; not live-tested on public reverse tunnels |
+| **Federation & Networking** | Transport-agnostic `kind = "bridge"` hosts (ToDesk, Sunlogin, UU Remote, `cloudflared`, `frp`, custom relay) | **🧪 Test-Covered** | Verified via mock non-stdin bridge discovery, 7-point gate & chunked Base64+SHA256 file roundtrip tests |
 | **Federation & Networking** | Peer `starfaned` federation (`kind = "peer"`, Split Ownership, multi-endpoint failover) | **🧪 Test-Covered** | Verified in integration/loopback tests (`ssh_conduit_v2.rs`); not live-tested across WAN |
 | **Federation & Networking** | Cross-host session migration (`starfane migrate` — Native Protobuf rewrite & Handoff) | **🧪 Test-Covered** | Automated unit/migration tests pass; limited real cross-machine production mileage |
 | **Federation & Networking** | Mutagen bidirectional file sync (`[sync]`) | **🚧 Unverified Live** | Not live-tested against a real `mutagen` CLI/daemon |
@@ -100,7 +104,7 @@ Present these 6 choice groups cleanly (marking recommended defaults) and wait fo
 1. **Install Method**
    - [A] Prebuilt GitHub Release binary (`v0.3.0` Recommended — macOS Apple Silicon/Intel & Linux x86_64/ARM64: https://github.com/starlitxiling/starfane/releases/latest)
    - [B] Install via Cargo (`cargo install starfane` from crates.io `v0.3.0`, or clone `main` & `cargo build --release --bin starfane`; ask permission before installing Rust 1.82+ if missing)
-   - [C] Homebrew Tap (`brew install starlitxiling/tap/starfane` — planned, not yet published)
+   - [C] Homebrew Tap (`brew install starlitxiling/tap/starfane` — macOS & Linux)
    - [Custom] Custom install prefix or `release-fast` local build
 
 2. **Agent Scope & Session Persistence** (multi-select; default = all detected CLIs)
@@ -249,11 +253,11 @@ mkdir -p ~/.local/bin
 install -m 755 ./target/release/starfane ~/.local/bin/starfane
 ```
 
-**Homebrew (Planned, Not Yet Published)**:
+**Homebrew Tap (macOS Apple Silicon / Intel & Linux)**:
 
 ```bash
-# Planned — formula tap not yet live:
-# brew install starlitxiling/tap/starfane
+brew tap starlitxiling/tap
+brew install starlitxiling/tap/starfane
 ```
 
 Verify `~/.local/bin` is on your `PATH`, then inspect your environment:
@@ -300,7 +304,10 @@ lang = "en"                     # Web console UI language at deployment: "zh" (d
 auth_enabled = true             # Require per-boot token (or scoped_tokens); false only behind trusted CIDRs
 allowed_cidrs = []              # Network-agnostic IPv4/IPv6 CIDRs (e.g. ["10.88.0.0/16", "fd00::/8"])
 allowed_hosts = []              # Exact or *.suffix Host/Origin allowlist (e.g. ["console.example.com", "*.ts.net"])
-presets = []                    # Optional named presets: ["easytier", "tailscale"]
+presets = []                    # Optional named presets: ["easytier", "tailscale", "zerotier", "wireguard", "headscale", "frp", "cloudflare_tunnel"]
+                                # Note: "frp" and "cloudflare_tunnel" strictly require auth_enabled = true
+zerotier_cidrs = []             # Optional ZeroTier CIDRs (used with presets = ["zerotier"]; local zt* subnets auto-detected)
+wireguard_cidrs = []            # Optional WireGuard CIDRs (used with presets = ["wireguard"]; local wg* subnets auto-detected)
 allow_easytier = true           # Legacy preset toggle (still supported alongside presets/allowed_cidrs)
 easytier_cidrs = ["10.144.144.0/24"]
 allow_tailscale = false         # Legacy preset toggle (100.64.0.0/10, fd7a:115c:a1e0::/48, *.ts.net)
@@ -461,6 +468,19 @@ display_name = "Local"          # Mutable at runtime via POST /api/hosts/{id}/re
 # endpoints = ["http://10.144.144.2:27418", "http://100.64.0.2:27418"]
 # token_env = "STARFANE_MAC_WORK_TOKEN"
 # notify_ownership = "node_local" # Peer node Split Ownership (integration/loopback tests only; unverified across WAN)
+#
+# # Optional: transport-agnostic command bridge node (ToDesk / Sunlogin / UU Remote / cloudflared / frp / custom)
+# [[nodes]]
+# id = "office-pc"
+# display_name = "Office Workstation"
+# kind = "bridge"
+# bridge_provider = "cloudflared" # "todesk" | "sunlogin" | "uuremote" | "cloudflared" | "frp" | "custom"
+# exec_cmd = ["ssh", "-o", "ProxyCommand=cloudflared access ssh --hostname %h", "dev@ssh.example.com"]
+#
+# # Optional: declarative external coding CLI adapter (or place individual files in ~/.config/starfane/adapters/*.toml)
+# [[custom_agents]]
+# id = "aider"
+# preset = "aider"                # Built-in presets: "aider" | "opencode" | "goose" | "qwen-code"
 ```
 
 ### Single Overseas VPS for Claude Code (`[agents.claude]` + Auto-Suspend + Mutagen Sync)
@@ -594,12 +614,13 @@ See [docs/roadmap.md](docs/roadmap.md) for the full milestone breakdown. The cur
 - [x] **Interactive Feishu Approvals, Controls & Rich Media** — Card 2.0 permission/multi-choice/Write-in callbacks, topic controls (`/snap`, `/stop`, `/suspend`, `/wake`, `/quota`, `/spawn`), Web read-receipts & unread-to-Inbox escalation, inbound `image`/`file`/`post` staging across local/SSH/Peer hosts, and Web console `lark-cli` consumer diagnostics *(live verified)*
 - [ ] **Unified Thread & Overflow Model Across 6 Platforms** — Bring and live-verify the same anchor + 3-tier + pagination/attachment model across **QQ (OneBot v11)**, **WeCom**, **Telegram (Forum Topics)**, **Discord (Threads)**, and **Slack (Channel Threads)** *(currently implemented and unit-tested against local mock servers only; unverified live)*
 
-### v0.4 – v0.5+ — Cross-Host Migration, Remote Zellij & Ecosystem *(Test-Covered / Planned)*
+### v0.4 – v0.5+ — Cross-Host Migration, Developer Ergonomics, Overlay Transports & Ecosystem *(Mostly Shipped)*
 - [x] **Cross-Host Session Migration** — Handoff resume plus Protobuf wire-format path re-encoding (`starfane migrate` + Web UI Session Details -> Migrate wizard; *test-covered only*)
 - [x] **Remote SSH `Zellij (0.44+)` & KDL Layout Backup** — SSH `Zellij` discovery/control and local `Zellij` KDL layout snapshot & reboot restore *(test-covered only)*
-- [ ] **Broader Hole-Punching & Remote-Desktop Transports** — Extend beyond Tailscale / EasyTier to **ZeroTier**, **WireGuard**, **Headscale / frp / Cloudflare Tunnel**, plus terminal/file transport exploration for **ToDesk**, **Sunlogin (向日葵)**, and **UU Remote** (see [docs/roadmap.md](docs/roadmap.md))
+- [x] **Web Git Diff Review, `@file` Autocomplete, Dev Ports, Cross-Host Search & Mobile QR Pairing** — Built-in read-only unified Git Diff viewer with inline review dispatch, composer `@file` path autocomplete, local/remote listening port auto-discovery, cross-host transcript full-text search (`⌘K`), and zero-dep QR SVG + 6-digit short-code one-time pairing *(live verified)*
+- [x] **Heterogeneous Overlay Presets & Remote-Desktop Bridge Adapter** — Extended `[web].presets` (**ZeroTier**, **WireGuard**, **Headscale**, **frp**, **Cloudflare Tunnel** with mandatory `auth_enabled` guard), read-only `/api/network/probe` diagnostics, and `kind = "bridge"` command transport for **ToDesk**, **Sunlogin (向日葵)**, **UU Remote**, and `cloudflared`
+- [x] **Homebrew Tap & Declarative External CLI Adapter Protocol** — Official `starlitxiling/tap/starfane` formula + release auto-sync, and zero-code `[[custom_agents]]` / `adapters/*.toml` adapter protocol (`aider`, `opencode`, `goose`, `qwen-code` presets)
 - [ ] **Claude & Codex On-Demand Quota Providers** — Wire account quota fetchers into the existing `QuotaProvider` interface
-- [ ] **Web Git Diff Review, `@file` Autocomplete, Cross-Host Search**, QR pairing, and Homebrew / updated release artifacts (see [docs/roadmap.md](docs/roadmap.md))
 
 ---
 

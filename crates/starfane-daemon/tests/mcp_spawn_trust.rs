@@ -569,6 +569,7 @@ exit 0
         core.ingest(EmitRequest {
             v: 1,
             agent: AgentKind::Codex,
+            custom_agent: None,
             hook_event: Some("SessionStart".into()),
             payload: json!({
                 "session_id": sid,

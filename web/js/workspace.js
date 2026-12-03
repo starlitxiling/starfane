@@ -80,6 +80,17 @@ import {
 } from './composer.js';
 import { renderMarkdown } from './markdown.js';
 import { L, getLang } from './i18n.js';
+import { closeFileSuggestMenu, handleFileSuggestKeydown, updateFileSuggestFromInput } from './file_suggest.js';
+import {
+  createSearchModeToggle,
+  getSidebarSearchMode,
+  initSessionSearchShortcuts,
+  onSidebarSearchInput,
+  onSidebarSearchKeydown,
+  patchSidebarFullTextResults,
+  syncNameModeCtaSlot,
+  syncSearchModeUi,
+} from './session_search.js';
 import { canCloseSessionWindow, canResumeSession, canSuspendSession, openCloseSessionModal, windowGroupKeyOf } from './overlays.js';
 import {
   APP,
@@ -87,12 +98,15 @@ import {
   S,
   UI,
   addOptimisticTurn,
+  agentDisplayName,
   base,
   currentSession,
+  customAgentSpec,
   draft,
   enc,
   fmtRtt,
   formatRetryCountdown,
+  sessionAgentId,
   groupDisplayName,
   hasOptimisticTurn,
   hashMessage,
@@ -145,6 +159,8 @@ import {
   shortDocTitle,
 } from './linked_docs.js';
 import { interactivePromptStateFor, isInteractivePromptSession, renderInteractivePromptBar } from './views.js';
+import { buildGitDiffHeaderButton } from './git_diff.js';
+import { buildPortsHeaderControl, maybeAutoProbeSessionPorts } from './ports_popover.js';
 
 export { renderInteractivePromptBar, collectSessionLinkedDocs };
 
@@ -1226,12 +1242,13 @@ function renderMessageCard(s, msg, absSeq, userIdx = null, hasLaterAssistantInTu
       summaryEl.addEventListener('click', () => { if (!detailsEl.open) hydrateSys(); });
       detailsEl.addEventListener('toggle', () => { if (detailsEl.open) hydrateSys(); });
     }
-    return h('article', { class: 'msg-card system' }, detailsEl);
+    return h('article', { class: 'msg-card system', 'data-msg-seq': String(absSeq) }, detailsEl);
   }
   const isUser = msg.role === 'user';
   const tools = Array.isArray(msg.tools) ? msg.tools.filter(Boolean) : [];
   const tKey = `tools:${s.session_id}:${absSeq}:${msg.ts_ms || 0}`;
-  const agentName = ctx?.agentName || AGENT_DISPLAY[s.agent] || s.agent || 'Agent';
+  const agentName = ctx?.agentName || agentDisplayName(s);
+  const agCls = s.custom_agent ? 'custom' : (s.agent || 'x');
   const meLabel = ctx ? ctx.meLabel : modelEffortLabel(s.model, s.effort);
   const canQuote = !isUser && Boolean(msg.text && msg.text.trim()) && (ctx ? ctx.canQuoteBase : (!s.is_subagent && s.state !== 'ended'));
   let cardEl;
@@ -1284,7 +1301,7 @@ function renderMessageCard(s, msg, absSeq, userIdx = null, hasLaterAssistantInTu
       bodyEl.append(
         h('div', { class: 'msg-mid-body-head' },
           h('span', { class: 'row' },
-            span(`tag a-${s.agent || 'x'}`, agentName),
+            span(`tag a-${agCls}`, agentName),
             meLabel ? span('mono muted', meLabel) : null,
             buildDelegationPill(delegation)),
           h('span', { class: 'row' }, makeQuoteBtn())),
@@ -1304,6 +1321,7 @@ function renderMessageCard(s, msg, absSeq, userIdx = null, hasLaterAssistantInTu
     }
     cardEl = h('article', {
       class: `msg-card intermediate${delCls}`,
+      'data-msg-seq': String(absSeq),
       'data-delegation': delegation || null,
     }, detailsEl);
     return cardEl;
@@ -1313,6 +1331,7 @@ function renderMessageCard(s, msg, absSeq, userIdx = null, hasLaterAssistantInTu
   cardEl = h('article', {
     class: `msg-card ${isUser ? 'user' : 'assistant'}${delCls}`,
     id: isUser && userIdx != null ? `turn-u-${userIdx}` : null,
+    'data-msg-seq': String(absSeq),
     'data-delegation': delegation || null,
   },
   h('div', { class: 'msg-head' },
@@ -1320,7 +1339,7 @@ function renderMessageCard(s, msg, absSeq, userIdx = null, hasLaterAssistantInTu
       ? h('span', { class: 'row' }, span('msg-user-tag', L('你', 'You')), turnIdxEl)
       : h('span', { class: 'row' },
         h('i', { class: `dot agent-dot-${s.agent || 'x'}` }),
-        span(`tag a-${s.agent || 'x'}`, agentName),
+        span(`tag a-${agCls}`, agentName),
         meLabel ? span('mono muted msg-model-lbl', meLabel) : null,
         buildDelegationPill(delegation)),
     h('span', { class: 'row' }, makeQuoteBtn(), msg.ts_ms ? span('tabular dim', clock(msg.ts_ms)) : null)),
@@ -1353,7 +1372,7 @@ function renderTimelineCards(s, list, startSeq = 0) {
     }
   }
   const ctx = {
-    agentName: AGENT_DISPLAY[s.agent] || s.agent || 'Agent',
+    agentName: agentDisplayName(s),
     meLabel: modelEffortLabel(s.model, s.effort),
     canQuoteBase: !s.is_subagent && s.state !== 'ended',
   };
@@ -1513,12 +1532,12 @@ function reconcileTimelineChunks(tv, s, tr) {
     }
   }
   const ctx = {
-    agentName: AGENT_DISPLAY[s.agent] || s.agent || 'Agent',
+    agentName: agentDisplayName(s),
     meLabel: modelEffortLabel(s.model, s.effort),
     canQuoteBase: !s.is_subagent && s.state !== 'ended',
   };
   const lang = getLang();
-  const cardCtxSig = `${ctx.canQuoteBase ? 1 : 0}|${s.agent}|${ctx.meLabel}|${lang}`;
+  const cardCtxSig = `${ctx.canQuoteBase ? 1 : 0}|${sessionAgentId(s)}|${ctx.meLabel}|${lang}`;
   const chunkSpecs = new Map();
   const chunkOrder = [];
   let uIdx = 0;
@@ -2253,8 +2272,9 @@ function reconcileSidebarItem(W, s, group, splitWindowKeys, curId, lang, seenIte
     if (entry.dotEl.className !== wantDotCls) entry.dotEl.className = wantDotCls;
     if (entry.dotEl.title !== wantDotTip) entry.dotEl.title = wantDotTip;
 
-    const wantAgCls = `tag a-${s.agent || 'x'}`;
-    const wantAgTxt = s.agent || '?';
+    const effAg = sessionAgentId(s);
+    const wantAgCls = `tag a-${s.custom_agent ? 'custom' : (s.agent || 'x')}`;
+    const wantAgTxt = s.custom_agent ? (customAgentSpec(effAg)?.display_name || effAg) : (s.agent || '?');
     if (entry.agentEl.className !== wantAgCls) entry.agentEl.className = wantAgCls;
     if (entry.agentEl.textContent !== wantAgTxt) entry.agentEl.textContent = wantAgTxt;
 
@@ -2737,17 +2757,21 @@ function reconcileSidebarHost(W, hb, q, activeRootId, curId, splitWindowKeys, la
 }
 
 export function createWorkspaceShell() {
+  initSessionSearchShortcuts();
   const sideCount = span('tag tabular', '0');
   const sideSearch = h('input', {
     class: 'inp sm',
     type: 'search',
-    placeholder: L('搜索主机、会话、窗口或目录…', 'Search host, session, window, or path…'),
+    placeholder: L('搜索主机、会话、窗口或目录… (⌘K 全文)', 'Search host, session, or path… (⌘K full-text)'),
     autocomplete: 'off',
     'data-draft': 'ws:filter',
     value: draft('ws:filter'),
-    oninput: (e) => { UI.drafts.set('ws:filter', e.target.value); APP.schedule(); },
+    oninput: (e) => { UI.drafts.set('ws:filter', e.target.value); onSidebarSearchInput(); },
+    onkeydown: (e) => onSidebarSearchKeydown(e, UI.wsShell),
   });
+  const searchModeToggle = createSearchModeToggle();
   const sideToggleSlot = h('span');
+  const sideFtCtaSlot = h('div', { class: 'ws-ft-cta-slot ws-hidden' });
   const sideChips = h('div', { class: 'chips' });
   const sideShowEnded = h('input', {
     type: 'checkbox',
@@ -2787,7 +2811,8 @@ export function createWorkspaceShell() {
         h('div', { class: 'row-nowrap ws-side-top-acts', style: 'gap:6px' },
           btn([span('ws-new-desk', L('+ 新建交互会话', '+ New Session')), span('ws-new-mob', L('+ 新建', '+ New'))], { cls: 'sm', title: L('在 tmux 中新开 claude / codex / agy 交互会话（快捷键 n）', 'Spawn interactive claude / codex / agy session in tmux (shortcut n)'), onclick: () => APP.openSpawnModal() }),
           sideCloseBtn)),
-      h('div', { class: 'ws-search-row' }, sideSearch, sideToggleSlot),
+      h('div', { class: 'ws-search-row' }, sideSearch, searchModeToggle, sideToggleSlot),
+      sideFtCtaSlot,
       h('div', { class: 'row ws-side-filter-row' },
         sideChips,
         h('label', { class: 'row muted ws-side-ended-lbl', style: 'font-size:12px;margin-left:auto;cursor:pointer' }, sideShowEnded, L('含已结束', 'Show ended')))),
@@ -2836,12 +2861,13 @@ export function createWorkspaceShell() {
   }, L('↓ 回到最新', '↓ Latest'));
   const chatStage = h('div', { class: 'chat-stage' }, vp, latestBtn);
   const slashEl = h('div', { class: 'slash-menu ws-hidden' });
+  const fileSuggestEl = h('div', { class: 'file-suggest-menu ws-hidden' });
   const modeBtns = [['direct', L('直接发送', 'Direct')], ['feature', L('新功能协作', 'Feature Pipeline')], ['debug', L('两速查错', 'Two-Speed Debug')]].map(([k, l]) => h('button', {
     type: 'button',
     role: 'tab',
     class: 'mode-btn',
     'data-mode': k,
-    onclick: () => { UI.composerMode = k; closeSlashMenu(); APP.rerender(); },
+    onclick: () => { UI.composerMode = k; closeSlashMenu(); closeFileSuggestMenu(); APP.rerender(); },
   }, l));
   const modeHint = h('span', { class: 'dim mode-hint', style: 'font-size:12px' });
   const modeBar = h('div', { class: 'mode-bar' },
@@ -2920,6 +2946,7 @@ export function createWorkspaceShell() {
     if (attsSnapshot.some((a) => a.status === 'uploading')) { toast(L('图片仍在上传中，请稍候再发送', 'Image still uploading, please wait'), 'warn'); return; }
     if (!text && !attsSnapshot.length) { toast(L('请输入要发送的内容、图片或粘贴片段', 'Enter a message, image, or pasted snippet'), 'warn'); return; }
     closeSlashMenu();
+    closeFileSuggestMenu();
     UI.mobileComposerToolsOpen = false;
 
     const useOptimistic = s.agent !== 'shell' && UI.outputMode === 'reading' && UI.composerMode === 'direct';
@@ -3128,12 +3155,22 @@ export function createWorkspaceShell() {
     autoGrow(ta);
     lastTaHeight = parseInt(ta.style.height, 10) || minH;
   };
-  ta.addEventListener('input', () => {
+  let taComposing = false;
+  ta.addEventListener('compositionstart', () => { taComposing = true; });
+  ta.addEventListener('compositionend', () => {
+    taComposing = false;
+    updateFileSuggestFromInput(ta, comp.sid, { composing: false });
+  });
+  ta.addEventListener('input', (e) => {
     if (comp.sid) UI.drafts.set(`ws:msg:${comp.sid}`, ta.value);
     saveComposerSelection(ta);
     fastAutoGrow();
+    const isComp = taComposing || Boolean(e?.isComposing);
     if (comp.agent !== 'shell' && (UI.slash.open || /^\s*\//.test(ta.value))) {
       updateSlashFromInput(ta, comp.agent);
+    }
+    if (comp.agent !== 'shell' && !UI.slash.open) {
+      updateFileSuggestFromInput(ta, comp.sid, { composing: isComp });
     }
   });
   ta.addEventListener('click', () => {
@@ -3141,11 +3178,19 @@ export function createWorkspaceShell() {
     if (comp.agent !== 'shell' && (UI.slash.open || /^\s*\//.test(ta.value))) {
       updateSlashFromInput(ta, comp.agent);
     }
+    if (comp.agent !== 'shell' && !UI.slash.open) {
+      updateFileSuggestFromInput(ta, comp.sid, { composing: taComposing });
+    }
   });
   ta.addEventListener('keyup', (e) => {
     saveComposerSelection(ta);
-    if (comp.agent !== 'shell' && ['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(e.key) && (UI.slash.open || /^\s*\//.test(ta.value))) {
-      updateSlashFromInput(ta, comp.agent);
+    if (comp.agent !== 'shell' && ['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(e.key)) {
+      if (UI.slash.open || /^\s*\//.test(ta.value)) {
+        updateSlashFromInput(ta, comp.agent);
+      }
+      if (!UI.slash.open) {
+        updateFileSuggestFromInput(ta, comp.sid, { composing: taComposing || Boolean(e.isComposing) });
+      }
     }
   });
   ta.addEventListener('mouseup', () => saveComposerSelection(ta));
@@ -3183,6 +3228,7 @@ export function createWorkspaceShell() {
     }
   });
   ta.addEventListener('keydown', (e) => {
+    if (handleFileSuggestKeydown(e)) return;
     if (UI.slash.open && UI.slash.items.length > 0) {
       const len = UI.slash.items.length;
       if (e.key === 'ArrowDown') { e.preventDefault(); UI.slash.idx = (UI.slash.idx + 1) % len; syncSlashActive(); return; }
@@ -3300,7 +3346,7 @@ export function createWorkspaceShell() {
   const pipeSlot = h('div', { class: 'stack-sm ws-hidden' });
   const readonlyHint = h('div', { class: 'comp-readonly ws-hidden' });
   const suspendBanner = h('div', { class: 'comp-suspend-banner ws-hidden' });
-  const card = h('div', { class: 'composer-card' }, slashEl, readonlyHint, suspendBanner, modeBar, deliveryAlertEl, attachBar, mobToolsBar, directRow, pipeSlot);
+  const card = h('div', { class: 'composer-card' }, slashEl, fileSuggestEl, readonlyHint, suspendBanner, modeBar, deliveryAlertEl, attachBar, mobToolsBar, directRow, pipeSlot);
   let dragDepth = 0;
   card.addEventListener('dragenter', (e) => {
     if (UI.composerMode !== 'direct' || !e.dataTransfer?.types?.includes('Files')) return;
@@ -3329,7 +3375,7 @@ export function createWorkspaceShell() {
   });
   const promptBarSlot = h('div', { class: 'prompt-dock-wrap ws-hidden' });
   const dock = h('div', { class: 'composer-dock' }, card);
-  const comp = { dock, card, slashEl, readonlyHint, suspendBanner, modeBar, modeBtns, modeHint, deliveryAlertEl, renderDeliveryAlert, attachBar, mobToolsBar, mobMoreBtn, mobToolSlash, mobToolImg, mobToolFeature, mobToolDebug, directRow, ta, slashBtn, imgBtn, sendBtn, sendDeskLbl, pipeSlot, sid: null, agent: null, lastSel: null, syncTaMetrics };
+  const comp = { dock, card, slashEl, fileSuggestEl, readonlyHint, suspendBanner, modeBar, modeBtns, modeHint, deliveryAlertEl, renderDeliveryAlert, attachBar, mobToolsBar, mobMoreBtn, mobToolSlash, mobToolImg, mobToolFeature, mobToolDebug, directRow, ta, slashBtn, imgBtn, sendBtn, sendDeskLbl, pipeSlot, sid: null, agent: null, lastSel: null, syncTaMetrics };
   const convCol = h('div', { class: 'ws-conv-col' }, cornerDock, chatStage, promptBarSlot, dock);
   const bodySplit = h('div', { class: 'ws-body-split' }, convCol);
   const emptyMain = emptyState(L('选择一个会话开始对话', 'Select a Session to Start'), L('从左侧点击任意正在运行的 tmux / Zellij 会话，即可查看实时终端并直接发送指令。', 'Pick any running tmux or Zellij session on the left to inspect output and send messages.'),
@@ -3449,7 +3495,9 @@ export function createWorkspaceShell() {
     syncSidebarWidth: () => applySidebarWidth(savedW, { persist: false }),
     sideCount,
     sideSearch,
+    searchModeToggle,
     sideToggleSlot,
+    sideFtCtaSlot,
     sideChips,
     sideShowEnded,
     sideList,
@@ -3513,9 +3561,9 @@ export function patchWorkspace(W) {
   const q = draft('ws:filter').trim().toLowerCase();
   const hayOf = (s) => [
     hostOf(s), hostDisplayName(hostOf(s), s), s.tmux_label, s.tmux_target,
-    s.pane, s.agent, s.model, s.git_root, s.cwd, s.last_message, s.session_id,
+    s.pane, sessionAgentId(s), s.model, s.git_root, s.cwd, s.last_message, s.session_id,
   ].join(' ').toLowerCase();
-  const match = (s) => (!UI.agentFilter || s.agent === UI.agentFilter)
+  const match = (s) => (!UI.agentFilter || sessionAgentId(s) === UI.agentFilter)
     && (!q || hayOf(s).includes(q) || subagentsOf(s.session_id).some((c) => hayOf(c).includes(q)));
   const shown = roots.filter(match);
 
@@ -3599,19 +3647,29 @@ export function patchWorkspace(W) {
   };
 
   const lang = getLang();
-  const shownCountStr = String(shown.length);
-  if (W.sideCount.textContent !== shownCountStr) W.sideCount.textContent = shownCountStr;
+  const isFullTextMode = getSidebarSearchMode() === 'fulltext';
+  syncSearchModeUi(W);
+  syncNameModeCtaSlot(W, draft('ws:filter'));
+  if (!isFullTextMode) {
+    const shownCountStr = String(shown.length);
+    if (W.sideCount.textContent !== shownCountStr) W.sideCount.textContent = shownCountStr;
+  }
   if (document.activeElement !== W.sideSearch && W.sideSearch.value !== draft('ws:filter')) W.sideSearch.value = draft('ws:filter');
   if (W.sideShowEnded.checked !== UI.showEnded) W.sideShowEnded.checked = UI.showEnded;
 
-  const showToggleAll = allCollapseKeys.length > 1 || UI.collapsedHosts.size > 0;
+  const showToggleAll = !isFullTextMode && (allCollapseKeys.length > 1 || UI.collapsedHosts.size > 0);
   const toggleSig = `${showToggleAll ? 1 : 0}:${allCollapsed ? 1 : 0}:${lang}`;
   if (W.toggleSig !== toggleSig) {
     W.toggleSig = toggleSig;
     W.sideToggleSlot.replaceChildren(showToggleAll ? btn(allCollapsed ? L('全部展开', 'Expand all') : L('全部收起', 'Collapse all'), { cls: 'ghost xs', onclick: toggleAllGroups }) : '');
   }
 
-  const filterAgents = (roots.some((s) => s.agent === 'shell') || UI.agentFilter === 'shell') ? [...AGENTS, 'shell'] : AGENTS;
+  const activeCustomIds = [...new Set([
+    ...roots.filter((s) => s.custom_agent).map((s) => s.custom_agent),
+    ...(UI.agentFilter && !AGENTS.includes(UI.agentFilter) && UI.agentFilter !== 'shell' ? [UI.agentFilter] : []),
+  ])];
+  const baseFilterAgents = [...AGENTS, ...activeCustomIds];
+  const filterAgents = (roots.some((s) => s.agent === 'shell') || UI.agentFilter === 'shell') ? [...baseFilterAgents, 'shell'] : baseFilterAgents;
   const chipsSig = `${filterAgents.join(',')}|${UI.agentFilter}|${lang}`;
   if (W.chipsSig !== chipsSig) {
     W.chipsSig = chipsSig;
@@ -3619,7 +3677,7 @@ export function patchWorkspace(W) {
       type: 'button',
       class: `chip${UI.agentFilter === a ? ' on' : ''}`,
       onclick: () => { UI.agentFilter = a; APP.schedule(); },
-    }, a || L('全部', 'All'))));
+    }, a ? (customAgentSpec(a)?.display_name || a) : L('全部', 'All'))));
   }
 
   const visibleHostBlocks = hostOrder
@@ -3643,39 +3701,49 @@ export function patchWorkspace(W) {
 
   // Keyed in-place reconciliation keeps existing sidebar nodes attached across live SSE ticks,
   // preventing :hover drops and close-button / title-ellipsis flicker.
-  const curId = active?.session_id || '';
-  const prevSideTop = W.sideList.scrollTop;
-  const seenHostIds = new Set();
-  const seenGroupKeys = new Set();
-  const seenItemIds = new Set();
-  const seenSubIds = new Set();
-  const hasRebootBannerHost = visibleHostBlocks.some((hb) => S.hostBackups.get(hb.id)?.reboot_restore_recommended);
-  const localHasSnap = Boolean(S.hostBackups.get('local')?.has_snapshot);
-  if (!shown.length && S.hosts.size <= 1 && !hasRebootBannerHost) {
-    const emptyKey = `${lang}:${roots.length ? 1 : 0}:${localHasSnap ? 1 : 0}`;
-    if (W.sideEmptyKey !== emptyKey || W.sideList.firstChild?.className !== 'empty-state') {
-      W.sideEmptyKey = emptyKey;
-      W.sideList.replaceChildren(emptyState(
-        roots.length ? L('没有匹配的会话', 'No Matching Sessions') : L('暂未发现活跃会话', 'No Active Sessions Found'),
-        roots.length ? L('尝试清空搜索关键词或切换 Agent 过滤条件。', 'Try clearing the search query or Agent filter.') : L('启动中的 tmux / Zellij 会话会自动同步到这里，也可直接新建一个交互会话。', 'Active tmux / Zellij sessions sync here automatically, or click below to create one.'),
-        !roots.length ? h('div', { class: 'row', style: 'justify-content:center;gap:8px;flex-wrap:wrap' },
-          btn(L('新建交互会话', 'New Session'), { cls: 'primary sm', onclick: () => APP.openSpawnModal() }),
-          localHasSnap ? btn(L('快照恢复', 'Backup & Restore'), { cls: 'sm', onclick: () => APP.openBackupModal('local') }) : null) : null,
-      ));
-    }
-  } else {
+  if (isFullTextMode) {
     W.sideEmptyKey = '';
-    const hostEls = visibleHostBlocks.map((hb) => reconcileSidebarHost(
-      W, hb, q, activeRootId, curId, splitWindowKeys, lang,
-      seenHostIds, seenGroupKeys, seenItemIds, seenSubIds,
-    ));
-    reconcileKeyed(W.sideList, hostEls);
+    patchSidebarFullTextResults(W, draft('ws:filter'));
+  } else {
+    if (W.sideList.dataset.ftMode === '1') {
+      delete W.sideList.dataset.ftMode;
+      W.sideEmptyKey = '';
+      W.sideList.replaceChildren();
+    }
+    const curId = active?.session_id || '';
+    const prevSideTop = W.sideList.scrollTop;
+    const seenHostIds = new Set();
+    const seenGroupKeys = new Set();
+    const seenItemIds = new Set();
+    const seenSubIds = new Set();
+    const hasRebootBannerHost = visibleHostBlocks.some((hb) => S.hostBackups.get(hb.id)?.reboot_restore_recommended);
+    const localHasSnap = Boolean(S.hostBackups.get('local')?.has_snapshot);
+    if (!shown.length && S.hosts.size <= 1 && !hasRebootBannerHost) {
+      const emptyKey = `${lang}:${roots.length ? 1 : 0}:${localHasSnap ? 1 : 0}`;
+      if (W.sideEmptyKey !== emptyKey || W.sideList.firstChild?.className !== 'empty-state') {
+        W.sideEmptyKey = emptyKey;
+        W.sideList.replaceChildren(emptyState(
+          roots.length ? L('没有匹配的会话', 'No Matching Sessions') : L('暂未发现活跃会话', 'No Active Sessions Found'),
+          roots.length ? L('尝试清空搜索关键词、切换「全文」搜索或切换 Agent 过滤条件。', 'Try clearing the query, switching to Full-text search, or changing the Agent filter.') : L('启动中的 tmux / Zellij 会话会自动同步到这里，也可直接新建一个交互会话。', 'Active tmux / Zellij sessions sync here automatically, or click below to create one.'),
+          !roots.length ? h('div', { class: 'row', style: 'justify-content:center;gap:8px;flex-wrap:wrap' },
+            btn(L('新建交互会话', 'New Session'), { cls: 'primary sm', onclick: () => APP.openSpawnModal() }),
+            localHasSnap ? btn(L('快照恢复', 'Backup & Restore'), { cls: 'sm', onclick: () => APP.openBackupModal('local') }) : null) : null,
+        ));
+      }
+    } else {
+      W.sideEmptyKey = '';
+      const hostEls = visibleHostBlocks.map((hb) => reconcileSidebarHost(
+        W, hb, q, activeRootId, curId, splitWindowKeys, lang,
+        seenHostIds, seenGroupKeys, seenItemIds, seenSubIds,
+      ));
+      reconcileKeyed(W.sideList, hostEls);
+    }
+    for (const k of W.sideHostMap.keys()) if (!seenHostIds.has(k)) W.sideHostMap.delete(k);
+    for (const k of W.sideGroupMap.keys()) if (!seenGroupKeys.has(k)) W.sideGroupMap.delete(k);
+    for (const k of W.sideItemMap.keys()) if (!seenItemIds.has(k)) W.sideItemMap.delete(k);
+    for (const k of W.sideSubMap.keys()) if (!seenSubIds.has(k)) W.sideSubMap.delete(k);
+    if (W.sideList.scrollTop !== prevSideTop) W.sideList.scrollTop = prevSideTop;
   }
-  for (const k of W.sideHostMap.keys()) if (!seenHostIds.has(k)) W.sideHostMap.delete(k);
-  for (const k of W.sideGroupMap.keys()) if (!seenGroupKeys.has(k)) W.sideGroupMap.delete(k);
-  for (const k of W.sideItemMap.keys()) if (!seenItemIds.has(k)) W.sideItemMap.delete(k);
-  for (const k of W.sideSubMap.keys()) if (!seenSubIds.has(k)) W.sideSubMap.delete(k);
-  if (W.sideList.scrollTop !== prevSideTop) W.sideList.scrollTop = prevSideTop;
 
   if (!active) {
     W.headEl.classList.add('ws-hidden');
@@ -3739,7 +3807,7 @@ export function patchWorkspace(W) {
       h('i', { class: `dot dot-${s.state}` }),
       h('span', { class: 'ws-mob-title-name trunc' }, displayTitle)),
     h('span', { class: 'ws-mob-sub-row' },
-      span(`ws-mob-agent a-${s.agent || 'x'}`, s.agent || '?'),
+      span(`ws-mob-agent a-${s.custom_agent ? 'custom' : (s.agent || 'x')}`, s.custom_agent ? agentDisplayName(s) : (s.agent || '?')),
       buildMobCtxEl(s),
       showMobHost ? h('span', { class: 'ws-mob-host trunc' }, headHostLabel) : null,
       mobPctVal == null && !showMobHost ? h('span', { class: 'trunc' }, stateText(s.state)) : null));
@@ -3864,6 +3932,8 @@ export function patchWorkspace(W) {
         buildTelemetryStrip(s),
         mobDocsBtn,
         mobOutlineBtn,
+        buildGitDiffHeaderButton(s),
+        buildPortsHeaderControl(s),
         viewToggle,
         mobModeBtn,
         suspendWakeBtn,
@@ -3890,7 +3960,9 @@ export function patchWorkspace(W) {
 
   if (!isShell && !S.transcripts.has(s.session_id)) loadTranscript(s.session_id, { silent: false });
   if (s.pane && !S.previews.has(pvKeyOf(s.pane))) loadPreview(s.pane, { mode: pvModeOf(s.pane), silent: false });
-  if (!isShell) loadSlashCommands(s.agent);
+  const effAgentId = sessionAgentId(s);
+  if (!isShell) loadSlashCommands(effAgentId);
+  maybeAutoProbeSessionPorts(s);
 
   syncOutputViewport(W.vp, s);
   syncOutlineRail(W, s, effectiveMode);
@@ -3904,6 +3976,7 @@ export function patchWorkspace(W) {
     C.sid = null;
     C.agent = null;
     closeSlashMenu();
+    closeFileSuggestMenu();
     UI.mobileComposerToolsOpen = false;
     C.card.dataset.mode = 'direct';
     C.card.classList.remove('has-critical-hint', 'is-mob-tools-open');
@@ -3989,7 +4062,7 @@ export function patchWorkspace(W) {
       ? L(`主机 ${hostDisplayName(compHostId, s)} 已离线 · 发送将尝试重连`, `Host ${hostDisplayName(compHostId, s)} is offline · send will attempt reconnect`)
       : (isShell
         ? L('发送终端命令或输入 · Cmd+Enter 执行', 'Send terminal command or input · Cmd+Enter to execute')
-        : (effCompMode === 'direct' ? L('输入 / 唤出命令 · Cmd+Enter 发送', '/ for commands · Cmd+Enter to send') : L('可选模板 · 留空使用默认配置', 'Optional routing · Leave blank for defaults'))));
+        : (effCompMode === 'direct' ? L('输入 / 命令 · @ 引用文件 · Cmd+Enter 发送', '/ commands · @ files · Cmd+Enter to send') : L('可选模板 · 留空使用默认配置', 'Optional routing · Leave blank for defaults'))));
   }
   const showMobTools = Boolean(UI.mobileComposerToolsOpen && effCompMode === 'direct' && !readOnlyMsg);
   C.card.classList.toggle('is-mob-tools-open', showMobTools);
@@ -4012,12 +4085,12 @@ export function patchWorkspace(W) {
         : L(`发消息给 ${sessionLabel(s)}…`, `Message ${sessionLabel(s)}…`))
       : (isShell
         ? L(`输入终端命令发送到 ${sessionLabel(s)}…（Cmd+Enter 执行）`, `Send terminal command to ${sessionLabel(s)}… (Cmd+Enter to execute)`)
-        : L(`发消息给 ${sessionLabel(s)}…（输入 / 唤出命令，Cmd+Enter 发送）`, `Message ${sessionLabel(s)}… (/ for commands, Cmd+Enter to send)`)));
+        : L(`发消息给 ${sessionLabel(s)}…（输入 / 唤出命令，@ 引用文件，Cmd+Enter 发送）`, `Message ${sessionLabel(s)}… (/ for commands, @ for files, Cmd+Enter to send)`)));
     if (C.ta.placeholder !== ph) C.ta.placeholder = ph;
     if (C.sid !== s.session_id) {
       if (C.sid) UI.drafts.set(`ws:msg:${C.sid}`, C.ta.value);
       C.sid = s.session_id;
-      C.agent = s.agent;
+      C.agent = effAgentId;
       C.ta.dataset.draft = `ws:msg:${s.session_id}`;
       C.ta.value = draft(`ws:msg:${s.session_id}`);
       C.lastSel = { sid: s.session_id, start: C.ta.value.length, end: C.ta.value.length };
@@ -4025,14 +4098,18 @@ export function patchWorkspace(W) {
       autoGrow(C.ta);
       C.syncTaMetrics?.();
       closeSlashMenu();
+      closeFileSuggestMenu();
       UI.mobileComposerToolsOpen = false;
       C.card.classList.remove('is-mob-tools-open');
       C.mobMoreBtn.classList.remove('is-open');
       C.mobMoreBtn.setAttribute('aria-expanded', 'false');
       C.mobToolsBar.classList.add('ws-hidden');
     } else {
-      C.agent = s.agent;
-      if (isShell) closeSlashMenu();
+      C.agent = effAgentId;
+      if (isShell) {
+        closeSlashMenu();
+        closeFileSuggestMenu();
+      }
     }
     const wantSendLabel = sending ? L('发送中…', 'Sending…') : L('发送', 'Send');
     if (C.sendDeskLbl.textContent !== wantSendLabel) {
@@ -4054,6 +4131,7 @@ export function patchWorkspace(W) {
     C.attachBar.classList.add('ws-hidden');
     C.pipeSlot.classList.remove('ws-hidden');
     closeSlashMenu();
+    closeFileSuggestMenu();
     C.pipeSlot.replaceChildren(workspacePipelineComposer(s, UI.composerMode));
   }
 }

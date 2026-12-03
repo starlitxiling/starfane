@@ -31,9 +31,10 @@ pub use conduit::{
 };
 pub use discover::{
     cap_page_bytes, capture_pane_tail, classify_panes, classify_panes_with,
-    classify_panes_with_git_lookup, discover_agent_panes, trim_and_cap_tail, CaptureRequest,
-    DiscoverOptions, DiscoveredPane, PanePreview, MAX_CAPTURE_BYTES, MAX_CAPTURE_LINES,
-    MAX_FULL_CAPTURE_BYTES, MAX_FULL_CAPTURE_LINES,
+    classify_panes_with_custom, classify_panes_with_git_lookup, discover_agent_panes,
+    trim_and_cap_tail, CaptureRequest, CustomProcessMatcher, DiscoverOptions, DiscoveredPane,
+    PanePreview, MAX_CAPTURE_BYTES, MAX_CAPTURE_LINES, MAX_FULL_CAPTURE_BYTES,
+    MAX_FULL_CAPTURE_LINES,
 };
 pub use error::TmuxError;
 pub use exec::{
@@ -98,6 +99,7 @@ pub struct Tmux {
     /// `tmux -L <name>` socket (tests use `starfane-test…`); `None` = the user's default server.
     pub socket_name: Option<String>,
     pub(crate) transport: Arc<dyn ExecTransport>,
+    pub(crate) custom_agents: Vec<CustomProcessMatcher>,
 }
 
 /// Outcome of focusing a tmux pane across single-client, multi-client, or detached servers.
@@ -168,6 +170,7 @@ impl Tmux {
             bin,
             socket_name,
             transport: Arc::new(LocalExec::default()),
+            custom_agents: Vec::new(),
         }
     }
 
@@ -180,7 +183,17 @@ impl Tmux {
             bin,
             socket_name,
             transport,
+            custom_agents: Vec::new(),
         }
+    }
+
+    pub fn with_custom_agents(mut self, custom_agents: Vec<CustomProcessMatcher>) -> Self {
+        self.custom_agents = custom_agents;
+        self
+    }
+
+    pub fn custom_agents(&self) -> &[CustomProcessMatcher] {
+        &self.custom_agents
     }
 
     pub fn transport(&self) -> &Arc<dyn ExecTransport> {

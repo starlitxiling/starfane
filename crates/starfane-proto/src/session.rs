@@ -211,6 +211,9 @@ pub struct SessionRecord {
     /// Sub: `<root>/<agent_id>` (claude/codex); agy folded subs keep their conversationId.
     pub session_id: SessionId,
     pub agent: AgentKind,
+    /// Optional custom external CLI adapter slug (`[[custom_agents]]`, e.g. `"aider"`, `"opencode"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_agent: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pane: Option<PaneId>,
     #[serde(default)]
@@ -301,6 +304,14 @@ impl SessionRecord {
     /// True if this session belongs to the local host.
     pub fn is_local_host(&self) -> bool {
         self.effective_host_id() == LOCAL_HOST_ID
+    }
+
+    /// Canonical agent identifier: returns `custom_agent` when set, otherwise `agent.as_str()`.
+    pub fn effective_agent_id(&self) -> &str {
+        self.custom_agent
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| self.agent.as_str())
     }
 }
 

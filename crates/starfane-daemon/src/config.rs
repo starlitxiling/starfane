@@ -38,12 +38,17 @@ pub struct WebConfig {
     pub easytier_cidrs: Vec<String>,
     /// Legacy preset flag: allow Tailscale (`100.64.0.0/10`, `fd7a:115c:a1e0::/48`, `*.ts.net`).
     pub allow_tailscale: bool,
+    /// Optional explicit ZeroTier subnet CIDRs allowed when `"zerotier"` preset is enabled.
+    pub zerotier_cidrs: Vec<String>,
+    /// Optional explicit WireGuard subnet CIDRs allowed when `"wireguard"` preset is enabled.
+    pub wireguard_cidrs: Vec<String>,
     /// Network-agnostic peer IP CIDRs (IPv4 and IPv6, e.g. `"10.144.144.0/24"`, `"fd00::/8"`).
     pub allowed_cidrs: Vec<String>,
     /// Network-agnostic allowed `Host`/`Origin` hostnames or `*.suffix` wildcards
     /// (e.g. `"console.example.com"`, `"*.ts.net"`). Supports reverse-proxy ports (80/443/omitted).
     pub allowed_hosts: Vec<String>,
-    /// Named network presets (`"easytier"`, `"tailscale"`).
+    /// Named network presets (`"easytier"`, `"tailscale"`, `"zerotier"`, `"wireguard"`,
+    /// `"headscale"`, `"frp"`, `"cloudflare_tunnel"`).
     pub presets: Vec<String>,
     /// Optional extra scoped tokens (supports `read_only = true` viewer tokens or peer tokens).
     pub scoped_tokens: Vec<ScopedTokenConfig>,
@@ -61,6 +66,8 @@ impl Default for WebConfig {
             allow_easytier: true,
             easytier_cidrs: vec![DEFAULT_EASYTIER_CIDR.into()],
             allow_tailscale: false,
+            zerotier_cidrs: Vec::new(),
+            wireguard_cidrs: Vec::new(),
             allowed_cidrs: Vec::new(),
             allowed_hosts: Vec::new(),
             presets: Vec::new(),
@@ -166,12 +173,31 @@ impl WebConfig {
         self.effective_lang() == "en"
     }
 
-    /// Validate `web` config fields (`lang`, `easytier_cidrs`, `allowed_cidrs`, `presets`, `allowed_hosts`).
+    /// Validate `web` config fields (`lang`, `easytier_cidrs`, `zerotier_cidrs`, `wireguard_cidrs`,
+    /// `allowed_cidrs`, `presets`, `allowed_hosts`, and reverse-tunnel `auth_enabled` guard).
     pub fn validate(&self) -> Result<(), String> {
         self.normalized_lang()?;
         for cidr in &self.easytier_cidrs {
             parse_ipv4_cidr(cidr)
                 .map_err(|e| format!("invalid web.easytier_cidrs entry {cidr:?}: {e}"))?;
+        }
+        for cidr in &self.zerotier_cidrs {
+            let (_, prefix) = parse_ip_cidr(cidr)
+                .map_err(|e| format!("invalid web.zerotier_cidrs entry {cidr:?}: {e}"))?;
+            if prefix == 0 {
+                return Err(format!(
+                    "invalid web.zerotier_cidrs entry {cidr:?}: wildcard /0 CIDR is not allowed"
+                ));
+            }
+        }
+        for cidr in &self.wireguard_cidrs {
+            let (_, prefix) = parse_ip_cidr(cidr)
+                .map_err(|e| format!("invalid web.wireguard_cidrs entry {cidr:?}: {e}"))?;
+            if prefix == 0 {
+                return Err(format!(
+                    "invalid web.wireguard_cidrs entry {cidr:?}: wildcard /0 CIDR is not allowed"
+                ));
+            }
         }
         for cidr in &self.allowed_cidrs {
             parse_ip_cidr(cidr)
@@ -179,9 +205,23 @@ impl WebConfig {
         }
         for preset in &self.presets {
             let p = preset.trim().to_ascii_lowercase();
-            if !matches!(p.as_str(), "easytier" | "tailscale") {
+            if !matches!(
+                p.as_str(),
+                "easytier"
+                    | "tailscale"
+                    | "zerotier"
+                    | "wireguard"
+                    | "headscale"
+                    | "frp"
+                    | "cloudflare_tunnel"
+            ) {
                 return Err(format!(
-                    "unknown web.presets entry {preset:?} (supported: easytier, tailscale)"
+                    "unknown web.presets entry {preset:?} (supported: easytier, tailscale, zerotier, wireguard, headscale, frp, cloudflare_tunnel)"
+                ));
+            }
+            if matches!(p.as_str(), "frp" | "cloudflare_tunnel") && !self.auth_enabled {
+                return Err(format!(
+                    "web.presets entry {preset:?} requires web.auth_enabled = true (refusing to expose an unauthenticated control plane over a reverse tunnel)"
                 ));
             }
         }
@@ -1274,7 +1314,19 @@ pub enum NodeKindConfig {
     Ssh,
     #[serde(alias = "ssh_peer")]
     Peer,
+    Bridge,
 }
+
+pub type NodeKind = NodeKindConfig;
+
+pub const SUPPORTED_BRIDGE_PROVIDERS: &[&str] = &[
+    "todesk",
+    "sunlogin",
+    "uuremote",
+    "cloudflared",
+    "frp",
+    "custom",
+];
 
 fn default_true() -> bool {
     true
@@ -1340,6 +1392,22 @@ pub struct NodeConfig {
     /// sessions after a reboot (`false` by default).
     #[serde(default)]
     pub auto_restore_on_reboot: bool,
+    /// Bridge provider identifier when `kind = "bridge"`
+    /// (`"todesk" | "sunlogin" | "uuremote" | "cloudflared" | "frp" | "custom"`).
+    #[serde(default)]
+    pub bridge_provider: String,
+    /// Command template executing a remote POSIX shell command when `kind = "bridge"`
+    /// (`{cmd}` placeholder or trailing argument).
+    #[serde(default)]
+    pub exec_cmd: Vec<String>,
+    /// Optional file staging command template (`{src}` and `{dst}` placeholders or trailing args);
+    /// falls back to verified base64-over-`exec_cmd` when empty.
+    #[serde(default)]
+    pub push_cmd: Vec<String>,
+    /// Optional file fetching command template (`{src}` and `{dst}` placeholders or trailing args);
+    /// falls back to verified base64-over-`exec_cmd` when empty.
+    #[serde(default)]
+    pub pull_cmd: Vec<String>,
 }
 
 impl Default for NodeConfig {
@@ -1369,6 +1437,10 @@ impl Default for NodeConfig {
             notify_ownership: None,
             auto_suspend_idle_mins: None,
             auto_restore_on_reboot: false,
+            bridge_provider: String::new(),
+            exec_cmd: Vec::new(),
+            push_cmd: Vec::new(),
+            pull_cmd: Vec::new(),
         }
     }
 }
@@ -1376,9 +1448,27 @@ impl Default for NodeConfig {
 impl NodeConfig {
     pub fn effective_ownership(&self) -> NotifyOwnership {
         self.notify_ownership.unwrap_or(match self.kind {
-            NodeKindConfig::Ssh => NotifyOwnership::Hub,
+            NodeKindConfig::Ssh | NodeKindConfig::Bridge => NotifyOwnership::Hub,
             NodeKindConfig::Peer => NotifyOwnership::NodeLocal,
         })
+    }
+
+    pub fn normalized_bridge_provider(&self) -> Result<&'static str, String> {
+        let lower = self.bridge_provider.trim().to_ascii_lowercase();
+        match lower.as_str() {
+            "" | "custom" => Ok("custom"),
+            "todesk" => Ok("todesk"),
+            "sunlogin" => Ok("sunlogin"),
+            "uuremote" | "uu" => Ok("uuremote"),
+            "cloudflared" | "cloudflare_tunnel" => Ok("cloudflared"),
+            "frp" => Ok("frp"),
+            _ => Err(format!(
+                "invalid bridge node {:?} bridge_provider {:?} (supported: {})",
+                self.id.trim(),
+                self.bridge_provider,
+                SUPPORTED_BRIDGE_PROVIDERS.join(", ")
+            )),
+        }
     }
 
     pub fn ssh_bin_override(&self) -> Option<String> {
@@ -1453,6 +1543,56 @@ impl NodeConfig {
                     }
                     validate_no_control_chars(&format!("peer node {id:?} ssh_bin"), &self.ssh_bin)?;
                 }
+            }
+            NodeKindConfig::Bridge => {
+                self.normalized_bridge_provider()?;
+                if self.exec_cmd.is_empty() || self.exec_cmd[0].trim().is_empty() {
+                    return Err(format!(
+                        "bridge node {id:?} requires non-empty exec_cmd (e.g. [\"ssh\", \"-o\", \"ProxyCommand=...\", \"user@host\"])"
+                    ));
+                }
+                if self.connect_timeout_secs == 0 {
+                    return Err(format!(
+                        "bridge node {id:?} connect_timeout_secs must be >= 1"
+                    ));
+                }
+                for (idx, arg) in self.exec_cmd.iter().enumerate() {
+                    validate_no_control_chars(&format!("bridge node {id:?} exec_cmd[{idx}]"), arg)?;
+                }
+                if !self.push_cmd.is_empty() && self.push_cmd[0].trim().is_empty() {
+                    return Err(format!(
+                        "bridge node {id:?} push_cmd[0] must be non-empty when push_cmd is set"
+                    ));
+                }
+                for (idx, arg) in self.push_cmd.iter().enumerate() {
+                    validate_no_control_chars(&format!("bridge node {id:?} push_cmd[{idx}]"), arg)?;
+                }
+                if !self.pull_cmd.is_empty() && self.pull_cmd[0].trim().is_empty() {
+                    return Err(format!(
+                        "bridge node {id:?} pull_cmd[0] must be non-empty when pull_cmd is set"
+                    ));
+                }
+                for (idx, arg) in self.pull_cmd.iter().enumerate() {
+                    validate_no_control_chars(&format!("bridge node {id:?} pull_cmd[{idx}]"), arg)?;
+                }
+                validate_no_control_chars(&format!("bridge node {id:?} tmux_bin"), &self.tmux_bin)?;
+                validate_no_control_chars(
+                    &format!("bridge node {id:?} tmux_socket"),
+                    &self.tmux_socket,
+                )?;
+                validate_no_control_chars(
+                    &format!("bridge node {id:?} zellij_bin"),
+                    &self.zellij_bin,
+                )?;
+                validate_no_control_chars(
+                    &format!("bridge node {id:?} claude_bin"),
+                    &self.claude_bin,
+                )?;
+                validate_no_control_chars(
+                    &format!("bridge node {id:?} codex_bin"),
+                    &self.codex_bin,
+                )?;
+                validate_no_control_chars(&format!("bridge node {id:?} agy_bin"), &self.agy_bin)?;
             }
         }
         Ok(())
@@ -1625,6 +1765,8 @@ pub struct StarfaneConfig {
     pub memory: MemoryConfig,
     pub recovery: RecoveryConfig,
     pub agents: AgentsConfig,
+    #[serde(default)]
+    pub custom_agents: Vec<starfane_adapters::CustomAgentSpec>,
     pub notifiers: Vec<NotifierConfig>,
     pub notify_routes: Vec<NotifyRouteConfig>,
     pub node: LocalNodeConfig,
@@ -1632,19 +1774,31 @@ pub struct StarfaneConfig {
 }
 
 impl StarfaneConfig {
-    /// Missing file → defaults. Parse errors are reported (never silently ignored).
+    /// Missing file → defaults (still auto-loading `<config_dir>/adapters/*.toml` if present).
+    /// Parse or validation errors are reported explicitly (never silently ignored).
     pub fn load(path: &Path) -> Result<Self, String> {
-        match std::fs::read_to_string(path) {
-            Ok(text) => {
-                let cfg: StarfaneConfig =
-                    toml::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))?;
-                cfg.validate()
-                    .map_err(|e| format!("{}: {e}", path.display()))?;
-                Ok(cfg)
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(StarfaneConfig::default()),
-            Err(e) => Err(format!("{}: {e}", path.display())),
+        let mut cfg = match std::fs::read_to_string(path) {
+            Ok(text) => toml::from_str::<StarfaneConfig>(&text)
+                .map_err(|e| format!("{}: {e}", path.display()))?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => StarfaneConfig::default(),
+            Err(e) => return Err(format!("{}: {e}", path.display())),
+        };
+
+        let mut resolved_inline = Vec::with_capacity(cfg.custom_agents.len());
+        for spec in &cfg.custom_agents {
+            let r = spec
+                .resolved()
+                .map_err(|e| format!("{}: {e}", path.display()))?;
+            resolved_inline.push(r);
         }
+        let adapters_dir = starfane_proto::paths::adapters_dir_for_config(path);
+        let dir_specs = starfane_adapters::load_custom_agents_dir(&adapters_dir)?;
+        resolved_inline.extend(dir_specs);
+        cfg.custom_agents = resolved_inline;
+
+        cfg.validate()
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+        Ok(cfg)
     }
 
     pub fn validate(&self) -> Result<(), String> {
@@ -1702,7 +1856,76 @@ impl StarfaneConfig {
                 }
             }
         }
+        let mut seen_custom_agents = std::collections::HashSet::new();
+        for raw_spec in &self.custom_agents {
+            let spec = raw_spec.resolved()?;
+            if !seen_custom_agents.insert(spec.id.clone()) {
+                return Err(format!("duplicate custom_agents[].id {:?}", spec.id));
+            }
+            for raw_host in &spec.allowed_hosts {
+                let host = raw_host.trim();
+                if !is_known_host(host) {
+                    return Err(format!(
+                        "invalid custom_agents[{}].allowed_hosts entry {raw_host:?}: must be \"local\" or a configured nodes[].id",
+                        spec.id
+                    ));
+                }
+            }
+            if let Some(raw_def) = spec.default_host.as_deref() {
+                let def = raw_def.trim();
+                if !def.is_empty() {
+                    if !is_known_host(def) {
+                        return Err(format!(
+                            "invalid custom_agents[{}].default_host {raw_def:?}: must be \"local\" or a configured nodes[].id",
+                            spec.id
+                        ));
+                    }
+                    if !spec.allowed_hosts.is_empty()
+                        && !spec.allowed_hosts.iter().any(|h| h.trim() == def)
+                    {
+                        return Err(format!(
+                            "custom_agents[{}].default_host {def:?} must be listed in custom_agents[{}].allowed_hosts",
+                            spec.id, spec.id
+                        ));
+                    }
+                }
+            }
+        }
         Ok(())
+    }
+
+    /// Resolve and look up a configured custom CLI adapter by ID (case-insensitive).
+    pub fn find_custom_agent(&self, id: &str) -> Option<starfane_adapters::CustomAgentSpec> {
+        let target = id.trim();
+        if target.is_empty() {
+            return None;
+        }
+        self.custom_agents
+            .iter()
+            .filter_map(|s| s.resolved().ok())
+            .find(|s| s.id.eq_ignore_ascii_case(target))
+    }
+
+    /// Return all resolved custom CLI adapters in deterministic config order.
+    pub fn resolved_custom_agents(&self) -> Vec<starfane_adapters::CustomAgentSpec> {
+        self.custom_agents
+            .iter()
+            .filter_map(|s| s.resolved().ok())
+            .collect()
+    }
+
+    /// Build `starfane-tmux` process matchers for all configured custom CLI adapters.
+    pub fn custom_process_matchers(&self) -> Vec<starfane_tmux::CustomProcessMatcher> {
+        self.resolved_custom_agents()
+            .into_iter()
+            .map(|s| starfane_tmux::CustomProcessMatcher {
+                id: s.id,
+                process_names: s.process_names,
+                model_flag: s.model_flag,
+                effort_flag: s.effort_flag,
+                resume_flag: s.resume_flag,
+            })
+            .collect()
     }
 
     /// Effective idle auto-suspend threshold in minutes for `host_id` (`0` = disabled).
@@ -2340,10 +2563,12 @@ claude_args = ["--dangerously-skip-permissions"]
                 "{name} telegram thread_id"
             );
             assert_eq!(cfg_full.notify_routes.len(), 1, "{name} notify_routes");
-            assert_eq!(cfg_full.nodes.len(), 2, "{name} nodes");
+            assert_eq!(cfg_full.nodes.len(), 3, "{name} nodes");
             assert_eq!(cfg_full.nodes[0].kind, NodeKindConfig::Ssh);
             assert_eq!(cfg_full.nodes[1].kind, NodeKindConfig::Peer);
             assert_eq!(cfg_full.nodes[1].endpoints.len(), 2);
+            assert_eq!(cfg_full.nodes[2].kind, NodeKindConfig::Bridge);
+            assert_eq!(cfg_full.custom_agents.len(), 1, "{name} custom_agents");
         }
 
         // Verify documented `.starfane/team.toml` `[notify]` example parses cleanly.
@@ -3266,5 +3491,199 @@ host = "wiki.corp.com"
                 "expected validation failure for:\n{bad_toml}"
             );
         }
+    }
+
+    #[test]
+    fn custom_agents_config_and_adapters_dir_autoload_and_validation() {
+        let dir = std::env::temp_dir().join(format!(
+            "sf-cfg-custom-{}-{}",
+            std::process::id(),
+            starfane_proto::id::now_ms()
+        ));
+        std::fs::create_dir_all(dir.join("adapters")).unwrap();
+        std::fs::write(
+            dir.join("config.toml"),
+            r#"
+[[custom_agents]]
+id = "opencode"
+preset = "opencode"
+default_model = "anthropic/claude-sonnet-4"
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("adapters/10-aider.toml"),
+            r#"
+id = "aider"
+preset = "aider"
+"#,
+        )
+        .unwrap();
+
+        let cfg = StarfaneConfig::load(&dir.join("config.toml")).unwrap();
+        assert_eq!(cfg.custom_agents.len(), 2);
+        assert_eq!(cfg.custom_agents[0].id, "opencode");
+        assert_eq!(cfg.custom_agents[0].display_name, "OpenCode");
+        assert_eq!(cfg.custom_agents[1].id, "aider");
+        assert_eq!(cfg.custom_process_matchers().len(), 2);
+        assert!(cfg.find_custom_agent("opencode").is_some());
+        assert!(cfg.find_custom_agent("aider").is_some());
+
+        // Duplicate id across config.toml + adapters/*.toml must fail validation.
+        std::fs::write(
+            dir.join("adapters/20-dup.toml"),
+            "id = \"opencode\"\npreset = \"opencode\"\n",
+        )
+        .unwrap();
+        assert!(StarfaneConfig::load(&dir.join("config.toml")).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let bad_builtin: StarfaneConfig =
+            toml::from_str("[[custom_agents]]\nid = \"claude\"\nbin = \"claude\"\n").unwrap();
+        assert!(bad_builtin.validate().is_err());
+
+        let bad_host: StarfaneConfig = toml::from_str(
+            "[[custom_agents]]\nid = \"goose\"\npreset = \"goose\"\nallowed_hosts = [\"ghost-node\"]\n",
+        )
+        .unwrap();
+        assert!(bad_host.validate().is_err());
+    }
+
+    #[test]
+    fn web_presets_extended_and_tunnel_auth_guard() {
+        let ok_cfg: StarfaneConfig = toml::from_str(
+            r#"
+[web]
+auth_enabled = true
+presets = ["easytier", "tailscale", "zerotier", "wireguard", "headscale", "frp", "cloudflare_tunnel"]
+zerotier_cidrs = ["10.147.17.0/24", "fc89:abcd::/40"]
+wireguard_cidrs = ["10.66.66.0/24", "fd42:42:42::/64"]
+allowed_hosts = ["code.example.com"]
+"#,
+        )
+        .unwrap();
+        ok_cfg.validate().unwrap();
+
+        // Private overlay presets MAY run with auth_enabled = false when user explicitly opts in.
+        let overlay_no_auth: StarfaneConfig = toml::from_str(
+            r#"
+[web]
+auth_enabled = false
+presets = ["zerotier", "wireguard", "headscale"]
+wireguard_cidrs = ["10.66.0.0/16"]
+"#,
+        )
+        .unwrap();
+        overlay_no_auth.validate().unwrap();
+
+        // Reverse tunnels MUST reject auth_enabled = false!
+        for tunnel_preset in ["frp", "cloudflare_tunnel", "FRP", "Cloudflare_Tunnel"] {
+            let bad = WebConfig {
+                auth_enabled: false,
+                presets: vec![tunnel_preset.to_string()],
+                ..WebConfig::default()
+            };
+            let err = bad
+                .validate()
+                .expect_err("reverse tunnel preset with auth_enabled = false must be rejected");
+            assert!(
+                err.contains("auth_enabled = true"),
+                "unexpected error message: {err}"
+            );
+        }
+
+        // Wildcard /0 CIDRs in wireguard_cidrs or zerotier_cidrs must be rejected.
+        let bad_wg = WebConfig {
+            presets: vec!["wireguard".into()],
+            wireguard_cidrs: vec!["0.0.0.0/0".into()],
+            ..WebConfig::default()
+        };
+        assert!(bad_wg.validate().is_err());
+
+        let bad_zt = WebConfig {
+            presets: vec!["zerotier".into()],
+            zerotier_cidrs: vec!["::/0".into()],
+            ..WebConfig::default()
+        };
+        assert!(bad_zt.validate().is_err());
+
+        let bad_preset = WebConfig {
+            presets: vec!["ngrok_unverified".into()],
+            ..WebConfig::default()
+        };
+        assert!(bad_preset.validate().is_err());
+    }
+
+    #[test]
+    fn bridge_node_config_parsing_and_validation() {
+        let cfg: StarfaneConfig = toml::from_str(
+            r#"
+[[nodes]]
+id = "office-pc"
+display_name = "办公室工作站"
+kind = "bridge"
+bridge_provider = "todesk"
+exec_cmd = ["/usr/local/bin/todesk-relay", "--device", "987654321", "{cmd}"]
+
+[[nodes]]
+id = "cf-box"
+kind = "bridge"
+bridge_provider = "cloudflared"
+exec_cmd = ["ssh", "-o", "ProxyCommand=cloudflared access ssh --hostname %h", "dev@ssh.example.com"]
+push_cmd = ["scp", "-o", "ProxyCommand=cloudflared access ssh --hostname %h", "{src}", "dev@ssh.example.com:{dst}"]
+pull_cmd = ["scp", "-o", "ProxyCommand=cloudflared access ssh --hostname %h", "dev@ssh.example.com:{src}", "{dst}"]
+"#,
+        )
+        .unwrap();
+        cfg.validate().unwrap();
+        assert_eq!(cfg.nodes.len(), 2);
+        assert_eq!(cfg.nodes[0].kind, NodeKindConfig::Bridge);
+        assert_eq!(cfg.nodes[0].normalized_bridge_provider().unwrap(), "todesk");
+        assert_eq!(cfg.nodes[0].effective_ownership(), NotifyOwnership::Hub);
+        assert_eq!(
+            cfg.nodes[1].normalized_bridge_provider().unwrap(),
+            "cloudflared"
+        );
+
+        for provider in SUPPORTED_BRIDGE_PROVIDERS {
+            let n = NodeConfig {
+                id: "b1".into(),
+                kind: NodeKindConfig::Bridge,
+                bridge_provider: (*provider).to_string(),
+                exec_cmd: vec!["/bin/sh".into(), "-c".into(), "{cmd}".into()],
+                ..NodeConfig::default()
+            };
+            n.validate().unwrap();
+        }
+
+        // Empty exec_cmd rejected
+        let empty_exec = NodeConfig {
+            id: "b-empty".into(),
+            kind: NodeKindConfig::Bridge,
+            bridge_provider: "uuremote".into(),
+            exec_cmd: Vec::new(),
+            ..NodeConfig::default()
+        };
+        assert!(empty_exec.validate().is_err());
+
+        // Unknown bridge_provider rejected
+        let bad_provider = NodeConfig {
+            id: "b-bad".into(),
+            kind: NodeKindConfig::Bridge,
+            bridge_provider: "teamviewer_unknown".into(),
+            exec_cmd: vec!["/bin/true".into()],
+            ..NodeConfig::default()
+        };
+        assert!(bad_provider.validate().is_err());
+
+        // Control chars in exec_cmd rejected
+        let bad_ctrl = NodeConfig {
+            id: "b-ctrl".into(),
+            kind: NodeKindConfig::Bridge,
+            bridge_provider: "sunlogin".into(),
+            exec_cmd: vec!["/bin/sh".into(), "bad\narg".into()],
+            ..NodeConfig::default()
+        };
+        assert!(bad_ctrl.validate().is_err());
     }
 }

@@ -1,9 +1,10 @@
 //! Embedded Web console: static assets + REST + SSE (contracts §7.2).
 //!
 //! Security: binds 127.0.0.1 by default; every `/api/*` call except
-//! `/api/health` needs the per-start token (cookie `starfane_token`, header
-//! `X-Starfane-Token` or `Authorization: Bearer`). Host is checked against
-//! loopback names (DNS rebinding) and POST Origin must be same-origin.
+//! `/api/health` and `/api/pair/redeem` needs the per-start token (cookie
+//! `starfane_token`, header `X-Starfane-Token` or `Authorization: Bearer`).
+//! Host is checked against loopback/allowed names (DNS rebinding) and POST
+//! Origin must be same-origin.
 
 #[cfg(test)]
 use crate::access::ct_eq;
@@ -103,6 +104,16 @@ const EMBEDDED_ASSETS: &[(&str, &[u8], &str)] = &[
         "text/javascript; charset=utf-8",
     ),
     (
+        "js/session_search.js",
+        include_bytes!("../embedded/web/js/session_search.js"),
+        "text/javascript; charset=utf-8",
+    ),
+    (
+        "js/file_suggest.js",
+        include_bytes!("../embedded/web/js/file_suggest.js"),
+        "text/javascript; charset=utf-8",
+    ),
+    (
         "js/workspace.js",
         include_bytes!("../embedded/web/js/workspace.js"),
         "text/javascript; charset=utf-8",
@@ -118,8 +129,28 @@ const EMBEDDED_ASSETS: &[(&str, &[u8], &str)] = &[
         "text/javascript; charset=utf-8",
     ),
     (
+        "js/net_overlay.js",
+        include_bytes!("../embedded/web/js/net_overlay.js"),
+        "text/javascript; charset=utf-8",
+    ),
+    (
         "js/overlays.js",
         include_bytes!("../embedded/web/js/overlays.js"),
+        "text/javascript; charset=utf-8",
+    ),
+    (
+        "js/git_diff.js",
+        include_bytes!("../embedded/web/js/git_diff.js"),
+        "text/javascript; charset=utf-8",
+    ),
+    (
+        "js/pairing.js",
+        include_bytes!("../embedded/web/js/pairing.js"),
+        "text/javascript; charset=utf-8",
+    ),
+    (
+        "js/ports_popover.js",
+        include_bytes!("../embedded/web/js/ports_popover.js"),
         "text/javascript; charset=utf-8",
     ),
 ];
@@ -183,6 +214,7 @@ pub fn router(core: Core) -> Router {
         .route("/api/slash-commands", get(slash_commands))
         .route("/api/events", get(events))
         .route("/api/sessions", get(sessions))
+        .route("/api/sessions/search", get(search_sessions))
         .route("/api/tmux/sessions", get(tmux_sessions))
         .route("/api/tmux/backup", post(tmux_backup))
         .route("/api/tmux/restore", post(tmux_restore))
@@ -209,6 +241,9 @@ pub fn router(core: Core) -> Router {
             post(dismiss_all_feishu_unread),
         )
         .route("/api/sessions/{id}/transcript", get(session_transcript))
+        .route("/api/sessions/{id}/git-diff", get(session_git_diff))
+        .route("/api/sessions/{id}/ports", get(session_ports))
+        .route("/api/sessions/{id}/files", get(session_files))
         .route("/api/panes/{pane_id}/preview", get(pane_preview))
         .route("/api/pipelines/parse", post(parse))
         .route("/api/pipelines", get(list_pipelines).post(create_pipeline))
@@ -247,6 +282,7 @@ pub fn router(core: Core) -> Router {
         .route("/api/feishu/test", post(feishu_test))
         .route("/api/feishu/mute", post(feishu_mute))
         .route("/api/hosts", get(list_hosts))
+        .route("/api/network/probe", get(network_probe))
         .route("/api/hosts/{id}/rename", post(rename_host))
         .route("/api/hosts/{id}/probe", post(probe_host))
         .route("/api/hosts/{id}/pause", post(pause_host_retry))
@@ -265,6 +301,7 @@ pub fn router(core: Core) -> Router {
         .route("/api/sessions/{id}/migrate", post(migrate_session))
         .route("/api/migrations", get(list_migrations))
         .route("/api/migrations/{job_id}", get(get_migration_job))
+        .route("/api/pair/create", post(pair_create))
         .layer(middleware::from_fn_with_state(core.clone(), auth));
     Router::new()
         .route("/", get(index))
@@ -272,6 +309,7 @@ pub fn router(core: Core) -> Router {
         .route("/assets/{*path}", get(asset))
         .route("/auth", get(auth_route))
         .route("/api/health", get(health))
+        .route("/api/pair/redeem", post(pair_redeem))
         .merge(api)
         .fallback(not_found)
         .layer(middleware::from_fn_with_state(core.clone(), peer_ip_gate))
@@ -447,8 +485,9 @@ async fn auth(State(core): State<Core>, req: Request, next: Next) -> Response {
         return forbidden("read-only token cannot perform write operations");
     }
     let mut resp = next.run(req).await;
-    // EventSource cannot send headers: hand out the cookie on header-auth success.
-    if header_acc.is_some() && cookie_acc.is_none() {
+    // EventSource cannot send headers: hand out or upgrade the cookie whenever header auth
+    // succeeds and differs from any existing cookie scope (e.g. ReadOnly viewer -> Admin).
+    if header_acc.is_some() && cookie_acc != header_acc {
         if let Some(tok) = hdr_tok {
             resp.headers_mut()
                 .append(header::SET_COOKIE, session_cookie(&tok));
@@ -753,10 +792,11 @@ async fn slash_commands(
 ) -> Response {
     let r = async {
         let agent = match q.get("agent").map(|s| s.trim()).filter(|s| !s.is_empty()) {
-            Some(raw) => Some(
-                AgentKind::parse(raw)
-                    .ok_or_else(|| ApiError::bad_request(format!("unknown agent {raw:?}")))?,
-            ),
+            Some(raw) => match AgentKind::parse(raw) {
+                Some(a) => Some(a),
+                None if core.config().find_custom_agent(raw).is_some() => None,
+                None => return Err(ApiError::bad_request(format!("unknown agent {raw:?}"))),
+            },
             None => None,
         };
         let cat = core.slash_commands(agent).await?;
@@ -993,6 +1033,104 @@ async fn session_transcript(
     respond(r)
 }
 
+async fn session_git_diff(
+    State(core): State<Core>,
+    Path(id): Path<String>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Response {
+    let context = q
+        .get("context")
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(crate::core::git_diff::DEFAULT_DIFF_CONTEXT)
+        .min(crate::core::git_diff::MAX_DIFF_CONTEXT);
+    let file = q
+        .get("file")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let query = crate::core::git_diff::GitDiffQuery { file, context };
+    let r = core
+        .session_git_diff(&SessionId(id), query)
+        .await
+        .and_then(|d| serde_json::to_value(d).map_err(|e| ApiError::internal(e.to_string())));
+    respond(r)
+}
+
+async fn session_ports(
+    State(core): State<Core>,
+    Path(id): Path<String>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Response {
+    let force_refresh = flag(&q, "refresh");
+    let r = core
+        .session_ports(&SessionId(id), force_refresh)
+        .await
+        .and_then(|p| serde_json::to_value(p).map_err(|e| ApiError::internal(e.to_string())));
+    respond(r)
+}
+
+async fn search_sessions(
+    State(core): State<Core>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Response {
+    let r = async {
+        let query_str = q.get("q").cloned().unwrap_or_default();
+        let host_id = q
+            .get("host_id")
+            .or_else(|| q.get("host"))
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let (agent, custom_agent) = match q.get("agent").map(|s| s.trim()).filter(|s| !s.is_empty())
+        {
+            Some(raw) => {
+                if let Some(builtin) = AgentKind::parse(raw) {
+                    (Some(builtin), None)
+                } else if starfane_proto::is_valid_custom_agent_id(raw) {
+                    (None, Some(raw.to_ascii_lowercase()))
+                } else {
+                    return Err(ApiError::bad_request(format!("unknown agent {raw:?}")));
+                }
+            }
+            None => (None, None),
+        };
+        let include_ended = flag(&q, "include_ended") || flag(&q, "ended");
+        let limit = q
+            .get("limit")
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(crate::core::session_search::DEFAULT_SESSION_SEARCH_LIMIT)
+            .clamp(1, crate::core::session_search::MAX_SESSION_SEARCH_LIMIT);
+        let res = core
+            .search_sessions(crate::core::session_search::SessionSearchParams {
+                query: query_str,
+                host_id,
+                agent,
+                custom_agent,
+                include_ended,
+                limit,
+            })
+            .await?;
+        serde_json::to_value(res).map_err(|e| ApiError::internal(e.to_string()))
+    };
+    respond(r.await)
+}
+
+async fn session_files(
+    State(core): State<Core>,
+    Path(id): Path<String>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Response {
+    let raw_query = q.get("q").map(String::as_str).unwrap_or("");
+    let limit = q
+        .get("limit")
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(crate::core::workspace_files::DEFAULT_WORKSPACE_FILES_LIMIT)
+        .clamp(1, crate::core::workspace_files::MAX_WORKSPACE_FILES_LIMIT);
+    let r = core
+        .session_workspace_files(&SessionId(id), raw_query, limit)
+        .await
+        .and_then(|res| serde_json::to_value(res).map_err(|e| ApiError::internal(e.to_string())));
+    respond(r)
+}
+
 async fn pane_preview(
     State(core): State<Core>,
     Path(pane_id): Path<String>,
@@ -1138,7 +1276,9 @@ async fn tmux_backups_status(State(core): State<Core>) -> Response {
 
 #[derive(Deserialize)]
 struct SpawnSessionBody {
-    agent: AgentKind,
+    agent: String,
+    #[serde(default)]
+    custom_agent: Option<String>,
     #[serde(default)]
     host_id: Option<String>,
     #[serde(default)]
@@ -1182,9 +1322,14 @@ async fn spawn_session(State(core): State<Core>, body: Bytes) -> Response {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string);
-        let mut resp = core
-            .spawn_direct_session_with_create_dir(
-                b.agent,
+        let explicit_custom = b
+            .custom_agent
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let mut resp = if let Some(cid) = explicit_custom {
+            core.spawn_custom_session_with_create_dir(
+                cid,
                 host_id,
                 b.project_root,
                 b.tmux_session,
@@ -1194,7 +1339,39 @@ async fn spawn_session(State(core): State<Core>, body: Bytes) -> Response {
                 b.name,
                 b.create_dir,
             )
-            .await?;
+            .await?
+        } else if let Some(builtin_agent) = AgentKind::parse(&b.agent) {
+            core.spawn_direct_session_with_create_dir(
+                builtin_agent,
+                host_id,
+                b.project_root,
+                b.tmux_session,
+                b.model,
+                effort,
+                b.prompt,
+                b.name,
+                b.create_dir,
+            )
+            .await?
+        } else if core.config().find_custom_agent(&b.agent).is_some() {
+            core.spawn_custom_session_with_create_dir(
+                b.agent.trim(),
+                host_id,
+                b.project_root,
+                b.tmux_session,
+                b.model,
+                effort,
+                b.prompt,
+                b.name,
+                b.create_dir,
+            )
+            .await?
+        } else {
+            return Err(ApiError::bad_request(format!(
+                "unknown coding agent {:?}",
+                b.agent
+            )));
+        };
         if let Some(dir) = sync_local_dir {
             if let Some(sid) = resp
                 .get("session_id")
@@ -2046,6 +2223,36 @@ async fn list_hosts(State(core): State<Core>) -> Response {
     respond(serde_json::to_value(hosts).map_err(|e| ApiError::internal(e.to_string())))
 }
 
+#[derive(Default, Deserialize)]
+struct NetworkProbeQuery {
+    #[serde(default)]
+    refresh: Option<String>,
+}
+
+async fn network_probe(
+    State(core): State<Core>,
+    headers: HeaderMap,
+    Query(q): Query<NetworkProbeQuery>,
+) -> Response {
+    let want_refresh = q
+        .refresh
+        .as_deref()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"));
+    let is_readonly = core.config().web.auth_enabled && {
+        let primary = core.web_token().as_bytes();
+        let hdr_acc = header_token(&headers)
+            .as_deref()
+            .and_then(|t| core.access_gate().authorize_token(t.as_bytes(), primary));
+        hdr_acc.or_else(|| cookie_access(&headers, &core)) == Some(TokenAccess::ReadOnly)
+    };
+    let force = want_refresh && !is_readonly;
+    let r = async move {
+        let rep = core.network_probe(force).await?;
+        serde_json::to_value(rep).map_err(|e| ApiError::internal(e.to_string()))
+    };
+    respond(r.await)
+}
+
 #[derive(Deserialize)]
 struct RenameHostBody {
     display_name: String,
@@ -2311,6 +2518,130 @@ async fn feishu_mute(State(core): State<Core>, body: Bytes) -> Response {
         }))
     })();
     respond(r)
+}
+
+// ---------------------------------------------------------------------------
+// Mobile QR & 6-Digit Short-Code Pairing
+// ---------------------------------------------------------------------------
+
+fn pairing_cookie(token: &str) -> Option<HeaderValue> {
+    if token.is_empty() || token.bytes().any(|b| b <= 0x20 || b == b';') {
+        return None;
+    }
+    HeaderValue::from_str(&format!(
+        "{COOKIE}={token}; Path=/; HttpOnly; SameSite=Lax; Max-Age={}",
+        crate::core::pairing::PAIR_COOKIE_MAX_AGE_SECS
+    ))
+    .ok()
+}
+
+async fn pair_create(State(core): State<Core>, headers: HeaderMap, body: Bytes) -> Response {
+    let req: crate::core::pairing::PairCreateRequest = match parse_body(&body) {
+        Ok(v) => v,
+        Err(e) => return respond(Err(e)),
+    };
+    let host_hdr = headers.get(header::HOST).and_then(|v| v.to_str().ok());
+    let scheme = headers
+        .get("x-forwarded-proto")
+        .and_then(|v| v.to_str().ok())
+        .filter(|s| s.eq_ignore_ascii_case("https"))
+        .unwrap_or("http");
+    let res = core
+        .pairing()
+        .create_ticket(
+            req,
+            core.config(),
+            core.access_gate(),
+            core.web_token(),
+            host_hdr,
+            scheme,
+        )
+        .await
+        .and_then(|v| {
+            serde_json::to_value(v).map_err(|e| ApiError::internal(format!("serialize: {e}")))
+        });
+    respond(res)
+}
+
+async fn pair_redeem(State(core): State<Core>, req: Request) -> Response {
+    let headers = req.headers();
+    if !host_ok(&core, headers) {
+        return forbidden("host not allowed");
+    }
+    if !origin_ok(&core, headers) {
+        return forbidden("cross-origin request rejected");
+    }
+    let client_ip = req
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|ci| ci.0.ip())
+        .unwrap_or(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
+    let body = match axum::body::to_bytes(req.into_body(), 16 * 1024).await {
+        Ok(b) => b,
+        Err(_) => {
+            return respond(Err(ApiError::bad_request(
+                "request body too large (max 16 KiB)",
+            )))
+        }
+    };
+    let redeem_req: crate::core::pairing::PairRedeemRequest = match parse_body(&body) {
+        Ok(v) => v,
+        Err(e) => return respond(Err(e)),
+    };
+    match core.pairing().redeem_ticket(redeem_req, client_ip) {
+        Ok(redeemed) => {
+            let mut resp = json_response(
+                StatusCode::OK,
+                serde_json::json!({
+                    "ok": true,
+                    "data": {
+                        "token": redeemed.token,
+                        "scope": redeemed.scope,
+                        "auth_enabled": redeemed.auth_enabled,
+                    }
+                }),
+            );
+            if redeemed.auth_enabled && !redeemed.token.is_empty() {
+                if let Some(cookie) = pairing_cookie(&redeemed.token) {
+                    resp.headers_mut().insert(header::SET_COOKIE, cookie);
+                }
+            }
+            resp
+        }
+        Err(crate::core::pairing::PairRedeemError::BadRequest(msg)) => {
+            respond(Err(ApiError::bad_request(msg)))
+        }
+        Err(crate::core::pairing::PairRedeemError::InvalidCredentials(msg)) => {
+            respond(Err(ApiError::not_found(msg)))
+        }
+        Err(crate::core::pairing::PairRedeemError::TicketGone(msg)) => json_response(
+            StatusCode::GONE,
+            serde_json::json!({
+                "ok": false,
+                "error": { "code": "ticket_gone", "message": msg }
+            }),
+        ),
+        Err(crate::core::pairing::PairRedeemError::TooManyRequests {
+            retry_after_secs,
+            message,
+        }) => {
+            let mut resp = json_response(
+                StatusCode::TOO_MANY_REQUESTS,
+                serde_json::json!({
+                    "ok": false,
+                    "error": {
+                        "code": "too_many_requests",
+                        "message": message,
+                        "retry_after_secs": retry_after_secs,
+                    }
+                }),
+            );
+            if let Ok(hv) = HeaderValue::from_str(&retry_after_secs.to_string()) {
+                resp.headers_mut().insert(header::RETRY_AFTER, hv);
+            }
+            resp
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -3170,6 +3501,7 @@ mod tests {
         SessionRecord {
             session_id: SessionId::new(id),
             agent: AgentKind::Claude,
+            custom_agent: None,
             pane: Some(PaneId::new(match host_id {
                 Some(h) => format!("{h}:%1"),
                 None => "%1".to_string(),
@@ -4709,6 +5041,595 @@ exit 1
         assert_eq!(st_d, 200, "{body_d}");
         let vd: serde_json::Value = serde_json::from_str(&body_d).unwrap();
         assert_eq!(vd["data"]["deleted"], true);
+
+        server.abort();
+        let _ = tokio::fs::remove_dir_all(&root).await;
+    }
+
+    #[tokio::test]
+    async fn network_probe_endpoint_returns_overlays_and_bridges() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let root = std::env::temp_dir().join(format!(
+            "starfane_net_probe_{}_{}",
+            std::process::id(),
+            id::now_ms()
+        ));
+        tokio::fs::create_dir_all(&root).await.unwrap();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let mut cfg = crate::config::StarfaneConfig::default();
+        cfg.paths.tmux = "/usr/bin/false".into();
+        cfg.paths.agy = "/usr/bin/false".into();
+        cfg.zellij.enabled = false;
+        cfg.web.port = addr.port();
+        cfg.web.auth_enabled = true;
+        cfg.web.presets = vec!["easytier".into(), "headscale".into()];
+
+        let core = Core::new(&crate::DaemonConfig {
+            state_dir: root.join("state"),
+            socket: root.join("state/starfaned.sock"),
+            config: cfg,
+            web_dir: None,
+            foreground: true,
+        })
+        .unwrap();
+        let admin_token = core.web_token().to_string();
+        let srv_core = core.clone();
+        let server = tokio::spawn(async move { serve_with_listener(srv_core, listener).await });
+        let host_hdr = format!("127.0.0.1:{}", addr.port());
+
+        // 1. Unauthenticated request is rejected with 401.
+        {
+            let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+            let req = format!(
+                "GET /api/network/probe HTTP/1.1\r\nHost: {host_hdr}\r\nConnection: close\r\n\r\n"
+            );
+            stream.write_all(req.as_bytes()).await.unwrap();
+            let mut raw = Vec::new();
+            stream.read_to_end(&mut raw).await.unwrap();
+            let head = String::from_utf8_lossy(&raw);
+            assert!(head.starts_with("HTTP/1.1 401"), "expected 401, got {head}");
+        }
+
+        // 2. Authenticated GET /api/network/probe returns structured overlays & remote_clients.
+        {
+            let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+            let req = format!(
+                "GET /api/network/probe HTTP/1.1\r\nHost: {host_hdr}\r\nAuthorization: Bearer {admin_token}\r\nConnection: close\r\n\r\n"
+            );
+            stream.write_all(req.as_bytes()).await.unwrap();
+            let mut raw = Vec::new();
+            stream.read_to_end(&mut raw).await.unwrap();
+            let text = String::from_utf8_lossy(&raw);
+            let (head, body) = text.split_once("\r\n\r\n").unwrap();
+            assert!(head.starts_with("HTTP/1.1 200"), "{text}");
+            let v: serde_json::Value = serde_json::from_str(body).unwrap();
+            assert_eq!(v["ok"], true);
+            let overlays = v["data"]["overlays"].as_array().unwrap();
+            assert!(overlays.iter().any(|o| o["id"] == "easytier"));
+            assert!(overlays.iter().any(|o| o["id"] == "zerotier"));
+            assert!(overlays.iter().any(|o| o["id"] == "wireguard"));
+            assert!(overlays.iter().any(|o| o["id"] == "headscale"));
+            assert!(overlays.iter().any(|o| o["id"] == "cloudflare_tunnel"));
+            assert!(overlays.iter().any(|o| o["id"] == "frp"));
+
+            let bridges = v["data"]["remote_clients"].as_array().unwrap();
+            for bid in ["todesk", "sunlogin", "uuremote", "cloudflared", "frp"] {
+                let entry = bridges
+                    .iter()
+                    .find(|c| c["id"] == bid)
+                    .unwrap_or_else(|| panic!("missing bridge entry {bid}"));
+                assert!(entry["name"].as_str().is_some_and(|s| !s.is_empty()));
+                assert!(entry["installed"].is_boolean());
+                assert!(entry["running"].is_boolean());
+                assert!(entry["addresses"].is_array());
+                assert!(entry["suggested_config_toml"]
+                    .as_str()
+                    .is_some_and(|s| s.contains("kind = \"bridge\"")));
+            }
+        }
+
+        server.abort();
+        let _ = tokio::fs::remove_dir_all(&root).await;
+    }
+
+    #[tokio::test]
+    async fn pairing_routes_create_redeem_single_use_bruteforce_429_and_viewer_scope() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let root = std::env::temp_dir().join(format!(
+            "starfane_pair_http_{}_{}",
+            std::process::id(),
+            id::now_ms()
+        ));
+        tokio::fs::create_dir_all(&root).await.unwrap();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let mut cfg = crate::config::StarfaneConfig::default();
+        cfg.paths.tmux = "/usr/bin/false".into();
+        cfg.paths.agy = "/usr/bin/false".into();
+        cfg.zellij.enabled = false;
+        cfg.web.port = addr.port();
+        cfg.web.auth_enabled = true;
+        cfg.web.scoped_tokens = vec![crate::config::ScopedTokenConfig {
+            label: "viewer".into(),
+            token: "ro-viewer-token".into(),
+            token_env: String::new(),
+            read_only: true,
+        }];
+        cfg.feishu.web_base_url = format!("http://127.0.0.1:{}", addr.port());
+
+        let core = Core::new(&crate::DaemonConfig {
+            state_dir: root.join("state"),
+            socket: root.join("state/starfaned.sock"),
+            config: cfg,
+            web_dir: None,
+            foreground: true,
+        })
+        .unwrap();
+        let admin_token = core.web_token().to_string();
+
+        let srv_core = core.clone();
+        let server = tokio::spawn(async move { serve_with_listener(srv_core, listener).await });
+        let host_hdr = format!("127.0.0.1:{}", addr.port());
+
+        struct TestReq<'a> {
+            host: &'a str,
+            origin: Option<&'a str>,
+            auth: Option<&'a str>,
+            cookie: Option<&'a str>,
+            method: &'a str,
+            path: &'a str,
+            body: Option<&'a str>,
+        }
+
+        async fn raw_http(addr: SocketAddr, r: TestReq<'_>) -> (u16, String, String) {
+            let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+            let b = r.body.unwrap_or_default();
+            let mut req = format!("{} {} HTTP/1.1\r\nHost: {}\r\n", r.method, r.path, r.host);
+            if let Some(orig) = r.origin {
+                req.push_str(&format!("Origin: {orig}\r\n"));
+            }
+            if let Some(auth) = r.auth {
+                req.push_str(&format!("Authorization: {auth}\r\n"));
+            }
+            if let Some(ck) = r.cookie {
+                req.push_str(&format!("Cookie: {ck}\r\n"));
+            }
+            req.push_str("Connection: close\r\n");
+            if !b.is_empty() {
+                req.push_str(&format!(
+                    "Content-Type: application/json\r\nContent-Length: {}\r\n",
+                    b.len()
+                ));
+            }
+            req.push_str("\r\n");
+            req.push_str(b);
+            stream.write_all(req.as_bytes()).await.unwrap();
+            let mut raw = Vec::new();
+            stream.read_to_end(&mut raw).await.unwrap();
+            let text = String::from_utf8_lossy(&raw).into_owned();
+            let (head, rest) = text.split_once("\r\n\r\n").unwrap();
+            let status: u16 = head
+                .lines()
+                .next()
+                .unwrap()
+                .split_whitespace()
+                .nth(1)
+                .unwrap()
+                .parse()
+                .unwrap();
+            (status, head.to_string(), rest.to_string())
+        }
+
+        let origin = format!("http://{host_hdr}");
+
+        // 1. Unauthenticated & read-only tokens cannot call POST /api/pair/create.
+        let (st_unauth, _, _) = raw_http(
+            addr,
+            TestReq {
+                host: &host_hdr,
+                origin: Some(&origin),
+                auth: None,
+                cookie: None,
+                method: "POST",
+                path: "/api/pair/create",
+                body: Some("{}"),
+            },
+        )
+        .await;
+        assert_eq!(st_unauth, 401);
+
+        let (st_ro, _, _) = raw_http(
+            addr,
+            TestReq {
+                host: &host_hdr,
+                origin: Some(&origin),
+                auth: Some("Bearer ro-viewer-token"),
+                cookie: None,
+                method: "POST",
+                path: "/api/pair/create",
+                body: Some("{}"),
+            },
+        )
+        .await;
+        assert_eq!(st_ro, 403);
+
+        // 2. AccessGate Host & Origin checks still strictly guard POST /api/pair/redeem!
+        let (st_bad_host, _, _) = raw_http(
+            addr,
+            TestReq {
+                host: "evil.example.com",
+                origin: None,
+                auth: None,
+                cookie: None,
+                method: "POST",
+                path: "/api/pair/redeem",
+                body: Some(r#"{"code":"123456"}"#),
+            },
+        )
+        .await;
+        assert_eq!(st_bad_host, 403);
+
+        let (st_bad_origin, _, _) = raw_http(
+            addr,
+            TestReq {
+                host: &host_hdr,
+                origin: Some("http://evil.example.com"),
+                auth: None,
+                cookie: None,
+                method: "POST",
+                path: "/api/pair/redeem",
+                body: Some(r#"{"code":"123456"}"#),
+            },
+        )
+        .await;
+        assert_eq!(st_bad_origin, 403);
+
+        // 3. Admin creates ticket -> redeems once by 6-digit code -> Cookie auth works -> 2nd redeem rejected (410).
+        let admin_bearer = format!("Bearer {admin_token}");
+        let (st_create, _, body_create) = raw_http(
+            addr,
+            TestReq {
+                host: &host_hdr,
+                origin: Some(&origin),
+                auth: Some(&admin_bearer),
+                cookie: None,
+                method: "POST",
+                path: "/api/pair/create",
+                body: Some(r#"{"ttl_secs":180}"#),
+            },
+        )
+        .await;
+        assert_eq!(st_create, 200, "{body_create}");
+        let vc: serde_json::Value = serde_json::from_str(&body_create).unwrap();
+        let short_code = vc["data"]["formatted_code"].as_str().unwrap().to_string();
+        let pair_secret = vc["data"]["pair_secret"].as_str().unwrap().to_string();
+        assert!(vc["data"]["qr_svg"]
+            .as_str()
+            .unwrap()
+            .contains("<svg xmlns=\"http://www.w3.org/2000/svg\""));
+        assert!(!vc["data"]["candidate_urls"].as_array().unwrap().is_empty());
+
+        let redeem_payload = serde_json::json!({ "code": short_code }).to_string();
+        let (st_red, head_red, body_red) = raw_http(
+            addr,
+            TestReq {
+                host: &host_hdr,
+                origin: Some(&origin),
+                auth: None,
+                cookie: None,
+                method: "POST",
+                path: "/api/pair/redeem",
+                body: Some(&redeem_payload),
+            },
+        )
+        .await;
+        assert_eq!(st_red, 200, "{body_red}");
+        let vr: serde_json::Value = serde_json::from_str(&body_red).unwrap();
+        assert_eq!(vr["data"]["token"], admin_token);
+        assert_eq!(vr["data"]["scope"], "admin");
+        assert_eq!(vr["data"]["auth_enabled"], true);
+        let head_lower = head_red.to_ascii_lowercase();
+        assert!(head_lower.contains(&format!(
+            "set-cookie: starfane_token={}; path=/; httponly; samesite=lax; max-age=2592000",
+            admin_token.to_ascii_lowercase()
+        )));
+
+        // Verify Set-Cookie authenticates GET /api/state without Authorization header.
+        let admin_cookie = format!("starfane_token={admin_token}");
+        let (st_state_ck, _, _) = raw_http(
+            addr,
+            TestReq {
+                host: &host_hdr,
+                origin: None,
+                auth: None,
+                cookie: Some(&admin_cookie),
+                method: "GET",
+                path: "/api/state",
+                body: None,
+            },
+        )
+        .await;
+        assert_eq!(st_state_ck, 200);
+
+        // Second redeem of the same code OR secret is rejected with 410 Gone (consumes 1 of 5 IP failure budget).
+        let (st_red2, _, _) = raw_http(
+            addr,
+            TestReq {
+                host: &host_hdr,
+                origin: Some(&origin),
+                auth: None,
+                cookie: None,
+                method: "POST",
+                path: "/api/pair/redeem",
+                body: Some(&redeem_payload),
+            },
+        )
+        .await;
+        assert_eq!(st_red2, 410);
+
+        // 4. Viewer scoped token pairing via QR secret -> Cookie grants GET (200) and blocks POST (403).
+        let (st_vc, _, body_vc) = raw_http(
+            addr,
+            TestReq {
+                host: &host_hdr,
+                origin: Some(&origin),
+                auth: Some(&admin_bearer),
+                cookie: None,
+                method: "POST",
+                path: "/api/pair/create",
+                body: Some(r#"{"token_scope":"viewer"}"#),
+            },
+        )
+        .await;
+        assert_eq!(st_vc, 200, "{body_vc}");
+        let v_vc: serde_json::Value = serde_json::from_str(&body_vc).unwrap();
+        let viewer_secret = v_vc["data"]["pair_secret"].as_str().unwrap();
+
+        let viewer_redeem = serde_json::json!({ "secret": viewer_secret }).to_string();
+        let (st_vr, head_vr, body_vr) = raw_http(
+            addr,
+            TestReq {
+                host: &host_hdr,
+                origin: Some(&origin),
+                auth: None,
+                cookie: None,
+                method: "POST",
+                path: "/api/pair/redeem",
+                body: Some(&viewer_redeem),
+            },
+        )
+        .await;
+        assert_eq!(st_vr, 200, "{body_vr}");
+        let v_vr: serde_json::Value = serde_json::from_str(&body_vr).unwrap();
+        assert_eq!(v_vr["data"]["token"], "ro-viewer-token");
+        assert_eq!(v_vr["data"]["scope"], "viewer");
+        assert!(head_vr
+            .to_ascii_lowercase()
+            .contains("set-cookie: starfane_token=ro-viewer-token;"));
+
+        let (st_v_get, _, _) = raw_http(
+            addr,
+            TestReq {
+                host: &host_hdr,
+                origin: None,
+                auth: None,
+                cookie: Some("starfane_token=ro-viewer-token"),
+                method: "GET",
+                path: "/api/state",
+                body: None,
+            },
+        )
+        .await;
+        assert_eq!(st_v_get, 200);
+        let (st_v_post, _, _) = raw_http(
+            addr,
+            TestReq {
+                host: &host_hdr,
+                origin: Some(&origin),
+                auth: None,
+                cookie: Some("starfane_token=ro-viewer-token"),
+                method: "POST",
+                path: "/api/pair/create",
+                body: Some("{}"),
+            },
+        )
+        .await;
+        assert_eq!(st_v_post, 403);
+
+        // Sending an Admin Bearer header alongside a ReadOnly viewer cookie upgrades Set-Cookie to Admin.
+        let (st_upg, head_upg, _) = raw_http(
+            addr,
+            TestReq {
+                host: &host_hdr,
+                origin: None,
+                auth: Some(&admin_bearer),
+                cookie: Some("starfane_token=ro-viewer-token"),
+                method: "GET",
+                path: "/api/state",
+                body: None,
+            },
+        )
+        .await;
+        assert_eq!(st_upg, 200);
+        assert!(head_upg.to_ascii_lowercase().contains(&format!(
+            "set-cookie: starfane_token={};",
+            admin_token.to_ascii_lowercase()
+        )));
+
+        // 5. Brute-force wrong codes: we already consumed 1 failed attempt (`st_red2`) on 127.0.0.1;
+        //    4 more wrong codes reach the 5-failure IP cap (404 each), and the next attempt returns 429!
+        let (st_bf_create, _, body_bf_create) = raw_http(
+            addr,
+            TestReq {
+                host: &host_hdr,
+                origin: Some(&origin),
+                auth: Some(&admin_bearer),
+                cookie: None,
+                method: "POST",
+                path: "/api/pair/create",
+                body: Some("{}"),
+            },
+        )
+        .await;
+        assert_eq!(st_bf_create, 200);
+        let v_bf: serde_json::Value = serde_json::from_str(&body_bf_create).unwrap();
+        let bf_real_code = v_bf["data"]["code"].as_str().unwrap().to_string();
+        let _ = pair_secret;
+
+        let mut wrong_sent = 0usize;
+        let mut cand = 100_000u32;
+        while wrong_sent < 4 {
+            let guess = format!("{cand:06}");
+            cand += 1;
+            if guess == bf_real_code {
+                continue;
+            }
+            let payload = serde_json::json!({ "code": guess }).to_string();
+            let (st_w, _, _) = raw_http(
+                addr,
+                TestReq {
+                    host: &host_hdr,
+                    origin: Some(&origin),
+                    auth: None,
+                    cookie: None,
+                    method: "POST",
+                    path: "/api/pair/redeem",
+                    body: Some(&payload),
+                },
+            )
+            .await;
+            assert_eq!(st_w, 404);
+            wrong_sent += 1;
+        }
+
+        // Now 127.0.0.1 has 5 failed attempts in the 60s window -> HTTP 429 Too Many Requests!
+        let real_payload = serde_json::json!({ "code": bf_real_code }).to_string();
+        let (st_429, head_429, _) = raw_http(
+            addr,
+            TestReq {
+                host: &host_hdr,
+                origin: Some(&origin),
+                auth: None,
+                cookie: None,
+                method: "POST",
+                path: "/api/pair/redeem",
+                body: Some(&real_payload),
+            },
+        )
+        .await;
+        assert_eq!(st_429, 429);
+        assert!(head_429.to_ascii_lowercase().contains("retry-after:"));
+
+        server.abort();
+        let _ = tokio::fs::remove_dir_all(&root).await;
+    }
+
+    #[tokio::test]
+    async fn git_diff_and_ports_http_routes_handle_repo_and_traversal_guards() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = match tokio::net::TcpListener::bind("127.0.0.1:0").await {
+            Ok(l) => l,
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => return,
+            Err(e) => panic!("bind loopback: {e}"),
+        };
+        let addr = listener.local_addr().unwrap();
+        let root = std::env::temp_dir().join(format!(
+            "starfane-web-diff-ports-{}-{}",
+            std::process::id(),
+            id::now_ms()
+        ));
+        let repo_dir = root.join("sample-repo");
+        tokio::fs::create_dir_all(&repo_dir).await.unwrap();
+        let init_ok = std::process::Command::new("git")
+            .arg("init")
+            .arg(&repo_dir)
+            .output()
+            .unwrap();
+        assert!(init_ok.status.success());
+        tokio::fs::write(repo_dir.join("hello.txt"), "line 1\nline 2\n")
+            .await
+            .unwrap();
+
+        let mut cfg = crate::config::StarfaneConfig::default();
+        cfg.paths.tmux = "/usr/bin/false".into();
+        cfg.paths.agy = "/usr/bin/false".into();
+        cfg.zellij.enabled = false;
+        cfg.web.port = addr.port();
+        let core = Core::new(&crate::DaemonConfig {
+            state_dir: root.join("state"),
+            socket: root.join("state/starfaned.sock"),
+            config: cfg,
+            web_dir: None,
+            foreground: true,
+        })
+        .unwrap();
+        {
+            let mut st = core.inner.state.lock().unwrap();
+            let rec: SessionRecord = serde_json::from_value(serde_json::json!({
+                "session_id": "s-diff-http",
+                "agent": "codex",
+                "state": "idle",
+                "cwd": repo_dir.to_string_lossy(),
+            }))
+            .unwrap();
+            st.sessions.insert(SessionId::new("s-diff-http"), rec);
+        }
+        let token = core.web_token().to_string();
+        let srv_core = core.clone();
+        let server = tokio::spawn(async move { serve_with_listener(srv_core, listener).await });
+        let host_hdr = format!("127.0.0.1:{}", addr.port());
+
+        let req_get = |path: &str| {
+            let host_hdr = host_hdr.clone();
+            let token = token.clone();
+            let path = path.to_string();
+            async move {
+                let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+                let raw_req = format!(
+                    "GET {path} HTTP/1.1\r\nHost: {host_hdr}\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n"
+                );
+                stream.write_all(raw_req.as_bytes()).await.unwrap();
+                let mut buf = Vec::new();
+                stream.read_to_end(&mut buf).await.unwrap();
+                let text = String::from_utf8_lossy(&buf).into_owned();
+                let (head, body) = text.split_once("\r\n\r\n").unwrap();
+                let code: u16 = head
+                    .lines()
+                    .next()
+                    .unwrap()
+                    .split_whitespace()
+                    .nth(1)
+                    .unwrap()
+                    .parse()
+                    .unwrap();
+                (code, body.to_string())
+            }
+        };
+
+        let (st_diff, body_diff) = req_get("/api/sessions/s-diff-http/git-diff").await;
+        assert_eq!(st_diff, 200, "{body_diff}");
+        let v_diff: serde_json::Value = serde_json::from_str(&body_diff).unwrap();
+        assert_eq!(v_diff["data"]["is_git_repo"], true);
+        assert_eq!(v_diff["data"]["summary"]["files_changed"], 1);
+        assert_eq!(v_diff["data"]["files"][0]["path"], "hello.txt");
+
+        // Reject path traversal in `?file=` query parameter.
+        let (st_bad, _) = req_get("/api/sessions/s-diff-http/git-diff?file=../secret").await;
+        assert_eq!(st_bad, 400);
+
+        let (st_ports, body_ports) = req_get("/api/sessions/s-diff-http/ports").await;
+        assert_eq!(st_ports, 200, "{body_ports}");
+        let v_ports: serde_json::Value = serde_json::from_str(&body_ports).unwrap();
+        assert_eq!(v_ports["data"]["host_id"], "local");
+        assert!(v_ports["data"]["ports"].is_array());
 
         server.abort();
         let _ = tokio::fs::remove_dir_all(&root).await;

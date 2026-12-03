@@ -663,6 +663,7 @@ mod tests {
         let req = EmitRequest {
             v: 1,
             agent: AgentKind::Codex,
+            custom_agent: None,
             hook_event: Some("Stop".into()),
             payload: serde_json::json!({"session_id": "s"}),
             env: Default::default(),

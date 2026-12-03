@@ -3,6 +3,7 @@
 //! Provides hook normalization, non-invasive hook/MCP install & uninstall planning,
 //! read-only doctor checks, and strictly interactive L4 spawn command construction.
 
+pub mod custom;
 pub mod doctor;
 pub mod error;
 pub mod install;
@@ -10,6 +11,12 @@ pub mod normalize;
 pub mod spawn;
 pub mod trust;
 
+pub use custom::{
+    default_custom_event_map, extract_cli_flag_value, extract_json_dot_path,
+    load_custom_agents_dir, normalize_custom_hook, normalize_request_with_custom,
+    parse_adapter_toml_str, preset_custom_agent, split_cmdline_words, CustomAgentSpec,
+    CUSTOM_AGENT_PRESETS,
+};
 pub use doctor::{doctor_checks, resolve_agent_bin, DoctorEnv, DoctorFinding, Level};
 pub use error::AdapterError;
 pub use install::{

@@ -14,6 +14,9 @@ use std::fmt;
 pub struct EmitRequest {
     pub v: u32,
     pub agent: AgentKind,
+    /// Optional custom external CLI adapter slug when invoked via `starfane emit --agent <custom_id>`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_agent: Option<String>,
     /// From `--event`; otherwise the daemon reads `hook_event_name` / `hookEventName`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hook_event: Option<String>,
@@ -165,6 +168,7 @@ mod tests {
         EmitRequest {
             v: 1,
             agent: AgentKind::Agy,
+            custom_agent: None,
             hook_event: None,
             payload: json!({"hookEventName": "Stop", "conversationId": "c1"}),
             env: EnvCtx::default(),

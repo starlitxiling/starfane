@@ -1454,6 +1454,7 @@ async fn v2_peer_sse_push_last_event_id_keepalive_and_ssh_loopback_tunnel() {
         .ingest(EmitRequest {
             v: 1,
             agent: AgentKind::Claude,
+            custom_agent: None,
             hook_event: Some("Stop".into()),
             payload: json!({
                 "session_id": "peer-s1",
@@ -1522,6 +1523,7 @@ async fn v2_peer_sse_push_last_event_id_keepalive_and_ssh_loopback_tunnel() {
         .ingest(EmitRequest {
             v: 1,
             agent: AgentKind::Claude,
+            custom_agent: None,
             hook_event: Some("Stop".into()),
             payload: json!({
                 "session_id": "peer-s1",

@@ -178,6 +178,7 @@ install_from_remote() {
   "$tmp_bin" --version >/dev/null
   mv -f "$tmp_bin" "$dest"
   trap - RETURN
+  "$REPO_ROOT/scripts/codesign-macos.sh" "$dest"
   echo "==> Installed standalone binary: $dest ($("$dest" --version))"
 }
 

@@ -427,6 +427,7 @@ async fn newly_spawned_empty_agy_codex_and_claude_sessions_never_hijack_old_agen
     core.ingest(EmitRequest {
         v: 1,
         agent: AgentKind::Agy,
+        custom_agent: None,
         hook_event: Some("AfterAgent".into()),
         payload: json!({
             "conversationId": real_new_id,

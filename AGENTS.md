@@ -21,16 +21,18 @@
   ```bash
   ./scripts/install-from-ci.sh --wait
   ```
-- **本地 Cargo 构建（离线备用）**：仅在断网或无法连通 `mac-xiling` / GitHub 时在本机执行；`Cargo.toml` 已将 `[profile.dev]` / `[profile.test]` 的 `debug = 0` 以避免 macOS `.rcgu.o` 体积膨胀，本地跑完测试后建议执行 `cargo clean --profile dev` 释放空间：
+- **本地 Cargo 构建（离线备用）**：仅在断网或无法连通 `mac-xiling` / GitHub 时在本机执行；`Cargo.toml` 已将 `[profile.dev]` / `[profile.test]` 的 `debug = 0` 以避免 macOS `.rcgu.o` 体积膨胀，本地跑完测试后建议执行 `cargo clean --profile dev` 释放空间（macOS 首次可执行 `./scripts/setup-macos-codesign.sh` 创建固定本地代码签名证书，避免重编译后 TCC 授权重置）：
   ```bash
   cargo build --profile release-fast --bin starfane
   install -m 755 ./target/release-fast/starfane ~/.local/bin/starfane
+  ./scripts/codesign-macos.sh ~/.local/bin/starfane
   ~/.local/bin/starfane service install   # 若已安装 LaunchAgent；否则用 daemon --detach --restart
   ```
   正式本地 release 兜底：
   ```bash
   cargo build --release --bin starfane
   install -m 755 ./target/release/starfane ~/.local/bin/starfane
+  ./scripts/codesign-macos.sh ~/.local/bin/starfane
   ~/.local/bin/starfane service install
   ```
 

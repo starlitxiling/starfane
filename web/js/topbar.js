@@ -18,6 +18,8 @@ import {
   tomorrowAt9Ms,
 } from './dom.js';
 import { act, connectSSE, loadNotifiers, loadQuotaCache, loadUsage, muteNotifiersApi, pollHealth, reloadForUpdate, testNotifierApi } from './api.js';
+import { openNetOverlayModal } from './net_overlay.js';
+import { openMobilePairModal, qrMiniIcon } from './pairing.js';
 import {
   APP,
   S,
@@ -102,6 +104,25 @@ function bellIcon(muted = false) {
   ];
   if (muted) nodes.push(svgNode('line', { x1: 3, y1: 3, x2: 21, y2: 21 }));
   return svgNode('svg', base, nodes);
+}
+
+function netBridgeIcon() {
+  return svgNode('svg', {
+    class: 'top-net-ico',
+    viewBox: '0 0 24 24',
+    width: '14',
+    height: '14',
+    fill: 'none',
+    stroke: 'currentColor',
+    'stroke-width': '1.9',
+    'stroke-linecap': 'round',
+    'stroke-linejoin': 'round',
+    'aria-hidden': 'true',
+  }, [
+    svgNode('circle', { cx: 12, cy: 12, r: 9 }),
+    svgNode('path', { d: 'M3.6 9h16.8M3.6 15h16.8' }),
+    svgNode('path', { d: 'M12 3a14.5 14.5 0 0 0 0 18M12 3a14.5 14.5 0 0 1 0 18' }),
+  ]);
 }
 
 function mobileTabIcon(v) {
@@ -803,6 +824,18 @@ export function renderTop() {
         APP.rerender();
       },
     });
+    const netBtn = h('button', {
+      type: 'button',
+      class: 'btn sm pill top-net-btn',
+      onclick: () => openNetOverlayModal(),
+    });
+    const pairBtn = h('button', {
+      type: 'button',
+      class: 'btn sm pill top-pair-btn',
+      'aria-label': L('扫码配对', 'Mobile Pair'),
+      title: L('移动端扫码或 6 位短码快速配对登录', 'Pair mobile device via QR code or 6-digit short code'),
+      onclick: () => openMobilePairModal(),
+    }, qrMiniIcon(14), span('top-pair-lbl', L('扫码配对', 'Pair')));
     const themeBtn = h('button', {
       type: 'button',
       class: 'btn sm pill top-theme-btn',
@@ -854,10 +887,10 @@ export function renderTop() {
         h('img', { class: 'logo', src: '/assets/logo.svg', alt: '', width: 26, height: 26 }),
         h('span', null, 'starfane')),
       nav,
-      h('div', { class: 'top-tools' }, connPill, updateBtn, usageBtn, quotaBtn, themeWrap, muteWrap),
+      h('div', { class: 'top-tools' }, connPill, updateBtn, usageBtn, quotaBtn, netBtn, pairBtn, themeWrap, muteWrap),
     );
     const mobileNav = $('#mobile-nav');
-    TOP = { bar, nav, mobileNav, connPill, updateBtn, usageBtn, quotaBtn, themeBtn, themeBtnKey: '', themePopSlot, themePopKey: '', muteBtn, muteBtnKey: '', mutePopSlot, popKey: '' };
+    TOP = { bar, nav, mobileNav, connPill, updateBtn, usageBtn, quotaBtn, netBtn, netBtnKey: '', pairBtn, themeBtn, themeBtnKey: '', themePopSlot, themePopKey: '', muteBtn, muteBtnKey: '', mutePopSlot, popKey: '' };
     UI.topShell = TOP;
   }
   TOP.nav.replaceChildren(...VIEWS.map((v, i) => h('a', {
@@ -929,6 +962,32 @@ export function renderTop() {
     TOP.quotaBtn.title = minRem != null
       ? L(`本机 AGY 最低剩余额度 ${minRem}% · 点击按需查看或刷新各主机 Agent 额度`, `Lowest remaining AGY quota ${minRem}% — click to inspect or refresh`)
       : L('按需查询各主机 Agent 账号额度（不后台轮询）', 'On-demand agent account quota inspector (no background polling)');
+  }
+
+  if (TOP.netBtn) {
+    const netLangKey = getLang();
+    if (TOP.netBtnKey !== netLangKey) {
+      TOP.netBtnKey = netLangKey;
+      const netTip = L(
+        '组网与远控接入：探测 EasyTier / Tailscale / ZeroTier / WireGuard 与 ToDesk / 向日葵 / UU 桥接配置',
+        'Network & Remote Bridge: inspect overlay presets and remote-desktop bridge templates',
+      );
+      TOP.netBtn.title = netTip;
+      TOP.netBtn.setAttribute('aria-label', L('组网与远控接入', 'Network & Remote Bridge'));
+      TOP.netBtn.replaceChildren(
+        netBridgeIcon(),
+        span('top-net-desk', L('组网与远控接入', 'Network')),
+        span('top-net-mob', L('组网', 'Net')),
+      );
+    }
+  }
+
+  if (TOP.pairBtn) {
+    const pairLbl = TOP.pairBtn.querySelector('.top-pair-lbl');
+    const wantLbl = L('扫码配对', 'Pair');
+    if (pairLbl && pairLbl.textContent !== wantLbl) pairLbl.textContent = wantLbl;
+    TOP.pairBtn.title = L('移动端扫码或 6 位短码快速配对登录', 'Pair mobile device via QR code or 6-digit short code');
+    TOP.pairBtn.setAttribute('aria-label', L('扫码配对', 'Mobile Pair'));
   }
 
   const isDark = resolvedTheme() === 'dark';

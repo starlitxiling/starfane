@@ -251,6 +251,7 @@ async fn live_peer_federation_failover_transcript_proxy_and_degraded_resilience(
         .ingest(EmitRequest {
             v: 1,
             agent: AgentKind::Claude,
+            custom_agent: None,
             hook_event: Some("Stop".into()),
             payload: json!({
                 "session_id": "remote-s1",

@@ -20,6 +20,10 @@ use std::time::{Duration, Instant};
 
 #[cfg(any(target_os = "macos", test))]
 const MACOS_LABEL: &str = "io.starfane.daemon";
+#[cfg(any(target_os = "macos", test))]
+const MACOS_CODESIGN_IDENTIFIER: &str = "io.starfane.cli";
+#[cfg(any(target_os = "macos", test))]
+const MACOS_DEFAULT_SIGNER: &str = "Starfane Local Signer";
 #[cfg(target_os = "linux")]
 const LINUX_UNIT_NAME: &str = "starfane.service";
 
@@ -1065,6 +1069,348 @@ fn validate_plist_with_plutil(path: &Path) -> Result<(), String> {
     Err(format!("plutil -lint failed: {}", msg.trim()))
 }
 
+#[cfg(any(target_os = "macos", test))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum MacosCodesignStatus {
+    Persistent {
+        identifier: Option<String>,
+        authority: Option<String>,
+        team_id: Option<String>,
+    },
+    Adhoc,
+    Unsigned,
+    Unknown(String),
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn code_directory_has_adhoc_flag(line: &str) -> bool {
+    let Some(flags_pos) = line.find("flags=") else {
+        return false;
+    };
+    let rest = &line[flags_pos..];
+    let (Some(open), Some(close)) = (rest.find('('), rest.find(')')) else {
+        return false;
+    };
+    open < close
+        && rest[open + 1..close]
+            .split(',')
+            .any(|f| f.trim() == "adhoc")
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn parse_codesign_display(stderr: &str) -> MacosCodesignStatus {
+    let lower = stderr.to_ascii_lowercase();
+    if lower.contains("code object is not signed at all") {
+        return MacosCodesignStatus::Unsigned;
+    }
+
+    let mut identifier: Option<String> = None;
+    let mut authority: Option<String> = None;
+    let mut team_id: Option<String> = None;
+    let mut is_adhoc = false;
+    let mut flags_adhoc = false;
+    let mut has_cms_signature = false;
+
+    for raw_line in stderr.lines() {
+        let line = raw_line.trim();
+        if let Some(val) = line.strip_prefix("Identifier=") {
+            let v = val.trim();
+            if !v.is_empty() {
+                identifier = Some(v.to_string());
+            }
+        } else if let Some(val) = line.strip_prefix("Authority=") {
+            let v = val.trim();
+            if !v.is_empty() && authority.is_none() {
+                authority = Some(v.to_string());
+            }
+        } else if let Some(val) = line.strip_prefix("TeamIdentifier=") {
+            let v = val.trim();
+            if !v.is_empty() && v != "not set" {
+                team_id = Some(v.to_string());
+            }
+        } else if line == "Signature=adhoc" {
+            is_adhoc = true;
+        } else if line.starts_with("Signature size=") || line.starts_with("Platform identifier=") {
+            has_cms_signature = true;
+        } else if line.starts_with("CodeDirectory ") && code_directory_has_adhoc_flag(line) {
+            flags_adhoc = true;
+        }
+    }
+
+    if is_adhoc || (flags_adhoc && authority.is_none() && !has_cms_signature) {
+        MacosCodesignStatus::Adhoc
+    } else if authority.is_some() || has_cms_signature || team_id.is_some() {
+        MacosCodesignStatus::Persistent {
+            identifier,
+            authority,
+            team_id,
+        }
+    } else {
+        let summary = stderr
+            .lines()
+            .map(str::trim)
+            .find(|l| !l.is_empty())
+            .unwrap_or("unrecognized codesign output")
+            .to_string();
+        MacosCodesignStatus::Unknown(summary)
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn parse_codesign_identity_for_autosign(
+    env_override: Option<&str>,
+    find_identity_stdout: &str,
+) -> Option<String> {
+    if let Some(raw) = env_override {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_string());
+        }
+    }
+
+    let mut local_signer_hashes: Vec<String> = Vec::new();
+    for raw_line in find_identity_stdout.lines() {
+        if raw_line.contains("CSSMERR_") {
+            continue;
+        }
+        let Some(paren_idx) = raw_line.find(')') else {
+            continue;
+        };
+        let after_paren = raw_line[paren_idx + 1..].trim_start();
+        let Some((hash, rest)) = after_paren.split_once(char::is_whitespace) else {
+            continue;
+        };
+        if hash.len() < 16 || !hash.chars().all(|c| c.is_ascii_hexdigit()) {
+            continue;
+        }
+        let rest = rest.trim_start();
+        let Some(after_open_quote) = rest.strip_prefix('"') else {
+            continue;
+        };
+        let Some(close_quote_idx) = after_open_quote.find('"') else {
+            continue;
+        };
+        let name = &after_open_quote[..close_quote_idx];
+        if name == MACOS_DEFAULT_SIGNER {
+            local_signer_hashes.push(hash.to_string());
+        }
+    }
+
+    match local_signer_hashes.len() {
+        0 => None,
+        1 => Some(MACOS_DEFAULT_SIGNER.to_string()),
+        _ => local_signer_hashes.into_iter().next(),
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn format_macos_codesign_finding(
+    bin: &Path,
+    status: &MacosCodesignStatus,
+) -> starfane_adapters::DoctorFinding {
+    match status {
+        MacosCodesignStatus::Persistent {
+            identifier,
+            authority,
+            team_id,
+        } => {
+            let mut parts = Vec::new();
+            if let Some(auth) = authority.as_deref().filter(|s| !s.is_empty()) {
+                parts.push(auth.to_string());
+            }
+            if let Some(tid) = team_id.as_deref().filter(|s| !s.is_empty()) {
+                let already_in_auth = authority.as_deref().is_some_and(|a| a.contains(tid));
+                if !already_in_auth {
+                    parts.push(format!("team {tid}"));
+                }
+            }
+            if let Some(id) = identifier.as_deref().filter(|s| !s.is_empty()) {
+                parts.push(format!("identifier {id}"));
+            }
+            let detail = if parts.is_empty() {
+                "verified".to_string()
+            } else {
+                parts.join(", ")
+            };
+            starfane_adapters::DoctorFinding {
+                id: "macos.codesign".into(),
+                agent: None,
+                level: starfane_adapters::Level::Ok,
+                message: format!(
+                    "[macos] {} signed with persistent identity ({detail})",
+                    bin.display()
+                ),
+                fix_hint: None,
+            }
+        }
+        MacosCodesignStatus::Adhoc => starfane_adapters::DoctorFinding {
+            id: "macos.codesign".into(),
+            agent: None,
+            level: starfane_adapters::Level::Warn,
+            message: format!(
+                "[macos] {} uses ad-hoc signature (macOS TCC folder permissions reset on rebuild)",
+                bin.display()
+            ),
+            fix_hint: Some("run ./scripts/setup-macos-codesign.sh".into()),
+        },
+        MacosCodesignStatus::Unsigned => starfane_adapters::DoctorFinding {
+            id: "macos.codesign".into(),
+            agent: None,
+            level: starfane_adapters::Level::Warn,
+            message: format!(
+                "[macos] {} is unsigned (macOS TCC folder permissions reset on rebuild)",
+                bin.display()
+            ),
+            fix_hint: Some("run ./scripts/setup-macos-codesign.sh".into()),
+        },
+        MacosCodesignStatus::Unknown(reason) => starfane_adapters::DoctorFinding {
+            id: "macos.codesign".into(),
+            agent: None,
+            level: starfane_adapters::Level::Warn,
+            message: format!(
+                "[macos] {} code signature could not be verified ({reason})",
+                bin.display()
+            ),
+            fix_hint: Some("run ./scripts/codesign-macos.sh".into()),
+        },
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn inspect_macos_codesign(bin: &Path) -> MacosCodesignStatus {
+    match Command::new("codesign").arg("-dvv").arg(bin).output() {
+        Ok(out) => {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            if stderr.trim().is_empty() {
+                let stdout = String::from_utf8_lossy(&out.stdout);
+                parse_codesign_display(&stdout)
+            } else {
+                parse_codesign_display(&stderr)
+            }
+        }
+        Err(e) => MacosCodesignStatus::Unknown(format!("run codesign: {e}")),
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn doctor_macos_codesign(
+    home: &Path,
+    fallback_bin: &Path,
+) -> starfane_adapters::DoctorFinding {
+    let target_bin = resolve_service_bin_with(Some(home), Some(fallback_bin.to_path_buf()))
+        .unwrap_or_else(|_| fallback_bin.to_path_buf());
+    let status = inspect_macos_codesign(&target_bin);
+    format_macos_codesign_finding(&target_bin, &status)
+}
+
+#[cfg(target_os = "macos")]
+fn maybe_autosign_macos_service_bin(bin_path: &Path) {
+    let real_bin = if fs::symlink_metadata(bin_path).is_ok_and(|m| m.file_type().is_symlink()) {
+        fs::canonicalize(bin_path).unwrap_or_else(|_| bin_path.to_path_buf())
+    } else {
+        bin_path.to_path_buf()
+    };
+
+    match inspect_macos_codesign(&real_bin) {
+        MacosCodesignStatus::Persistent { .. } | MacosCodesignStatus::Unknown(_) => return,
+        MacosCodesignStatus::Adhoc | MacosCodesignStatus::Unsigned => {}
+    }
+
+    let env_id = std::env::var("STARFANE_CODESIGN_IDENTITY").ok();
+    let find_out = match Command::new("security")
+        .args(["find-identity", "-v", "-p", "codesigning"])
+        .output()
+    {
+        Ok(o) => String::from_utf8_lossy(&o.stdout).into_owned(),
+        Err(_) => String::new(),
+    };
+    let Some(sign_spec) = parse_codesign_identity_for_autosign(env_id.as_deref(), &find_out) else {
+        return;
+    };
+
+    let parent = real_bin.parent().unwrap_or_else(|| Path::new("."));
+    let file_name = real_bin
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("starfane");
+    let tmp_bin = parent.join(format!(".{file_name}.codesign.{}", std::process::id()));
+    if let Err(e) = fs::copy(&real_bin, &tmp_bin) {
+        eprintln!(
+            "starfane service install: warning: could not stage {} for codesign: {e}",
+            real_bin.display()
+        );
+        return;
+    }
+    let _ = fs::set_permissions(&tmp_bin, fs::Permissions::from_mode(0o755));
+
+    let sign_res = Command::new("codesign")
+        .args([
+            "--force",
+            "--sign",
+            &sign_spec,
+            "--identifier",
+            MACOS_CODESIGN_IDENTIFIER,
+        ])
+        .arg(&tmp_bin)
+        .output();
+    match sign_res {
+        Ok(out) if out.status.success() => {}
+        Ok(out) => {
+            let _ = fs::remove_file(&tmp_bin);
+            let err_txt = String::from_utf8_lossy(&out.stderr);
+            eprintln!(
+                "starfane service install: warning: codesign failed for {} ({}): {}",
+                real_bin.display(),
+                out.status,
+                err_txt.trim()
+            );
+            return;
+        }
+        Err(e) => {
+            let _ = fs::remove_file(&tmp_bin);
+            eprintln!("starfane service install: warning: failed to execute codesign: {e}");
+            return;
+        }
+    }
+
+    let verify_res = Command::new("codesign")
+        .args(["--verify", "--verbose=1"])
+        .arg(&tmp_bin)
+        .output();
+    if !matches!(&verify_res, Ok(out) if out.status.success()) {
+        let _ = fs::remove_file(&tmp_bin);
+        let detail = match verify_res {
+            Ok(out) => String::from_utf8_lossy(&out.stderr).trim().to_string(),
+            Err(e) => e.to_string(),
+        };
+        eprintln!(
+            "starfane service install: warning: codesign verify failed for {}: {detail}",
+            real_bin.display()
+        );
+        return;
+    }
+
+    if let Err(e) = fs::rename(&tmp_bin, &real_bin) {
+        let _ = fs::remove_file(&tmp_bin);
+        eprintln!(
+            "starfane service install: warning: could not replace signed binary {}: {e}",
+            real_bin.display()
+        );
+        return;
+    }
+    let display_identity = env_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(MACOS_DEFAULT_SIGNER);
+    eprintln!(
+        "[starfane] signed {} with identity '{}' ({})",
+        real_bin.display(),
+        display_identity,
+        MACOS_CODESIGN_IDENTIFIER
+    );
+}
+
 #[cfg(target_os = "macos")]
 fn execute_macos(action: ServiceAction) -> Result<ServiceReport, String> {
     let home = home_dir()?;
@@ -1101,6 +1447,7 @@ fn execute_macos(action: ServiceAction) -> Result<ServiceReport, String> {
             }
 
             stop_existing_daemon(&socket_path, &pid_path)?;
+            maybe_autosign_macos_service_bin(&bin_path);
 
             let _ = Command::new("launchctl")
                 .args(["enable", &service_target])
@@ -1735,5 +2082,133 @@ gui/501/io.starfane.daemon = {
         assert!(si.running);
         assert_eq!(si.state, "active (running)");
         assert_eq!(si.pid, Some(7788));
+    }
+
+    #[test]
+    fn parses_macos_codesign_display_variants_and_formats_findings() {
+        let bin = Path::new("/Users/example/.local/bin/starfane");
+        assert_eq!(MACOS_CODESIGN_IDENTIFIER, "io.starfane.cli");
+        assert_eq!(MACOS_DEFAULT_SIGNER, "Starfane Local Signer");
+
+        // 1. Linker-signed ad-hoc output from `codesign -dv`
+        let linker_adhoc = "\
+Executable=/Users/example/.local/bin/starfane
+Identifier=starfane-6f21b65d59736cf4
+Format=Mach-O thin (arm64)
+CodeDirectory v=20400 size=94168 flags=0x20002(adhoc,linker-signed) hashes=2939+0 location=embedded
+Signature=adhoc
+Info.plist=not bound
+TeamIdentifier=not set
+Sealed Resources=none
+Internal requirements=none
+";
+        let st_adhoc = parse_codesign_display(linker_adhoc);
+        assert_eq!(st_adhoc, MacosCodesignStatus::Adhoc);
+        let finding_adhoc = format_macos_codesign_finding(bin, &st_adhoc);
+        assert_eq!(finding_adhoc.level, starfane_adapters::Level::Warn);
+        assert_eq!(
+            finding_adhoc.message,
+            "[macos] /Users/example/.local/bin/starfane uses ad-hoc signature (macOS TCC folder permissions reset on rebuild)"
+        );
+        assert_eq!(
+            finding_adhoc.fix_hint.as_deref(),
+            Some("run ./scripts/setup-macos-codesign.sh")
+        );
+
+        // 2. Persistent local certificate output from `codesign -dvv`
+        let local_cert_dvv = "\
+Executable=/Users/example/.local/bin/starfane
+Identifier=io.starfane.cli
+Format=Mach-O thin (arm64)
+CodeDirectory v=20400 size=23752 flags=0x0(none) hashes=735+2 location=embedded
+Signature size=1697
+Authority=Starfane Local Signer
+Signed Time=Dec 4, 2026 at 00:20:00
+Info.plist=not bound
+TeamIdentifier=not set
+Sealed Resources=none
+Internal requirements count=1 size=92
+";
+        let st_local = parse_codesign_display(local_cert_dvv);
+        assert_eq!(
+            st_local,
+            MacosCodesignStatus::Persistent {
+                identifier: Some("io.starfane.cli".into()),
+                authority: Some("Starfane Local Signer".into()),
+                team_id: None,
+            }
+        );
+        let finding_local = format_macos_codesign_finding(bin, &st_local);
+        assert_eq!(finding_local.level, starfane_adapters::Level::Ok);
+        assert_eq!(
+            finding_local.message,
+            "[macos] /Users/example/.local/bin/starfane signed with persistent identity (Starfane Local Signer, identifier io.starfane.cli)"
+        );
+        assert!(finding_local.fix_hint.is_none());
+
+        // 3. Persistent certificate output from `codesign -dv` (verbose=1 omits Authority=)
+        let local_cert_dv = "\
+Executable=/Users/example/.local/bin/starfane
+Identifier=io.starfane.cli
+Format=Mach-O thin (arm64)
+CodeDirectory v=20400 size=23752 flags=0x0(none) hashes=735+2 location=embedded
+Signature size=1697
+Signed Time=Dec 4, 2026 at 00:20:00
+Info.plist=not bound
+TeamIdentifier=H7V7XYVQ7D
+Sealed Resources=none
+Internal requirements count=1 size=92
+";
+        let st_dv = parse_codesign_display(local_cert_dv);
+        assert_eq!(
+            st_dv,
+            MacosCodesignStatus::Persistent {
+                identifier: Some("io.starfane.cli".into()),
+                authority: None,
+                team_id: Some("H7V7XYVQ7D".into()),
+            }
+        );
+        let finding_dv = format_macos_codesign_finding(bin, &st_dv);
+        assert_eq!(finding_dv.level, starfane_adapters::Level::Ok);
+        assert_eq!(
+            finding_dv.message,
+            "[macos] /Users/example/.local/bin/starfane signed with persistent identity (team H7V7XYVQ7D, identifier io.starfane.cli)"
+        );
+
+        // 4. Unsigned binary
+        let unsigned_err = "/Users/example/.local/bin/starfane: code object is not signed at all\n";
+        assert_eq!(
+            parse_codesign_display(unsigned_err),
+            MacosCodesignStatus::Unsigned
+        );
+    }
+
+    #[test]
+    fn parses_security_find_identity_for_autosign() {
+        let empty = "     0 valid identities found\n";
+        assert_eq!(parse_codesign_identity_for_autosign(None, empty), None);
+
+        let untrusted = "  1) 4A1B2C3D4E5F60718293A4B5C6D7E8F901234567 \"Starfane Local Signer\" (CSSMERR_TP_NOT_TRUSTED)\n     0 valid identities found\n";
+        assert_eq!(parse_codesign_identity_for_autosign(None, untrusted), None);
+
+        let valid_single = "  1) 4A1B2C3D4E5F60718293A4B5C6D7E8F901234567 \"Starfane Local Signer\"\n     1 valid identities found\n";
+        assert_eq!(
+            parse_codesign_identity_for_autosign(None, valid_single).as_deref(),
+            Some("Starfane Local Signer")
+        );
+        assert_eq!(
+            parse_codesign_identity_for_autosign(Some("Custom Cert"), empty).as_deref(),
+            Some("Custom Cert")
+        );
+
+        let valid_duplicate = "\
+  1) 4A1B2C3D4E5F60718293A4B5C6D7E8F901234567 \"Starfane Local Signer\"
+  2) 99887766554433221100FFEEDDCCBBAA99887766 \"Starfane Local Signer\"
+     2 valid identities found
+";
+        assert_eq!(
+            parse_codesign_identity_for_autosign(None, valid_duplicate).as_deref(),
+            Some("4A1B2C3D4E5F60718293A4B5C6D7E8F901234567")
+        );
     }
 }

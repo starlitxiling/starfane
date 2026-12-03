@@ -3,14 +3,20 @@
 //! Replaces per-request string CIDR parsing and EasyTier/Tailscale hardcoding with:
 //! - IPv4 & IPv6 CIDR matching (with automatic `::ffff:a.b.c.d` IPv4-mapped normalization)
 //! - Exact & wildcard `Host` / `Origin` matching (including reverse-proxy ports 80/443/omitted)
-//! - Optional named presets (`easytier`, `tailscale`) and 100% backward compat with legacy fields
+//! - Optional named presets (`easytier`, `tailscale`, `zerotier`, `wireguard`, `headscale`,
+//!   `frp`, `cloudflare_tunnel`) and 100% backward compat with legacy fields
 //! - Scoped tokens (`read_only` viewer tokens or peer federation tokens)
 
 use crate::config::{parse_ip_cidr, WebConfig, DEFAULT_EASYTIER_CIDR};
+use crate::core::net_probe::{
+    detect_local_interfaces_cached, extract_safe_preset_cidrs, DetectedNetInterface,
+};
 use std::net::IpAddr;
 
 const TAILSCALE_V4_CIDR: &str = "100.64.0.0/10";
 const TAILSCALE_V6_ULA_CIDR: &str = "fd7a:115c:a1e0::/48";
+/// RFC 4193 Unique Local IPv6 Unicast (`fc00::/7`, covering ZeroTier 6plane `fcxx::` and `fdxx::`).
+const ZEROTIER_RFC4193_V6_CIDR: &str = "fc00::/7";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IpCidr {
@@ -134,10 +140,41 @@ pub struct AccessGate {
 
 impl AccessGate {
     pub fn from_config(web: &WebConfig) -> Self {
+        let needs_local_ifaces = web.presets.iter().any(|p| {
+            matches!(
+                p.trim().to_ascii_lowercase().as_str(),
+                "zerotier" | "wireguard"
+            )
+        });
+        let (detected_ifaces, zt_installed) = if needs_local_ifaces {
+            detect_local_interfaces_cached()
+        } else {
+            (Vec::new(), false)
+        };
+        Self::from_config_with_interfaces(web, &detected_ifaces, zt_installed)
+    }
+
+    pub fn from_config_with_interfaces(
+        web: &WebConfig,
+        detected_ifaces: &[DetectedNetInterface],
+        zerotier_installed: bool,
+    ) -> Self {
         let mut allowed_cidrs = Vec::new();
         let mut allowed_hosts = Vec::new();
 
-        // Loopback is always permitted.
+        let push_non_wildcard_cidr = |cidrs: &mut Vec<IpCidr>, raw: &str| {
+            if let Ok((_, prefix)) = parse_ip_cidr(raw) {
+                if prefix > 0 {
+                    if let Ok(c) = IpCidr::parse(raw) {
+                        if !cidrs.contains(&c) {
+                            cidrs.push(c);
+                        }
+                    }
+                }
+            }
+        };
+
+        // Loopback is always permitted (also serves local `frpc` / `cloudflared` reverse-tunnel agents).
         if let Ok(c) = IpCidr::parse("127.0.0.0/8") {
             allowed_cidrs.push(c);
         }
@@ -148,12 +185,16 @@ impl AccessGate {
         // Network-agnostic explicit CIDRs & hosts.
         for raw in &web.allowed_cidrs {
             if let Ok(c) = IpCidr::parse(raw) {
-                allowed_cidrs.push(c);
+                if !allowed_cidrs.contains(&c) {
+                    allowed_cidrs.push(c);
+                }
             }
         }
         for raw in &web.allowed_hosts {
             if let Some(p) = HostPattern::parse(raw) {
-                allowed_hosts.push(p);
+                if !allowed_hosts.contains(&p) {
+                    allowed_hosts.push(p);
+                }
             }
         }
 
@@ -165,28 +206,61 @@ impl AccessGate {
         };
         if web.allow_easytier || has_preset("easytier") {
             if web.easytier_cidrs.is_empty() {
-                if let Ok(c) = IpCidr::parse(DEFAULT_EASYTIER_CIDR) {
-                    allowed_cidrs.push(c);
-                }
+                push_non_wildcard_cidr(&mut allowed_cidrs, DEFAULT_EASYTIER_CIDR);
             } else {
                 for raw in &web.easytier_cidrs {
-                    if let Ok(c) = IpCidr::parse(raw) {
-                        allowed_cidrs.push(c);
-                    }
+                    push_non_wildcard_cidr(&mut allowed_cidrs, raw);
                 }
             }
         }
         if web.allow_tailscale || has_preset("tailscale") {
-            if let Ok(c) = IpCidr::parse(TAILSCALE_V4_CIDR) {
-                allowed_cidrs.push(c);
-            }
-            if let Ok(c) = IpCidr::parse(TAILSCALE_V6_ULA_CIDR) {
-                allowed_cidrs.push(c);
-            }
+            push_non_wildcard_cidr(&mut allowed_cidrs, TAILSCALE_V4_CIDR);
+            push_non_wildcard_cidr(&mut allowed_cidrs, TAILSCALE_V6_ULA_CIDR);
             if let Some(p) = HostPattern::parse("*.ts.net") {
-                allowed_hosts.push(p);
+                if !allowed_hosts.contains(&p) {
+                    allowed_hosts.push(p);
+                }
             }
         }
+        if has_preset("headscale") {
+            push_non_wildcard_cidr(&mut allowed_cidrs, TAILSCALE_V4_CIDR);
+            push_non_wildcard_cidr(&mut allowed_cidrs, TAILSCALE_V6_ULA_CIDR);
+            if let Some(p) = HostPattern::parse("*.headscale.net") {
+                if !allowed_hosts.contains(&p) {
+                    allowed_hosts.push(p);
+                }
+            }
+        }
+        if has_preset("zerotier") {
+            push_non_wildcard_cidr(&mut allowed_cidrs, ZEROTIER_RFC4193_V6_CIDR);
+            for raw in &web.zerotier_cidrs {
+                push_non_wildcard_cidr(&mut allowed_cidrs, raw);
+            }
+            for auto_cidr in
+                extract_safe_preset_cidrs("zerotier", detected_ifaces, zerotier_installed)
+            {
+                push_non_wildcard_cidr(&mut allowed_cidrs, &auto_cidr);
+            }
+        }
+        if has_preset("wireguard") {
+            for raw in &web.wireguard_cidrs {
+                push_non_wildcard_cidr(&mut allowed_cidrs, raw);
+            }
+            for auto_cidr in extract_safe_preset_cidrs("wireguard", detected_ifaces, false) {
+                push_non_wildcard_cidr(&mut allowed_cidrs, &auto_cidr);
+            }
+        }
+        if has_preset("cloudflare_tunnel") {
+            // `cloudflared` connects from local loopback (`127.0.0.1` / `::1`) and forwards the
+            // public `Host` header (`*.trycloudflare.com` or custom `allowed_hosts`).
+            if let Some(p) = HostPattern::parse("*.trycloudflare.com") {
+                if !allowed_hosts.contains(&p) {
+                    allowed_hosts.push(p);
+                }
+            }
+        }
+        // `frp` connects via local `frpc` loopback (`127.0.0.1` / `::1`) and relies on explicit
+        // `web.allowed_hosts` (already compiled above) so non-loopback raw peers remain blocked.
 
         let bind = web.bind.trim().to_string();
         let bracketed_bind = if bind.contains(':') && !bind.starts_with('[') {
@@ -412,5 +486,81 @@ mod tests {
             Some(TokenAccess::Admin)
         );
         assert_eq!(gate.authorize_token(b"wrong", b"primary"), None);
+    }
+
+    #[test]
+    fn zerotier_wireguard_headscale_frp_and_cloudflare_tunnel_presets() {
+        let mock_ifaces = vec![
+            DetectedNetInterface {
+                name: "zt0".into(),
+                up: true,
+                addresses: vec!["10.147.17.5".into()],
+                cidrs: vec!["10.147.17.0/24".into()],
+                kind_hint: Some("zerotier".into()),
+            },
+            DetectedNetInterface {
+                name: "wg0".into(),
+                up: true,
+                addresses: vec!["192.168.77.2".into()],
+                cidrs: vec!["192.168.77.0/24".into(), "0.0.0.0/0".into()],
+                kind_hint: Some("wireguard".into()),
+            },
+            DetectedNetInterface {
+                name: "en0".into(),
+                up: true,
+                addresses: vec!["192.168.1.50".into()],
+                cidrs: vec!["192.168.1.0/24".into()],
+                kind_hint: Some("lan".into()),
+            },
+        ];
+
+        // 1. ZeroTier + WireGuard + Headscale
+        let overlay_cfg = WebConfig {
+            allow_easytier: false,
+            presets: vec!["zerotier".into(), "wireguard".into(), "headscale".into()],
+            zerotier_cidrs: vec!["172.28.10.0/24".into()],
+            wireguard_cidrs: vec!["10.99.0.0/16".into()],
+            ..WebConfig::default()
+        };
+        let gate = AccessGate::from_config_with_interfaces(&overlay_cfg, &mock_ifaces, true);
+
+        // ZeroTier auto-detected zt0 + explicit zerotier_cidrs + RFC4193 6plane/ULA
+        assert!(gate.is_allowed_peer_ip("10.147.17.99".parse().unwrap()));
+        assert!(gate.is_allowed_peer_ip("172.28.10.4".parse().unwrap()));
+        assert!(gate.is_allowed_peer_ip("fcae:1234:5678::1".parse().unwrap()));
+        assert!(gate.is_allowed_peer_ip("fd12:3456::9".parse().unwrap()));
+
+        // WireGuard auto-detected wg0 subnet + explicit wireguard_cidrs
+        assert!(gate.is_allowed_peer_ip("192.168.77.88".parse().unwrap()));
+        assert!(gate.is_allowed_peer_ip("10.99.4.1".parse().unwrap()));
+        // Never opens non-wg LAN en0 (192.168.1.x) or public internet (0.0.0.0/0)!
+        assert!(!gate.is_allowed_peer_ip("192.168.1.50".parse().unwrap()));
+        assert!(!gate.is_allowed_peer_ip("1.1.1.1".parse().unwrap()));
+
+        // Headscale CGNAT + IPv6 ULA + *.headscale.net
+        assert!(gate.is_allowed_peer_ip("100.64.5.6".parse().unwrap()));
+        assert!(gate.is_allowed_peer_ip("fd7a:115c:a1e0::77".parse().unwrap()));
+        assert!(gate.is_allowed_host("box.corp.headscale.net"));
+        assert!(gate.is_allowed_host("box.corp.headscale.net:443"));
+
+        // 2. Cloudflare Tunnel & frp (loopback reverse-tunnel agent only + allowed Host patterns)
+        let tunnel_cfg = WebConfig {
+            allow_easytier: false,
+            auth_enabled: true,
+            presets: vec!["cloudflare_tunnel".into(), "frp".into()],
+            allowed_hosts: vec!["starfane.myfrp.dev".into(), "frp.example.com:17878".into()],
+            ..WebConfig::default()
+        };
+        tunnel_cfg.validate().unwrap();
+        let t_gate = AccessGate::from_config_with_interfaces(&tunnel_cfg, &mock_ifaces, false);
+        assert!(t_gate.is_allowed_peer_ip("127.0.0.1".parse().unwrap()));
+        assert!(t_gate.is_allowed_peer_ip("::1".parse().unwrap()));
+        assert!(!t_gate.is_allowed_peer_ip("203.0.113.10".parse().unwrap()));
+        assert!(t_gate.is_allowed_host("quick-demo-box.trycloudflare.com"));
+        assert!(t_gate.is_allowed_host("quick-demo-box.trycloudflare.com:443"));
+        assert!(!t_gate.is_allowed_host("trycloudflare.com"));
+        assert!(t_gate.is_allowed_host("starfane.myfrp.dev"));
+        assert!(t_gate.is_allowed_host("frp.example.com:17878"));
+        assert!(!t_gate.is_allowed_host("evil.other.com"));
     }
 }

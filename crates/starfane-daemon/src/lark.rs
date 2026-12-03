@@ -7363,6 +7363,7 @@ mod tests {
         let sess = SessionRecord {
             session_id: SessionId::new("agy-42"),
             agent: AgentKind::Agy,
+            custom_agent: None,
             pane: Some(PaneId::new("%42")),
             pane_resolution: PaneResolution::Env,
             cwd: std::env::var("HOME").ok(),
@@ -7414,6 +7415,7 @@ mod tests {
             id: EventId::new("E-1"),
             ts_ms: 1000,
             agent: AgentKind::Agy,
+            custom_agent: None,
             kind: EventKind::TurnComplete,
             confidence: Confidence::Exact,
             session_id: sess.session_id.clone(),
@@ -9739,6 +9741,7 @@ esac
                 starfane_proto::SessionRecord {
                     session_id: sid.clone(),
                     agent: AgentKind::Agy,
+                    custom_agent: None,
                     pane: Some(pane.clone()),
                     pane_resolution: starfane_proto::PaneResolution::Env,
                     cwd: Some(dir.to_string_lossy().into_owned()),
@@ -10266,6 +10269,7 @@ echo "{{\"data\":{{\"message_id\":\"om_msg_${{n}}\"}}}}"
                 starfane_proto::SessionRecord {
                     session_id: sid.clone(),
                     agent: AgentKind::Codex,
+                    custom_agent: None,
                     pane: Some(pane.clone()),
                     pane_resolution: starfane_proto::PaneResolution::Env,
                     cwd: Some("/tmp/flow".into()),

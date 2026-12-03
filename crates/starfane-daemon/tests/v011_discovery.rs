@@ -145,6 +145,7 @@ fn emit(agent: AgentKind, pane: &str, payload: Value) -> EmitRequest {
     EmitRequest {
         v: 1,
         agent,
+        custom_agent: None,
         hook_event: None,
         payload,
         env: EnvCtx {
@@ -1121,6 +1122,7 @@ exit 0
         .ingest(EmitRequest {
             v: 1,
             agent: AgentKind::Codex,
+            custom_agent: None,
             hook_event: Some("Stop".into()),
             payload: json!({
                 "session_id": "codex-mem-noise-1",
@@ -1383,6 +1385,7 @@ async fn v019_codex_hook_without_tmux_pane_merges_legacy_by_transcript_uuid() {
         .ingest(EmitRequest {
             v: 1,
             agent: AgentKind::Codex,
+            custom_agent: None,
             hook_event: Some("Stop".into()),
             payload: json!({
                 "session_id": uuid,

@@ -14,9 +14,9 @@
 //! - `zellij -s <session> action dump-layout`
 
 use crate::discover::{
-    cap_page_bytes, classify_panes_with_git_lookup, trim_and_cap_tail, CaptureRequest,
-    DiscoverOptions, DiscoveredPane, PanePreview, MAX_CAPTURE_BYTES, MAX_CAPTURE_LINES,
-    MAX_FULL_CAPTURE_BYTES, MAX_FULL_CAPTURE_LINES,
+    cap_page_bytes, classify_panes_with_custom, trim_and_cap_tail, CaptureRequest,
+    CustomProcessMatcher, DiscoverOptions, DiscoveredPane, PanePreview, MAX_CAPTURE_BYTES,
+    MAX_CAPTURE_LINES, MAX_FULL_CAPTURE_BYTES, MAX_FULL_CAPTURE_LINES,
 };
 use crate::error::TmuxError;
 use crate::exec::{ExecTransport, LocalExec};
@@ -140,6 +140,7 @@ pub(crate) struct ZellijPaneSnapshot {
 pub struct ZellijMux {
     pub bin: PathBuf,
     transport: Arc<dyn ExecTransport>,
+    custom_agents: Vec<CustomProcessMatcher>,
 }
 
 impl ZellijMux {
@@ -147,11 +148,21 @@ impl ZellijMux {
         Self {
             bin,
             transport: Arc::new(LocalExec::default()),
+            custom_agents: Vec::new(),
         }
     }
 
     pub fn with_transport(bin: PathBuf, transport: Arc<dyn ExecTransport>) -> Self {
-        Self { bin, transport }
+        Self {
+            bin,
+            transport,
+            custom_agents: Vec::new(),
+        }
+    }
+
+    pub fn with_custom_agents(mut self, custom_agents: Vec<CustomProcessMatcher>) -> Self {
+        self.custom_agents = custom_agents;
+        self
     }
 
     fn run_raw(&self, args: &[String], stdin: Option<&[u8]>) -> Result<String, TmuxError> {
@@ -441,8 +452,14 @@ impl TerminalMux for ZellijMux {
             return Vec::new();
         }
         // Zellij panes carry `pane_command` directly in `PaneInfo.current_command`, so
-        // `classify_panes_with_git_lookup` classifies them without needing a PID subtree walk.
-        classify_panes_with_git_lookup(panes, "", opts, self.transport.is_local())
+        // `classify_panes_with_custom` classifies them without needing a PID subtree walk.
+        classify_panes_with_custom(
+            panes,
+            "",
+            opts,
+            self.transport.is_local(),
+            &self.custom_agents,
+        )
     }
 
     fn capture_pane(&self, pane: &PaneId, req: &CaptureRequest) -> Result<PanePreview, TmuxError> {
@@ -1189,6 +1206,7 @@ fn pick_replacement_zellij_terminal_id(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::discover::classify_panes_with_git_lookup;
     use starfane_proto::AgentKind;
 
     #[test]

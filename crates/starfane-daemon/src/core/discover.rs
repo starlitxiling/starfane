@@ -406,6 +406,7 @@ pub(crate) fn reconcile_discovered_panes_with_restarts(
                     !s.is_subagent
                         && s.is_local_host()
                         && s.agent == dp.agent
+                        && s.custom_agent == dp.custom_agent
                         && session_matches_resume_id(s, rid)
                 })
                 .max_by_key(|s| {
@@ -522,6 +523,10 @@ pub(crate) fn reconcile_discovered_panes_with_restarts(
                     rec.resume_id = dp.codex_resume_id.clone();
                     rec_changed = true;
                 }
+                if rec.custom_agent != dp.custom_agent && dp.custom_agent.is_some() {
+                    rec.custom_agent = dp.custom_agent.clone();
+                    rec_changed = true;
+                }
                 if rec_changed {
                     changed = true;
                     updated.push(rec.clone());
@@ -535,6 +540,7 @@ pub(crate) fn reconcile_discovered_panes_with_restarts(
                 let rec = SessionRecord {
                     session_id: target_sid.clone(),
                     agent: dp.agent,
+                    custom_agent: dp.custom_agent.clone(),
                     pane: Some(dp.pane_id.clone()),
                     pane_resolution: PaneResolution::Env,
                     cwd: Some(dp.cwd.clone()),
@@ -603,6 +609,7 @@ pub(crate) fn reconcile_discovered_panes_with_restarts(
             }
             let mismatch_other_agent = st.sessions.get(&susp_id).is_some_and(|rec| {
                 rec.agent != dp.agent
+                    || rec.custom_agent != dp.custom_agent
                     || dp
                         .codex_resume_id
                         .as_deref()
@@ -615,7 +622,7 @@ pub(crate) fn reconcile_discovered_panes_with_restarts(
                     updated.push(rec.clone());
                 }
             } else if let Some(rec) = st.sessions.get_mut(&susp_id) {
-                if dp.agent == rec.agent {
+                if dp.agent == rec.agent && dp.custom_agent == rec.custom_agent {
                     rec.state = SessionState::Idle;
                     rec.suspended_at_ms = None;
                     rec.state_since_ms = now_ms;
@@ -670,7 +677,8 @@ pub(crate) fn reconcile_discovered_panes_with_restarts(
                 !s.is_subagent
                     && !s.discovered_only
                     && s.is_local_host()
-                    && (s.agent == dp.agent || dp.agent.is_shell())
+                    && ((s.agent == dp.agent && s.custom_agent == dp.custom_agent)
+                        || dp.agent.is_shell())
                     && s.pane.as_ref() == Some(&dp.pane_id)
                     && s.state != SessionState::Ended
             })
@@ -741,17 +749,23 @@ pub(crate) fn reconcile_discovered_panes_with_restarts(
                     && rec.resume_id.is_some()
                     && now_ms.saturating_sub(rec.state_since_ms) < LEGACY_SPAWN_GRACE_MS;
                 if rec.agent != dp.agent
+                    || rec.custom_agent != dp.custom_agent
                     || (restarted_panes.contains(&dp.pane_id) && !waking_resumed)
                 {
                     rec.agent = dp.agent;
+                    rec.custom_agent = dp.custom_agent.clone();
                     rec.model = dp.model.clone();
                     rec.effort = None;
                     rec.transcript_path = None;
-                    rec.resume_id = None;
+                    rec.resume_id = dp.codex_resume_id.clone();
                     rec.metrics = None;
                     rec.last_message = None;
                     rec.last_error = None;
                     rec.state_since_ms = now_ms;
+                    rec_changed = true;
+                }
+                if rec.resume_id.is_none() && dp.codex_resume_id.is_some() {
+                    rec.resume_id = dp.codex_resume_id.clone();
                     rec_changed = true;
                 }
                 if rec.tmux_target.as_deref() != Some(dp.tmux_target.as_str()) {
@@ -816,6 +830,7 @@ pub(crate) fn reconcile_discovered_panes_with_restarts(
                 let rec = SessionRecord {
                     session_id: leg_id.clone(),
                     agent: dp.agent,
+                    custom_agent: dp.custom_agent.clone(),
                     pane: Some(dp.pane_id.clone()),
                     pane_resolution: PaneResolution::Env,
                     cwd: Some(dp.cwd.clone()),
@@ -1071,6 +1086,7 @@ fn apply_prompt_match_to_record(
             id: EventId::new(id::new_id(id::prefix::EVENT)),
             ts_ms: now_ms,
             agent: rec.agent,
+            custom_agent: rec.custom_agent.clone(),
             kind: ev_kind,
             confidence: Confidence::Heuristic,
             session_id: rec.session_id.clone(),
@@ -1173,6 +1189,7 @@ pub(crate) fn apply_legacy_tail_hash(
                             id: EventId::new(id::new_id(id::prefix::EVENT)),
                             ts_ms: now_ms,
                             agent: rec.agent,
+                            custom_agent: rec.custom_agent.clone(),
                             kind: EventKind::TurnComplete,
                             confidence: Confidence::Heuristic,
                             session_id: rec.session_id.clone(),
@@ -1211,7 +1228,14 @@ pub(crate) fn next_sequential_window_name(
     existing_window_names: &[String],
     agent: AgentKind,
 ) -> String {
-    let prefix = format!("{}-", agent.as_str());
+    next_sequential_window_name_for_prefix(existing_window_names, agent.as_str())
+}
+
+pub(crate) fn next_sequential_window_name_for_prefix(
+    existing_window_names: &[String],
+    prefix_base: &str,
+) -> String {
+    let prefix = format!("{prefix_base}-");
     let max_num = existing_window_names
         .iter()
         .filter_map(|name| name.trim().strip_prefix(&prefix))
@@ -1924,6 +1948,7 @@ impl Core {
         struct PaneScanTarget {
             pane: PaneId,
             agent: AgentKind,
+            is_custom: bool,
             cwd: String,
             agent_pid: Option<u32>,
             subtree_pids: Vec<u32>,
@@ -1951,6 +1976,7 @@ impl Core {
                     || prev_codex_title_bindings.contains_key(&d.pane_id),
                 pane: d.pane_id.clone(),
                 agent: d.agent,
+                is_custom: d.custom_agent.is_some(),
                 cwd: d.cwd.clone(),
                 agent_pid: d.agent_pid,
                 subtree_pids: if !d.subtree_pids.is_empty() {
@@ -2074,7 +2100,7 @@ impl Core {
                         };
                     pane_birth_by_pane.insert(t.pane.clone(), eff_birth_ms);
 
-                    if t.agent == AgentKind::Claude {
+                    if !t.is_custom && t.agent == AgentKind::Claude {
                         if let Some(home) = home_for_scan.as_deref() {
                             let exclude = excluded_ids_for_pane(&claimed_claude_entries, &t.pane);
                             if let Some((_, p)) = resolve_claude_transcript_by_pids_in(
@@ -3136,6 +3162,7 @@ impl Core {
                                 let rec = SessionRecord {
                                     session_id: ksid.clone(),
                                     agent: AgentKind::Agy,
+                                    custom_agent: None,
                                     pane: None,
                                     pane_resolution: PaneResolution::Unknown,
                                     cwd: cwd.clone(),
@@ -3842,6 +3869,7 @@ impl Core {
         let rec = SessionRecord {
             session_id: sid.clone(),
             agent,
+            custom_agent: None,
             pane: Some(pane.clone()),
             pane_resolution: PaneResolution::Env,
             cwd: Some(cwd),
@@ -3894,6 +3922,240 @@ impl Core {
             "tmux_target": tmux_target,
             "tmux_label": tmux_label,
             "agent": agent,
+            "model": resp_model,
+            "effort": resp_effort,
+            "cwd": resp_cwd,
+        }))
+    }
+
+    /// Spawn a standalone interactive session for a configured declarative custom external CLI adapter (`[[custom_agents]]`).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn spawn_custom_session_with_create_dir(
+        &self,
+        custom_id: &str,
+        host_id: Option<HostId>,
+        project_root: Option<String>,
+        tmux_session: Option<String>,
+        model: Option<String>,
+        effort: Option<Effort>,
+        prompt: Option<String>,
+        name: Option<String>,
+        create_dir: bool,
+    ) -> Result<serde_json::Value, ApiError> {
+        let spec =
+            self.inner.cfg.find_custom_agent(custom_id).ok_or_else(|| {
+                ApiError::bad_request(format!("unknown custom agent {custom_id:?}"))
+            })?;
+        let remote_host_id = host_id
+            .as_ref()
+            .map(|h| h.as_str().trim())
+            .filter(|s| !s.is_empty() && *s != LOCAL_HOST_ID)
+            .map(HostId::new);
+        let effective_host = remote_host_id
+            .as_ref()
+            .map(|h| h.as_str())
+            .unwrap_or(LOCAL_HOST_ID);
+        if !spec.is_host_allowed(effective_host) {
+            return Err(ApiError::bad_request(format!(
+                "spawning {} on host {effective_host:?} is disabled by custom_agents[{}].allowed_hosts",
+                spec.id, spec.id
+            )));
+        }
+        if remote_host_id.is_some() {
+            return Err(ApiError::bad_request(format!(
+                "custom external CLI adapter {:?} is supported on local host (got {effective_host:?})",
+                spec.id
+            )));
+        }
+
+        let home_env = self.effective_home_dir();
+        let cwd =
+            self.resolve_spawn_cwd_in(home_env.as_deref(), project_root.as_deref(), create_dir)?;
+        let target_session = match tmux_session
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(s) => {
+                if s.contains([':', '.']) || s.chars().any(char::is_control) {
+                    return Err(ApiError::bad_request(format!(
+                        "invalid tmux session name {s:?}"
+                    )));
+                }
+                s.to_string()
+            }
+            None => starfane_tmux::DEFAULT_DETACHED_SESSION.to_string(),
+        };
+
+        let explicit_name = name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let win_label = match explicit_name {
+            Some(w) => {
+                if w.chars().any(char::is_control) {
+                    return Err(ApiError::bad_request("window name contains control chars"));
+                }
+                w
+            }
+            None => {
+                let core_list = self.clone();
+                let sess_for_scan = target_session.clone();
+                let existing = tokio::task::spawn_blocking(move || {
+                    core_list
+                        .inner
+                        .tmux
+                        .list_panes()
+                        .unwrap_or_default()
+                        .into_iter()
+                        .filter(|p| p.session_name == sess_for_scan)
+                        .map(|p| p.window_name)
+                        .collect::<Vec<_>>()
+                })
+                .await
+                .unwrap_or_default();
+                next_sequential_window_name_for_prefix(&existing, &spec.id)
+            }
+        };
+
+        let effective_model = model
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| spec.default_model.clone());
+        let prompt_clean = prompt
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| util::sanitize_line(s, self.inner.cfg.gate.max_pointer_len.max(1000)));
+        let argv = spec
+            .build_spawn_cmd(
+                None,
+                Path::new(&cwd),
+                effective_model.as_deref(),
+                effort,
+                prompt_clean.as_deref(),
+                &[],
+            )
+            .map_err(|e| ApiError::bad_request(format!("custom spawn command: {e}")))?;
+
+        let spawn_ms = id::now_ms();
+        let core = self.clone();
+        let cwd_clone = cwd.clone();
+        let sess_clone = target_session.clone();
+        let win_name = win_label.clone();
+        let (pane, tmux_target, tmux_label) = tokio::task::spawn_blocking(move || {
+            let pane = core.inner.tmux.spawn_window(&starfane_tmux::SpawnWindow {
+                target_session: Some(sess_clone),
+                create_session: true,
+                window_name: win_name,
+                cwd: PathBuf::from(&cwd_clone),
+                env: vec![("STARFANE_SPAWNED_AT_MS".into(), spawn_ms.to_string())],
+                argv,
+            })?;
+            let (tmux_target, tmux_label) = core
+                .inner
+                .tmux
+                .list_panes()
+                .ok()
+                .and_then(|panes| {
+                    panes.into_iter().find(|p| p.pane_id == pane).map(|p| {
+                        (
+                            format!("{}:{}.{}", p.session_name, p.window_index, p.pane_index),
+                            Some(p.tmux_label()),
+                        )
+                    })
+                })
+                .unwrap_or_else(|| (pane.0.clone(), None));
+            Ok::<_, starfane_tmux::TmuxError>((pane, tmux_target, tmux_label))
+        })
+        .await
+        .map_err(|e| ApiError::internal(e.to_string()))?
+        .map_err(|e| ApiError::new(ErrorCode::Unavailable, format!("tmux spawn: {e}")))?;
+
+        let git_root = {
+            let c = cwd.clone();
+            tokio::task::spawn_blocking(move || util::git_root(Path::new(&c)))
+                .await
+                .unwrap_or(None)
+        };
+        let sid = legacy_session_id(&pane);
+        let now = id::now_ms();
+        let initial_effort = effort.map(|e| e.as_str().to_string());
+        {
+            let mut dc = lock(&self.inner.discovery_cache);
+            dc.pane_first_seen_ms.insert(pane.clone(), spawn_ms);
+            dc.pane_birth_ms.insert(pane.clone(), spawn_ms);
+            dc.spawned_panes.insert(
+                pane.clone(),
+                SpawnedPaneMeta {
+                    spawned_at_ms: spawn_ms,
+                    model: effective_model.clone(),
+                    effort: initial_effort.clone(),
+                },
+            );
+            dc.last_output_watermarks
+                .insert(sid.clone(), TranscriptWatermark::default());
+        }
+        let rec = SessionRecord {
+            session_id: sid.clone(),
+            agent: AgentKind::Claude,
+            custom_agent: Some(spec.id.clone()),
+            pane: Some(pane.clone()),
+            pane_resolution: PaneResolution::Env,
+            cwd: Some(cwd),
+            git_root,
+            model: effective_model,
+            effort: initial_effort,
+            state: SessionState::Starting,
+            state_since_ms: now,
+            last_event_id: None,
+            last_event_ms: now,
+            last_message: None,
+            last_error: None,
+            parent_session_id: None,
+            is_subagent: false,
+            subagent_count: 0,
+            active_subagents: 0,
+            stage: None,
+            unread_inbox: 0,
+            confidence: Confidence::Heuristic,
+            tmux_target: Some(tmux_target.clone()),
+            tmux_label: tmux_label.clone(),
+            discovered_only: true,
+            transcript_path: None,
+            metrics: None,
+            host_id: None,
+            host_display_name: None,
+            mux_kind: Some(if pane.as_str().starts_with("zj:") {
+                "zellij".to_string()
+            } else {
+                "tmux".to_string()
+            }),
+            resume_id: None,
+            suspended_at_ms: None,
+            recovery: None,
+        };
+        let resp_model = rec.model.clone();
+        let resp_effort = rec.effort.clone();
+        let resp_cwd = rec.cwd.clone();
+        lock(&self.inner.state)
+            .sessions
+            .insert(sid.clone(), rec.clone());
+        self.mark_dirty();
+        self.publish_session(rec);
+        self.refresh_attention();
+
+        Ok(serde_json::json!({
+            "session_id": sid,
+            "pane_id": pane,
+            "host_id": LOCAL_HOST_ID,
+            "tmux_target": tmux_target,
+            "tmux_label": tmux_label,
+            "agent": spec.id,
+            "custom_agent": spec.id,
             "model": resp_model,
             "effort": resp_effort,
             "cwd": resp_cwd,
@@ -4224,6 +4486,7 @@ impl Core {
             let core = self.clone();
             let target_pane = pane.clone();
             let target_agent = rec_snapshot.agent;
+            let target_custom = rec_snapshot.custom_agent.clone();
             let fallback_cwd = rec_snapshot.cwd.clone().unwrap_or_default();
             let home_dir = self.effective_home_dir();
             resume_id_opt = tokio::task::spawn_blocking(move || {
@@ -4232,12 +4495,15 @@ impl Core {
                 if p.pane_pid == 0 {
                     return None;
                 }
-                let home = home_dir?;
                 let discovered = core.inner.mux.discover_panes_from(
                     std::slice::from_ref(&p),
                     starfane_tmux::DiscoverOptions::default(),
                 );
                 let dp = discovered.first();
+                if target_custom.is_some() {
+                    return dp.and_then(|d| d.codex_resume_id.clone());
+                }
+                let home = home_dir?;
                 let pids: Vec<u32> = dp
                     .map(|d| d.subtree_pids.clone())
                     .filter(|v| !v.is_empty())
@@ -4334,43 +4600,80 @@ impl Core {
             .flatten();
         }
 
-        let (resume_argv, waiter_tag, persisted_resume_id, resume_mode) = match resume_id_opt {
-            Some(rid) => {
-                let argv = starfane_adapters::build_resume_cmd(&starfane_adapters::ResumeRequest {
-                    agent: rec_snapshot.agent,
-                    bin: local_bin,
-                    resume_id: rid.clone(),
-                    cwd: rec_snapshot.cwd.clone(),
-                    model: rec_snapshot.model.clone(),
-                    effort: rec_snapshot.effort.clone(),
-                    bypass_permissions: bypass_perms,
-                })
-                .map_err(|e| ApiError::bad_request(e.to_string()))?;
-                (argv, rid.clone(), Some(rid), "resume")
-            }
-            None if allow_fresh => {
-                let argv = Self::build_fresh_relaunch_argv(
-                    rec_snapshot.agent,
-                    local_bin,
-                    rec_snapshot.cwd.as_deref(),
-                    rec_snapshot.model.as_deref(),
-                    rec_snapshot.effort.as_deref(),
-                    bypass_perms,
-                )?;
-                (argv, "fresh-session".to_string(), None, "fresh")
-            }
-            None => {
-                return Err(ApiError::bad_request(
+        let custom_spec_opt = rec_snapshot
+            .custom_agent
+            .as_deref()
+            .and_then(|cid| self.inner.cfg.find_custom_agent(cid));
+        let (resume_argv, waiter_tag, persisted_resume_id, resume_mode) =
+            match (custom_spec_opt.as_ref(), resume_id_opt) {
+                (Some(spec), Some(rid)) => {
+                    let argv = spec
+                        .build_resume_cmd(
+                            None,
+                            &rid,
+                            rec_snapshot.cwd.as_deref(),
+                            rec_snapshot.model.as_deref(),
+                            rec_snapshot.effort.as_deref(),
+                            bypass_perms,
+                        )
+                        .map_err(|e| ApiError::bad_request(e.to_string()))?;
+                    (argv, rid.clone(), Some(rid), "resume")
+                }
+                (Some(spec), None) if allow_fresh => {
+                    let eff = rec_snapshot.effort.as_deref().and_then(Effort::parse);
+                    let argv = spec
+                        .build_spawn_cmd(
+                            None,
+                            Path::new(rec_snapshot.cwd.as_deref().unwrap_or(".")),
+                            rec_snapshot.model.as_deref(),
+                            eff,
+                            None,
+                            &[],
+                        )
+                        .map_err(|e| ApiError::bad_request(e.to_string()))?;
+                    (argv, "fresh-session".to_string(), None, "fresh")
+                }
+                (None, Some(rid)) => {
+                    let argv =
+                        starfane_adapters::build_resume_cmd(&starfane_adapters::ResumeRequest {
+                            agent: rec_snapshot.agent,
+                            bin: local_bin,
+                            resume_id: rid.clone(),
+                            cwd: rec_snapshot.cwd.clone(),
+                            model: rec_snapshot.model.clone(),
+                            effort: rec_snapshot.effort.clone(),
+                            bypass_permissions: bypass_perms,
+                        })
+                        .map_err(|e| ApiError::bad_request(e.to_string()))?;
+                    (argv, rid.clone(), Some(rid), "resume")
+                }
+                (None, None) if allow_fresh => {
+                    let argv = Self::build_fresh_relaunch_argv(
+                        rec_snapshot.agent,
+                        local_bin,
+                        rec_snapshot.cwd.as_deref(),
+                        rec_snapshot.model.as_deref(),
+                        rec_snapshot.effort.as_deref(),
+                        bypass_perms,
+                    )?;
+                    (argv, "fresh-session".to_string(), None, "fresh")
+                }
+                (_, None) => {
+                    return Err(ApiError::bad_request(
                     "no_resumable_id: 未识别到可恢复的对话 ID（该窗口可能是尚未对话的空白会话）",
                 ));
-            }
-        };
+                }
+            };
 
-        let waiter_script = starfane_adapters::build_tmux_suspend_waiter_script(
-            rec_snapshot.agent,
-            &waiter_tag,
-            &resume_argv,
-        );
+        let waiter_script = if let Some(ref spec) = custom_spec_opt {
+            spec.build_suspend_waiter_script(&waiter_tag, &resume_argv)
+        } else {
+            starfane_adapters::build_tmux_suspend_waiter_script(
+                rec_snapshot.agent,
+                &waiter_tag,
+                &resume_argv,
+            )
+        };
 
         let new_pane = if host_id.as_str() != LOCAL_HOST_ID {
             let provider = self
@@ -4713,18 +5016,46 @@ impl Core {
         };
 
         let had_resume_id = resume_id_opt.is_some();
-        let resume_argv = match resume_id_opt {
-            Some(rid) => starfane_adapters::build_resume_cmd(&starfane_adapters::ResumeRequest {
-                agent: rec_snapshot.agent,
-                bin: local_bin,
-                resume_id: rid,
-                cwd: rec_snapshot.cwd.clone(),
-                model: rec_snapshot.model.clone(),
-                effort: rec_snapshot.effort.clone(),
-                bypass_permissions: bypass_perms,
-            })
-            .map_err(|e| ApiError::bad_request(e.to_string()))?,
-            None => Self::build_fresh_relaunch_argv(
+        let custom_spec_opt = rec_snapshot
+            .custom_agent
+            .as_deref()
+            .and_then(|cid| self.inner.cfg.find_custom_agent(cid));
+        let resume_argv = match (custom_spec_opt.as_ref(), resume_id_opt) {
+            (Some(spec), Some(rid)) => spec
+                .build_resume_cmd(
+                    None,
+                    &rid,
+                    rec_snapshot.cwd.as_deref(),
+                    rec_snapshot.model.as_deref(),
+                    rec_snapshot.effort.as_deref(),
+                    bypass_perms,
+                )
+                .map_err(|e| ApiError::bad_request(e.to_string()))?,
+            (Some(spec), None) => {
+                let eff = rec_snapshot.effort.as_deref().and_then(Effort::parse);
+                spec.build_spawn_cmd(
+                    None,
+                    Path::new(rec_snapshot.cwd.as_deref().unwrap_or(".")),
+                    rec_snapshot.model.as_deref(),
+                    eff,
+                    None,
+                    &[],
+                )
+                .map_err(|e| ApiError::bad_request(e.to_string()))?
+            }
+            (None, Some(rid)) => {
+                starfane_adapters::build_resume_cmd(&starfane_adapters::ResumeRequest {
+                    agent: rec_snapshot.agent,
+                    bin: local_bin,
+                    resume_id: rid,
+                    cwd: rec_snapshot.cwd.clone(),
+                    model: rec_snapshot.model.clone(),
+                    effort: rec_snapshot.effort.clone(),
+                    bypass_permissions: bypass_perms,
+                })
+                .map_err(|e| ApiError::bad_request(e.to_string()))?
+            }
+            (None, None) => Self::build_fresh_relaunch_argv(
                 rec_snapshot.agent,
                 local_bin,
                 rec_snapshot.cwd.as_deref(),
@@ -5147,6 +5478,7 @@ mod tests {
             tmux_target: target.into(),
             tmux_label: format!("{sess}-main"),
             agent,
+            custom_agent: None,
             cwd: "/tmp/repo".into(),
             git_root: Some("/tmp/repo".into()),
             model: model.map(str::to_string),
@@ -5204,6 +5536,7 @@ mod tests {
             SessionRecord {
                 session_id: SessionId::new("real-c9"),
                 agent: AgentKind::Claude,
+                custom_agent: None,
                 pane: Some(PaneId::new("%9")),
                 pane_resolution: PaneResolution::Env,
                 cwd: Some("/tmp/repo".into()),
@@ -5263,6 +5596,7 @@ mod tests {
         let mk_rec = |sid: &str, agent: AgentKind, ts: u64| SessionRecord {
             session_id: SessionId::new(sid),
             agent,
+            custom_agent: None,
             pane: None,
             pane_resolution: PaneResolution::Env,
             cwd: Some("/tmp/repo".into()),
@@ -5408,6 +5742,7 @@ mod tests {
             SessionRecord {
                 session_id: sid.clone(),
                 agent: AgentKind::Claude,
+                custom_agent: None,
                 pane: Some(pane.clone()),
                 pane_resolution: PaneResolution::Env,
                 cwd: Some("/tmp".into()),
@@ -5719,6 +6054,7 @@ mod tests {
             SessionRecord {
                 session_id: real_sid.clone(),
                 agent: AgentKind::Codex,
+                custom_agent: None,
                 pane: Some(pane.clone()),
                 pane_resolution: PaneResolution::Env,
                 cwd: Some("/tmp/repo".into()),
@@ -5758,6 +6094,7 @@ mod tests {
             SessionRecord {
                 session_id: leg_sid.clone(),
                 agent: AgentKind::Codex,
+                custom_agent: None,
                 pane: Some(pane.clone()),
                 pane_resolution: PaneResolution::Env,
                 cwd: Some("/tmp/repo".into()),
@@ -5919,6 +6256,7 @@ mod tests {
             SessionRecord {
                 session_id: real_sid.clone(),
                 agent: AgentKind::Claude,
+                custom_agent: None,
                 pane: Some(pane.clone()),
                 pane_resolution: PaneResolution::Env,
                 cwd: Some("/tmp".into()),
@@ -5958,6 +6296,7 @@ mod tests {
             SessionRecord {
                 session_id: remote_sid.clone(),
                 agent: AgentKind::Claude,
+                custom_agent: None,
                 pane: None,
                 pane_resolution: PaneResolution::Env,
                 cwd: Some("/Users/xiling/app".into()),
@@ -6145,6 +6484,7 @@ mod tests {
             SessionRecord {
                 session_id: sid.clone(),
                 agent: AgentKind::Claude,
+                custom_agent: None,
                 pane: Some(PaneId::new("%1")),
                 pane_resolution: PaneResolution::Env,
                 cwd: Some(root.to_string_lossy().into_owned()),
@@ -6420,6 +6760,7 @@ mod tests {
             SessionRecord {
                 session_id: sub_sid.clone(),
                 agent: AgentKind::Claude,
+                custom_agent: None,
                 pane: None,
                 pane_resolution: PaneResolution::Unknown,
                 cwd: Some(root.to_string_lossy().into_owned()),
@@ -6513,6 +6854,7 @@ mod tests {
         let mut rec = SessionRecord {
             session_id: sid.clone(),
             agent: AgentKind::Claude,
+            custom_agent: None,
             pane: Some(pane.clone()),
             pane_resolution: PaneResolution::Env,
             cwd: Some("/tmp".into()),
@@ -6651,6 +6993,7 @@ mod tests {
             SessionRecord {
                 session_id: sid.clone(),
                 agent: AgentKind::Claude,
+                custom_agent: None,
                 pane: Some(pane.clone()),
                 pane_resolution: PaneResolution::Env,
                 cwd: Some("/tmp/proj".into()),
@@ -6767,6 +7110,7 @@ mod tests {
             SessionRecord {
                 session_id: sid.clone(),
                 agent: AgentKind::Claude,
+                custom_agent: None,
                 pane: Some(PaneId::new("%50")),
                 pane_resolution: PaneResolution::Env,
                 cwd: Some("/tmp".into()),
@@ -6813,6 +7157,7 @@ mod tests {
             SessionRecord {
                 session_id: shell_sid.clone(),
                 agent: AgentKind::Shell,
+                custom_agent: None,
                 pane: Some(PaneId::new("%51")),
                 pane_resolution: PaneResolution::Env,
                 cwd: Some("/tmp".into()),
@@ -6897,6 +7242,7 @@ mod tests {
             SessionRecord {
                 session_id: agy_sid.clone(),
                 agent: AgentKind::Agy,
+                custom_agent: None,
                 pane: Some(pane.clone()),
                 pane_resolution: PaneResolution::Env,
                 cwd: Some("/repo".into()),
@@ -6990,6 +7336,7 @@ esc to cancel
         SessionRecord {
             session_id: SessionId::new(sid),
             agent: AgentKind::Agy,
+            custom_agent: None,
             pane: pane.map(PaneId::new),
             pane_resolution: PaneResolution::Env,
             cwd: Some("/repo".into()),
@@ -7265,6 +7612,7 @@ esc to cancel                         auto · Gemini 4 Neon · high
         SessionRecord {
             session_id: SessionId::new(sid),
             agent,
+            custom_agent: None,
             pane: pane.map(PaneId::new),
             pane_resolution: PaneResolution::Env,
             cwd: Some("/repo".into()),

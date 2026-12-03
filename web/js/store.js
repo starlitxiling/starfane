@@ -1,6 +1,7 @@
 // starfane web console — reactive state store, host helpers, and module callback registry
 import {
   AGENTS,
+  AGENT_DISPLAY,
   COLLAPSED_KEY,
   FALLBACK_MODELS,
   GLYPH_MODE_KEY,
@@ -20,11 +21,40 @@ import {
 } from './constants.js';
 import { L } from './i18n.js';
 
+export function customAgentSpec(id) {
+  const key = String(id || '').trim().toLowerCase();
+  if (!key) return null;
+  return (S.customAgents || []).find((c) => String(c?.id || '').toLowerCase() === key) || null;
+}
+
+export function allSpawnableAgents() {
+  const out = [...AGENTS];
+  for (const c of S.customAgents || []) {
+    const id = String(c?.id || '').trim();
+    if (id && !out.includes(id)) out.push(id);
+  }
+  return out;
+}
+
+export function sessionAgentId(s) {
+  if (!s) return 'claude';
+  if (typeof s === 'string') return s || 'claude';
+  return (typeof s.custom_agent === 'string' && s.custom_agent.trim()) ? s.custom_agent.trim() : (s.agent || 'claude');
+}
+
+export function agentDisplayName(idOrSession) {
+  const id = sessionAgentId(idOrSession);
+  const spec = customAgentSpec(id);
+  if (spec?.display_name) return spec.display_name;
+  return AGENT_DISPLAY[id] || id || 'Agent';
+}
+
 export function loadSpawnPrefs() {
   try {
     const o = JSON.parse(localStorage.getItem(SPAWN_PREFS_KEY) || '{}');
+    const validAgents = allSpawnableAgents();
     return {
-      last_agent: AGENTS.includes(o.last_agent) ? o.last_agent : 'claude',
+      last_agent: validAgents.includes(o.last_agent) ? o.last_agent : 'claude',
       by_agent: o.by_agent && typeof o.by_agent === 'object' ? o.by_agent : {},
     };
   } catch {
@@ -144,6 +174,7 @@ export const S = {
   notifiersLoaded: false,
   feishuDiagnostics: null,
   agentPolicies: {},
+  customAgents: [],
   sync: { available: false, version: null, syncs: [] },
   migrations: new Map(),
   hostBackups: new Map(),
@@ -928,7 +959,7 @@ export function modelEffortLabel(model, effort) {
 export function sessionLabel(s) {
   if (s.tmux_label) return s.tmux_label;
   if (s.tmux_target) return s.tmux_target;
-  return `${s.agent} ${s.pane || base(s.git_root || s.cwd)}`.trim();
+  return `${sessionAgentId(s)} ${s.pane || base(s.git_root || s.cwd)}`.trim();
 }
 
 export function sidebarWindowTitle(s, group = '') {
@@ -1352,12 +1383,33 @@ export function pickDefaultSession() {
 }
 
 export function slashCommandsFor(agent) {
+  if (customAgentSpec(agent) || (agent && !AGENTS.includes(agent))) {
+    return starfaneSlash();
+  }
   const ag = AGENTS.includes(agent) ? agent : 'claude';
   if (S.slashCmds.has(ag)) return S.slashCmds.get(ag);
   return [...fallbackSlash(ag), ...starfaneSlash()];
 }
 
 export function modelsForAgent(agent) {
+  const custom = customAgentSpec(agent);
+  if (custom) {
+    const effs = custom.effort_flag ? ['low', 'medium', 'high'] : [];
+    const defEff = effs.length ? 'high' : '';
+    const def = String(custom.default_model || '').trim();
+    const list = [];
+    const seen = new Set();
+    for (const m of custom.models || []) {
+      const k = String(m || '').trim();
+      if (!k || seen.has(k)) continue;
+      seen.add(k);
+      list.push({ id: k, label: k, efforts: effs });
+    }
+    if (def && !seen.has(def)) {
+      list.unshift({ id: def, label: L(`${def}（默认）`, `${def} (default)`), efforts: effs });
+    }
+    return { default: def || list[0]?.id || '', default_effort: defEff, efforts: effs, models: list };
+  }
   const fb = FALLBACK_MODELS[agent] || { default: '', default_effort: 'high', efforts: [], models: [] };
   const src = S.models?.[agent] || fb;
   const def = src.default || fb.default || '';

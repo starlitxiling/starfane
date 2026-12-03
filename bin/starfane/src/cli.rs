@@ -631,6 +631,11 @@ fn doctor(ctx: &Ctx) -> R<()> {
         starfane_bin: starfane_bin()?,
     };
     let mut findings = starfane_adapters::doctor_checks(&env);
+    #[cfg(target_os = "macos")]
+    findings.push(crate::service::doctor_macos_codesign(
+        &env.home,
+        &env.starfane_bin,
+    ));
     let reachable = DaemonClient::connect(&ctx.socket, false)
         .and_then(|mut c| c.call(DaemonCommand::Ping))
         .is_ok();

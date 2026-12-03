@@ -1,8 +1,15 @@
 // starfane web console — Right Inspection Drawer & Modals (Spawn, Pipeline, Auth, Rename Host, Close Window)
-import { AGENTS, AGENT_DISPLAY, NON_TMUX_GROUP, PLAYBOOK_STAGES, SEVERITIES, TOKEN_KEY, effortLabel } from './constants.js';
+import { AGENTS, AGENT_DISPLAY, NON_TMUX_GROUP, PLAYBOOK_STAGES, SEVERITIES, effortLabel } from './constants.js';
 import { L, getLang, localeTag } from './i18n.js';
 import { linkedDocsSig, renderLinkedDocRow } from './linked_docs.js';
 import { computeMemoryModalSig, memoryModalBody } from './memory.js';
+import {
+  authPairModalBody,
+  computeAuthModalSig,
+  computePairModalSig,
+  pairModalBody,
+  stopPairCountdownTimer,
+} from './pairing.js';
 import {
   $,
   agentTag,
@@ -89,8 +96,10 @@ import {
   S,
   UI,
   agentPoliciesDiffSig,
+  allSpawnableAgents,
   canMigrateSession,
   currentSession,
+  customAgentSpec,
   draft,
   effortsForModel,
   enc,
@@ -167,6 +176,16 @@ export function closeDrawer() {
 }
 
 function agentPolicyOf(agent) {
+  const spec = customAgentSpec(agent);
+  if (spec) {
+    const allowed = Array.isArray(spec.allowed_hosts) && spec.allowed_hosts.length
+      ? spec.allowed_hosts
+      : ['local'];
+    return {
+      default_host: spec.default_host || 'local',
+      allowed_hosts: allowed,
+    };
+  }
   const raw = S.agentPolicies && S.agentPolicies[agent];
   return raw && typeof raw === 'object' ? raw : null;
 }
@@ -408,8 +427,11 @@ export function openMigrateSessionModal(sessionId) {
 
 export function closeModal() {
   clearMigratePollTimer();
+  stopPairCountdownTimer();
   migratePreflightSeq++;
   UI.modal = null;
+  UI.pairErr = '';
+  UI.pairBaseUrlManual = false;
   UI.renameHostId = null;
   UI.backupHostId = null;
   UI.backupMode = 'preserve';
@@ -927,7 +949,7 @@ function drawerSession(s) {
       s.resume_id ? [L('恢复 ID', 'Resume ID'), h('code', null, s.resume_id)] : null,
       s.state === 'suspended' && s.suspended_at_ms ? [L('休眠时间', 'Suspended at'), ago(s.suspended_at_ms)] : null,
       [L('窗口标识', 'Window label'), s.tmux_label ? h('code', null, s.tmux_label) : null],
-      [L('Agent / 模型', 'Agent / Model'), h('div', { class: 'row' }, agentTag(s.agent), modelTag(modelBaseOf(s.model, s.effort) || s.model))],
+      [L('Agent / 模型', 'Agent / Model'), h('div', { class: 'row' }, agentTag(s), modelTag(modelBaseOf(s.model, s.effort) || s.model))],
       [L('思考强度', 'Reasoning effort'), s.effort ? span('tag mono', s.effort) : span('muted', '—')],
       [L('状态', 'State'), statusInd(s.state, L(`${stateText(s.state)}（持续 ${dur(Date.now() - (s.state_since_ms || Date.now()))}）`, `${stateText(s.state)} (${dur(Date.now() - (s.state_since_ms || Date.now()))})`))],
       s.last_error ? [L('最近错误', 'Last error'), span('mono', s.last_error)] : null,
@@ -1141,6 +1163,7 @@ export function renderModal() {
   const want = S.authNeeded ? 'auth' : UI.modal;
   if (!want) {
     clearMigratePollTimer();
+    stopPairCountdownTimer();
     lastModalKey = null;
     lastModalCoreSig = '';
     lastModalListSig = '';
@@ -1148,6 +1171,7 @@ export function renderModal() {
     return;
   }
   if (want !== 'migrate') clearMigratePollTimer();
+  if (want !== 'mobile-pair') stopPairCountdownTimer();
   const wasOpen = Boolean(d.open);
   if (!wasOpen) {
     lastModalKey = null;
@@ -1156,12 +1180,19 @@ export function renderModal() {
     d.showModal();
   }
   if (want === 'auth') {
-    const sig = `auth|${getLang()}`;
+    const sig = computeAuthModalSig();
     if (wasOpen && lastModalKey === 'auth' && lastModalCoreSig === sig) return;
     lastModalKey = 'auth';
     lastModalCoreSig = sig;
     lastModalListSig = '';
-    d.replaceChildren(authModalBody());
+    d.replaceChildren(authPairModalBody());
+  } else if (want === 'mobile-pair') {
+    const sig = computePairModalSig();
+    if (wasOpen && lastModalKey === 'mobile-pair' && lastModalCoreSig === sig) return;
+    lastModalKey = 'mobile-pair';
+    lastModalCoreSig = sig;
+    lastModalListSig = '';
+    d.replaceChildren(pairModalBody(closeModal));
   } else if (want === 'spawn') {
     const ctx = buildSpawnModalContext();
     const { coreSig, listSig, projects, sessionCandidates } = computeSpawnModalSigs(ctx);
@@ -2438,6 +2469,7 @@ function computeSpawnModalSigs(ctx) {
     UI.busy.has(`probe-host:${ctx.targetHost}`) ? 1 : 0,
     S.models ? 1 : 0,
     agentPoliciesDiffSig(S.agentPolicies),
+    (S.customAgents || []).map((c) => `${c.id}:${c.display_name || ''}`).join(','),
     S.sync?.available ? 1 : 0,
     ctx.targetHostRec?.has_ssh_target ? 1 : 0,
     missingSig,
@@ -2741,33 +2773,37 @@ function spawnModalBody(ctx = buildSpawnModalContext()) {
       hostSelector,
       h('div', null,
         h('label', { class: 'lbl' }, L('选择 Agent', 'Agent')),
-        h('div', { class: 'chips' }, AGENTS.map((a) => h('button', {
-          type: 'button',
-          class: `chip${agent === a ? ' on' : ''}`,
-          onclick: () => {
-            const prevHost = targetHost;
-            UI.drafts.set('sp:agent', a);
-            hydrateSpawnAgent(a);
-            const nextModel = UI.drafts.get(`sp:modelSel:${a}`);
-            const nextEff = UI.drafts.get(`sp:effort:${a}`);
-            persistCurrent(a, nextModel, nextEff);
-            if (UI.drafts.get('sp:hostManual') === '1' && !isHostAllowedForAgent(a, prevHost)) {
-              UI.drafts.delete('sp:hostManual');
-            }
-            const nextHost = resolveSpawnTargetHost(a);
-            UI.drafts.set('sp:host', nextHost);
-            if (nextHost !== prevHost) {
-              const curDirVal = draft('sp:dir').trim();
-              if (curDirVal && knownProjects(prevHost).includes(curDirVal)) {
-                UI.drafts.delete('sp:dir');
+        h('div', { class: 'chips' }, allSpawnableAgents().map((a) => {
+          const cSpec = customAgentSpec(a);
+          return h('button', {
+            type: 'button',
+            class: `chip${agent === a ? ' on' : ''}`,
+            title: cSpec ? `${cSpec.display_name || a} (${cSpec.bin || a})` : undefined,
+            onclick: () => {
+              const prevHost = targetHost;
+              UI.drafts.set('sp:agent', a);
+              hydrateSpawnAgent(a);
+              const nextModel = UI.drafts.get(`sp:modelSel:${a}`);
+              const nextEff = UI.drafts.get(`sp:effort:${a}`);
+              persistCurrent(a, nextModel, nextEff);
+              if (UI.drafts.get('sp:hostManual') === '1' && !isHostAllowedForAgent(a, prevHost)) {
+                UI.drafts.delete('sp:hostManual');
               }
-              UI.spawnMissingDir = null;
-              UI.spawnErr = '';
-              loadTmuxSessions(nextHost);
-            }
-            APP.rerender();
-          },
-        }, a)))),
+              const nextHost = resolveSpawnTargetHost(a);
+              UI.drafts.set('sp:host', nextHost);
+              if (nextHost !== prevHost) {
+                const curDirVal = draft('sp:dir').trim();
+                if (curDirVal && knownProjects(prevHost).includes(curDirVal)) {
+                  UI.drafts.delete('sp:dir');
+                }
+                UI.spawnMissingDir = null;
+                UI.spawnErr = '';
+                loadTmuxSessions(nextHost);
+              }
+              APP.rerender();
+            },
+          }, cSpec?.display_name || a);
+        }))),
       h('div', { class: 'opt-grid' },
         h('div', { class: 'stack-xs' }, h('label', { class: 'lbl', style: 'margin:0' }, L('模型', 'Model')), modelSelect, customModelInp),
         h('div', { class: 'stack-xs' }, h('label', { class: 'lbl', style: 'margin:0' }, L('思考强度', 'Effort')), effortSelect)),
@@ -2840,29 +2876,6 @@ function pipelineModalBody(pb) {
     h('div', { class: 'modal-foot' },
       btn(L('取消', 'Cancel'), { cls: 'ghost', onclick: closeModal }),
       btn(isDebug ? L('启动两速查错', 'Launch Debug') : L('启动新功能协作', 'Launch Pipeline'), { cls: 'primary', busyKey: `mcreate:${pb}`, onclick: submit })));
-}
-
-function authModalBody() {
-  const save = () => {
-    const t = draft('auth:token').trim();
-    if (!t) { toast(L('请输入 token', 'Please enter a token'), 'warn'); return; }
-    localStorage.setItem(TOKEN_KEY, t);
-    document.cookie = `starfane_token=${enc(t)}; path=/; SameSite=Strict`;
-    UI.drafts.delete('auth:token');
-    S.authNeeded = false;
-    S.healthFails = 0;
-    connectSSE();
-    loadAll();
-  };
-  const inp = field('auth:token', { class: 'inp mono', type: 'password', placeholder: L('粘贴 starfane_token…', 'Paste starfane_token…'), autocomplete: 'off' });
-  inp.addEventListener('keydown', (e) => { if (e.key === 'Enter') save(); });
-  return h('div', { class: 'modal-shell' },
-    h('div', { class: 'sheet-handle', 'aria-hidden': 'true' }),
-    h('div', { class: 'modal-head' }, h('h3', null, L('输入访问 Token', 'Authentication Required'))),
-    h('div', { class: 'modal-body stack' },
-      h('p', { class: 'muted' }, L('请粘贴本地 daemon 生成的 token（位于 ', 'Paste the token generated by your local daemon (at '), h('code', null, '<state>/web.token'), L('），或直接运行 ', '), or run '), h('code', null, 'starfane web'), L(' 自动登录。', ' to open pre-authenticated.')),
-      inp),
-    h('div', { class: 'modal-foot' }, btn(L('保存并连接', 'Save & Connect'), { cls: 'primary', onclick: save })));
 }
 
 const MIGRATE_STAGES = [

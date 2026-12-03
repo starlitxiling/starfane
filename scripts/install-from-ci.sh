@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 
 REPO=""
 BRANCH="main"
@@ -189,6 +190,7 @@ cp "$BIN_SRC" "$TMP_BIN"
 chmod 755 "$TMP_BIN"
 "$TMP_BIN" --version >/dev/null
 mv -f "$TMP_BIN" "$DEST"
+"$SCRIPT_DIR/codesign-macos.sh" "$DEST"
 echo "==> Installed standalone binary: $DEST ($("$DEST" --version))"
 echo "    CI run: $run_url"
 

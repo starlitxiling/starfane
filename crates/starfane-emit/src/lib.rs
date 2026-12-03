@@ -8,6 +8,7 @@
 use starfane_proto::{
     encode_line,
     id::now_ms,
+    is_valid_custom_agent_id,
     paths::{self, ENV_DISABLE},
     AgentKind, ClientFrame, EmitRequest, EnvCtx, PROTO_VERSION,
 };
@@ -66,7 +67,7 @@ pub fn run_emit_with<R: Read, W: Write>(
     mut stdout: W,
 ) -> i32 {
     let _ = catch_unwind(AssertUnwindSafe(|| {
-        run_emit_inner(agent, event, env, socket, spool, stdin);
+        run_emit_inner(agent, None, event, env, socket, spool, stdin);
     }));
 
     let reply = hook_reply(agent);
@@ -74,6 +75,54 @@ pub fn run_emit_with<R: Read, W: Write>(
         let _ = stdout.write_all(reply.as_bytes());
         let _ = stdout.flush();
     }
+    0
+}
+
+/// Hook hot path entry point for declarative custom external CLI adapters (`starfane emit --agent <custom_id>`).
+pub fn run_emit_custom<R: Read, W: Write>(
+    custom_agent: &str,
+    event: Option<&str>,
+    stdin: R,
+    stdout: W,
+) -> i32 {
+    run_emit_custom_with(
+        custom_agent,
+        event,
+        EnvCtx::capture(),
+        &paths::socket_path(),
+        &paths::spool_dir(),
+        stdin,
+        stdout,
+    )
+}
+
+/// Testable entry point for custom external CLI adapters with injected socket and spool paths.
+pub fn run_emit_custom_with<R: Read, W: Write>(
+    custom_agent: &str,
+    event: Option<&str>,
+    env: EnvCtx,
+    socket: &Path,
+    spool: &Path,
+    stdin: R,
+    mut stdout: W,
+) -> i32 {
+    let norm = custom_agent.trim().to_ascii_lowercase();
+    if !is_valid_custom_agent_id(&norm) {
+        let _ = stdout.flush();
+        return 0;
+    }
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        run_emit_inner(
+            AgentKind::Claude,
+            Some(&norm),
+            event,
+            env,
+            socket,
+            spool,
+            stdin,
+        );
+    }));
+    let _ = stdout.flush();
     0
 }
 
@@ -85,6 +134,7 @@ pub fn run_emit_placeholder() -> i32 {
 
 fn run_emit_inner<R: Read>(
     agent: AgentKind,
+    custom_agent: Option<&str>,
     event: Option<&str>,
     env: EnvCtx,
     socket: &Path,
@@ -100,6 +150,7 @@ fn run_emit_inner<R: Read>(
     let req = EmitRequest {
         v: PROTO_VERSION,
         agent,
+        custom_agent: custom_agent.map(str::to_string),
         hook_event: event.map(str::to_string),
         payload,
         env,
@@ -404,6 +455,52 @@ mod tests {
             MAX_STDIN_BYTES as usize
         );
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn emits_custom_agent_over_uds() {
+        let dir = temp_dir("custom-uds");
+        let sock = dir.join("s.sock");
+        let spool = dir.join("spool");
+        let listener = UnixListener::bind(&sock).unwrap();
+
+        let handle = thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream);
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            line
+        });
+
+        let input = r#"{"session":{"id":"ses-42"},"cwd":"/repo"}"#;
+        let mut out = Vec::new();
+        let code = run_emit_custom_with(
+            "OpenCode",
+            Some("session.idle"),
+            EnvCtx {
+                tmux_pane: Some("%5".into()),
+                ..EnvCtx::default()
+            },
+            &sock,
+            &spool,
+            Cursor::new(input.as_bytes()),
+            &mut out,
+        );
+        assert_eq!(code, 0);
+        assert!(out.is_empty());
+
+        let received = handle.join().unwrap();
+        let frame: ClientFrame = serde_json::from_str(received.trim()).unwrap();
+        match frame {
+            ClientFrame::Emit(req) => {
+                assert_eq!(req.agent, AgentKind::Claude);
+                assert_eq!(req.custom_agent.as_deref(), Some("opencode"));
+                assert_eq!(req.hook_event.as_deref(), Some("session.idle"));
+                assert_eq!(req.payload["session"]["id"], "ses-42");
+            }
+            _ => panic!("expected ClientFrame::Emit"),
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 }

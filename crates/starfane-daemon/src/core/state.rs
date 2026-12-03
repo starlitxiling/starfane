@@ -756,6 +756,7 @@ mod tests {
         SessionRecord {
             session_id: SessionId::new(id),
             agent,
+            custom_agent: None,
             pane: pane.map(PaneId::new),
             pane_resolution: PaneResolution::Env,
             cwd: Some("/Users/demo/work/app-a".into()),
