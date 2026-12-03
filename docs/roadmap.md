@@ -6,11 +6,11 @@
 
 ## 已交付基线（v0.1 – v0.3 · *Shipped*）
 
-- **crates.io `v0.1.0` 发布与统一复用器抽象**：workspace 核心包 `v0.1.0` 已发布至 `crates.io`；支持 BYO-`tmux` 与 `Zellij (0.44+)` 实时窗格发现、7 重注入安全门禁、以及 `claude` / `codex` / `agy` 官方 Hook + stdio MCP（`starfane emit` 亚 10ms 热路径）。
+- **GitHub Releases & `crates.io` `v0.3.0` 发布与统一复用器抽象**：workspace 核心包已升级发布至 `v0.3.0`；支持 BYO-`tmux` 与 `Zellij (0.44+)` 实时窗格发现、7 重注入安全门禁、以及 `claude` / `codex` / `agy` 官方 Hook + stdio MCP（`starfane emit` 亚 10ms 热路径）。
 - **多机联邦与零安装 SSH**：支持免安装 SSH `ControlMaster` 节点（增量 byte-offset 远端日志镜像）与多候选 Peer `starfaned` 节点混搭、运行时主机重命名、熔断退避暂停与手动恢复。
 - **单台海外 VPS 跑 Claude Code 组合方案**：支持 `[agents.<kind>]` 宿主机亲和与白名单限制（`default_host` / `allowed_hosts`）、护栏级空闲自动休眠（`[discovery].auto_suspend_idle_mins` 与单节点 `[[nodes]].auto_suspend_idle_mins`，自动避让人类活跃观察/子会话/流水线/`resume_id`/Peer 分裂所有权），以及本地控制面出向驱动的可选 Mutagen 双向文件同步（`[sync]`、`sync.rs`、`/api/sync*`，本机无 `mutagen` 时自动隐藏）。
 - **轻量控制面与低耗运行**：事件驱动同步将闲时守护进程 CPU 降载至接近 `0%`，支持无感快速升级与 SSE 断连自动恢复。
-- **Web 控制台效率增强**：游标分页对话记录、提问目录大纲、会话级通用「关联文档」固定面板（`[docs]`：内置飞书/Lark、企微/腾讯文档、钉钉、Notion、语雀、Google Docs、Confluence 及自定义域名）、反引号网址新标签页直跳与 `file://` 应用选择/安全预览、粘贴/图片原位锚定、休眠/唤醒会话（`--resume`）、多选/多问/Write-in 交互直答、远程浏览器客户端→主站与远端节点端到端 RTT 延迟测量、每日/会话 Token 消耗与缓存命中率统计、AGY 账号额度按需查询（`Claude` / `Codex` 接口已预留）、多标签页单 Leader SSE 复用（突破浏览器同源 6 连接上限并降低后台轮询开销）、平板端（`769–1180px`）专项适配与侧栏分组窗口去重，以及「跟随系统 / 日间 / 夜间」三态主题切换。
+- **Web 控制台效率增强**：游标分页对话记录、提问目录大纲、会话级通用「关联文档」固定面板（`[docs]`：内置飞书/Lark、企微/腾讯文档、钉钉、Notion、语雀、Google Docs、Confluence 及自定义域名）、反引号网址新标签页直跳与本机/远端 `file://` 应用选择及按需 SSH 安全预览、粘贴/图片原位锚定、休眠/唤醒会话（`--resume`）、多选/多问/Write-in 交互直答、远程浏览器客户端→主站与远端节点端到端 RTT 延迟测量、每日/会话 Token 消耗与缓存命中率统计、AGY 账号额度按需查询（`Claude` / `Codex` 接口已预留）、多标签页单 Leader SSE 复用（突破浏览器同源 6 连接上限并降低后台轮询开销）、平板端（`769–1180px`）专项适配与侧栏分组窗口去重，以及「跟随系统 / 日间 / 夜间」三态主题切换。
 - **跨 Agent 统一记忆与瞬时中断容错**：
   - **统一记忆库（`starfane.db` v2 + CJK FTS5）**：在单文件 SQLite WAL 中内置 `memories` 表与中英文 FTS5 全文检索，随 `starfane mcp` 暴露 `memory_search` / `memory_save` / `memory_update` / `memory_forget` 原生工具，并提供 Web「记忆」管理视图与 `~/.claude` / `~/.codex` / `~/.gemini` 只读去重扫描导入。
   - **多 Agent 瞬时错误守卫式自愈（`[recovery]`）**：双源检测 `agy` / `claude` / `codex` 的瞬时 `401`、`404 (NOT_FOUND)`、`429`、`5xx` 与流断连，自动按 `0` 跳过行内满意度问卷，经 7 重终端安全门禁退避注入 `continue`，触及重试上限自动熔断转 Web/飞书人工处理。

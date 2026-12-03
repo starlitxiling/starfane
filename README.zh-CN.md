@@ -63,7 +63,7 @@
 | **存储与重启保持** | 跨 Agent 统一记忆管理（`starfane.db` v2 中英文 FTS5 全文索引、Web「记忆」视图与历史只读扫描导入） | **✅ 已实机跑通** | 通过 `memory_search`/`save`/`update`/`forget` 4 个原生 MCP 工具打通 Claude Code / Codex / AGY 共享记忆 |
 | **存储与重启保持** | 多机 `tmux` 布局与多 Agent 备份恢复（`preserve` / `suspended` / `active`、`--all-hosts`） | **✅ 已实机跑通** | 空列表防覆盖与飞书话题锚点跨重启自动续接均已在本机 + 远端 SSH 实机跑通 |
 | **Web 控制台与观测** | 内嵌 Web 控制台（桌面/移动端、明暗主题、TOC、贴图、Nerd Font/PUA、单 Leader SSE、跨端端到端 RTT 延迟、用量统计、**AGY** 配额） | **✅ 已实机跑通** | 已通过真实桌面/手机/Windows 浏览器、无头 Playwright 截图校验及日常多机实机运行 |
-| **Web 控制台与观测** | 会话级通用「关联文档」面板（`[docs]`）+ 反引号网址新标签页跳转 & `file://` 打开方式选择器 | **✅ 已实机跑通** | 内置飞书/Lark（按需 `lark-cli` 标题回填已实机跑通）、企微/腾讯文档、钉钉、Notion、语雀、Google Docs、Confluence 与私有域名识别 |
+| **Web 控制台与观测** | 会话级通用「关联文档」面板（`[docs]`）+ 反引号网址新标签页跳转 & 本机/远端 `file://` 打开方式与 SSH 只读预览 | **✅ 已实机跑通** | 内置飞书/Lark（按需 `lark-cli` 标题回填已实机跑通）、企微/腾讯文档、钉钉、Notion、语雀、Google Docs、Confluence 与私有域名识别；远端 `file://` 支持新标签页按需 SSH 预览、VS Code/Cursor Remote-SSH 与 `scp` |
 | **Web 控制台与观测** | Claude & Codex 账号配额实时查询 | **🚧 仅代码与 Mock 单测（未实机接通）** | 目前仅预留 `QuotaProvider` 接口/Stub，实际仅实现了 **AGY** 配额查询 |
 | **多机联邦与组网** | 免安装 SSH `ControlMaster`（`kind = "ssh"`、窗格发现、增量日志镜像、休眠/唤醒、远端快照） | **✅ 已实机跑通** | 已在真实局域网多台 macOS 主机间日常长期运行并验证熔断恢复 |
 | **多机联邦与组网** | EasyTier 私有组网（`allow_easytier` / `presets = ["easytier"]`）与 `AccessGate` | **✅ 已实机跑通** | 已长期用于手机/多机经 EasyTier 访问控制台与飞书卡片直达链接，含测试覆盖 |
@@ -99,8 +99,8 @@ Agent 会先**只读体检本机环境**，再像安装向导一样逐项**给�
 把体检结果列给我之后，按下面 6 项逐一给出选项（推荐项标出），等我回复编号或补充「自定义」需求后再动手：
 
 1. **安装方式**
-   - [A] 从 `main` 分支源码编译安装（当前推荐：包含 SQLite 存储、重启自动恢复、飞书二期卡片等最新特性；克隆到 ~/starfane，执行 `cargo build --release --bin starfane` 并安装到 ~/.local/bin/starfane；若无 Rust 1.82+ 先请求授权再装）
-   - [B] 下载 GitHub Releases 预编译包（`v0.1.0` 较早快照，不含近期 SQLite / 重启保持 / 飞书二期特性：https://github.com/starlitxiling/starfane/releases/latest）
+   - [A] 下载 GitHub Releases 预编译包（`v0.3.0` 推荐：支持 macOS Apple Silicon/Intel 与 Linux x86_64/ARM64：https://github.com/starlitxiling/starfane/releases/latest）
+   - [B] 通过 Cargo 安装或从 `main` 源码编译（`cargo install starfane` 或克隆后 `cargo build --release --bin starfane`；若无 Rust 1.82+ 先请求授权再装）
    - [C] Homebrew 安装（规划中，Tap 尚未发布：`brew install starlitxiling/tap/starfane`）
    - [自定义] 例如自定义安装目录或使用 release-fast 本地构建
 
@@ -224,27 +224,28 @@ Agent 会先**只读体检本机环境**，再像安装向导一样逐项**给�
 
 #### 1. 安装
 
-> **关于预编译包的说明**：当前 [`v0.1.0`](https://github.com/starlitxiling/starfane/releases/latest) GitHub Release 快照较早，尚未包含 `main` 分支近期的 SQLite 单文件存储（`starfane.db`）、重启保持与自启（`starfane service`）、飞书二期交互卡片及远程 Zellij 特性；在新版本 Tag 发布前，**强烈建议直接从 `main` 源码编译**。Homebrew Tap 仍在规划中，暂未发布。
+**预编译二进制包（GitHub Releases — `v0.3.0`，推荐）**：
 
-**从 `main` 源码编译（Rust `1.82+`，当前推荐）**：
-
-```bash
-git clone https://github.com/starlitxiling/starfane.git
-cd starfane
-cargo build --release --bin starfane
-
-mkdir -p ~/.local/bin
-install -m 755 ./target/release/starfane ~/.local/bin/starfane
-```
-
-**预编译二进制包（GitHub Releases — `v0.1.0` 旧快照）**：
-
-从 [GitHub Releases](https://github.com/starlitxiling/starfane/releases/latest) 下载对应架构的 `starfane-<tag>-<target>.tar.gz`（含 `macos-15` ARM64 / Linux）：
+从 [GitHub Releases](https://github.com/starlitxiling/starfane/releases/latest) 下载对应架构的 `starfane-<tag>-<target>.tar.gz`（含 `aarch64-apple-darwin`、`x86_64-apple-darwin`、`x86_64-unknown-linux-gnu`、`aarch64-unknown-linux-gnu`）：
 
 ```bash
 tar -xzf starfane-*.tar.gz
 mkdir -p ~/.local/bin
 install -m 755 starfane-*/starfane ~/.local/bin/starfane
+```
+
+**从 `crates.io`（`v0.3.0`）安装或从源码编译（Rust `1.82+`）**：
+
+```bash
+# 从 crates.io 直接安装：
+cargo install starfane
+
+# 或从 Git main 分支编译：
+git clone https://github.com/starlitxiling/starfane.git
+cd starfane
+cargo build --release --bin starfane
+mkdir -p ~/.local/bin
+install -m 755 ./target/release/starfane ~/.local/bin/starfane
 ```
 
 **Homebrew（规划中，暂未发布）**：

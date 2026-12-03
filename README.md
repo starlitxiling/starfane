@@ -63,7 +63,7 @@
 | **Storage & Reboot Survival** | Unified Cross-Agent Memory (`memories` + CJK FTS5 in `starfane.db`, Web **Memory** view & read-only legacy import) | **✅ Live Verified** | Shared across Claude Code, Codex & AGY via 4 MCP tools (`memory_search`/`save`/`update`/`forget`) + non-destructive scanner |
 | **Storage & Reboot Survival** | Multi-host `tmux` layout & agent backup/restore (`preserve` / `suspended` / `active`, `--all-hosts`) | **✅ Live Verified** | Empty-live protection + Feishu topic continuity verified across local & remote SSH restarts |
 | **Web Console & Quotas** | Embedded Web UI (desktop/mobile, themes, TOC, image paste, Nerd Font/PUA compat, SSE, client-to-hub & end-to-end RTT, usage analytics, **AGY** quota) | **✅ Live Verified** | Verified across desktop/mobile/Windows browsers, headless Playwright checks, and daily live use |
-| **Web Console & Quotas** | Per-session Linked Docs panel (`[docs]`) + clickable inline URLs & `file://` app/preview chooser | **✅ Live Verified** | Built-in matchers for Feishu/Lark (opt-in `lark-cli` title backfill live-verified), Tencent Docs, DingTalk, Notion, Yuque, Google Docs, Confluence & custom domains |
+| **Web Console & Quotas** | Per-session Linked Docs panel (`[docs]`) + clickable inline URLs & local/remote `file://` chooser & SSH preview | **✅ Live Verified** | Built-in matchers for Feishu/Lark (opt-in `lark-cli` title backfill live-verified), Tencent Docs, DingTalk, Notion, Yuque, Google Docs, Confluence & custom domains; remote `file://` supports new-tab SSH preview, VS Code/Cursor Remote-SSH & `scp` |
 | **Web Console & Quotas** | Claude & Codex on-demand account quota | **🚧 Unverified Live** | Stub / interface reserved in `QuotaProvider`; only **AGY** quota fetching is implemented |
 | **Federation & Networking** | Zero-install SSH `ControlMaster` (`kind = "ssh"`, discovery, log mirror, suspend/wake, remote backup) | **✅ Live Verified** | Daily live multi-host orchestration and circuit-breaker recovery over SSH |
 | **Federation & Networking** | EasyTier private mesh (`allow_easytier` / `presets = ["easytier"]`) & `AccessGate` | **✅ Live Verified** | Daily remote Web console access & Feishu card deep-links over EasyTier + `AccessGate` tests |
@@ -98,8 +98,8 @@ Inspect and summarize (without modifying any files):
 Present these 6 choice groups cleanly (marking recommended defaults) and wait for me to reply with my selections or custom requirements:
 
 1. **Install Method**
-   - [A] Build from source on `main` (Recommended today for newest features like SQLite state, reboot survival, and Feishu Phase 2: clone to ~/starfane, `cargo build --release --bin starfane`, install ~/.local/bin/starfane; ask permission before installing Rust 1.82+ if missing)
-   - [B] Prebuilt GitHub Release binary (`v0.1.0` — older snapshot predating SQLite state/reboot survival/Feishu Phase 2: https://github.com/starlitxiling/starfane/releases/latest)
+   - [A] Prebuilt GitHub Release binary (`v0.3.0` Recommended — macOS Apple Silicon/Intel & Linux x86_64/ARM64: https://github.com/starlitxiling/starfane/releases/latest)
+   - [B] Install via Cargo (`cargo install starfane` from crates.io `v0.3.0`, or clone `main` & `cargo build --release --bin starfane`; ask permission before installing Rust 1.82+ if missing)
    - [C] Homebrew Tap (`brew install starlitxiling/tap/starfane` — planned, not yet published)
    - [Custom] Custom install prefix or `release-fast` local build
 
@@ -225,27 +225,28 @@ Most coding-agent orchestrators wrap providers in one-shot headless `exec` / `-p
 
 #### 1. Install
 
-> **Note on Prebuilt Releases**: The published [`v0.1.0`](https://github.com/starlitxiling/starfane/releases/latest) GitHub Release predates several major features on `main` (SQLite WAL state, reboot survival & `starfane service`, Feishu Phase 2 interactive cards, and remote Zellij support). **Building from `main` is strongly recommended** until a newer release is tagged; the Homebrew Tap is planned and not yet published.
+**Prebuilt Binaries (GitHub Releases — `v0.3.0`, Recommended)**:
 
-**Build from Source on `main` (Rust `1.82+`, recommended)**:
-
-```bash
-git clone https://github.com/starlitxiling/starfane.git
-cd starfane
-cargo build --release --bin starfane
-
-mkdir -p ~/.local/bin
-install -m 755 ./target/release/starfane ~/.local/bin/starfane
-```
-
-**Prebuilt Binaries (GitHub Releases — `v0.1.0` snapshot)**:
-
-Download `starfane-<tag>-<target>.tar.gz` from [GitHub Releases](https://github.com/starlitxiling/starfane/releases/latest) (`macos-15` ARM64 / Linux targets):
+Download `starfane-<tag>-<target>.tar.gz` from [GitHub Releases](https://github.com/starlitxiling/starfane/releases/latest) (`aarch64-apple-darwin`, `x86_64-apple-darwin`, `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`):
 
 ```bash
 tar -xzf starfane-*.tar.gz
 mkdir -p ~/.local/bin
 install -m 755 starfane-*/starfane ~/.local/bin/starfane
+```
+
+**Install from `crates.io` (`v0.3.0`) or Build from Source (Rust `1.82+`)**:
+
+```bash
+# From crates.io:
+cargo install starfane
+
+# Or from git main:
+git clone https://github.com/starlitxiling/starfane.git
+cd starfane
+cargo build --release --bin starfane
+mkdir -p ~/.local/bin
+install -m 755 ./target/release/starfane ~/.local/bin/starfane
 ```
 
 **Homebrew (Planned, Not Yet Published)**:
