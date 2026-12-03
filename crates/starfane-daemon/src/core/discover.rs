@@ -368,6 +368,15 @@ pub(crate) fn reconcile_discovered_panes(
     reconcile_discovered_panes_with_restarts(st, discovered, live_pane_ids, &HashSet::new(), now_ms)
 }
 
+fn session_matches_resume_id(s: &SessionRecord, rid: &str) -> bool {
+    if rid.is_empty() {
+        return false;
+    }
+    s.session_id.as_str() == rid
+        || s.resume_id.as_deref() == Some(rid)
+        || canonical_external_session_id(s).as_deref() == Some(rid)
+}
+
 pub(crate) fn reconcile_discovered_panes_with_restarts(
     st: &mut State,
     discovered: &[DiscoveredPane],
@@ -379,8 +388,200 @@ pub(crate) fn reconcile_discovered_panes_with_restarts(
     let mut active_legacy = Vec::new();
     let mut changed = false;
 
+    // Pass 0: Rebind Starfane suspended-waiter panes (`dp.suspended_waiter == true`) by their
+    // embedded `resume_id` BEFORE per-pane discovery or dead-session reaping. After a reboot,
+    // tmux assigns fresh `%0..%N` pane IDs; this self-heals shifted `pane` pointers, revives
+    // sessions reaped during startup races, and retires any bogus `tmux-%N` Shell entries.
+    let mut waiter_claimed_panes: HashSet<PaneId> = HashSet::new();
     for dp in discovered {
-        if dp.pane_dead {
+        if dp.pane_dead || !dp.suspended_waiter {
+            continue;
+        }
+        waiter_claimed_panes.insert(dp.pane_id.clone());
+        let leg_id = legacy_session_id(&dp.pane_id);
+        let matched_sid = if let Some(rid) = dp.codex_resume_id.as_deref() {
+            st.sessions
+                .values()
+                .filter(|s| {
+                    !s.is_subagent
+                        && s.is_local_host()
+                        && s.agent == dp.agent
+                        && session_matches_resume_id(s, rid)
+                })
+                .max_by_key(|s| {
+                    (
+                        !s.discovered_only,
+                        s.state != SessionState::Ended,
+                        s.last_event_ms,
+                    )
+                })
+                .map(|s| s.session_id.clone())
+        } else {
+            st.sessions
+                .values()
+                .filter(|s| {
+                    !s.is_subagent
+                        && s.is_local_host()
+                        && s.pane.as_ref() == Some(&dp.pane_id)
+                        && s.state == SessionState::Suspended
+                })
+                .max_by_key(|s| (!s.discovered_only, s.last_event_ms))
+                .map(|s| s.session_id.clone())
+        };
+
+        for s in st.sessions.values_mut() {
+            if s.is_local_host()
+                && !s.is_subagent
+                && s.session_id != leg_id
+                && Some(&s.session_id) != matched_sid.as_ref()
+                && s.pane.as_ref() == Some(&dp.pane_id)
+            {
+                s.pane = None;
+                changed = true;
+                updated.push(s.clone());
+            }
+        }
+
+        let target_sid = matched_sid.unwrap_or_else(|| {
+            dp.codex_resume_id
+                .as_deref()
+                .map(SessionId::new)
+                .unwrap_or_else(|| leg_id.clone())
+        });
+
+        if target_sid != leg_id {
+            let prev_legacy = st.sessions.get(&leg_id).cloned();
+            if st.merge_legacy_into_real(&leg_id, &target_sid) {
+                if let Some(mut removed) = prev_legacy {
+                    removed.state = SessionState::Ended;
+                    removed.state_since_ms = now_ms;
+                    removed.last_event_ms = now_ms;
+                    updated.push(removed);
+                }
+                changed = true;
+            } else if let Some(mut removed) = st.sessions.remove(&leg_id) {
+                removed.state = SessionState::Ended;
+                removed.state_since_ms = now_ms;
+                removed.last_event_ms = now_ms;
+                updated.push(removed);
+                changed = true;
+            }
+            if st.feishu_session_threads.contains_key(&leg_id) {
+                st.migrate_session_feishu_thread(&leg_id, &target_sid);
+                changed = true;
+            }
+        }
+
+        let mux_kind_val = if dp.pane_id.as_str().starts_with("zj:") {
+            "zellij".to_string()
+        } else {
+            "tmux".to_string()
+        };
+        match st.sessions.get_mut(&target_sid) {
+            Some(rec) => {
+                let mut rec_changed = false;
+                if rec.state != SessionState::Suspended {
+                    rec.state = SessionState::Suspended;
+                    rec.state_since_ms = now_ms;
+                    rec.last_error = None;
+                    rec_changed = true;
+                }
+                if rec.suspended_at_ms.is_none() {
+                    rec.suspended_at_ms = Some(now_ms);
+                    rec_changed = true;
+                }
+                if rec.pane.as_ref() != Some(&dp.pane_id) {
+                    rec.pane = Some(dp.pane_id.clone());
+                    rec_changed = true;
+                }
+                if rec.tmux_target.as_deref() != Some(dp.tmux_target.as_str()) {
+                    rec.tmux_target = Some(dp.tmux_target.clone());
+                    rec_changed = true;
+                }
+                if rec.tmux_label.as_deref() != Some(dp.tmux_label.as_str()) {
+                    rec.tmux_label = Some(dp.tmux_label.clone());
+                    rec_changed = true;
+                }
+                if !dp.cwd.is_empty() && rec.cwd.is_none() {
+                    rec.cwd = Some(dp.cwd.clone());
+                    rec_changed = true;
+                }
+                if rec.git_root.is_none() && dp.git_root.is_some() {
+                    rec.git_root = dp.git_root.clone();
+                    rec_changed = true;
+                }
+                if rec.model.is_none() && dp.model.is_some() {
+                    rec.model = dp.model.clone();
+                    rec_changed = true;
+                }
+                if rec.effort.is_none() && dp.effort.is_some() {
+                    rec.effort = dp.effort.clone();
+                    rec_changed = true;
+                }
+                if rec.resume_id.is_none() && dp.codex_resume_id.is_some() {
+                    rec.resume_id = dp.codex_resume_id.clone();
+                    rec_changed = true;
+                }
+                if rec_changed {
+                    changed = true;
+                    updated.push(rec.clone());
+                }
+                if rec.discovered_only {
+                    active_legacy.push((target_sid, dp.pane_id.clone()));
+                }
+            }
+            None => {
+                let is_disc = target_sid == leg_id;
+                let rec = SessionRecord {
+                    session_id: target_sid.clone(),
+                    agent: dp.agent,
+                    pane: Some(dp.pane_id.clone()),
+                    pane_resolution: PaneResolution::Env,
+                    cwd: Some(dp.cwd.clone()),
+                    git_root: dp.git_root.clone(),
+                    model: dp.model.clone(),
+                    effort: dp.effort.clone(),
+                    state: SessionState::Suspended,
+                    state_since_ms: now_ms,
+                    last_event_id: None,
+                    last_event_ms: now_ms,
+                    last_message: None,
+                    last_error: None,
+                    parent_session_id: None,
+                    is_subagent: false,
+                    subagent_count: 0,
+                    active_subagents: 0,
+                    stage: None,
+                    unread_inbox: 0,
+                    confidence: if is_disc {
+                        Confidence::Heuristic
+                    } else {
+                        Confidence::Exact
+                    },
+                    tmux_target: Some(dp.tmux_target.clone()),
+                    tmux_label: Some(dp.tmux_label.clone()),
+                    discovered_only: is_disc,
+                    transcript_path: None,
+                    metrics: None,
+                    host_id: None,
+                    host_display_name: None,
+                    mux_kind: Some(mux_kind_val),
+                    resume_id: dp.codex_resume_id.clone(),
+                    suspended_at_ms: Some(now_ms),
+                    recovery: None,
+                };
+                st.sessions.insert(target_sid.clone(), rec.clone());
+                changed = true;
+                updated.push(rec);
+                if is_disc {
+                    active_legacy.push((target_sid, dp.pane_id.clone()));
+                }
+            }
+        }
+    }
+
+    for dp in discovered {
+        if dp.pane_dead || dp.suspended_waiter {
             continue;
         }
         let suspended_id = st
@@ -400,7 +601,20 @@ pub(crate) fn reconcile_discovered_panes_with_restarts(
                 // intact and never spawn a duplicate Shell card.
                 continue;
             }
-            if let Some(rec) = st.sessions.get_mut(&susp_id) {
+            let mismatch_other_agent = st.sessions.get(&susp_id).is_some_and(|rec| {
+                rec.agent != dp.agent
+                    || dp
+                        .codex_resume_id
+                        .as_deref()
+                        .is_some_and(|rid| !session_matches_resume_id(rec, rid))
+            });
+            if mismatch_other_agent {
+                if let Some(rec) = st.sessions.get_mut(&susp_id) {
+                    rec.pane = None;
+                    changed = true;
+                    updated.push(rec.clone());
+                }
+            } else if let Some(rec) = st.sessions.get_mut(&susp_id) {
                 if dp.agent == rec.agent {
                     rec.state = SessionState::Idle;
                     rec.suspended_at_ms = None;
@@ -663,6 +877,9 @@ pub(crate) fn reconcile_discovered_panes_with_restarts(
                 None => true,
                 Some(p) => {
                     if !live_pane_ids.contains(p) {
+                        return true;
+                    }
+                    if waiter_claimed_panes.contains(p) && s.state != SessionState::Suspended {
                         return true;
                     }
                     if s.state == SessionState::Suspended {
@@ -1726,7 +1943,7 @@ impl Core {
             .clone();
         let pane_targets: Vec<PaneScanTarget> = discovered
             .iter()
-            .filter(|d| !d.pane_dead)
+            .filter(|d| !d.pane_dead && !d.suspended_waiter)
             .map(|d| PaneScanTarget {
                 is_legacy: legacy_set.contains(&d.pane_id),
                 pane_in_mode: d.pane_in_mode,
@@ -4937,6 +5154,7 @@ mod tests {
             agent_pid: None,
             subtree_pids: Vec::new(),
             codex_resume_id: None,
+            suspended_waiter: false,
             pane_in_mode: false,
             pane_dead: false,
             pane_current_command: agent.as_str().into(),
@@ -5037,6 +5255,147 @@ mod tests {
             .updated
             .iter()
             .any(|s| s.session_id.as_str() == "tmux-%24" && s.state == SessionState::Ended));
+    }
+
+    #[test]
+    fn reboot_waiter_rebinding_heals_shifted_pane_ids_and_retires_fake_shells() {
+        let mut st = State::default();
+        let mk_rec = |sid: &str, agent: AgentKind, ts: u64| SessionRecord {
+            session_id: SessionId::new(sid),
+            agent,
+            pane: None,
+            pane_resolution: PaneResolution::Env,
+            cwd: Some("/tmp/repo".into()),
+            git_root: None,
+            model: None,
+            effort: None,
+            state: SessionState::Idle,
+            state_since_ms: ts,
+            last_event_id: None,
+            last_event_ms: ts,
+            last_message: None,
+            last_error: None,
+            parent_session_id: None,
+            is_subagent: false,
+            subagent_count: 0,
+            active_subagents: 0,
+            stage: None,
+            unread_inbox: 0,
+            confidence: Confidence::Exact,
+            tmux_target: None,
+            tmux_label: None,
+            discovered_only: false,
+            transcript_path: None,
+            metrics: None,
+            host_id: None,
+            host_display_name: None,
+            mux_kind: Some("tmux".into()),
+            resume_id: None,
+            suspended_at_ms: None,
+            recovery: None,
+        };
+
+        let mut s_codex = mk_rec(
+            "01a1345f-9e02-7010-a51b-2e3dff9cdc24",
+            AgentKind::Codex,
+            1_000,
+        );
+        s_codex.state = SessionState::Suspended;
+        s_codex.pane = Some(PaneId::new("%15"));
+        s_codex.tmux_target = Some("prome:3.0".into());
+        s_codex.resume_id = Some("01a1345f-9e02-7010-a51b-2e3dff9cdc24".into());
+        st.sessions.insert(s_codex.session_id.clone(), s_codex);
+
+        let mut s_agy = mk_rec(
+            "66fac8b3-93ac-4c7d-814c-b79bb0ec9c28",
+            AgentKind::Agy,
+            1_000,
+        );
+        s_agy.state = SessionState::Suspended;
+        s_agy.pane = Some(PaneId::new("%17"));
+        s_agy.tmux_target = Some("prome:4.1".into());
+        s_agy.resume_id = Some("66fac8b3-93ac-4c7d-814c-b79bb0ec9c28".into());
+        st.sessions.insert(s_agy.session_id.clone(), s_agy);
+
+        let mut s_ended = mk_rec(
+            "cc065798-72e5-41de-a434-6801d216ba57",
+            AgentKind::Agy,
+            1_000,
+        );
+        s_ended.state = SessionState::Ended;
+        s_ended.pane = None;
+        s_ended.resume_id = Some("cc065798-72e5-41de-a434-6801d216ba57".into());
+        st.sessions.insert(s_ended.session_id.clone(), s_ended);
+
+        let mut s_live = mk_rec(
+            "31931d67-7fa0-44db-a300-f2be8e3c9739",
+            AgentKind::Agy,
+            2_000,
+        );
+        s_live.state = SessionState::Idle;
+        s_live.pane = Some(PaneId::new("%15"));
+        s_live.tmux_target = Some("prome:0.0".into());
+        s_live.last_event_ms = 2_000;
+        st.sessions.insert(s_live.session_id.clone(), s_live);
+
+        let mut bogus_shell = mk_rec("tmux-%18", AgentKind::Shell, 1_500);
+        bogus_shell.discovered_only = true;
+        bogus_shell.pane = Some(PaneId::new("%18"));
+        st.sessions
+            .insert(bogus_shell.session_id.clone(), bogus_shell);
+
+        let mut dp0 = mk_dp(
+            "%0",
+            "agent-session:0.0",
+            AgentKind::Agy,
+            Some("gemini-4-neon-medium"),
+        );
+        dp0.suspended_waiter = true;
+        dp0.codex_resume_id = Some("cc065798-72e5-41de-a434-6801d216ba57".into());
+
+        let mut dp15 = mk_dp(
+            "%15",
+            "prome:0.0",
+            AgentKind::Agy,
+            Some("gemini-4-neon-xhigh"),
+        );
+        dp15.codex_resume_id = Some("31931d67-7fa0-44db-a300-f2be8e3c9739".into());
+
+        let mut dp16 = mk_dp("%16", "prome:3.0", AgentKind::Codex, Some("gpt-6-astra"));
+        dp16.suspended_waiter = true;
+        dp16.codex_resume_id = Some("01a1345f-9e02-7010-a51b-2e3dff9cdc24".into());
+
+        let mut dp18 = mk_dp(
+            "%18",
+            "prome:4.1",
+            AgentKind::Agy,
+            Some("gemini-4-neon-high"),
+        );
+        dp18.suspended_waiter = true;
+        dp18.codex_resume_id = Some("66fac8b3-93ac-4c7d-814c-b79bb0ec9c28".into());
+
+        let live: HashSet<PaneId> = ["%0", "%15", "%16", "%18"]
+            .into_iter()
+            .map(PaneId::new)
+            .collect();
+        reconcile_discovered_panes(&mut st, &[dp0, dp15, dp16, dp18], &live, 3_000);
+
+        assert!(!st.sessions.contains_key(&SessionId::new("tmux-%18")));
+        let r_cc = &st.sessions[&SessionId::new("cc065798-72e5-41de-a434-6801d216ba57")];
+        assert_eq!(r_cc.state, SessionState::Suspended);
+        assert_eq!(r_cc.pane.as_ref().map(PaneId::as_str), Some("%0"));
+
+        let r_cx = &st.sessions[&SessionId::new("01a1345f-9e02-7010-a51b-2e3dff9cdc24")];
+        assert_eq!(r_cx.state, SessionState::Suspended);
+        assert_eq!(r_cx.pane.as_ref().map(PaneId::as_str), Some("%16"));
+
+        let r_ag = &st.sessions[&SessionId::new("66fac8b3-93ac-4c7d-814c-b79bb0ec9c28")];
+        assert_eq!(r_ag.state, SessionState::Suspended);
+        assert_eq!(r_ag.pane.as_ref().map(PaneId::as_str), Some("%18"));
+
+        let r_live = &st.sessions[&SessionId::new("31931d67-7fa0-44db-a300-f2be8e3c9739")];
+        assert_eq!(r_live.state, SessionState::Idle);
+        assert_eq!(r_live.pane.as_ref().map(PaneId::as_str), Some("%15"));
     }
 
     #[test]

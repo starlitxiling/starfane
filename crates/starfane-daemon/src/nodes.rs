@@ -2935,6 +2935,8 @@ fn reconcile_ssh_discovery_inner(
 
         let (sess_state, state_since_ms, last_event_ms, last_error, hev) = if dp.pane_dead {
             (SessionState::Ended, now_hub_ms, now_hub_ms, None, None)
+        } else if dp.suspended_waiter {
+            (SessionState::Suspended, now_hub_ms, now_hub_ms, None, None)
         } else if let Some(ref tail) = tail_opt {
             apply_ssh_pane_tail_watch(
                 &mut state.pane_watch,
@@ -3112,8 +3114,8 @@ fn reconcile_ssh_discovery_inner(
             } else {
                 "tmux".to_string()
             }),
-            resume_id: None,
-            suspended_at_ms: None,
+            resume_id: dp.codex_resume_id.clone(),
+            suspended_at_ms: dp.suspended_waiter.then_some(now_hub_ms),
             recovery: None,
         });
     }

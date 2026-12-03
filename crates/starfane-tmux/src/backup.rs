@@ -953,6 +953,8 @@ impl Tmux {
         opts: &RestoreOptions,
     ) -> Result<RestoreReport, TmuxError> {
         let existing: HashSet<String> = self.list_sessions()?.into_iter().collect();
+        let cold_server = existing.is_empty();
+        let mut continuum_disarmed = false;
         let mut report = RestoreReport {
             dry_run: opts.dry_run,
             ..Default::default()
@@ -1018,7 +1020,7 @@ impl Tmux {
                 let first_cwd_req =
                     self.resolve_restore_cwd(&first_saved_pane.cwd, &mut report.warnings);
                 let (first_pane_id, first_effective_cwd) = if !session_created {
-                    let res = self.run_with_cwd_fallback(
+                    let (raw_out, eff_cwd) = self.run_with_cwd_fallback(
                         first_cwd_req,
                         |dir| {
                             let mut args = vec![
@@ -1026,7 +1028,7 @@ impl Tmux {
                                 "-d".to_string(),
                                 "-P".to_string(),
                                 "-F".to_string(),
-                                "#{pane_id}".to_string(),
+                                "#{pane_id}\t#{window_index}".to_string(),
                                 "-s".to_string(),
                                 sess.name.clone(),
                                 "-n".to_string(),
@@ -1041,11 +1043,41 @@ impl Tmux {
                         &mut report.warnings,
                     )?;
                     session_created = true;
-                    res
+                    if cold_server && !continuum_disarmed {
+                        continuum_disarmed = true;
+                        // Prevent `tmux-continuum` (`sleep 1 && resurrect/restore.sh`) from racing
+                        // with Starfane when Starfane itself cold-starts the tmux server on reboot.
+                        let _ = self.run(&["set-option", "-gq", "@continuum-restore", "off"], None);
+                        let _ = self.run(
+                            &["set-option", "-gu", "@resurrect-restore-script-path"],
+                            None,
+                        );
+                    }
+                    let mut parts = raw_out.trim().splitn(2, '\t');
+                    let pid_str = parts.next().unwrap_or("").trim().to_string();
+                    if let Some(created_idx) =
+                        parts.next().and_then(|s| s.trim().parse::<u32>().ok())
+                    {
+                        if created_idx != w.index {
+                            let _ = self.run(
+                                &[
+                                    "move-window",
+                                    "-d",
+                                    "-s",
+                                    &format!("={}:{created_idx}", sess.name),
+                                    "-t",
+                                    &format!("={}:{}", sess.name, w.index),
+                                ],
+                                None,
+                            );
+                        }
+                    }
+                    (pid_str, eff_cwd)
                 } else {
-                    let target = format!("={}:", sess.name);
-                    self.run_with_cwd_fallback(
-                        first_cwd_req,
+                    let exact_target = format!("={}:{}", sess.name, w.index);
+                    let fallback_target = format!("={}:", sess.name);
+                    match self.run_with_cwd_fallback(
+                        first_cwd_req.clone(),
                         |dir| {
                             let mut args = vec![
                                 "new-window".to_string(),
@@ -1054,7 +1086,7 @@ impl Tmux {
                                 "-F".to_string(),
                                 "#{pane_id}".to_string(),
                                 "-t".to_string(),
-                                target.clone(),
+                                exact_target.clone(),
                                 "-n".to_string(),
                                 w.name.clone(),
                             ];
@@ -1065,7 +1097,31 @@ impl Tmux {
                             Ok(args)
                         },
                         &mut report.warnings,
-                    )?
+                    ) {
+                        Ok(res) => res,
+                        Err(_) => self.run_with_cwd_fallback(
+                            first_cwd_req,
+                            |dir| {
+                                let mut args = vec![
+                                    "new-window".to_string(),
+                                    "-d".to_string(),
+                                    "-P".to_string(),
+                                    "-F".to_string(),
+                                    "#{pane_id}".to_string(),
+                                    "-t".to_string(),
+                                    fallback_target.clone(),
+                                    "-n".to_string(),
+                                    w.name.clone(),
+                                ];
+                                if let Some(d) = dir {
+                                    args.push("-c".to_string());
+                                    args.push(d.to_string());
+                                }
+                                Ok(args)
+                            },
+                            &mut report.warnings,
+                        )?,
+                    }
                 };
                 let first_pane_id = first_pane_id.trim().to_string();
                 if active_fallback_pane.is_none() {

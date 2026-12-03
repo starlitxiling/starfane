@@ -89,9 +89,12 @@ pub struct DiscoveredPane {
     /// All PIDs in the pane's process subtree (BFS up to depth 4) for exact session-file lookup.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub subtree_pids: Vec<u32>,
-    /// Explicit Codex resume session UUID parsed from `codex resume <uuid>`, if present.
+    /// Explicit CLI resume session UUID parsed from `codex resume`, `--resume`, or a suspended waiter, if present.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub codex_resume_id: Option<String>,
+    /// True when this pane is running Starfane's own suspended-session waiter script (`[starfane] ... 会话已休眠`).
+    #[serde(default)]
+    pub suspended_waiter: bool,
     pub pane_in_mode: bool,
     pub pane_dead: bool,
     pub pane_current_command: String,
@@ -475,6 +478,7 @@ pub fn classify_panes_with_git_lookup(
                 agent_pid: det.pid,
                 subtree_pids,
                 codex_resume_id: det.codex_resume_id,
+                suspended_waiter: det.suspended_waiter,
                 pane_in_mode: pane.in_mode,
                 pane_dead: pane.dead,
                 pane_current_command: pane.current_command.clone(),
@@ -482,7 +486,10 @@ pub fn classify_panes_with_git_lookup(
                 cursor_x: pane.cursor_x,
                 cursor_y: pane.cursor_y,
             });
-        } else if opts.include_shell_panes && !pane.dead {
+        } else if opts.include_shell_panes
+            && !pane.dead
+            && !subtree_has_starfane_waiter(pane.pane_pid, &by_pid, &children)
+        {
             let cmd = pane.current_command.trim();
             let model = (!cmd.is_empty()).then(|| cmd.to_string());
             let git_root = if resolve_local_git && !pane.current_path.is_empty() {
@@ -507,6 +514,7 @@ pub fn classify_panes_with_git_lookup(
                 agent_pid: (pane.pane_pid > 0).then_some(pane.pane_pid),
                 subtree_pids,
                 codex_resume_id: None,
+                suspended_waiter: false,
                 pane_in_mode: pane.in_mode,
                 pane_dead: pane.dead,
                 pane_current_command: pane.current_command.clone(),
@@ -563,6 +571,110 @@ struct DetectedAgent {
     effort: Option<String>,
     pid: Option<u32>,
     codex_resume_id: Option<String>,
+    suspended_waiter: bool,
+}
+
+fn is_starfane_waiter_cmdline(args: &str) -> bool {
+    args.contains("[starfane]") && args.contains("_sf_key")
+}
+
+fn subtree_has_starfane_waiter(
+    root: u32,
+    by_pid: &HashMap<u32, String>,
+    children: &HashMap<u32, Vec<u32>>,
+) -> bool {
+    if root == 0 {
+        return false;
+    }
+    for pid in collect_subtree_pids(root, children, 2) {
+        if by_pid
+            .get(&pid)
+            .is_some_and(|a| is_starfane_waiter_cmdline(a))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn unquote_shell_words(s: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut in_word = false;
+    let mut chars = s.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\'' => {
+                in_word = true;
+                for c in chars.by_ref() {
+                    if c == '\'' {
+                        break;
+                    }
+                    cur.push(c);
+                }
+            }
+            '"' => {
+                in_word = true;
+                while let Some(c) = chars.next() {
+                    if c == '"' {
+                        break;
+                    }
+                    if c == '\\' {
+                        if let Some(esc) = chars.next() {
+                            cur.push(esc);
+                        }
+                    } else {
+                        cur.push(c);
+                    }
+                }
+            }
+            '\\' => {
+                in_word = true;
+                if let Some(esc) = chars.next() {
+                    cur.push(esc);
+                }
+            }
+            c if c.is_ascii_whitespace() => {
+                if in_word {
+                    out.push(std::mem::take(&mut cur));
+                    in_word = false;
+                }
+            }
+            c => {
+                in_word = true;
+                cur.push(c);
+            }
+        }
+    }
+    if in_word {
+        out.push(cur);
+    }
+    out
+}
+
+fn parse_suspend_waiter_cmdline(args: &str, pid: u32) -> Option<DetectedAgent> {
+    if !is_starfane_waiter_cmdline(args) {
+        return None;
+    }
+    let (_, after_exec) = args.split_once("*) exec ")?;
+    let (exec_body, _) = after_exec.split_once(";;")?;
+    let words = unquote_shell_words(exec_body.trim());
+    if words.is_empty() {
+        return None;
+    }
+    let normalized = words.join(" ");
+    let agent = classify_cmdline(&normalized)?;
+    let model = extract_model_flag(&normalized);
+    let effort = extract_effort_flag(agent, &normalized);
+    let codex_resume_id = extract_cli_resume_id(agent, &normalized);
+    Some(DetectedAgent {
+        agent,
+        model,
+        effort,
+        pid: Some(pid),
+        codex_resume_id,
+        suspended_waiter: true,
+    })
 }
 
 fn detect_pane_agent(
@@ -577,6 +689,9 @@ fn detect_pane_agent(
 
     while let Some((pid, depth)) = queue.pop_front() {
         if let Some(args) = by_pid.get(&pid) {
+            if let Some(waiter_det) = parse_suspend_waiter_cmdline(args, pid) {
+                return Some(waiter_det);
+            }
             if let Some(agent) = classify_cmdline(args) {
                 let model = extract_model_flag(args);
                 let effort = extract_effort_flag(agent, args);
@@ -587,6 +702,7 @@ fn detect_pane_agent(
                     effort,
                     pid: Some(pid),
                     codex_resume_id,
+                    suspended_waiter: false,
                 });
             }
         }
@@ -612,6 +728,7 @@ fn detect_pane_agent(
             effort,
             pid: None,
             codex_resume_id,
+            suspended_waiter: false,
         });
     }
     if let Some(agent) = classify_command_name(cmd) {
@@ -621,6 +738,7 @@ fn detect_pane_agent(
             effort: None,
             pid: None,
             codex_resume_id: None,
+            suspended_waiter: false,
         });
     }
     if looks_like_claude_version(cmd) {
@@ -630,6 +748,7 @@ fn detect_pane_agent(
             effort: None,
             pid: None,
             codex_resume_id: None,
+            suspended_waiter: false,
         });
     }
     None
@@ -656,14 +775,33 @@ fn extract_cli_resume_id(agent: AgentKind, args: &str) -> Option<String> {
                 return Some(cand.to_string());
             }
         }
-        let is_flag =
-            matches!(tok, "--resume" | "-r") || (agent == AgentKind::Codex && tok == "resume");
-        if is_flag {
+        if matches!(tok, "--resume" | "-r") {
             if let Some(next) = tokens.get(idx + 1) {
                 let cand = next.trim_matches(['"', '\'']);
                 if is_valid_cli_resume_id(cand) {
                     return Some(cand.to_string());
                 }
+            }
+        }
+        if agent == AgentKind::Codex && tok == "resume" {
+            let mut j = idx + 1;
+            while j < tokens.len() {
+                let t = tokens[j].trim_matches(['"', '\'']);
+                if matches!(
+                    t,
+                    "-m" | "--model" | "-c" | "--config" | "-C" | "--cd" | "-p" | "--profile"
+                ) {
+                    j += 2;
+                    continue;
+                }
+                if t.starts_with('-') {
+                    j += 1;
+                    continue;
+                }
+                if is_valid_cli_resume_id(t) {
+                    return Some(t.to_string());
+                }
+                break;
             }
         }
     }
@@ -767,7 +905,7 @@ fn extract_effort_flag(agent: AgentKind, args: &str) -> Option<String> {
     while i < tokens.len() {
         let tok = tokens[i];
         match agent {
-            AgentKind::Claude => {
+            AgentKind::Claude | AgentKind::Agy => {
                 if let Some(val) = tok.strip_prefix("--effort=") {
                     let v = val.trim_matches(['"', '\'']).trim();
                     if !v.is_empty() {
@@ -804,7 +942,7 @@ fn extract_effort_flag(agent: AgentKind, args: &str) -> Option<String> {
                     }
                 }
             }
-            AgentKind::Agy | AgentKind::Shell => {}
+            AgentKind::Shell => {}
         }
         i += 1;
     }
@@ -1021,7 +1159,26 @@ mod tests {
             .as_deref(),
             Some("01a1345f-9e02-7010-a51b-2e3dff9cdc24")
         );
+        assert_eq!(
+            extract_cli_resume_id(
+                AgentKind::Codex,
+                "codex resume -m gpt-6.2-sol -c model_reasoning_effort=\"xhigh\" -C /tmp --dangerously-bypass-approvals-and-sandbox 01a18191-3525-7790-b3d3-36033faa913c"
+            )
+            .as_deref(),
+            Some("01a18191-3525-7790-b3d3-36033faa913c")
+        );
         assert!(extract_cli_resume_id(AgentKind::Codex, "codex resume 01a1").is_none());
+
+        let waiter_cmd = "/bin/sh -lc printf '\\n[starfane] %s 会话已休眠 (ID: %s)\\n> ' 'AGY' '66fac8b3'; while IFS= read -r _sf_key; do case \"$_sf_key\" in s|S) exec \"${SHELL:-/bin/sh}\" -l ;; *) exec '/Users/wujie/.local/bin/agy' '--resume' '66fac8b3-93ac-4c7d-814c-b79bb0ec9c28' '--model' 'gemini-4-neon-high' '--effort' 'high' ;; esac; done";
+        let waiter_det = parse_suspend_waiter_cmdline(waiter_cmd, 4242).unwrap();
+        assert_eq!(waiter_det.agent, AgentKind::Agy);
+        assert!(waiter_det.suspended_waiter);
+        assert_eq!(
+            waiter_det.codex_resume_id.as_deref(),
+            Some("66fac8b3-93ac-4c7d-814c-b79bb0ec9c28")
+        );
+        assert_eq!(waiter_det.model.as_deref(), Some("gemini-4-neon-high"));
+        assert_eq!(waiter_det.effort.as_deref(), Some("high"));
     }
 
     #[test]

@@ -2574,6 +2574,17 @@ impl Core {
                     if prev.resume_id.is_some() && s.resume_id.is_none() {
                         s.resume_id = prev.resume_id.clone();
                     }
+                    if s.state == SessionState::Suspended {
+                        if s.transcript_path.is_none() && prev.transcript_path.is_some() {
+                            s.transcript_path = prev.transcript_path.clone();
+                        }
+                        if s.metrics.is_none() && prev.metrics.is_some() {
+                            s.metrics = prev.metrics.clone();
+                        }
+                        if prev.suspended_at_ms.is_some() {
+                            s.suspended_at_ms = prev.suspended_at_ms;
+                        }
+                    }
                     if matches!(prev.state, SessionState::Working | SessionState::Starting)
                         && matches!(
                             s.state,

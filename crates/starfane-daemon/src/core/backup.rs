@@ -5,7 +5,7 @@ use super::metrics::{canonical_external_session_id, resolve_claude_transcript_by
 use super::{lock, Core};
 use serde::{Deserialize, Serialize};
 use starfane_proto::{
-    AgentKind, ApiError, ErrorCode, HostId, HostKind, HostStatus, PaneId, SessionState,
+    id, AgentKind, ApiError, ErrorCode, HostId, HostKind, HostStatus, PaneId, SessionState,
     LOCAL_HOST_ID,
 };
 use starfane_tmux::{
@@ -669,9 +669,15 @@ impl Core {
                         continue;
                     }
                     let fallback_resume = match dp.agent {
-                        AgentKind::Claude => resolve_claude_transcript_by_pids(&dp.subtree_pids)
-                            .map(|(sid, _)| sid)
-                            .or_else(|| dp.codex_resume_id.clone()),
+                        AgentKind::Claude => {
+                            if dp.suspended_waiter {
+                                dp.codex_resume_id.clone()
+                            } else {
+                                resolve_claude_transcript_by_pids(&dp.subtree_pids)
+                                    .map(|(sid, _)| sid)
+                                    .or_else(|| dp.codex_resume_id.clone())
+                            }
+                        }
                         AgentKind::Codex | AgentKind::Agy => dp.codex_resume_id.clone(),
                         AgentKind::Shell => None,
                     };
@@ -686,6 +692,21 @@ impl Core {
                             if existing.effort.is_none() {
                                 existing.effort = dp.effort;
                             }
+                            if dp.suspended_waiter {
+                                existing.suspended = true;
+                            }
+                        }
+                        Some(_) if dp.suspended_waiter => {
+                            hints.insert(
+                                dp.pane_id,
+                                PaneAgentHint {
+                                    agent: dp.agent,
+                                    resume_id: fallback_resume,
+                                    model: dp.model,
+                                    effort: dp.effort,
+                                    suspended: true,
+                                },
+                            );
                         }
                         Some(_) => {}
                         None => {
@@ -696,7 +717,7 @@ impl Core {
                                     resume_id: fallback_resume,
                                     model: dp.model,
                                     effort: dp.effort,
-                                    suspended: false,
+                                    suspended: dp.suspended_waiter,
                                 },
                             );
                         }
@@ -870,6 +891,7 @@ impl Core {
                     || report.restored_panes > 0
                     || !report.restored_zellij_sessions.is_empty())
             {
+                self.rebind_restored_agents(hid.as_str(), &report);
                 self.sync_remote_host(&hid).await;
             }
             return Ok(report);
@@ -925,9 +947,94 @@ impl Core {
                 || report.restored_panes > 0
                 || !report.restored_zellij_sessions.is_empty())
         {
+            self.rebind_restored_agents(LOCAL_HOST_ID, &report);
             self.sync_discovered_panes().await;
         }
         Ok(report)
+    }
+
+    fn rebind_restored_agents(&self, host_id: &str, report: &RestoreReport) {
+        if report.resumed_agents.is_empty() {
+            return;
+        }
+        let now_ms = id::now_ms();
+        let restored_tmux_set: HashSet<&str> = report
+            .restored_sessions
+            .iter()
+            .map(String::as_str)
+            .collect();
+        let mut updates = Vec::new();
+        {
+            let mut st = lock(&self.inner.state);
+            for s in st.sessions.values_mut() {
+                if s.is_subagent || s.effective_host_id() != host_id {
+                    continue;
+                }
+                let in_restored_sess = s
+                    .tmux_target
+                    .as_deref()
+                    .and_then(|t| t.split(':').next())
+                    .is_some_and(|sn| restored_tmux_set.contains(sn));
+                if in_restored_sess && s.pane.is_some() {
+                    s.pane = None;
+                }
+            }
+            let hid_obj = HostId::new(host_id);
+            for ra in &report.resumed_agents {
+                let Some(raw_pid) = ra
+                    .pane_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|p| !p.is_empty())
+                else {
+                    continue;
+                };
+                let qual_pane = if host_id == LOCAL_HOST_ID {
+                    PaneId::new(raw_pid)
+                } else {
+                    starfane_tmux::qualify_host_pane(&hid_obj, &PaneId::new(raw_pid))
+                };
+                let rid = ra.resume_id.trim();
+                let found_sid = st
+                    .sessions
+                    .values()
+                    .filter(|s| {
+                        !s.is_subagent
+                            && s.effective_host_id() == host_id
+                            && s.agent == ra.agent
+                            && (s.session_id.as_str() == rid
+                                || s.resume_id.as_deref() == Some(rid)
+                                || canonical_external_session_id(s).as_deref() == Some(rid))
+                    })
+                    .max_by_key(|s| (!s.discovered_only, s.last_event_ms))
+                    .map(|s| s.session_id.clone());
+                if let Some(sid) = found_sid {
+                    if let Some(rec) = st.sessions.get_mut(&sid) {
+                        rec.pane = Some(qual_pane);
+                        rec.resume_id = Some(rid.to_string());
+                        rec.tmux_label = Some(format!("{}-{}", ra.session_name, ra.window_name));
+                        rec.state = if ra.restored_suspended {
+                            if rec.suspended_at_ms.is_none() {
+                                rec.suspended_at_ms = Some(now_ms);
+                            }
+                            SessionState::Suspended
+                        } else {
+                            rec.suspended_at_ms = None;
+                            SessionState::Starting
+                        };
+                        rec.state_since_ms = now_ms;
+                        rec.last_error = None;
+                        updates.push(rec.clone());
+                    }
+                }
+            }
+        }
+        if !updates.is_empty() {
+            self.mark_dirty();
+            for u in updates {
+                self.publish_session(u);
+            }
+        }
     }
 
     pub async fn list_tmux_backups(&self) -> Result<Vec<SnapshotSummary>, ApiError> {
