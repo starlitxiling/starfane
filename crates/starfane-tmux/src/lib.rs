@@ -62,8 +62,9 @@ pub use mux::{
 };
 pub use resolve::{pid_ancestors, resolve_pane, PaneHint};
 pub use transient_error::{
-    check_tail_idle_for_recovery_continue, classify_error_text, detect_tail_transient_error,
-    is_heuristic_transient_error_reason, DetectedTransientError, TransientErrorKind,
+    check_tail_idle_for_recovery_continue, classify_error_text, detect_cli_feedback_survey,
+    detect_tail_transient_error, is_heuristic_transient_error_reason, DetectedTransientError,
+    TransientErrorKind,
 };
 pub use zellij::{
     parse_zellij_clients_text, parse_zellij_panes_json, parse_zellij_sessions,

@@ -1,7 +1,9 @@
 //! Pure transient API / stream / rate-limit error detection & classification
 //! across AGY, Claude Code, and Codex (screen tail & hook/structured error text).
 
-use crate::gate::{detect_blocking_startup_prompt, strip_ansi_escapes};
+use crate::gate::{
+    detect_blocking_startup_prompt, is_agy_empty_mode_placeholder, strip_ansi_escapes,
+};
 use serde::{Deserialize, Serialize};
 use starfane_proto::AgentKind;
 
@@ -9,6 +11,7 @@ use starfane_proto::AgentKind;
 #[serde(rename_all = "snake_case")]
 pub enum TransientErrorKind {
     TransientAuth401,
+    TransientNotFound404,
     RateLimit429,
     Upstream5xx,
     StreamDisconnect,
@@ -18,6 +21,7 @@ impl TransientErrorKind {
     pub fn as_str(&self) -> &'static str {
         match self {
             TransientErrorKind::TransientAuth401 => "transient_auth_401",
+            TransientErrorKind::TransientNotFound404 => "transient_not_found_404",
             TransientErrorKind::RateLimit429 => "rate_limit_429",
             TransientErrorKind::Upstream5xx => "upstream_5xx",
             TransientErrorKind::StreamDisconnect => "stream_disconnect",
@@ -27,6 +31,7 @@ impl TransientErrorKind {
     pub fn zh_label(&self) -> &'static str {
         match self {
             TransientErrorKind::TransientAuth401 => "瞬时认证错误 (401)",
+            TransientErrorKind::TransientNotFound404 => "瞬时资源未找到 (404)",
             TransientErrorKind::RateLimit429 => "请求限流 (429)",
             TransientErrorKind::Upstream5xx => "上游服务异常 (5xx)",
             TransientErrorKind::StreamDisconnect => "连接中断",
@@ -36,6 +41,7 @@ impl TransientErrorKind {
     pub fn en_label(&self) -> &'static str {
         match self {
             TransientErrorKind::TransientAuth401 => "Transient auth error (401)",
+            TransientErrorKind::TransientNotFound404 => "Transient not-found error (404)",
             TransientErrorKind::RateLimit429 => "Rate limit (429)",
             TransientErrorKind::Upstream5xx => "Upstream service error (5xx)",
             TransientErrorKind::StreamDisconnect => "Stream disconnected",
@@ -86,6 +92,11 @@ pub fn is_permanent_non_retryable(lower: &str) -> bool {
         "prompt is too long",
         "max_invocations",
         "max_token_budget_exceeded",
+        "model_not_found",
+        "invalid model",
+        "unknown model",
+        "no such model",
+        "does not exist or you do not have access",
     ];
     PATTERNS.iter().any(|p| lower.contains(p))
 }
@@ -215,6 +226,22 @@ pub fn classify_error_text(agent: AgentKind, text: &str) -> Option<DetectedTrans
         || (lower.contains("streamgeneratecontent")
             && (lower.contains("eof") || lower.contains("timeout") || lower.contains("reset")));
 
+    let is_not_found_404 = [
+        "not_found (code 404)",
+        "requested entity was not found",
+        "api error: 404",
+        "api error 404",
+        "http 404",
+        "status 404",
+        "status: 404",
+        "code 404",
+        "code: 404",
+        "unexpected status 404",
+        "404 not found",
+    ]
+    .iter()
+    .any(|p| lower.contains(p));
+
     let kind = if is_auth_401 || is_permanent_auth {
         TransientErrorKind::TransientAuth401
     } else if is_rate_limit_429 || is_permanent_quota {
@@ -223,6 +250,8 @@ pub fn classify_error_text(agent: AgentKind, text: &str) -> Option<DetectedTrans
         TransientErrorKind::Upstream5xx
     } else if is_stream_disconnect {
         TransientErrorKind::StreamDisconnect
+    } else if is_not_found_404 {
+        TransientErrorKind::TransientNotFound404
     } else {
         return None;
     };
@@ -274,15 +303,14 @@ pub fn detect_tail_transient_error(agent: AgentKind, tail: &str) -> Option<Detec
         return None;
     }
 
-    // Walk upward from bottom past footer chrome, horizontal rules, and empty idle prompt.
+    // Walk upward from bottom past footer chrome, horizontal rules, inline feedback survey,
+    // and empty idle prompt. Check inspect_prompt_line BEFORE footer chrome while !saw_empty_prompt
+    // so prompts containing placeholder hints (e.g. `(shift+tab to cycle)`) or user drafts never
+    // get skipped as footer chrome.
     let mut idx = non_empty.len();
     let mut saw_empty_prompt = false;
     while idx > 0 {
         let line = non_empty[idx - 1];
-        if is_horizontal_rule_or_box_edge(line) || is_known_tui_footer_chrome(line) {
-            idx -= 1;
-            continue;
-        }
         if !saw_empty_prompt {
             match inspect_prompt_line(agent, line) {
                 Some(true) => {
@@ -296,6 +324,13 @@ pub fn detect_tail_transient_error(agent: AgentKind, tail: &str) -> Option<Detec
                 }
                 None => {}
             }
+        }
+        if is_horizontal_rule_or_box_edge(line)
+            || is_known_tui_footer_chrome(line)
+            || is_cli_feedback_survey_line(line)
+        {
+            idx -= 1;
+            continue;
         }
         break;
     }
@@ -337,6 +372,27 @@ pub fn detect_tail_transient_error(agent: AgentKind, tail: &str) -> Option<Detec
     classify_error_text(agent, &joined)
 }
 
+/// Detect whether the bottom of terminal output shows AGY's or Claude Code's optional inline
+/// feedback survey (`How's the CLI experience so far?` / `How is Claude doing this session?`)
+/// where pressing `'0'` dismisses the widget cleanly and restores the input prompt.
+pub fn detect_cli_feedback_survey(text: &str) -> bool {
+    let clean = strip_ansi_escapes(text);
+    let non_empty: Vec<&str> = clean
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    if non_empty.is_empty() {
+        return false;
+    }
+    let tail_joined = non_empty[non_empty.len().saturating_sub(12)..]
+        .join("\n")
+        .to_ascii_lowercase();
+    (tail_joined.contains("how's the cli experience so far") && tail_joined.contains("[0] skip"))
+        || (tail_joined.contains("how is claude doing this session")
+            && tail_joined.contains("0: dismiss"))
+}
+
 /// Check that a captured pane tail shows an idle empty prompt with NO blocking startup/permission
 /// modal, NO active busy/retrying spinner, and NO user draft inside the input prompt (used both for
 /// remote SSH recovery gating and pre-injection sanity verification).
@@ -364,14 +420,15 @@ pub fn check_tail_idle_for_recovery_continue(
         return Err("agent is actively working or retrying");
     }
     for &line in non_empty.iter().rev() {
+        match inspect_prompt_line(agent, line) {
+            Some(true) => return Ok(()),
+            Some(false) => return Err("input box holds a draft"),
+            None => {}
+        }
         if is_horizontal_rule_or_box_edge(line) || is_known_tui_footer_chrome(line) {
             continue;
         }
-        return match inspect_prompt_line(agent, line) {
-            Some(true) => Ok(()),
-            Some(false) => Err("input box holds a draft"),
-            None => Err("cursor area is not a recognised idle prompt"),
-        };
+        return Err("cursor area is not a recognised idle prompt");
     }
     Err("cursor area is not a recognised idle prompt")
 }
@@ -383,6 +440,7 @@ pub fn is_heuristic_transient_error_reason(reason: Option<&str>) -> bool {
     };
     (t.starts_with("⚠ ") || t.starts_with("🛑 "))
         && (t.contains("瞬时认证错误")
+            || t.contains("瞬时资源未找到")
             || t.contains("请求限流")
             || t.contains("上游服务异常")
             || t.contains("连接中断")
@@ -399,6 +457,7 @@ fn is_active_busy_or_retrying_line(line: &str) -> bool {
     let lower = line.to_ascii_lowercase();
     [
         "esc to interrupt",
+        "esc to cancel",
         "ctrl+c to interrupt",
         "reconnecting",
         "retrying in",
@@ -409,6 +468,18 @@ fn is_active_busy_or_retrying_line(line: &str) -> bool {
     ]
     .iter()
     .any(|p| lower.contains(p))
+}
+
+fn is_cli_feedback_survey_line(line: &str) -> bool {
+    let stripped = line.trim_matches(|c: char| c == '│' || c == '┃' || c.is_whitespace());
+    if stripped.is_empty() {
+        return false;
+    }
+    let lower = stripped.to_ascii_lowercase();
+    lower.contains("how's the cli experience so far")
+        || (lower.contains("[1] good") && lower.contains("[0] skip"))
+        || lower.contains("how is claude doing this session")
+        || (lower.contains("0: dismiss") && (lower.contains("1: bad") || lower.contains("3: good")))
 }
 
 fn is_horizontal_rule_or_box_edge(line: &str) -> bool {
@@ -446,7 +517,7 @@ fn is_known_tui_footer_chrome(line: &str) -> bool {
         return true;
     }
     let lower = stripped.to_ascii_lowercase();
-    [
+    if [
         "? for shortcuts",
         "← for agents",
         "context left",
@@ -461,6 +532,40 @@ fn is_known_tui_footer_chrome(line: &str) -> bool {
     ]
     .iter()
     .any(|p| lower.contains(p))
+    {
+        return true;
+    }
+    // AGY Swarm status bar (`● Swarm(...) ... · alt+s board · alt+x dismiss`)
+    if stripped.starts_with("● Swarm(")
+        || stripped.starts_with("• Swarm(")
+        || lower.contains("alt+s board")
+        || lower.contains("alt+x dismiss")
+    {
+        return true;
+    }
+    // AGY background task status bar (`● [16:54:05] /path/cmd running` / `... · 1 task(s) · /tasks`)
+    if ((stripped.starts_with("● [") || stripped.starts_with("• ["))
+        && (lower.ends_with(" running") || lower.contains(" running ·")))
+        || lower.contains("task(s) · /tasks")
+    {
+        return true;
+    }
+    // Wrapped standalone AGY/Claude/Codex model & mode footer line (`auto · Gemini 4 Neon · high`)
+    stripped.chars().count() <= 140
+        && stripped.contains(" · ")
+        && ((lower.starts_with("auto · ")
+            || lower.starts_with("plan · ")
+            || lower.starts_with("default · ")
+            || lower.starts_with("yolo · "))
+            || ((lower.contains("gemini ")
+                || lower.contains("claude ")
+                || lower.contains("orchestrator"))
+                && (lower.ends_with(" · high")
+                    || lower.ends_with(" · medium")
+                    || lower.ends_with(" · low")
+                    || lower.ends_with(" · xhigh")
+                    || lower.ends_with(" · fixed")
+                    || lower.contains("/tasks"))))
 }
 
 /// Inspect whether `line` is an input prompt for `agent`:
@@ -487,6 +592,9 @@ fn inspect_prompt_line(agent: AgentKind, line: &str) -> Option<bool> {
                 let content = rest.trim_matches(|c: char| {
                     c.is_whitespace() || c == '\u{a0}' || c == '│' || c == '┃'
                 });
+                if agent == AgentKind::Agy && is_agy_empty_mode_placeholder(content) {
+                    return Some(true);
+                }
                 return Some(content.is_empty());
             }
         }
@@ -740,11 +848,90 @@ API Error: 529 {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"me
             "API Error: 401 invalid_api_key: check key",
             "Error: Please run /login to re-authenticate",
             "API Error: 400 credit balance is too low",
+            "API Error: 404 model_not_found: unknown model foo",
         ] {
             let det = classify_error_text(AgentKind::Claude, msg)
                 .unwrap_or_else(|| panic!("expected classification for {msg}"));
             assert!(!det.auto_retryable, "must not auto-retry permanent: {msg}");
             assert!(is_heuristic_transient_error_reason(Some(&det.summary)));
         }
+    }
+
+    #[test]
+    fn detects_agy_404_with_survey_swarm_task_chrome_and_ignores_busy() {
+        let agy_404_with_survey = "\
+● Bash(ssh ctrltj ') (ctrl+o to expand)
+
+⚠ NOT_FOUND (code 404): Requested entity was not found.
+Error ID: 1af8a5af-556d-4d25-b77e-fbabfefef331-2495
+
+  How's the CLI experience so far? Help us improve:
+  [1] Good  [2] Fine  [3] Bad  [0] Skip
+
+────────────────────────────────────────────────────────────────────────────────
+? for shortcuts
+auto · Gemini 4 Neon · high
+";
+        let det = detect_tail_transient_error(AgentKind::Agy, agy_404_with_survey)
+            .expect("expected AGY 404 with inline feedback survey detection");
+        assert_eq!(det.kind, TransientErrorKind::TransientNotFound404);
+        assert!(det.auto_retryable);
+        assert!(det.has_unique_id);
+        assert_eq!(
+            det.fingerprint,
+            "agy:transient_not_found_404:1af8a5af-556d-4d25-b77e-fbabfefef331-2495"
+        );
+        assert!(is_heuristic_transient_error_reason(Some(&det.summary)));
+        assert!(detect_cli_feedback_survey(agy_404_with_survey));
+        // Before dismissing survey, check_tail_idle_for_recovery_continue must reject because `>` is absent.
+        assert!(
+            check_tail_idle_for_recovery_continue(AgentKind::Agy, agy_404_with_survey).is_err()
+        );
+
+        let agy_404_with_swarm_and_prompt = "\
+⚠ NOT_FOUND (code 404): Requested entity was not found.
+Error ID: 99999999-556d-4d25-b77e-fbabfefef331-1111
+────────────────────────────────────────────────────────────────────────────────
+> Auto mode: edits & safe commands auto-approved (shift+tab to cycle)
+────────────────────────────────────────────────────────────────────────────────
+  ● Swarm(Manus+Tracker+踏板遥操采集与Retarget调研)  coordinator: @carbon-rev-teleop · 96 posts · alt+s board · alt+x dismiss
+────────────────────────────────────────────────────────────────────────────────
+? for shortcuts                                     auto · Gemini 4 Neon · high
+";
+        let det_swarm = detect_tail_transient_error(AgentKind::Agy, agy_404_with_swarm_and_prompt)
+            .expect("expected AGY 404 detection above Swarm bar");
+        assert_eq!(det_swarm.kind, TransientErrorKind::TransientNotFound404);
+        assert!(check_tail_idle_for_recovery_continue(
+            AgentKind::Agy,
+            agy_404_with_swarm_and_prompt
+        )
+        .is_ok());
+
+        let agy_with_bg_task_bar = "\
+△ UNAUTHENTICATED (code 401): Request had invalid authentication credentials.
+Error ID: abcdef12-3456-7890-abcd-ef1234567890
+────────────────────────────────────────────────────────────────────────────────
+>
+────────────────────────────────────────────────────────────────────────────────
+  ● [16:54:05] /Users/xiling/Work/IELTS/start-web.sh running
+────────────────────────────────────────────────────────────────────────────────
+? for shortcuts                  auto · Gemini 4 Neon · high · 1 task(s) · /tasks
+";
+        let det_task = detect_tail_transient_error(AgentKind::Agy, agy_with_bg_task_bar)
+            .expect("expected AGY 401 detection above background task bar");
+        assert_eq!(det_task.kind, TransientErrorKind::TransientAuth401);
+        assert!(
+            check_tail_idle_for_recovery_continue(AgentKind::Agy, agy_with_bg_task_bar).is_ok()
+        );
+
+        let agy_busy = "\
+⚠ NOT_FOUND (code 404): Requested entity was not found.
+────────────────────────────────────────────────────────────────────────────────
+> continue
+────────────────────────────────────────────────────────────────────────────────
+esc to cancel                                        auto · Gemini 4 Carbon · high
+";
+        assert_eq!(detect_tail_transient_error(AgentKind::Agy, agy_busy), None);
+        assert!(!detect_cli_feedback_survey(agy_with_bg_task_bar));
     }
 }

@@ -1550,6 +1550,14 @@ pub fn detect_blocking_startup_prompt(agent: AgentKind, text: &str) -> Option<&'
         .or_else(|| detect_interactive_question_prompt(agent, text))
 }
 
+pub(crate) fn is_agy_empty_mode_placeholder(text: &str) -> bool {
+    let lower = text.trim().to_ascii_lowercase();
+    lower.contains("(shift+tab to cycle)")
+        && (lower.starts_with("auto mode:")
+            || lower.starts_with("plan mode:")
+            || lower.starts_with("default mode:"))
+}
+
 /// Strip an idle prompt prefix from the cursor line and report whether the remaining input
 /// area is blank. `None` = the line does not look like this agent's idle prompt.
 fn input_area_is_empty(
@@ -1572,6 +1580,9 @@ fn input_area_is_empty(
         } else {
             continue;
         };
+        if agent == AgentKind::Agy && pane.cursor_x <= 4 && is_agy_empty_mode_placeholder(rest) {
+            return Some(true);
+        }
         if agent == AgentKind::Codex
             && rest.trim() == "Ask Codex to do anything"
             && pane.cursor_x <= 4
@@ -2516,6 +2527,21 @@ Write-in:
             )
             .failed_checks(),
             vec![GateCheck::NotSynchronized]
+        );
+
+        // AGY mode placeholder with cursor at start counts as empty InputEmpty.
+        assert!(
+            check_recovery_injection_gate_with_screen(
+                &pane,
+                &old_client,
+                SessionState::Error,
+                AgentKind::Agy,
+                "> Auto mode: edits & safe commands auto-approved (shift+tab to cycle)",
+                None,
+                &cfg,
+                200
+            )
+            .passed
         );
 
         // Blocking trust prompt fails InputEmpty.

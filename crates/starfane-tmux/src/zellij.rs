@@ -760,6 +760,7 @@ fn map_interactive_key_for_zellij(key: &str) -> Result<&'static str, TmuxError> 
         "C-g" => Ok("Ctrl g"),
         "y" => Ok("y"),
         "n" => Ok("n"),
+        "0" => Ok("0"),
         "1" => Ok("1"),
         "2" => Ok("2"),
         "3" => Ok("3"),
@@ -1580,6 +1581,7 @@ mod tests {
             calls[4],
             vec!["-s", "work", "action", "send-keys", "-p", "terminal_9", "1"]
         );
+        assert_eq!(map_interactive_key_for_zellij("0").unwrap(), "0");
         assert_eq!(map_interactive_key_for_zellij("5").unwrap(), "5");
         assert_eq!(map_interactive_key_for_zellij("9").unwrap(), "9");
         assert_eq!(

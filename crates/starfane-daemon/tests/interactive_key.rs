@@ -403,7 +403,6 @@ async fn validation_auth_and_session_guards_reject_invalid_requests() {
         "C-m",
         "y\n",
         "$(id)",
-        "0",
         "10",
     ] {
         let (st_bad, body_bad) = post_json(
@@ -480,6 +479,18 @@ async fn validation_auth_and_session_guards_reject_invalid_requests() {
         "READY",
         "rejected requests must never deliver keystrokes: {log_after_rejects}"
     );
+
+    // Key "0" (dismiss CLI feedback survey) IS allowlisted and delivered cleanly.
+    let (st_zero, body_zero) = post_json(
+        addr,
+        "/api/sessions/s-live/key",
+        Some(tok),
+        &json!({"key": "0"}),
+    )
+    .await;
+    assert_eq!(st_zero, 200, "expected 200 for key \"0\", got {body_zero}");
+    assert_eq!(body_zero["ok"], true);
+    let _ = wait_for_log_contains(&log_path, "KEY:0", Duration::from_secs(2)).await;
 
     // 7. Kill the pane behind Core's back -> 503 Unavailable.
     sb_tmux.kill_pane(&pane).unwrap();

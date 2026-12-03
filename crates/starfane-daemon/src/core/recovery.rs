@@ -14,7 +14,8 @@ use crate::config::RecoveryConfig;
 use starfane_proto::*;
 use starfane_tmux::{
     check_recovery_injection_gate_with_screen, check_tail_idle_for_recovery_continue,
-    validate_pointer_text, CaptureRequest, DetectedTransientError, TransientErrorKind,
+    detect_blocking_startup_prompt, detect_cli_feedback_survey, validate_pointer_text,
+    CaptureRequest, DetectedTransientError, TransientErrorKind,
 };
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
@@ -601,13 +602,13 @@ impl Core {
                         };
                     }
                 };
-                let Some(info) = panes.into_iter().find(|p| p.pane_id == pane_gate) else {
+                let Some(mut info) = panes.into_iter().find(|p| p.pane_id == pane_gate) else {
                     return GateOutcome::Blocked {
                         deferrable: false,
                         reason: format!("pane {pane_gate} not found"),
                     };
                 };
-                let line = match core_gate.inner.mux.cursor_line(&pane_gate, info.cursor_y) {
+                let mut line = match core_gate.inner.mux.cursor_line(&pane_gate, info.cursor_y) {
                     Ok(l) => l,
                     Err(e) => {
                         return GateOutcome::Blocked {
@@ -616,8 +617,8 @@ impl Core {
                         };
                     }
                 };
-                let screen = core_gate.inner.mux.capture_visible_screen(&pane_gate).ok();
-                let report = check_recovery_injection_gate_with_screen(
+                let mut screen = core_gate.inner.mux.capture_visible_screen(&pane_gate).ok();
+                let mut report = check_recovery_injection_gate_with_screen(
                     &info,
                     &clients,
                     state_gate,
@@ -627,6 +628,42 @@ impl Core {
                     &cfg_gate,
                     id::now_ms() / 1000,
                 );
+                if !report.passed
+                    && report.failed_checks() == [GateCheck::InputEmpty]
+                    && screen.as_deref().is_some_and(|s| {
+                        detect_cli_feedback_survey(s)
+                            && detect_blocking_startup_prompt(agent_gate, s).is_none()
+                    })
+                    && core_gate.inner.mux.send_key(&pane_gate, "0").is_ok()
+                {
+                    std::thread::sleep(Duration::from_millis(350));
+                    if let Ok(fresh_panes) = core_gate.inner.mux.list_all_panes() {
+                        if let Some(fresh_info) =
+                            fresh_panes.into_iter().find(|p| p.pane_id == pane_gate)
+                        {
+                            info = fresh_info;
+                        }
+                    }
+                    if let Ok(fresh_line) =
+                        core_gate.inner.mux.cursor_line(&pane_gate, info.cursor_y)
+                    {
+                        line = fresh_line;
+                    }
+                    if let Ok(fresh_screen) = core_gate.inner.mux.capture_visible_screen(&pane_gate)
+                    {
+                        screen = Some(fresh_screen);
+                    }
+                    report = check_recovery_injection_gate_with_screen(
+                        &info,
+                        &clients,
+                        state_gate,
+                        agent_gate,
+                        &line,
+                        screen.as_deref(),
+                        &cfg_gate,
+                        id::now_ms() / 1000,
+                    );
+                }
                 if report.passed {
                     GateOutcome::Ready
                 } else {
@@ -780,24 +817,46 @@ impl Core {
         }
         let (_, raw_pane) = starfane_tmux::split_host_prefix(pane.as_str());
         let local_pane = PaneId::new(raw_pane);
+        let remote_sid = session
+            .session_id
+            .as_str()
+            .strip_prefix(&format!("{hid_str}:"))
+            .map(SessionId::new)
+            .unwrap_or_else(|| session.session_id.clone());
         let req = CaptureRequest::tail(45);
-        match provider.capture_pane(&local_pane, &req).await {
-            Ok(preview) => {
-                match check_tail_idle_for_recovery_continue(session.agent, &preview.text) {
-                    Ok(()) => GateOutcome::Ready,
-                    Err("agent is actively working or retrying") => GateOutcome::Blocked {
-                        deferrable: true,
-                        reason: "Agent 正在运行或内置重试中".to_string(),
-                    },
-                    Err(reason) => GateOutcome::Blocked {
-                        deferrable: false,
-                        reason: reason.to_string(),
-                    },
-                }
+        let mut preview = match provider.capture_pane(&local_pane, &req).await {
+            Ok(p) => p,
+            Err(e) => {
+                return GateOutcome::Blocked {
+                    deferrable: true,
+                    reason: format!("SSH 屏幕采集受阻: {}", e.message),
+                };
             }
-            Err(e) => GateOutcome::Blocked {
+        };
+        if matches!(
+            check_tail_idle_for_recovery_continue(session.agent, &preview.text),
+            Err("cursor area is not a recognised idle prompt")
+        ) && detect_cli_feedback_survey(&preview.text)
+            && detect_blocking_startup_prompt(session.agent, &preview.text).is_none()
+            && provider
+                .send_key(&remote_sid, &local_pane, "0")
+                .await
+                .is_ok()
+        {
+            tokio::time::sleep(Duration::from_millis(350)).await;
+            if let Ok(fresh_preview) = provider.capture_pane(&local_pane, &req).await {
+                preview = fresh_preview;
+            }
+        }
+        match check_tail_idle_for_recovery_continue(session.agent, &preview.text) {
+            Ok(()) => GateOutcome::Ready,
+            Err("agent is actively working or retrying") => GateOutcome::Blocked {
                 deferrable: true,
-                reason: format!("SSH 屏幕采集受阻: {}", e.message),
+                reason: "Agent 正在运行或内置重试中".to_string(),
+            },
+            Err(reason) => GateOutcome::Blocked {
+                deferrable: false,
+                reason: reason.to_string(),
             },
         }
     }

@@ -645,6 +645,23 @@ pub fn open_local_path_with_app(
 
     #[cfg(not(target_os = "macos"))]
     {
+        if !matches!(clean_id, "default" | "reveal") {
+            if let Some(spec) = APP_WHITELIST.iter().find(|a| a.id == clean_id) {
+                if let Some(cli) = spec.cli_name {
+                    let mut cmd = Command::new(cli);
+                    if let Some(line_no) = line.filter(|_| matches!(cli, "code" | "cursor")) {
+                        cmd.arg("-g").arg(format!("{}:{line_no}", canon.display()));
+                    } else {
+                        cmd.arg(canon);
+                    }
+                    if let Ok(st) = cmd.status() {
+                        if st.success() {
+                            return Ok(());
+                        }
+                    }
+                }
+            }
+        }
         let target = if clean_id == "reveal" {
             canon.parent().unwrap_or(canon)
         } else {
