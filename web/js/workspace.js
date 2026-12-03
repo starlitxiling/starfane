@@ -98,6 +98,7 @@ import {
   hashMessage,
   hashStr,
   hostDisplayName,
+  hostLatencyInfo,
   hostOf,
   hostStatusLabel,
   isRemoteHost,
@@ -2061,21 +2062,18 @@ function reconcileKeyed(container, desiredNodes) {
   }
 }
 
-function patchRttBadgeEl(el, rttMs, syncMs = null) {
-  if (typeof rttMs !== 'number' || !Number.isFinite(rttMs) || rttMs < 0) {
+function patchRttBadgeEl(el, lat) {
+  if (!lat?.show || typeof lat.rttMs !== 'number' || !Number.isFinite(lat.rttMs) || lat.rttMs < 0) {
     el.classList.add('ws-hidden');
     return;
   }
-  const label = fmtRtt(rttMs);
+  const label = fmtRtt(lat.rttMs);
   if (!label) {
     el.classList.add('ws-hidden');
     return;
   }
-  const hasSync = typeof syncMs === 'number' && Number.isFinite(syncMs) && syncMs >= 0;
-  const title = hasSync
-    ? L(`网络延迟 ${Math.round(rttMs)}ms · 同步耗时 ${Math.round(syncMs)}ms`, `Network RTT ${Math.round(rttMs)}ms · Sync ${Math.round(syncMs)}ms`)
-    : L(`往返延迟 ${label}`, `Round-trip latency ${label}`);
-  const wantCls = `tag mono rtt-pill rtt-${rttTone(rttMs)}`;
+  const title = lat.title || L(`往返延迟 ${label}`, `Round-trip latency ${label}`);
+  const wantCls = `tag mono rtt-pill rtt-${rttTone(lat.rttMs)}`;
   if (el.className !== wantCls) el.className = wantCls;
   if (el.title !== title) el.title = title;
   if (el.textContent !== label) el.textContent = label;
@@ -2545,13 +2543,14 @@ function reconcileSidebarHost(W, hb, q, activeRootId, curId, splitWindowKeys, la
   const hKind = hRec?.kind || (hb.id === 'local' ? 'local' : 'peer');
   const hName = hostDisplayName(hb.id, [...hb.groups.values()][0]?.[0]);
   const isRemote = hb.id !== 'local';
+  const lat = hostLatencyInfo(hb.id, hRec);
   const hostCollapsed = !q && UI.collapsedHosts.has(hb.id);
   const bkRec = S.hostBackups.get(hb.id);
   const supportsBackup = hKind === 'local' || hKind === 'ssh';
   const bkHeadSig = bkRec
     ? `${bkRec.has_snapshot ? 1 : 0}:${bkRec.reboot_restore_recommended ? 1 : 0}:${bkRec.session_count || 0}:${bkRec.pane_count || 0}:${bkRec.zellij_session_count || 0}:${bkRec.resumable_agent_count || 0}:${bkRec.working_count || 0}:${bkRec.latest_created_ms || 0}`
     : '';
-  const headSig = `${lang}|${hostCollapsed ? 1 : 0}|${hStatus}|${hKind}|${hName}|${hRec?.rtt_ms ?? ''}|${hRec?.sync_ms ?? ''}|${hRec?.active_endpoint || ''}|${hb.total}|${supportsBackup ? 1 : 0}|${bkHeadSig}`;
+  const headSig = `${lang}|${hostCollapsed ? 1 : 0}|${hStatus}|${hKind}|${hName}|${S.conn}|${S.hubRttMs ?? ''}|${lat.rttMs ?? ''}|${hRec?.rtt_ms ?? ''}|${hRec?.sync_ms ?? ''}|${hRec?.active_endpoint || ''}|${hb.total}|${supportsBackup ? 1 : 0}|${bkHeadSig}`;
 
   if (entry.headSig !== headSig) {
     entry.headSig = headSig;
@@ -2561,7 +2560,7 @@ function reconcileSidebarHost(W, hb, q, activeRootId, curId, splitWindowKeys, la
     const hostDotTip = [
       hName,
       hostStatusLabel(hStatus),
-      isRemote && hStatus !== 'offline' ? fmtRtt(hRec?.rtt_ms) : '',
+      lat.show ? fmtRtt(lat.rttMs) : '',
       hasSync ? L(`同步 ${fmtRtt(hRec.sync_ms)}`, `Sync ${fmtRtt(hRec.sync_ms)}`) : '',
       hRec?.active_endpoint ? `(${hRec.active_endpoint})` : '',
     ].filter(Boolean).join(' · ');
@@ -2593,8 +2592,7 @@ function reconcileSidebarHost(W, hb, q, activeRootId, curId, splitWindowKeys, la
       entry.kindTagEl.classList.add('ws-hidden');
     }
 
-    if (isRemote && hStatus !== 'offline') patchRttBadgeEl(entry.rttEl, hRec?.rtt_ms, hRec?.sync_ms);
-    else entry.rttEl.classList.add('ws-hidden');
+    patchRttBadgeEl(entry.rttEl, lat);
 
     entry.backupBtn.classList.toggle('ws-hidden', !supportsBackup);
     if (supportsBackup) {
@@ -3975,13 +3973,12 @@ export function patchWorkspace(W) {
   C.card.dataset.mode = effCompMode;
   C.card.classList.toggle('has-critical-hint', isCriticalHint);
   if (sending && effCompMode === 'direct') {
-    const rttPart = compIsRemote && typeof compHostRec?.rtt_ms === 'number' && Number.isFinite(compHostRec.rtt_ms)
-      ? ` · ${fmtRtt(compHostRec.rtt_ms)}`
-      : '';
+    const compLat = hostLatencyInfo(compHostId, compHostRec);
+    const rttPart = compLat.show ? ` · ${fmtRtt(compLat.rttMs)}` : '';
     const proto = compHostRec?.kind === 'peer' ? 'Peer' : 'SSH';
     C.modeHint.textContent = compIsRemote
       ? L(`正在通过 ${proto} 发送至 ${hostDisplayName(compHostId, s)}${rttPart}…`, `Sending over ${proto} to ${hostDisplayName(compHostId, s)}${rttPart}…`)
-      : L('正在发送至终端…', 'Sending to terminal…');
+      : L(`正在发送至 ${hostDisplayName(compHostId, s)}${rttPart}…`, `Sending to terminal${rttPart}…`);
     C.modeHint.classList.add('is-sending-hint', 'is-critical');
     C.card.classList.add('has-critical-hint');
   } else {

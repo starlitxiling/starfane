@@ -94,6 +94,8 @@ export const S = {
   uiUpdateAvailable: false,
   uiUpdateHash: '',
   uptimeMs: null,
+  hubRttMs: null,
+  hubRttSamples: 0,
   lastSeq: 0,
   lastLoad: 0,
   lastSseAt: 0,
@@ -701,6 +703,117 @@ export function fmtRtt(ms) {
   if (typeof ms !== 'number' || !Number.isFinite(ms) || ms < 0) return '';
   if (ms < 1000) return `${Math.round(ms)}ms`;
   return `${(ms / 1000).toFixed(1)}s`;
+}
+
+export function isLoopbackHostname(hostname = globalThis.location?.hostname) {
+  const h = String(hostname || '').trim().toLowerCase().replace(/^\[|\]$/g, '');
+  if (!h || h === 'localhost' || h === '0.0.0.0' || h === '::1') return true;
+  return /^127\.\d+\.\d+\.\d+$/.test(h);
+}
+
+export function isRemoteWebClient(hostname = globalThis.location?.hostname) {
+  return !isLoopbackHostname(hostname);
+}
+
+export function recordHubRttSample(sampleMs) {
+  if (typeof sampleMs !== 'number' || !Number.isFinite(sampleMs) || sampleMs < 0 || sampleMs > 60_000) {
+    return false;
+  }
+  const clean = Math.max(0, Math.round(sampleMs));
+  const prev = S.hubRttMs;
+  if (S.hubRttSamples <= 0 || typeof prev !== 'number' || !Number.isFinite(prev)) {
+    S.hubRttMs = clean;
+  } else {
+    S.hubRttMs = Math.round(prev * 0.65 + clean * 0.35);
+  }
+  S.hubRttSamples += 1;
+  return S.hubRttMs !== prev;
+}
+
+export function hostLatencyInfo(hostId, hostRec = null, opts = {}) {
+  const id = (hostId && String(hostId).trim()) || 'local';
+  const rec = hostRec || S.hosts.get(id) || null;
+  const remoteClient = opts.remoteClient !== undefined ? Boolean(opts.remoteClient) : isRemoteWebClient();
+  const rawHub = opts.hubRttMs !== undefined ? opts.hubRttMs : S.hubRttMs;
+  const hubRtt = typeof rawHub === 'number' && Number.isFinite(rawHub) && rawHub >= 0 && rawHub <= 60_000
+    ? Math.round(rawHub)
+    : null;
+  const hopRtt = typeof rec?.rtt_ms === 'number' && Number.isFinite(rec.rtt_ms) && rec.rtt_ms >= 0
+    ? Math.round(rec.rtt_ms)
+    : null;
+  const syncMs = typeof rec?.sync_ms === 'number' && Number.isFinite(rec.sync_ms) && rec.sync_ms >= 0
+    ? Math.round(rec.sync_ms)
+    : null;
+  const conn = opts.conn !== undefined ? opts.conn : S.conn;
+  const hubName = hostDisplayName('local');
+  const nodeName = hostDisplayName(id);
+
+  if (id === 'local') {
+    if (!remoteClient || hubRtt == null || conn === 'down') {
+      return { show: false, rttMs: null, hubRttMs: hubRtt, hopRttMs: null, syncMs: null, isEndToEnd: false, title: '' };
+    }
+    return {
+      show: true,
+      rttMs: hubRtt,
+      hubRttMs: hubRtt,
+      hopRttMs: null,
+      syncMs: null,
+      isEndToEnd: false,
+      title: L(
+        `当前设备 → ${hubName} 往返延迟 ${fmtRtt(hubRtt)}`,
+        `Client → ${hubName} RTT ${fmtRtt(hubRtt)}`,
+      ),
+    };
+  }
+
+  if (rec?.status === 'offline' || hopRtt == null) {
+    return { show: false, rttMs: null, hubRttMs: hubRtt, hopRttMs: hopRtt, syncMs, isEndToEnd: false, title: '' };
+  }
+
+  const syncSuffix = syncMs != null
+    ? L(` · 同步耗时 ${fmtRtt(syncMs)}`, ` · Sync ${fmtRtt(syncMs)}`)
+    : '';
+  if (remoteClient && hubRtt != null) {
+    const total = hubRtt + hopRtt;
+    return {
+      show: true,
+      rttMs: total,
+      hubRttMs: hubRtt,
+      hopRttMs: hopRtt,
+      syncMs,
+      isEndToEnd: true,
+      title: L(
+        `端到端往返延迟约 ${fmtRtt(total)}（当前设备 → ${hubName} ${fmtRtt(hubRtt)} + ${hubName} → ${nodeName} ${fmtRtt(hopRtt)}）${syncSuffix}`,
+        `End-to-end RTT ~${fmtRtt(total)} (Client → ${hubName} ${fmtRtt(hubRtt)} + ${hubName} → ${nodeName} ${fmtRtt(hopRtt)})${syncSuffix}`,
+      ),
+    };
+  }
+  if (remoteClient) {
+    return {
+      show: true,
+      rttMs: hopRtt,
+      hubRttMs: null,
+      hopRttMs: hopRtt,
+      syncMs,
+      isEndToEnd: false,
+      title: L(
+        `${hubName} → ${nodeName} ${fmtRtt(hopRtt)}（当前设备延迟测量中…）${syncSuffix}`,
+        `${hubName} → ${nodeName} ${fmtRtt(hopRtt)} (measuring client RTT…)${syncSuffix}`,
+      ),
+    };
+  }
+  return {
+    show: true,
+    rttMs: hopRtt,
+    hubRttMs: null,
+    hopRttMs: hopRtt,
+    syncMs,
+    isEndToEnd: false,
+    title: L(
+      `${hubName} → ${nodeName} 往返延迟 ${fmtRtt(hopRtt)}${syncSuffix}`,
+      `${hubName} → ${nodeName} RTT ${fmtRtt(hopRtt)}${syncSuffix}`,
+    ),
+  };
 }
 
 export function formatRetryCountdown(nextRetryMs) {

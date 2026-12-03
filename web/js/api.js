@@ -33,12 +33,14 @@ import {
   hostDisplayName,
   hostOf,
   hostStatusLabel,
+  isRemoteWebClient,
   migrateSessionSelection,
   pickDefaultSession,
   pvKeyOf,
   pvModeOf,
   pvReqSeq,
   reconcileOptimisticTurns,
+  recordHubRttSample,
   setLiveTailEntry,
   setPreviewEntry,
   setTranscriptEntry,
@@ -2644,8 +2646,14 @@ export async function pollHealth({ fromRecovery = false } = {}) {
   const prevRestarting = S.restarting;
   const prevUptimeMs = S.uptimeMs;
   const prevUpMin = S.uptimeMs != null ? Math.floor(S.uptimeMs / 60000) : -1;
+  const prevHubRtt = S.hubRttMs;
+  let warmFollowup = false;
   try {
+    const t0 = performance.now();
     const r = await api('GET', '/api/health', undefined, { timeoutMs: HEALTH_TIMEOUT_MS });
+    const sampleMs = Math.max(0, performance.now() - t0);
+    recordHubRttSample(sampleMs);
+    warmFollowup = isRemoteWebClient() && S.hubRttSamples === 1;
     if (setLang(r.lang)) {
       S.slashCmds.clear();
       APP.rerender();
@@ -2688,7 +2696,12 @@ export async function pollHealth({ fromRecovery = false } = {}) {
     healthInFlight = false;
   }
   const nextUpMin = S.uptimeMs != null ? Math.floor(S.uptimeMs / 60000) : -1;
-  if (S.healthFails !== prevFails || S.restarting !== prevRestarting || S.version !== prevVer || S.authNeeded !== prevAuth || nextUpMin !== prevUpMin) {
+  if (warmFollowup && !fromRecovery) {
+    setTimeout(() => {
+      if (!document.hidden) pollHealth({ fromRecovery: true });
+    }, 600);
+  }
+  if (S.healthFails !== prevFails || S.restarting !== prevRestarting || S.version !== prevVer || S.authNeeded !== prevAuth || nextUpMin !== prevUpMin || S.hubRttMs !== prevHubRtt) {
     APP.schedulePassive();
   }
 }
@@ -2975,3 +2988,4 @@ export function recoveryCancelApi(sessionId) {
     return updated;
   }, L('已取消自动重试', 'Auto-retry cancelled'));
 }
+

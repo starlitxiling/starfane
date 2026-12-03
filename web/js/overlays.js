@@ -97,6 +97,7 @@ import {
   formatRetryCountdown,
   hostBackupsDiffSig,
   hostDisplayName,
+  hostLatencyInfo,
   hostOf,
   hostRecord,
   hostStatusLabel,
@@ -127,17 +128,13 @@ import {
 import { formatTerminalText, renderChunkedTerminal } from './terminal.js';
 import { dropReasons, effSev, focusBtn, g2Of, g3Of, sevTagCls } from './views.js';
 
-function rttPill(rttMs, syncMs = null) {
-  if (!isFin(rttMs) || rttMs < 0) return null;
-  const label = fmtRtt(rttMs);
+function rttPill(lat) {
+  if (!lat?.show || !isFin(lat.rttMs) || lat.rttMs < 0) return null;
+  const label = fmtRtt(lat.rttMs);
   if (!label) return null;
-  const hasSync = isFin(syncMs) && syncMs >= 0;
-  const title = hasSync
-    ? L(`网络延迟 ${Math.round(rttMs)}ms · 同步耗时 ${Math.round(syncMs)}ms`, `Network RTT ${Math.round(rttMs)}ms · Sync ${Math.round(syncMs)}ms`)
-    : L(`往返延迟 ${label}`, `Round-trip latency ${label}`);
   return h('span', {
-    class: `tag mono rtt-pill rtt-${rttTone(rttMs)}`,
-    title,
+    class: `tag mono rtt-pill rtt-${rttTone(lat.rttMs)}`,
+    title: lat.title || L(`往返延迟 ${label}`, `Round-trip latency ${label}`),
   }, label);
 }
 
@@ -447,7 +444,7 @@ function computeDrawerSig(d) {
       ? `1:${hRec?.has_ssh_target ? 1 : 0}:${syncOverviewSig({ available: true, version: S.sync?.version || '', syncs: sessSyncs })}`
       : '0';
     const evs = (S.activity || []).filter((e) => e.session_id === d.sessionId || (s?.pane && e.pane === s.pane)).slice(0, 15);
-    return `session|${lang}|${d.sessionId}|${s?.state || ''}|${s?.agent || ''}|${s?.is_subagent ? 1 : 0}|${s?.last_event_ms || 0}|${s?.last_error || ''}|${s?.recovery?.status || ''}|${s?.recovery?.attempt || 0}|${s?.recovery?.next_retry_ms || 0}|${s?.tmux_target || ''}|${s?.pane || ''}|${s?.suspended_at_ms || 0}|${s?.metrics?.context_used_tokens || 0}|${s?.metrics?.total_output_tokens || 0}|${ho?.state || ''}|${ho?.items?.length || 0}|${evs.map((e) => e.id).join(',')}|${syncSig}|${S.hosts.size}|${busySig}`;
+    return `session|${lang}|${d.sessionId}|${s?.state || ''}|${s?.agent || ''}|${s?.is_subagent ? 1 : 0}|${s?.last_event_ms || 0}|${s?.last_error || ''}|${s?.recovery?.status || ''}|${s?.recovery?.attempt || 0}|${s?.recovery?.next_retry_ms || 0}|${s?.tmux_target || ''}|${s?.pane || ''}|${s?.suspended_at_ms || 0}|${s?.metrics?.context_used_tokens || 0}|${s?.metrics?.total_output_tokens || 0}|${ho?.state || ''}|${ho?.items?.length || 0}|${evs.map((e) => e.id).join(',')}|${syncSig}|${S.hosts.size}|${hRec?.rtt_ms ?? ''}|${hRec?.sync_ms ?? ''}|${S.hubRttMs ?? ''}|${S.conn}|${busySig}`;
   }
   if (d.kind === 'terminal') {
     const dMode = UI.drawerPvLines;
@@ -921,7 +918,7 @@ function drawerSession(s) {
         remote && hid !== hostDisplayName(hid, s) ? h('code', null, hid) : null,
         remote ? span('tag', hKind === 'ssh' ? 'SSH' : 'Peer') : null,
         remote ? span(`tag ${hStatus === 'online' ? 'soft-green' : hStatus === 'offline' ? 'soft-red' : 'soft-amber'}`, hostStatusLabel(hStatus)) : null,
-        remote && hStatus !== 'offline' ? rttPill(hRec?.rtt_ms, hRec?.sync_ms) : null,
+        rttPill(hostLatencyInfo(hid, hRec)),
         remote && hStatus !== 'offline' ? syncPill(hRec?.sync_ms) : null,
         hUnhealthy ? btn(L('重连', 'Retry'), { cls: 'xs', busyKey: `probe-host:${hid}`, onclick: () => probeHostApi(hid) }) : null)],
       [L('复用器', 'Multiplexer'), span(muxKindOf(s) === 'zellij' ? 'tag mux-zj' : 'tag', muxKindOf(s))],
@@ -2417,7 +2414,7 @@ function buildSpawnModalContext() {
 
 function computeSpawnModalSigs(ctx) {
   const hostMetaSig = ctx.hasMultiHosts
-    ? sortedHosts().map((hr) => `${hr.id}:${hostDisplayName(hr.id)}:${hr.status || 'online'}:${hr.has_ssh_target ? 1 : 0}:${hr.auto_suspend_idle_mins ?? ''}:${hr.error || ''}`).join('|')
+    ? `${S.hubRttMs ?? ''}|${S.conn}|` + sortedHosts().map((hr) => `${hr.id}:${hostDisplayName(hr.id)}:${hr.status || 'online'}:${hr.rtt_ms ?? ''}:${hr.sync_ms ?? ''}:${hr.has_ssh_target ? 1 : 0}:${hr.auto_suspend_idle_mins ?? ''}:${hr.error || ''}`).join('|')
     : 'single';
   const missingSig = UI.spawnMissingDir ? `${UI.spawnMissingDir.hostId}:${UI.spawnMissingDir.path}` : '';
   const coreSig = [
@@ -2599,7 +2596,8 @@ function spawnModalBody(ctx = buildSpawnModalContext()) {
       const st = hr.status || 'online';
       const allowed = allowedHosts.length === 0 || allowedHosts.includes(hr.id);
       const selected = allowed && targetHost === hr.id;
-      const rttLabel = hr.id !== 'local' && st !== 'offline' ? fmtRtt(hr.rtt_ms) : '';
+      const lat = hostLatencyInfo(hr.id, hr);
+      const rttLabel = lat.show ? fmtRtt(lat.rttMs) : '';
       const syncLabel = hr.id !== 'local' && st !== 'offline' && isFin(hr.sync_ms) && hr.sync_ms >= 0
         ? L(`同步 ${fmtRtt(hr.sync_ms)}`, `Sync ${fmtRtt(hr.sync_ms)}`)
         : '';
@@ -2612,7 +2610,7 @@ function spawnModalBody(ctx = buildSpawnModalContext()) {
       const tip = [
         `${hostDisplayName(hr.id)} (${hr.id})`,
         hostStatusLabel(st),
-        rttLabel,
+        lat.title || rttLabel,
         syncLabel,
         autoSuspHint,
         disallowedTip,
@@ -2897,7 +2895,7 @@ function computeMigrateModalSig() {
   const selHost = draft('sp/mig:host');
   const { mode, codeSync, suspendSource } = resolveMigrateChoices(pf);
   const job = UI.migrateJobId ? S.migrations.get(UI.migrateJobId) : null;
-  const hostsSig = sortedHosts().map((x) => `${x.id}:${x.status}:${x.display_name || ''}:${x.rtt_ms ?? ''}`).join(',');
+  const hostsSig = `${S.hubRttMs ?? ''}|${S.conn}|` + sortedHosts().map((x) => `${x.id}:${x.status}:${x.display_name || ''}:${x.rtt_ms ?? ''}:${x.sync_ms ?? ''}`).join(',');
   const pfSig = pf
     ? `${pf.target_host}:${pf.suggested_target_dir || ''}:${pf.target_dir || ''}:${pf.can_native ? 1 : 0}:${pf.native_block_reason || ''}:${pf.can_rsync ? 1 : 0}:${pf.rsync_block_reason || ''}:${pf.agent_allowed_on_target ? 1 : 0}:${pf.target_dir_exists ? 1 : 0}:${pf.target_dir_has_files ? 1 : 0}:${pf.estimated_code_bytes ?? ''}:${(pf.warnings || []).join(';')}`
     : '';
@@ -3087,7 +3085,12 @@ function migrateModalBody() {
     h('span', { class: 'sp-host-rtt' },
       !allowed
         ? L('禁用', 'Blocked')
-        : (offline || degraded ? hostStatusLabel(hRec.status) : (isFin(hRec.rtt_ms) ? fmtRtt(hRec.rtt_ms) : hostStatusLabel(hRec.status)))));
+        : (() => {
+            const lat = hostLatencyInfo(hRec.id, hRec);
+            return offline || degraded
+              ? hostStatusLabel(hRec.status)
+              : (lat.show ? fmtRtt(lat.rttMs) : hostStatusLabel(hRec.status));
+          })()));
   });
 
   const dirHintParts = [];
