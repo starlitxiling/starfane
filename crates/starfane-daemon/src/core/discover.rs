@@ -2,9 +2,10 @@
 //! detection for legacy (`discovered_only`) panes, pane preview, and direct L4 spawn.
 
 use super::metrics::{
-    agy_step_timings_to_metrics, canonical_external_session_id, extract_agy_effort_from_model,
-    extract_codex_status_title, extract_session_id_from_transcript_path, file_identity,
-    infer_session_effort, is_post_birth_timestamp, merge_metrics, metrics_meaningfully_equal,
+    agy_step_timings_to_metrics, canonical_external_session_id, encode_claude_project_dir,
+    extract_agy_effort_from_model, extract_codex_status_title,
+    extract_session_id_from_transcript_path, file_identity, infer_session_effort,
+    is_post_birth_timestamp, merge_metrics, metrics_meaningfully_equal,
     parse_codex_status_line_model_effort, parse_status_line_metrics, query_lsof_agy_presence_all,
     query_pids_birth_ms, resolve_agy_transcript_by_id_opt_home,
     resolve_claude_transcript_by_pids_in, resolve_codex_transcript_by_id_opt_home,
@@ -1763,11 +1764,19 @@ impl Core {
             spawned_meta_by_pane: HashMap<PaneId, SpawnedPaneMeta>,
         }
 
+        struct AgyScanTarget {
+            pane: PaneId,
+            cwd: String,
+            pids: Vec<u32>,
+            resume_id: Option<String>,
+            birth_ms: u64,
+        }
+
         let off_lock = tokio::task::spawn_blocking(move || {
             let mut tails: HashMap<PaneId, String> = HashMap::new();
             let mut exact_paths: HashMap<PaneId, PathBuf> = HashMap::new();
             let mut codex_needing_match: Vec<(PaneId, String, u64)> = Vec::new();
-            let mut agy_targets: Vec<(PaneId, String, Vec<u32>, u64)> = Vec::new();
+            let mut agy_targets: Vec<AgyScanTarget> = Vec::new();
             let mut batch_capture_targets: Vec<(PaneId, usize)> = Vec::new();
             let mut target_meta: HashMap<PaneId, (u32, u32, u32, bool, String)> = HashMap::new();
 
@@ -1859,6 +1868,19 @@ impl Core {
                             ) {
                                 exact_paths.insert(t.pane.clone(), p);
                                 authoritative_panes.insert(t.pane.clone());
+                            } else if let Some(rid) = t
+                                .resume_id
+                                .as_deref()
+                                .filter(|id| !id.contains('/') && !exclude.contains(*id))
+                            {
+                                let cand = home
+                                    .join(".claude/projects")
+                                    .join(encode_claude_project_dir(&t.cwd))
+                                    .join(format!("{rid}.jsonl"));
+                                if cand.is_file() {
+                                    exact_paths.insert(t.pane.clone(), cand);
+                                    authoritative_panes.insert(t.pane.clone());
+                                }
                             }
                         }
                     } else if t.agent == AgentKind::Codex {
@@ -1871,12 +1893,13 @@ impl Core {
                             codex_needing_match.push((t.pane.clone(), t.cwd.clone(), eff_birth_ms));
                         }
                     } else if t.agent == AgentKind::Agy {
-                        agy_targets.push((
-                            t.pane.clone(),
-                            t.cwd.clone(),
-                            t.subtree_pids.clone(),
-                            eff_birth_ms,
-                        ));
+                        agy_targets.push(AgyScanTarget {
+                            pane: t.pane.clone(),
+                            cwd: t.cwd.clone(),
+                            pids: t.subtree_pids.clone(),
+                            resume_id: t.resume_id.clone(),
+                            birth_ms: eff_birth_ms,
+                        });
                     }
                     if should_capture_tail_for_scan(
                         t.pane_in_mode,
@@ -2078,7 +2101,14 @@ impl Core {
                         .refresh_if_needed_in(home_for_scan.as_deref());
                     let mut newly_claimed_agy_ids: HashSet<String> = HashSet::new();
                     let mut unmatched_agy: Vec<(PaneId, String, u64)> = Vec::new();
-                    for (pane, cwd, pids, birth_ms) in &agy_targets {
+                    for AgyScanTarget {
+                        pane,
+                        cwd,
+                        pids,
+                        resume_id,
+                        birth_ms,
+                    } in &agy_targets
+                    {
                         if let Some(conv_id) = tc
                             .agy_presence_cache
                             .find_for_pids_preferring_roots(pids, &tc.agy_convs_cache)
@@ -2093,7 +2123,23 @@ impl Core {
                                 exact_paths.insert(pane.clone(), p);
                             }
                         } else {
-                            unmatched_agy.push((pane.clone(), cwd.clone(), *birth_ms));
+                            let mut exclude = excluded_ids_for_pane(&claimed_agy_entries, pane);
+                            exclude.extend(newly_claimed_agy_ids.iter().cloned());
+                            if let Some(rid) =
+                                resume_id.as_deref().filter(|id| !exclude.contains(*id))
+                            {
+                                newly_claimed_agy_ids.insert(rid.to_string());
+                                agy_lock_conv_by_pane.insert(pane.clone(), rid.to_string());
+                                authoritative_panes.insert(pane.clone());
+                                if let Some(p) = resolve_agy_transcript_by_id_opt_home(
+                                    home_for_scan.as_deref(),
+                                    rid,
+                                ) {
+                                    exact_paths.insert(pane.clone(), p);
+                                }
+                            } else {
+                                unmatched_agy.push((pane.clone(), cwd.clone(), *birth_ms));
+                            }
                         }
                     }
                     if !unmatched_agy.is_empty() {
@@ -4008,6 +4054,7 @@ impl Core {
                     AgentKind::Claude => {
                         resolve_claude_transcript_by_pids_in(&home, &pids, &births, &other_claimed)
                             .map(|(cid, _)| cid)
+                            .or_else(|| dp.and_then(|d| d.codex_resume_id.clone()))
                     }
                     AgentKind::Codex => {
                         if let Some(cid) = dp.and_then(|d| d.codex_resume_id.clone()) {
@@ -4033,6 +4080,9 @@ impl Core {
                             .map(|(cid, _)| cid)
                     }
                     AgentKind::Agy => {
+                        if let Some(cid) = dp.and_then(|d| d.codex_resume_id.clone()) {
+                            return Some(cid);
+                        }
                         let lsof_map = query_lsof_agy_presence_all(&pids);
                         let mut tc = lock(&core.inner.telemetry);
                         tc.agy_convs_cache.refresh_if_needed_in(Some(&home));
@@ -4445,6 +4495,7 @@ impl Core {
             (s.clone(), pane, host_id, rid_opt, bypass, bin)
         };
 
+        let had_resume_id = resume_id_opt.is_some();
         let resume_argv = match resume_id_opt {
             Some(rid) => starfane_adapters::build_resume_cmd(&starfane_adapters::ResumeRequest {
                 agent: rec_snapshot.agent,
@@ -4535,6 +4586,9 @@ impl Core {
             dc.evict_pane(&new_pane);
             dc.pane_first_seen_ms.insert(new_pane.clone(), now_ms);
             dc.pane_birth_ms.insert(new_pane.clone(), now_ms);
+            if had_resume_id {
+                dc.authoritative_panes.insert(new_pane.clone());
+            }
             dc.spawned_panes.insert(
                 new_pane.clone(),
                 SpawnedPaneMeta {

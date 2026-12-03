@@ -580,11 +580,7 @@ fn detect_pane_agent(
             if let Some(agent) = classify_cmdline(args) {
                 let model = extract_model_flag(args);
                 let effort = extract_effort_flag(agent, args);
-                let codex_resume_id = if agent == AgentKind::Codex {
-                    extract_codex_resume_id(args)
-                } else {
-                    None
-                };
+                let codex_resume_id = extract_cli_resume_id(agent, args);
                 return Some(DetectedAgent {
                     agent,
                     model,
@@ -609,11 +605,7 @@ fn detect_pane_agent(
     if let Some(agent) = classify_cmdline(cmd) {
         let model = extract_model_flag(cmd);
         let effort = extract_effort_flag(agent, cmd);
-        let codex_resume_id = if agent == AgentKind::Codex {
-            extract_codex_resume_id(cmd)
-        } else {
-            None
-        };
+        let codex_resume_id = extract_cli_resume_id(agent, cmd);
         return Some(DetectedAgent {
             agent,
             model,
@@ -643,13 +635,35 @@ fn detect_pane_agent(
     None
 }
 
-fn extract_codex_resume_id(args: &str) -> Option<String> {
+fn is_valid_cli_resume_id(cand: &str) -> bool {
+    cand.len() >= 16
+        && !cand.starts_with('-')
+        && cand
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+fn extract_cli_resume_id(agent: AgentKind, args: &str) -> Option<String> {
+    if agent.is_shell() {
+        return None;
+    }
     let tokens: Vec<&str> = args.split_whitespace().collect();
-    for w in tokens.windows(2) {
-        if w[0] == "resume" {
-            let cand = w[1].trim_matches(['"', '\'']);
-            if cand.len() >= 16 && cand.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-') {
+    for (idx, &raw_tok) in tokens.iter().enumerate() {
+        let tok = raw_tok.trim_matches(['"', '\'']);
+        if let Some(eq_val) = tok.strip_prefix("--resume=") {
+            let cand = eq_val.trim_matches(['"', '\'']);
+            if is_valid_cli_resume_id(cand) {
                 return Some(cand.to_string());
+            }
+        }
+        let is_flag =
+            matches!(tok, "--resume" | "-r") || (agent == AgentKind::Codex && tok == "resume");
+        if is_flag {
+            if let Some(next) = tokens.get(idx + 1) {
+                let cand = next.trim_matches(['"', '\'']);
+                if is_valid_cli_resume_id(cand) {
+                    return Some(cand.to_string());
+                }
             }
         }
     }
@@ -979,6 +993,35 @@ mod tests {
         assert_eq!(with_shells[3].tmux_target, "learning:0.0");
         assert_eq!(with_shells[3].agent, AgentKind::Shell);
         assert_eq!(with_shells[3].model.as_deref(), Some("zsh"));
+    }
+
+    #[test]
+    fn extracts_cli_resume_ids_across_codex_agy_and_claude() {
+        assert_eq!(
+            extract_cli_resume_id(
+                AgentKind::Agy,
+                "agy --resume c14115bb-a6cd-4f04-aa4d-88f06fc8259f --model gemini-4-carbon-high"
+            )
+            .as_deref(),
+            Some("c14115bb-a6cd-4f04-aa4d-88f06fc8259f")
+        );
+        assert_eq!(
+            extract_cli_resume_id(
+                AgentKind::Claude,
+                "claude --resume=caf24c63-6741-485f-93fd-9c64ea1e0e1a --dangerously-skip-permissions"
+            )
+            .as_deref(),
+            Some("caf24c63-6741-485f-93fd-9c64ea1e0e1a")
+        );
+        assert_eq!(
+            extract_cli_resume_id(
+                AgentKind::Codex,
+                "codex resume 01a1345f-9e02-7010-a51b-2e3dff9cdc24"
+            )
+            .as_deref(),
+            Some("01a1345f-9e02-7010-a51b-2e3dff9cdc24")
+        );
+        assert!(extract_cli_resume_id(AgentKind::Codex, "codex resume 01a1").is_none());
     }
 
     #[test]

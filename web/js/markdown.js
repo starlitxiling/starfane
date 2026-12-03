@@ -278,28 +278,72 @@ export function renderMarkdown(src) {
       const ordered = !!listMatch[3];
       const topList = h(ordered ? 'ol' : 'ul', { class: 'md-list' });
       let lastLi = null;
+      let lastActiveLi = null;
       let subList = null;
       let subOrdered = null;
+      const isNonListBlockLine = (ln) => (
+        /^\s*`{3,}/.test(ln)
+        || /^\s*(?:---+|\*\*\*+|___+|<hr\s*\/?>)\s*$/i.test(ln)
+        || /^\s*#{1,4}\s+/.test(ln)
+        || /^\s*>\s?/.test(ln)
+        || (ln.includes('|') && isTableSep(ln))
+      );
       while (i < lines.length) {
-        const m = lines[i].match(/^(\s*)(?:([-*+])|(\d+)\.)\s+(.*)$/);
-        if (!m) break;
-        const ind = m[1].length;
-        const isOrd = !!m[3];
-        if (ind >= baseIndent + 2 && lastLi) {
-          if (!subList || subOrdered !== isOrd) {
-            subList = h(isOrd ? 'ol' : 'ul', { class: 'md-list' });
-            subOrdered = isOrd;
-            lastLi.appendChild(subList);
+        if (!lines[i].trim()) {
+          let k = i + 1;
+          while (k < lines.length && !lines[k].trim()) k++;
+          if (k >= lines.length) break;
+          const peekM = lines[k].match(/^(\s*)(?:([-*+])|(\d+)\.)\s+(.*)$/);
+          if (peekM) {
+            const pInd = peekM[1].length;
+            const pOrd = !!peekM[3];
+            if ((pInd >= baseIndent + 2 && lastLi) || pOrd === ordered) {
+              i = k;
+              continue;
+            }
+          } else {
+            const pInd = lines[k].match(/^(\s*)/)[1].length;
+            if (lastActiveLi && pInd >= baseIndent + 2 && !isNonListBlockLine(lines[k])) {
+              i = k;
+              continue;
+            }
           }
-          subList.appendChild(h('li', null, renderInlineMd(m[4])));
-        } else if (isOrd === ordered) {
-          subList = null;
-          lastLi = h('li', null, renderInlineMd(m[4]));
-          topList.appendChild(lastLi);
-        } else {
           break;
         }
-        i++;
+        const m = lines[i].match(/^(\s*)(?:([-*+])|(\d+)\.)\s+(.*)$/);
+        if (m) {
+          const ind = m[1].length;
+          const isOrd = !!m[3];
+          if (ind >= baseIndent + 2 && lastLi) {
+            if (!subList || subOrdered !== isOrd) {
+              subList = h(isOrd ? 'ol' : 'ul', { class: 'md-list' });
+              subOrdered = isOrd;
+              lastLi.appendChild(subList);
+            }
+            const subLi = h('li', null, renderInlineMd(m[4]));
+            subList.appendChild(subLi);
+            lastActiveLi = subLi;
+          } else if (isOrd === ordered) {
+            subList = null;
+            lastLi = h('li', null, renderInlineMd(m[4]));
+            topList.appendChild(lastLi);
+            lastActiveLi = lastLi;
+          } else {
+            break;
+          }
+          i++;
+          continue;
+        }
+        const contIndent = lines[i].match(/^(\s*)/)[1].length;
+        if (lastActiveLi && contIndent >= baseIndent + 2 && !isNonListBlockLine(lines[i])) {
+          lastActiveLi.appendChild(h('br'));
+          for (const nd of renderInlineMd(lines[i].trim())) {
+            lastActiveLi.appendChild(typeof nd === 'string' ? document.createTextNode(nd) : nd);
+          }
+          i++;
+          continue;
+        }
+        break;
       }
       root.appendChild(topList);
       continue;

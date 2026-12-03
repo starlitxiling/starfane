@@ -10,6 +10,7 @@ use std::process::Command;
 
 pub const MAX_PREVIEW_TEXT_BYTES: usize = 2 * 1024 * 1024;
 pub const MAX_DIRECT_MEDIA_BYTES: u64 = 64 * 1024 * 1024;
+pub const MAX_REMOTE_TRANSFER_BYTES: u64 = 16 * 1024 * 1024;
 pub const MAX_RANGE_SLICE_BYTES: u64 = 4 * 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -33,6 +34,8 @@ pub struct LocalFileOptionsResponse {
     pub host_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host_display_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ssh_target: Option<String>,
     pub path: String,
     pub name: String,
     pub is_dir: bool,
@@ -46,6 +49,16 @@ pub struct LocalFileOptionsResponse {
     pub view_url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub download_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vscode_remote_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor_remote_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub synced_local_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub synced_options: Vec<LocalOpenOption>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_note: Option<String>,
     #[serde(default)]
     pub options: Vec<LocalOpenOption>,
 }
@@ -257,6 +270,14 @@ pub fn resolve_allowed_local_path(
 }
 
 pub fn classify_path(path: &Path, is_dir: bool) -> (FileCategory, &'static str) {
+    classify_path_with_sample(path, is_dir, None)
+}
+
+pub fn classify_path_with_sample(
+    path: &Path,
+    is_dir: bool,
+    sample: Option<&[u8]>,
+) -> (FileCategory, &'static str) {
     if is_dir {
         return (FileCategory::Dir, "text/html; charset=utf-8");
     }
@@ -265,6 +286,10 @@ pub fn classify_path(path: &Path, is_dir: bool) -> (FileCategory, &'static str) 
         .and_then(|e| e.to_str())
         .map(str::to_ascii_lowercase)
         .unwrap_or_default();
+    let sample_is_text = || match sample {
+        Some(bytes) => bytes_look_like_utf8_text(bytes),
+        None => looks_like_utf8_text(path),
+    };
     match ext.as_str() {
         "png" => (FileCategory::Image, "image/png"),
         "jpg" | "jpeg" => (FileCategory::Image, "image/jpeg"),
@@ -305,7 +330,7 @@ pub fn classify_path(path: &Path, is_dir: bool) -> (FileCategory, &'static str) 
                     | ".gitignore"
                     | ".env"
                     | ".dockerignore"
-            ) || looks_like_utf8_text(path)
+            ) || sample_is_text()
             {
                 (FileCategory::CodeOrText, "text/html; charset=utf-8")
             } else {
@@ -313,13 +338,24 @@ pub fn classify_path(path: &Path, is_dir: bool) -> (FileCategory, &'static str) 
             }
         }
         _ => {
-            if looks_like_utf8_text(path) {
+            if sample_is_text() {
                 (FileCategory::CodeOrText, "text/html; charset=utf-8")
             } else {
                 (FileCategory::Binary, "application/octet-stream")
             }
         }
     }
+}
+
+fn bytes_look_like_utf8_text(slice: &[u8]) -> bool {
+    if slice.is_empty() {
+        return true;
+    }
+    let head = &slice[..slice.len().min(2048)];
+    if head.contains(&0) {
+        return false;
+    }
+    std::str::from_utf8(head).is_ok()
 }
 
 fn looks_like_utf8_text(path: &Path) -> bool {
@@ -330,14 +366,7 @@ fn looks_like_utf8_text(path: &Path) -> bool {
     let Ok(n) = f.read(&mut buf) else {
         return false;
     };
-    if n == 0 {
-        return true;
-    }
-    let slice = &buf[..n];
-    if slice.contains(&0) {
-        return false;
-    }
-    std::str::from_utf8(slice).is_ok()
+    bytes_look_like_utf8_text(&buf[..n])
 }
 
 struct AppCandidate {
@@ -783,7 +812,8 @@ pub fn build_preview_response(
                 .map_err(|e| ApiError::internal(format!("read {}: {e}", canon.display())))?;
             let truncated = total_len > MAX_PREVIEW_TEXT_BYTES as u64;
             let text = String::from_utf8_lossy(&buf);
-            let html = render_text_preview_html(canon, &text, line_start, line_end, truncated);
+            let html =
+                render_text_preview_html(canon, &text, line_start, line_end, truncated, None, None);
             Ok(PreviewHttpPayload::Bytes {
                 status: 200,
                 content_type: "text/html; charset=utf-8",
@@ -929,10 +959,20 @@ fn render_text_preview_html(
     line_start: Option<u32>,
     line_end: Option<u32>,
     truncated: bool,
+    session_id: Option<&str>,
+    host_badge: Option<&str>,
 ) -> String {
     let name = canon.file_name().and_then(|n| n.to_str()).unwrap_or("file");
     let full_path = canon.display().to_string();
     let enc_path = encode_uri_component(&full_path);
+    let sid_q = session_id
+        .filter(|s| !s.is_empty())
+        .map(|id| format!("&session_id={}", encode_uri_component(id)))
+        .unwrap_or_default();
+    let host_prefix = host_badge
+        .filter(|h| !h.is_empty())
+        .map(|h| format!("[{}] ", escape_html(h)))
+        .unwrap_or_default();
     let mut rows = String::new();
     for (idx, line) in text.split('\n').enumerate() {
         let ln = (idx + 1) as u32;
@@ -957,18 +997,18 @@ fn render_text_preview_html(
         String::new()
     };
     format!(
-        "<!doctype html><html lang=\"zh-CN\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>{}</title><style>{PREVIEW_STYLE}</style></head><body><header class=\"hdr\"><div><div class=\"title\">{}</div><div class=\"path\">{}</div></div><a class=\"btn\" href=\"/api/files/view?path={}&download=1\">⬇ 下载原文</a></header>{note}<table><tbody>{rows}</tbody></table></body></html>",
+        "<!doctype html><html lang=\"zh-CN\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>{}</title><style>{PREVIEW_STYLE}</style></head><body><header class=\"hdr\"><div><div class=\"title\">{}{}</div><div class=\"path\">{}</div></div><a class=\"btn\" href=\"/api/files/view?path={}&download=1{}\">⬇ 下载原文</a></header>{note}<table><tbody>{rows}</tbody></table></body></html>",
         escape_html(name),
+        host_prefix,
         escape_html(name),
         escape_html(&full_path),
         escape_html(&enc_path),
+        escape_html(&sid_q),
     )
 }
 
 fn render_directory_html(canon: &Path) -> Result<String, ApiError> {
-    let name = canon.file_name().and_then(|n| n.to_str()).unwrap_or("/");
-    let full_path = canon.display().to_string();
-    let mut entries: Vec<(bool, String, PathBuf, u64)> = Vec::new();
+    let mut entries: Vec<(bool, String, String, u64)> = Vec::new();
     let rd = std::fs::read_dir(canon)
         .map_err(|e| ApiError::internal(format!("read_dir {}: {e}", canon.display())))?;
     for entry in rd.flatten().take(500) {
@@ -977,32 +1017,138 @@ fn render_directory_html(canon: &Path) -> Result<String, ApiError> {
         let is_dir = meta.as_ref().is_some_and(|m| m.is_dir());
         let size = meta.as_ref().map(|m| m.len()).unwrap_or(0);
         let nm = entry.file_name().to_string_lossy().into_owned();
-        entries.push((is_dir, nm, p, size));
+        entries.push((is_dir, nm, p.to_string_lossy().into_owned(), size));
     }
     entries.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    Ok(render_directory_entries_html(
+        &canon.display().to_string(),
+        &entries,
+        None,
+        None,
+    ))
+}
 
+fn render_directory_entries_html(
+    full_path: &str,
+    entries: &[(bool, String, String, u64)],
+    session_id: Option<&str>,
+    host_badge: Option<&str>,
+) -> String {
+    let name = Path::new(full_path)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|n| !n.is_empty())
+        .unwrap_or("/");
+    let sid_q = session_id
+        .filter(|s| !s.is_empty())
+        .map(|id| format!("&session_id={}", encode_uri_component(id)))
+        .unwrap_or_default();
+    let host_prefix = host_badge
+        .filter(|h| !h.is_empty())
+        .map(|h| format!("[{}] ", escape_html(h)))
+        .unwrap_or_default();
     let mut items = String::new();
     for (is_dir, nm, p, size) in entries {
-        let enc = encode_uri_component(&p.to_string_lossy());
-        let icon = if is_dir { "📁" } else { "📄" };
-        let label = if is_dir { format!("{nm}/") } else { nm };
-        let sz = if is_dir {
+        let enc = encode_uri_component(p);
+        let icon = if *is_dir { "📁" } else { "📄" };
+        let label = if *is_dir {
+            format!("{nm}/")
+        } else {
+            nm.clone()
+        };
+        let sz = if *is_dir {
             "目录".to_string()
         } else {
             format!("{size} B")
         };
         items.push_str(&format!(
-            "<li><span>{icon} <a href=\"/api/files/view?path={}\">{}</a></span><span class=\"path\">{sz}</span></li>\n",
+            "<li><span>{icon} <a href=\"/api/files/view?path={}{}\">{}</a></span><span class=\"path\">{sz}</span></li>\n",
             escape_html(&enc),
+            escape_html(&sid_q),
             escape_html(&label)
         ));
     }
-    Ok(format!(
-        "<!doctype html><html lang=\"zh-CN\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>{}</title><style>{PREVIEW_STYLE}</style></head><body><header class=\"hdr\"><div><div class=\"title\">📁 {}</div><div class=\"path\">{}</div></div></header><ul class=\"dir\">{items}</ul></body></html>",
+    format!(
+        "<!doctype html><html lang=\"zh-CN\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>{}</title><style>{PREVIEW_STYLE}</style></head><body><header class=\"hdr\"><div><div class=\"title\">📁 {}{}</div><div class=\"path\">{}</div></div></header><ul class=\"dir\">{items}</ul></body></html>",
         escape_html(name),
+        host_prefix,
         escape_html(name),
-        escape_html(&full_path),
-    ))
+        escape_html(full_path),
+    )
+}
+
+fn encode_ssh_remote_authority(ssh_target: &str) -> String {
+    let mut out = String::with_capacity(ssh_target.len());
+    for &b in ssh_target.trim().as_bytes() {
+        if matches!(
+            b,
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'@'
+        ) {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+pub fn build_remote_ide_urls(
+    ssh_target: &str,
+    remote_path: &str,
+    is_dir: bool,
+    line_start: Option<u32>,
+) -> Option<(String, String)> {
+    let trimmed = ssh_target.trim();
+    if trimmed.is_empty() || !remote_path.starts_with('/') {
+        return None;
+    }
+    let auth = encode_ssh_remote_authority(trimmed);
+    let enc_path = encode_uri_component(remote_path);
+    let loc_suffix = if !is_dir {
+        line_start.map(|ls| format!(":{ls}:1")).unwrap_or_default()
+    } else {
+        String::new()
+    };
+    let vscode = format!("vscode://vscode-remote/ssh-remote+{auth}{enc_path}{loc_suffix}");
+    let cursor = format!("cursor://vscode-remote/ssh-remote+{auth}{enc_path}{loc_suffix}");
+    Some((vscode, cursor))
+}
+
+fn find_synced_local_candidate(
+    syncs: &[crate::sync::ManagedSyncRecord],
+    host_id: &str,
+    ssh_target: Option<&str>,
+    remote_path: &str,
+) -> Option<(PathBuf, Vec<PathBuf>)> {
+    let clean_remote = remote_path.trim_end_matches('/');
+    if clean_remote.is_empty() {
+        return None;
+    }
+    let mut extra_roots = Vec::new();
+    let mut matched_candidate: Option<PathBuf> = None;
+    for rec in syncs {
+        let host_ok = rec.host_id.as_str() == host_id
+            || ssh_target.is_some_and(|t| !t.is_empty() && rec.ssh_target.trim() == t.trim());
+        if !host_ok {
+            continue;
+        }
+        let r_root = rec.remote_path.trim().trim_end_matches('/');
+        let l_root = rec.local_path.trim().trim_end_matches('/');
+        if r_root.is_empty() || l_root.is_empty() {
+            continue;
+        }
+        extra_roots.push(PathBuf::from(l_root));
+        if matched_candidate.is_none() {
+            if clean_remote == r_root {
+                matched_candidate = Some(PathBuf::from(l_root));
+            } else if let Some(rel) = clean_remote.strip_prefix(r_root) {
+                if let Some(rel_clean) = rel.strip_prefix('/') {
+                    matched_candidate = Some(Path::new(l_root).join(rel_clean));
+                }
+            }
+        }
+    }
+    matched_candidate.map(|c| (c, extra_roots))
 }
 
 impl Core {
@@ -1022,29 +1168,7 @@ impl Core {
         let session = self.session_for_file(session_id);
         if let Some(ref s) = session {
             if !s.is_local_host() {
-                let parsed = parse_local_file_ref(raw_path)?;
-                let path_str = parsed.path.to_string_lossy().into_owned();
-                let name = parsed
-                    .path
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .filter(|n| !n.is_empty())
-                    .unwrap_or(&path_str)
-                    .to_string();
-                return Ok(LocalFileOptionsResponse {
-                    is_remote: true,
-                    host_id: Some(s.effective_host_id().to_string()),
-                    host_display_name: s.host_display_name.clone(),
-                    path: path_str,
-                    name,
-                    is_dir: false,
-                    line_start: parsed.line_start,
-                    line_end: parsed.line_end,
-                    preview_kind: None,
-                    view_url: None,
-                    download_url: None,
-                    options: Vec::new(),
-                });
+                return self.remote_file_options(s, raw_path).await;
             }
         }
 
@@ -1091,6 +1215,7 @@ impl Core {
                 is_remote: false,
                 host_id: None,
                 host_display_name: None,
+                ssh_target: None,
                 path: path_str,
                 name,
                 is_dir,
@@ -1099,6 +1224,11 @@ impl Core {
                 preview_kind: Some(cat.as_str().to_string()),
                 view_url,
                 download_url,
+                vscode_remote_url: None,
+                cursor_remote_url: None,
+                synced_local_path: None,
+                synced_options: Vec::new(),
+                remote_note: None,
                 options,
             })
         })
@@ -1113,20 +1243,39 @@ impl Core {
         session_id: Option<&str>,
     ) -> Result<(), ApiError> {
         let session = self.session_for_file(session_id);
+        let mut extra_roots: Vec<PathBuf> = Vec::new();
+        let mut local_session_ctx = session.clone();
         if let Some(ref s) = session {
             if !s.is_local_host() {
-                return Err(ApiError::bad_request(format!(
-                    "session {} runs on remote host {}; local desktop open is unavailable",
-                    s.session_id,
-                    s.effective_host_id()
-                )));
+                let hid_str = s.effective_host_id().to_string();
+                let ssh_target = self.resolve_host_ssh_target(&hid_str);
+                let syncs: Vec<_> = lock(&self.inner.state).syncs.values().cloned().collect();
+                for rec in &syncs {
+                    let host_ok = rec.host_id.as_str() == hid_str
+                        || ssh_target
+                            .as_deref()
+                            .is_some_and(|t| !t.is_empty() && rec.ssh_target.trim() == t.trim());
+                    if host_ok {
+                        let l_root = rec.local_path.trim().trim_end_matches('/');
+                        if !l_root.is_empty() {
+                            extra_roots.push(PathBuf::from(l_root));
+                        }
+                    }
+                }
+                if extra_roots.is_empty() {
+                    return Err(ApiError::bad_request(format!(
+                        "session {} runs on remote host {}; local desktop open requires a synced local mirror",
+                        s.session_id, hid_str
+                    )));
+                }
+                local_session_ctx = None;
             }
         }
         let raw_owned = raw_path.to_string();
         let app_owned = app_id.to_string();
         tokio::task::spawn_blocking(move || {
             let (canon, line_start, _) =
-                resolve_allowed_local_path(&raw_owned, session.as_ref(), &[])?;
+                resolve_allowed_local_path(&raw_owned, local_session_ctx.as_ref(), &extra_roots)?;
             open_local_path_with_app(&canon, &app_owned, line_start)
         })
         .await
@@ -1145,13 +1294,9 @@ impl Core {
         let session = self.session_for_file(session_id);
         if let Some(ref s) = session {
             if !s.is_local_host() {
-                return Err(ApiError::new(
-                    ErrorCode::Conflict,
-                    format!(
-                        "remote host {} file preview is not supported in local file viewer yet",
-                        s.effective_host_id()
-                    ),
-                ));
+                return self
+                    .preview_remote_file(s, raw_path, line, end, download, range_header.as_deref())
+                    .await;
             }
         }
         let raw_owned = raw_path.to_string();
@@ -1164,6 +1309,429 @@ impl Core {
         })
         .await
         .map_err(|e| ApiError::internal(format!("file preview task join: {e}")))?
+    }
+
+    fn remote_extra_roots(s: &SessionRecord) -> Vec<String> {
+        let mut roots = Vec::new();
+        if let Some(ref cwd) = s.cwd {
+            if !cwd.trim().is_empty() {
+                roots.push(cwd.trim().to_string());
+            }
+        }
+        if let Some(ref gr) = s.git_root {
+            if !gr.trim().is_empty() && !roots.iter().any(|r| r == gr.trim()) {
+                roots.push(gr.trim().to_string());
+            }
+        }
+        roots
+    }
+
+    fn resolve_host_ssh_target(&self, host_id: &str) -> Option<String> {
+        let hid = starfane_proto::HostId::new(host_id);
+        if let Some(p) = self.inner.remote_nodes.get(&hid) {
+            if let Some(t) = p.ssh_target_hint() {
+                if !t.trim().is_empty() {
+                    return Some(t.trim().to_string());
+                }
+            }
+        }
+        self.inner
+            .cfg
+            .nodes
+            .iter()
+            .find(|n| n.id == host_id && !n.ssh_target.trim().is_empty())
+            .map(|n| n.ssh_target.trim().to_string())
+    }
+
+    async fn remote_file_options(
+        &self,
+        s: &SessionRecord,
+        raw_path: &str,
+    ) -> Result<LocalFileOptionsResponse, ApiError> {
+        let parsed = parse_local_file_ref(raw_path)?;
+        let raw_str = parsed.path.to_string_lossy().into_owned();
+        let hid_str = s.effective_host_id().to_string();
+        let hid = starfane_proto::HostId::new(&hid_str);
+        let ssh_target = self.resolve_host_ssh_target(&hid_str);
+        let roots = Self::remote_extra_roots(s);
+
+        let mut eff_path = raw_str.clone();
+        let mut is_dir = false;
+        let mut preview_kind: Option<String> = None;
+        let mut view_url: Option<String> = None;
+        let mut download_url: Option<String> = None;
+        let mut remote_note: Option<String> = None;
+
+        if let Some(provider) = self.inner.remote_nodes.get(&hid).cloned() {
+            match provider
+                .read_remote_file(&raw_str, &roots, 0, 512, false)
+                .await
+            {
+                Ok(stat) => {
+                    if !stat.canonical_path.is_empty() {
+                        eff_path = stat.canonical_path;
+                    }
+                    is_dir = stat.is_dir;
+                    let (cat, _) =
+                        classify_path_with_sample(Path::new(&eff_path), is_dir, Some(&stat.data));
+                    preview_kind = Some(cat.as_str().to_string());
+
+                    let enc_path = encode_uri_component(&eff_path);
+                    let sid_q = format!(
+                        "&session_id={}",
+                        encode_uri_component(s.session_id.as_str())
+                    );
+                    let mut line_q = String::new();
+                    let mut frag = String::new();
+                    if let Some(ls) = parsed.line_start {
+                        line_q.push_str(&format!("&line={ls}"));
+                        if let Some(le) = parsed.line_end.filter(|&e| e != ls) {
+                            line_q.push_str(&format!("&end={le}"));
+                        }
+                        frag = format!("#L{ls}");
+                    }
+                    if cat.supports_new_tab_preview() {
+                        view_url = Some(format!(
+                            "/api/files/view?path={enc_path}{line_q}{sid_q}{frag}"
+                        ));
+                    }
+                    if !is_dir && stat.total_size <= MAX_REMOTE_TRANSFER_BYTES {
+                        download_url =
+                            Some(format!("/api/files/view?path={enc_path}&download=1{sid_q}"));
+                    } else if !is_dir {
+                        remote_note = Some(format!(
+                            "远端文件较大（{} MiB），建议通过 Remote-SSH 或复制 scp 命令下载",
+                            stat.total_size / (1024 * 1024)
+                        ));
+                    }
+                }
+                Err(e) if e.code == ErrorCode::GateRejected => {
+                    return Err(e);
+                }
+                Err(e) if e.code == ErrorCode::NotFound => {
+                    remote_note = Some(
+                        "远端路径当前不存在或尚未落盘，仍可复制路径或在 Remote-SSH 中打开"
+                            .to_string(),
+                    );
+                }
+                Err(e) if e.code == ErrorCode::Conflict => {
+                    remote_note = Some(
+                        "该远端节点暂不支持在线流式预览，可使用 Remote-SSH 或复制路径".to_string(),
+                    );
+                }
+                Err(e) => {
+                    remote_note = Some(format!(
+                        "远端探测暂不可用（{}），仍可使用下方打开/复制方式",
+                        e.message
+                    ));
+                }
+            }
+        }
+
+        let (vscode_remote_url, cursor_remote_url) = ssh_target
+            .as_deref()
+            .and_then(|t| build_remote_ide_urls(t, &eff_path, is_dir, parsed.line_start))
+            .map(|(v, c)| (Some(v), Some(c)))
+            .unwrap_or((None, None));
+
+        let syncs: Vec<_> = lock(&self.inner.state).syncs.values().cloned().collect();
+        let (synced_local_path, synced_options) = if let Some((cand, extra)) =
+            find_synced_local_candidate(&syncs, &hid_str, ssh_target.as_deref(), &eff_path)
+        {
+            let cand_str = cand.to_string_lossy().into_owned();
+            tokio::task::spawn_blocking(move || {
+                match resolve_allowed_local_path(&cand_str, None, &extra) {
+                    Ok((local_canon, _, _)) => {
+                        let (_, opts) = detect_open_options(&local_canon, local_canon.is_dir());
+                        (Some(local_canon.to_string_lossy().into_owned()), opts)
+                    }
+                    Err(_) => (None, Vec::new()),
+                }
+            })
+            .await
+            .unwrap_or((None, Vec::new()))
+        } else {
+            (None, Vec::new())
+        };
+
+        let name = Path::new(&eff_path)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .filter(|n| !n.is_empty())
+            .unwrap_or(&eff_path)
+            .to_string();
+
+        Ok(LocalFileOptionsResponse {
+            is_remote: true,
+            host_id: Some(hid_str),
+            host_display_name: s.host_display_name.clone(),
+            ssh_target,
+            path: eff_path,
+            name,
+            is_dir,
+            line_start: parsed.line_start,
+            line_end: parsed.line_end,
+            preview_kind,
+            view_url,
+            download_url,
+            vscode_remote_url,
+            cursor_remote_url,
+            synced_local_path,
+            synced_options,
+            remote_note,
+            options: Vec::new(),
+        })
+    }
+
+    async fn preview_remote_file(
+        &self,
+        s: &SessionRecord,
+        raw_path: &str,
+        line: Option<u32>,
+        end: Option<u32>,
+        download: bool,
+        range_header: Option<&str>,
+    ) -> Result<PreviewHttpPayload, ApiError> {
+        let parsed = parse_local_file_ref(raw_path)?;
+        let raw_str = parsed.path.to_string_lossy().into_owned();
+        let eff_s = line.or(parsed.line_start);
+        let eff_e = end.or(parsed.line_end).or(eff_s);
+        let hid_str = s.effective_host_id().to_string();
+        let hid = starfane_proto::HostId::new(&hid_str);
+        let provider = self
+            .inner
+            .remote_nodes
+            .get(&hid)
+            .cloned()
+            .ok_or_else(|| ApiError::not_found(format!("unknown remote host {hid_str}")))?;
+        let roots = Self::remote_extra_roots(s);
+        let host_badge = s.host_display_name.as_deref().unwrap_or(&hid_str);
+        let sid_str = s.session_id.as_str();
+
+        // Fast 1-round-trip path for non-download known text/code/markdown files without Range header.
+        let ext_cat = classify_path_with_sample(&parsed.path, false, Some(b"a")).0;
+        let is_known_ext_text = parsed.path.extension().is_some()
+            && matches!(ext_cat, FileCategory::Markdown | FileCategory::CodeOrText);
+        if !download && range_header.is_none() && is_known_ext_text {
+            let read = provider
+                .read_remote_file(&raw_str, &roots, 0, MAX_PREVIEW_TEXT_BYTES, true)
+                .await?;
+            if read.is_dir {
+                let entries: Vec<(bool, String, String, u64)> = read
+                    .entries
+                    .into_iter()
+                    .map(|e| (e.is_dir, e.name, e.path, e.size))
+                    .collect();
+                let html = render_directory_entries_html(
+                    &read.canonical_path,
+                    &entries,
+                    Some(sid_str),
+                    Some(host_badge),
+                );
+                return Ok(PreviewHttpPayload::Bytes {
+                    status: 200,
+                    content_type: "text/html; charset=utf-8",
+                    csp: Some("default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'self'"),
+                    content_disposition: None,
+                    accept_ranges: false,
+                    content_range: None,
+                    body: html.into_bytes(),
+                });
+            }
+            let truncated = read.total_size > MAX_PREVIEW_TEXT_BYTES as u64;
+            let text = String::from_utf8_lossy(&read.data);
+            let html = render_text_preview_html(
+                Path::new(&read.canonical_path),
+                &text,
+                eff_s,
+                eff_e,
+                truncated,
+                Some(sid_str),
+                Some(host_badge),
+            );
+            return Ok(PreviewHttpPayload::Bytes {
+                status: 200,
+                content_type: "text/html; charset=utf-8",
+                csp: Some("default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'self'"),
+                content_disposition: None,
+                accept_ranges: false,
+                content_range: None,
+                body: html.into_bytes(),
+            });
+        }
+
+        // Probe metadata (+ directory entries or 512B sample).
+        let stat = provider
+            .read_remote_file(&raw_str, &roots, 0, 512, true)
+            .await?;
+        if stat.is_dir {
+            let entries: Vec<(bool, String, String, u64)> = stat
+                .entries
+                .into_iter()
+                .map(|e| (e.is_dir, e.name, e.path, e.size))
+                .collect();
+            let html = render_directory_entries_html(
+                &stat.canonical_path,
+                &entries,
+                Some(sid_str),
+                Some(host_badge),
+            );
+            return Ok(PreviewHttpPayload::Bytes {
+                status: 200,
+                content_type: "text/html; charset=utf-8",
+                csp: Some("default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'self'"),
+                content_disposition: None,
+                accept_ranges: false,
+                content_range: None,
+                body: html.into_bytes(),
+            });
+        }
+
+        let canon_path = Path::new(&stat.canonical_path);
+        let (cat, mime) = classify_path_with_sample(canon_path, false, Some(&stat.data));
+        let total_len = stat.total_size;
+        let file_name = canon_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("file");
+
+        if let Some(rng) = range_header {
+            if total_len == 0 {
+                return Ok(PreviewHttpPayload::RangeNotSatisfiable { total_len: 0 });
+            }
+            let Some((start, end_byte)) = parse_http_range(rng, total_len) else {
+                return Ok(PreviewHttpPayload::RangeNotSatisfiable { total_len });
+            };
+            let slice_len = (end_byte - start + 1).min(MAX_RANGE_SLICE_BYTES) as usize;
+            let slice_read = provider
+                .read_remote_file(&stat.canonical_path, &roots, start, slice_len, false)
+                .await?;
+            let actual_len = slice_read.data.len();
+            if actual_len == 0 {
+                return Ok(PreviewHttpPayload::RangeNotSatisfiable { total_len });
+            }
+            let actual_end = start + (actual_len as u64) - 1;
+            let eff_mime = if download || cat == FileCategory::Binary {
+                "application/octet-stream"
+            } else {
+                mime
+            };
+            return Ok(PreviewHttpPayload::Bytes {
+                status: 206,
+                content_type: eff_mime,
+                csp: None,
+                content_disposition: None,
+                accept_ranges: true,
+                content_range: Some(format!("bytes {start}-{actual_end}/{total_len}")),
+                body: slice_read.data,
+            });
+        }
+
+        if download || cat == FileCategory::Binary {
+            if total_len > MAX_REMOTE_TRANSFER_BYTES {
+                return Err(ApiError::bad_request(format!(
+                    "远端文件较大（{} MiB），请复制 scp 命令拉取到本地查看",
+                    total_len / (1024 * 1024)
+                )));
+            }
+            let bytes = if total_len <= stat.data.len() as u64 {
+                stat.data
+            } else {
+                provider
+                    .read_remote_file(&stat.canonical_path, &roots, 0, total_len as usize, false)
+                    .await?
+                    .data
+            };
+            let disp = format!(
+                "attachment; filename=\"{}\"",
+                sanitize_header_filename(file_name)
+            );
+            return Ok(PreviewHttpPayload::Bytes {
+                status: 200,
+                content_type: "application/octet-stream",
+                csp: None,
+                content_disposition: Some(disp),
+                accept_ranges: true,
+                content_range: None,
+                body: bytes,
+            });
+        }
+
+        match cat {
+            FileCategory::Image | FileCategory::Video | FileCategory::Audio | FileCategory::Pdf => {
+                if total_len > MAX_REMOTE_TRANSFER_BYTES {
+                    let slice_len = MAX_RANGE_SLICE_BYTES as usize;
+                    let slice_read = provider
+                        .read_remote_file(&stat.canonical_path, &roots, 0, slice_len, false)
+                        .await?;
+                    let actual_end = (slice_read.data.len() as u64).saturating_sub(1);
+                    return Ok(PreviewHttpPayload::Bytes {
+                        status: 206,
+                        content_type: mime,
+                        csp: None,
+                        content_disposition: None,
+                        accept_ranges: true,
+                        content_range: Some(format!("bytes 0-{actual_end}/{total_len}")),
+                        body: slice_read.data,
+                    });
+                }
+                let bytes = if total_len <= stat.data.len() as u64 {
+                    stat.data
+                } else {
+                    provider
+                        .read_remote_file(
+                            &stat.canonical_path,
+                            &roots,
+                            0,
+                            total_len as usize,
+                            false,
+                        )
+                        .await?
+                        .data
+                };
+                Ok(PreviewHttpPayload::Bytes {
+                    status: 200,
+                    content_type: mime,
+                    csp: None,
+                    content_disposition: None,
+                    accept_ranges: true,
+                    content_range: None,
+                    body: bytes,
+                })
+            }
+            FileCategory::Markdown | FileCategory::CodeOrText => {
+                let want = (total_len as usize).min(MAX_PREVIEW_TEXT_BYTES);
+                let bytes = if want <= stat.data.len() {
+                    stat.data[..want].to_vec()
+                } else {
+                    provider
+                        .read_remote_file(&stat.canonical_path, &roots, 0, want, false)
+                        .await?
+                        .data
+                };
+                let truncated = total_len > MAX_PREVIEW_TEXT_BYTES as u64;
+                let text = String::from_utf8_lossy(&bytes);
+                let html = render_text_preview_html(
+                    canon_path,
+                    &text,
+                    eff_s,
+                    eff_e,
+                    truncated,
+                    Some(sid_str),
+                    Some(host_badge),
+                );
+                Ok(PreviewHttpPayload::Bytes {
+                    status: 200,
+                    content_type: "text/html; charset=utf-8",
+                    csp: Some("default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'self'"),
+                    content_disposition: None,
+                    accept_ranges: false,
+                    content_range: None,
+                    body: html.into_bytes(),
+                })
+            }
+            FileCategory::Dir | FileCategory::Binary => unreachable!(),
+        }
     }
 }
 
@@ -1243,5 +1811,62 @@ mod tests {
         assert_eq!(parse_http_range("bytes=500-600", 500), None);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn builds_remote_ide_urls_and_resolves_synced_local_mirrors() {
+        let (vs, cur) = build_remote_ide_urls(
+            "xiling@mac-xiling",
+            "/Users/xiling/Work/my repo/src/main.rs",
+            false,
+            Some(42),
+        )
+        .unwrap();
+        assert_eq!(
+            vs,
+            "vscode://vscode-remote/ssh-remote+xiling@mac-xiling/Users/xiling/Work/my%20repo/src/main.rs:42:1"
+        );
+        assert_eq!(
+            cur,
+            "cursor://vscode-remote/ssh-remote+xiling@mac-xiling/Users/xiling/Work/my%20repo/src/main.rs:42:1"
+        );
+
+        let (vs_dir, _) =
+            build_remote_ide_urls("mac-xiling", "/Users/xiling/Work/IELTS", true, Some(10))
+                .unwrap();
+        assert_eq!(
+            vs_dir,
+            "vscode://vscode-remote/ssh-remote+mac-xiling/Users/xiling/Work/IELTS"
+        );
+
+        let sync_rec = crate::sync::ManagedSyncRecord {
+            id: "sync-1".into(),
+            session_id: SessionId::new("mac-xiling:s1"),
+            host_id: starfane_proto::HostId::new("mac-xiling"),
+            ssh_target: "mac-xiling".into(),
+            local_path: "/Users/wujie/mirrors/IELTS".into(),
+            remote_path: "/Users/xiling/Work/IELTS".into(),
+            created_ms: 1,
+            paused_by_suspend: false,
+        };
+        let (cand, roots) = find_synced_local_candidate(
+            std::slice::from_ref(&sync_rec),
+            "mac-xiling",
+            Some("mac-xiling"),
+            "/Users/xiling/Work/IELTS/web/server.mjs",
+        )
+        .unwrap();
+        assert_eq!(
+            cand,
+            PathBuf::from("/Users/wujie/mirrors/IELTS/web/server.mjs")
+        );
+        assert_eq!(roots, vec![PathBuf::from("/Users/wujie/mirrors/IELTS")]);
+        assert!(find_synced_local_candidate(
+            std::slice::from_ref(&sync_rec),
+            "mac-xiling",
+            Some("mac-xiling"),
+            "/Users/xiling/Work/IELTS_other/a.txt",
+        )
+        .is_none());
     }
 }

@@ -1920,7 +1920,10 @@ impl Core {
                     .strip_prefix(&format!("{}:", hid.as_str()))
                     .map(SessionId::new)
                     .unwrap_or_else(|| sid.clone());
-                match provider.fetch_transcript(&remote_sid, &query).await {
+                match provider
+                    .fetch_transcript_with_hint(&remote_sid, &query, Some(&session))
+                    .await
+                {
                     Ok(resp) => resp,
                     Err(e) if e.code == starfane_proto::ErrorCode::NotFound => {
                         TranscriptResponse::none(session.metrics.clone())

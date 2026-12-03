@@ -4299,17 +4299,45 @@ exit 1
             id::now_ms()
         ));
         let ws = root.join("ws");
+        let remote_home = root.join("remote-home");
+        let remote_ws = remote_home.join("Work/IELTS");
         tokio::fs::create_dir_all(&ws).await.unwrap();
+        tokio::fs::create_dir_all(&remote_ws).await.unwrap();
         let sample = ws.join("notes.md");
         tokio::fs::write(&sample, "# Hello\nLine two <tag>\n")
             .await
             .unwrap();
+        let remote_sample = remote_ws.join("server.py");
+        tokio::fs::write(&remote_sample, "import os\nprint('<remote>')\n")
+            .await
+            .unwrap();
+
+        let fake_ssh = root.join("fake-ssh.sh");
+        let ssh_script = format!(
+            "#!/bin/sh\nif [ \"$1\" = \"-O\" ] && [ \"$2\" = \"exit\" ]; then exit 0; fi\nwhile [ \"$#\" -gt 0 ]; do\n  if [ \"$1\" = \"--\" ]; then shift; break; fi\n  shift\ndone\nexport HOME=\"{}\"\nexec /bin/sh -c \"$1\"\n",
+            remote_home.display()
+        );
+        tokio::fs::write(&fake_ssh, ssh_script).await.unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&fake_ssh, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
 
         let mut cfg = crate::config::StarfaneConfig::default();
         cfg.paths.tmux = "/usr/bin/false".into();
         cfg.paths.agy = "/usr/bin/false".into();
         cfg.zellij.enabled = false;
         cfg.web.auth_enabled = false;
+        cfg.nodes = vec![crate::config::NodeConfig {
+            id: "mac-xiling".into(),
+            display_name: Some("mac-xiling".into()),
+            kind: crate::config::NodeKindConfig::Ssh,
+            enabled: true,
+            ssh_target: "xiling@mac-xiling".into(),
+            ssh_bin: fake_ssh.to_string_lossy().into_owned(),
+            ..crate::config::NodeConfig::default()
+        }];
         let core = Core::new(&crate::DaemonConfig {
             state_dir: root.join("state"),
             socket: root.join("state/starfaned.sock"),
@@ -4318,6 +4346,20 @@ exit 1
             foreground: true,
         })
         .unwrap();
+
+        let mut rem_sess = mk_sync_test_session(
+            "tmux-%46",
+            Some("mac-xiling"),
+            &remote_ws.display().to_string(),
+            SessionState::Idle,
+            false,
+        );
+        rem_sess.host_display_name = Some("mac-xiling".into());
+        {
+            let mut st = crate::core::lock(&core.inner.state);
+            st.sessions
+                .insert(rem_sess.session_id.clone(), rem_sess.clone());
+        }
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -4400,6 +4442,67 @@ exit 1
         assert!(raw_resp.starts_with("HTTP/1.1 200 OK"), "{raw_resp}");
         assert!(raw_resp.contains("&lt;tag&gt;"), "{raw_resp}");
         assert!(raw_resp.contains("id=\"L2\" class=\"hl\""), "{raw_resp}");
+
+        // Remote SSH session /api/files/options returns IDE Remote-SSH URLs + view_url + download_url,
+        // and rejects /etc/passwd with 422 GateRejected.
+        let rem_sid_enc =
+            crate::core::local_files::encode_uri_component(rem_sess.session_id.as_str());
+        let rem_file_enc = crate::core::local_files::encode_uri_component(&format!(
+            "file://{}#L2",
+            remote_sample.display()
+        ));
+        let (st_rem_opt, r_rem_opt) = send_test_http(
+            addr,
+            &host_hdr,
+            "GET",
+            &format!("/api/files/options?path={rem_file_enc}&session_id={rem_sid_enc}"),
+            None,
+        )
+        .await;
+        assert_eq!(st_rem_opt, 200);
+        assert_eq!(r_rem_opt["data"]["is_remote"], true);
+        assert_eq!(r_rem_opt["data"]["ssh_target"], "xiling@mac-xiling");
+        assert!(r_rem_opt["data"]["vscode_remote_url"]
+            .as_str()
+            .unwrap()
+            .starts_with("vscode://vscode-remote/ssh-remote+xiling@mac-xiling/"));
+        assert!(r_rem_opt["data"]["cursor_remote_url"]
+            .as_str()
+            .unwrap()
+            .starts_with("cursor://vscode-remote/ssh-remote+xiling@mac-xiling/"));
+        assert!(r_rem_opt["data"]["view_url"]
+            .as_str()
+            .unwrap()
+            .contains(&format!("session_id={rem_sid_enc}")));
+        assert!(r_rem_opt["data"]["download_url"].is_string());
+
+        if std::path::Path::new("/etc/passwd").exists() {
+            let (st_rem_forb, _) = send_test_http(
+                addr,
+                &host_hdr,
+                "GET",
+                &format!("/api/files/options?path=/etc/passwd&session_id={rem_sid_enc}"),
+                None,
+            )
+            .await;
+            assert_eq!(st_rem_forb, 422);
+        }
+
+        // Remote /api/files/view streams escaped HTML with [mac-xiling] badge and L2 highlight.
+        let rem_raw_enc =
+            crate::core::local_files::encode_uri_component(&remote_sample.display().to_string());
+        let mut rstream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let rreq = format!(
+            "GET /api/files/view?path={rem_raw_enc}&line=2&session_id={rem_sid_enc} HTTP/1.1\r\nHost: {host_hdr}\r\nConnection: close\r\n\r\n"
+        );
+        rstream.write_all(rreq.as_bytes()).await.unwrap();
+        let mut rraw = Vec::new();
+        rstream.read_to_end(&mut rraw).await.unwrap();
+        let rresp = String::from_utf8_lossy(&rraw);
+        assert!(rresp.starts_with("HTTP/1.1 200 OK"), "{rresp}");
+        assert!(rresp.contains("[mac-xiling]"), "{rresp}");
+        assert!(rresp.contains("&lt;remote&gt;"), "{rresp}");
+        assert!(rresp.contains("id=\"L2\" class=\"hl\""), "{rresp}");
 
         server.abort();
         let _ = tokio::fs::remove_dir_all(&root).await;

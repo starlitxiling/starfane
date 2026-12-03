@@ -669,11 +669,11 @@ impl Core {
                         continue;
                     }
                     let fallback_resume = match dp.agent {
-                        AgentKind::Claude => {
-                            resolve_claude_transcript_by_pids(&dp.subtree_pids).map(|(sid, _)| sid)
-                        }
-                        AgentKind::Codex => dp.codex_resume_id.clone(),
-                        AgentKind::Agy | AgentKind::Shell => None,
+                        AgentKind::Claude => resolve_claude_transcript_by_pids(&dp.subtree_pids)
+                            .map(|(sid, _)| sid)
+                            .or_else(|| dp.codex_resume_id.clone()),
+                        AgentKind::Codex | AgentKind::Agy => dp.codex_resume_id.clone(),
+                        AgentKind::Shell => None,
                     };
                     match hints.get_mut(&dp.pane_id) {
                         Some(existing) if existing.agent == dp.agent => {
@@ -715,8 +715,10 @@ impl Core {
                                 continue;
                             }
                             let fallback_resume = match dp.agent {
-                                AgentKind::Codex => dp.codex_resume_id.clone(),
-                                AgentKind::Claude | AgentKind::Agy | AgentKind::Shell => None,
+                                AgentKind::Codex | AgentKind::Claude | AgentKind::Agy => {
+                                    dp.codex_resume_id.clone()
+                                }
+                                AgentKind::Shell => None,
                             };
                             match hints.get_mut(&dp.pane_id) {
                                 Some(existing) if existing.agent == dp.agent => {

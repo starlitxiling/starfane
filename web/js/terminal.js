@@ -880,6 +880,24 @@ export function parseInteractivePrompt(rawText, agent = '') {
   };
 }
 
+const TRAILING_OPEN_URL_RE = /(?:https?:\/\/|file:\/\/\/)[^\s<>"'`\u3000-\u303F\uFF01-\uFF65]*$/i;
+const URL_CONT_START_RE = /^[A-Za-z0-9\-._~:/?#%@&=+;]/;
+const NEW_URL_START_RE = /^(?:https?:\/\/|file:\/\/)/i;
+
+function isUrlWrapContinuation(prev, nextTrim) {
+  if (!prev || !nextTrim) return false;
+  if (NEW_URL_START_RE.test(nextTrim)) return false;
+  return TRAILING_OPEN_URL_RE.test(prev) && URL_CONT_START_RE.test(nextTrim);
+}
+
+function joinTerminalWrappedLine(prev, nextTrim) {
+  if (!prev) return nextTrim;
+  if (!nextTrim) return prev;
+  if (isUrlWrapContinuation(prev, nextTrim)) return `${prev}${nextTrim}`;
+  if (/[A-Za-z0-9]-$/.test(prev) && /^[a-z0-9]/.test(nextTrim)) return `${prev}${nextTrim}`;
+  return joinWrappedText(prev, nextTrim);
+}
+
 export function cleanTerminalToMarkdown(raw, _agent) {
   const cleaned = formatTerminalText(raw);
   const lines = cleaned.split('\n').map((l) => l.replace(/\s+$/, ''));
@@ -891,6 +909,9 @@ export function cleanTerminalToMarkdown(raw, _agent) {
   }
   const out = [];
   let inFence = false;
+  let lastKind = 'none';
+  let lastRawIndent = 0;
+  let lastRawLen = 0;
   for (let i = 0; i < lines.length; i++) {
     let l = lines[i];
     const boxWrap = l.match(/^\s*│\s?(.*?)\s?│\s*$/);
@@ -898,6 +919,7 @@ export function cleanTerminalToMarkdown(raw, _agent) {
     if (/^\s*```/.test(l)) {
       inFence = !inFence;
       out.push(l.replace(/^ {1,2}(?=```)/, ''));
+      lastKind = 'fence';
       continue;
     }
     if (inFence) {
@@ -908,19 +930,74 @@ export function cleanTerminalToMarkdown(raw, _agent) {
     if (PURE_BOX_RE.test(l)) {
       const ruleChars = l.replace(/\s+/g, '');
       if (ruleChars.length >= 4 && ruleChars.length <= 18 && /^[─━═]+$/.test(ruleChars)) out.push('---');
+      lastKind = 'none';
       continue;
     }
-    if (l.startsWith('  ') && !/^ {4}/.test(l)) l = l.slice(2);
-    const subBullet = l.match(/^(\s{2,})[•●▪]\s+(.*)$/);
-    if (subBullet) { out.push(`  - ${subBullet[2]}`); continue; }
+    if (!l.trim()) {
+      out.push('');
+      lastKind = 'blank';
+      lastRawLen = 0;
+      continue;
+    }
+    const rawIndent = l.match(/^(\s*)/)[1].length;
+    const rawLen = l.length;
+
+    const subBullet = l.match(/^(\s{4,})[•●▪]\s+(.*)$/);
+    if (subBullet) {
+      out.push(`  - ${subBullet[2]}`);
+      lastKind = 'list';
+      lastRawIndent = rawIndent;
+      lastRawLen = rawLen;
+      continue;
+    }
     const topBullet = l.match(/^\s*[•●▪]\s+(.*)$/);
-    if (topBullet) { out.push(`- ${topBullet[1]}`); continue; }
+    if (topBullet) {
+      out.push(`- ${topBullet[1]}`);
+      lastKind = 'list';
+      lastRawIndent = rawIndent;
+      lastRawLen = rawLen;
+      continue;
+    }
+    const subOrd = l.match(/^(\s{4,})(\d+\.\s+.*)$/);
+    if (subOrd) {
+      out.push(`  ${subOrd[2]}`);
+      lastKind = 'list';
+      lastRawIndent = rawIndent;
+      lastRawLen = rawLen;
+      continue;
+    }
+    const topOrd = l.match(/^\s{0,3}(\d+\.\s+.*)$/);
+    if (topOrd) {
+      out.push(topOrd[1]);
+      lastKind = 'list';
+      lastRawIndent = rawIndent;
+      lastRawLen = rawLen;
+      continue;
+    }
     const rec = l.match(/^\s*⏺\s+(.*)$/);
-    if (rec) { out.push(rec[1]); continue; }
+    if (rec) {
+      out.push(rec[1]);
+      lastKind = 'prose';
+      lastRawIndent = rawIndent;
+      lastRawLen = rawLen;
+      continue;
+    }
     const sub = l.match(/^\s*⎿\s+(.*)$/);
-    if (sub) { out.push(`> ${sub[1]}`); continue; }
-    const hd = l.match(/^\s{1,4}(#{1,4}\s+.*)$/);
-    if (hd) { out.push(hd[1]); continue; }
+    if (sub) {
+      out.push(`> ${sub[1]}`);
+      lastKind = 'quote';
+      lastRawIndent = rawIndent;
+      lastRawLen = rawLen;
+      continue;
+    }
+    const hd = l.match(/^\s{0,4}(#{1,4}\s+.*)$/);
+    if (hd) {
+      out.push(hd[1]);
+      lastKind = 'heading';
+      lastRawIndent = rawIndent;
+      lastRawLen = rawLen;
+      continue;
+    }
     const usr = l.match(/^\s*([❯›])\s+(.+)$/);
     if (usr && !/^Ask Codex to do anything$/i.test(usr[2].trim())) {
       if (isTuiMenuSelectionLine(lines, i, usr[2])) {
@@ -928,9 +1005,30 @@ export function cleanTerminalToMarkdown(raw, _agent) {
       } else {
         out.push('', L(`> **用户输入**：${usr[2].trim()}`, `> **User input**: ${usr[2].trim()}`), '');
       }
+      lastKind = 'user';
+      lastRawLen = 0;
       continue;
     }
+
+    const trimLine = l.trim();
+    const startsBlockSyntax = /^(?:[-*+]\s+|>\s?|#{1,4}\s+|\||```|---|\*\*\*|___|[▸○])/.test(trimLine);
+    if (!startsBlockSyntax && out.length > 0) {
+      const prevOut = out[out.length - 1];
+      const urlCont = (lastKind === 'list' || lastKind === 'prose') && isUrlWrapContinuation(prevOut, trimLine);
+      const listCont = lastKind === 'list' && rawIndent >= Math.max(2, lastRawIndent);
+      const proseCont = lastKind === 'prose' && rawIndent >= 2 && lastRawLen >= 52;
+      if (urlCont || listCont || proseCont) {
+        out[out.length - 1] = joinTerminalWrappedLine(prevOut, trimLine);
+        lastRawLen = rawLen;
+        continue;
+      }
+    }
+
+    if (l.startsWith('  ') && !/^ {4}/.test(l)) l = l.slice(2);
     out.push(l);
+    lastKind = startsBlockSyntax ? 'other' : 'prose';
+    lastRawIndent = rawIndent;
+    lastRawLen = rawLen;
   }
   return out.join('\n').replace(/\n{3,}/g, '\n\n').trim();
 }

@@ -1808,6 +1808,7 @@ function syncOutputViewport(vp, s) {
   const hStatus = isRemoteHost(hid) ? (S.hosts.get(hid)?.status || 'online') : 'online';
   const baseErrSig = `${s.state}:${hashStr(s.last_error || '')}:${recoverySigOf(s)}:${UI.busy.has(`ack:${s.session_id}`) ? 1 : 0}:${hStatus}:${UI.busy.has(`probe-host:${hid}`) ? 1 : 0}:${lang}`;
   const optSig = mode === 'reading' ? optimisticSigOf(s.session_id, lang) : '';
+  if (vp.dataset.sid && vp.dataset.sid !== s.session_id) APP.closeFileLinkPopover?.();
   const sameView = vp.dataset.sid === s.session_id && vp.dataset.mode === mode;
   const isTranscript = mode === 'reading' && tr?.state === 'ok' && tr.source === 'transcript' && tr.messages.length > 0;
   const forceBottom = UI.forceScrollBottomSid === s.session_id;

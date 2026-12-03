@@ -590,6 +590,24 @@ impl HostCircuitBreaker {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct RemoteDirEntry {
+    pub is_dir: bool,
+    pub name: String,
+    pub path: String,
+    pub size: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct RemoteFileRead {
+    pub canonical_path: String,
+    pub is_dir: bool,
+    pub total_size: u64,
+    pub offset: u64,
+    pub data: Vec<u8>,
+    pub entries: Vec<RemoteDirEntry>,
+}
+
 pub trait NodeProvider: Send + Sync {
     fn host_id(&self) -> &HostId;
     fn kind(&self) -> HostKind;
@@ -668,6 +686,16 @@ pub trait NodeProvider: Send + Sync {
         remote_session: &'a SessionId,
         query: &'a TranscriptQuery,
     ) -> BoxFuture<'a, Result<TranscriptResponse, ApiError>>;
+
+    fn fetch_transcript_with_hint<'a>(
+        &'a self,
+        remote_session: &'a SessionId,
+        query: &'a TranscriptQuery,
+        fallback_record: Option<&'a SessionRecord>,
+    ) -> BoxFuture<'a, Result<TranscriptResponse, ApiError>> {
+        let _ = fallback_record;
+        self.fetch_transcript(remote_session, query)
+    }
 
     fn dispatch_interactive<'a>(
         &'a self,
@@ -808,6 +836,27 @@ pub trait NodeProvider: Send + Sync {
 
     fn auto_restore_on_reboot(&self) -> bool {
         false
+    }
+
+    fn ssh_target_hint(&self) -> Option<&str> {
+        None
+    }
+
+    fn read_remote_file<'a>(
+        &'a self,
+        raw_path: &'a str,
+        allowed_roots: &'a [String],
+        offset: u64,
+        max_bytes: usize,
+        list_dir: bool,
+    ) -> BoxFuture<'a, Result<RemoteFileRead, ApiError>> {
+        let _ = (raw_path, allowed_roots, offset, max_bytes, list_dir);
+        Box::pin(async {
+            Err(ApiError::new(
+                ErrorCode::Conflict,
+                "remote host does not support on-demand file preview",
+            ))
+        })
     }
 }
 
@@ -2608,11 +2657,34 @@ fn reconcile_ssh_discovery_inner(
                         }
                     }
                 }
+                let mut from_cli_resume = false;
+                if found_lock.is_none() {
+                    if let Some(rid) = dp
+                        .codex_resume_id
+                        .as_deref()
+                        .filter(|id| !exclude.contains(*id))
+                    {
+                        found_lock = Some(rid.to_string());
+                        from_cli_resume = true;
+                    }
+                }
                 if let Some(conv_id) = found_lock {
                     newly_claimed_ids.insert(conv_id.clone());
-                    if let Some(path) =
+                    let path_opt =
                         resolve_remote_agy_path(&remote_home, &conv_id, &state.latest_tr_stats)
-                    {
+                            .or_else(|| {
+                                let home = remote_home.trim_end_matches('/');
+                                (from_cli_resume
+                                    && !home.is_empty()
+                                    && !conv_id.contains('/')
+                                    && !conv_id.contains(".."))
+                                .then(|| {
+                                    format!(
+                                        "{home}/.gemini/antigravity-cli/brain/{conv_id}/.system_generated/logs/transcript.jsonl"
+                                    )
+                                })
+                            });
+                    if let Some(path) = path_opt {
                         upsert_resolved_transcript(
                             state,
                             &dp.pane_id,
@@ -8169,7 +8241,28 @@ printf 'STAGED:%s\n' "$DST"
         remote_session: &'a SessionId,
         query: &'a TranscriptQuery,
     ) -> BoxFuture<'a, Result<TranscriptResponse, ApiError>> {
+        self.fetch_transcript_with_hint(remote_session, query, None)
+    }
+
+    fn fetch_transcript_with_hint<'a>(
+        &'a self,
+        remote_session: &'a SessionId,
+        query: &'a TranscriptQuery,
+        fallback_record: Option<&'a SessionRecord>,
+    ) -> BoxFuture<'a, Result<TranscriptResponse, ApiError>> {
         let query = *query;
+        let fallback_lookup = fallback_record.and_then(|rec| {
+            let tp = rec.transcript_path.as_deref()?.trim();
+            if tp.is_empty() || rec.agent.is_shell() {
+                return None;
+            }
+            Some(RemoteSessionLookup {
+                agent: rec.agent,
+                remote_path: tp.to_string(),
+                latest_stat: None,
+                metrics: rec.metrics.clone(),
+            })
+        });
         Box::pin(async move {
             let now_ms = id::now_ms();
             {
@@ -8179,7 +8272,10 @@ printf 'STAGED:%s\n' "$DST"
             let (lookup, remote_home) = {
                 let ds = self.discovery.lock().unwrap_or_else(|p| p.into_inner());
                 (
-                    ds.session_lookup.get(remote_session).cloned(),
+                    ds.session_lookup
+                        .get(remote_session)
+                        .cloned()
+                        .or(fallback_lookup),
                     ds.remote_home.clone().unwrap_or_default(),
                 )
             };
@@ -9920,6 +10016,271 @@ printf 'STATUS:OK\n'
             }
         })
     }
+
+    fn ssh_target_hint(&self) -> Option<&str> {
+        Some(self.transport.target())
+    }
+
+    fn read_remote_file<'a>(
+        &'a self,
+        raw_path: &'a str,
+        allowed_roots: &'a [String],
+        offset: u64,
+        max_bytes: usize,
+        list_dir: bool,
+    ) -> BoxFuture<'a, Result<RemoteFileRead, ApiError>> {
+        let req_json = serde_json::json!({
+            "path": raw_path,
+            "roots": allowed_roots,
+            "offset": offset,
+            "max_bytes": max_bytes,
+            "list_dir": list_dir,
+        });
+        let stdin_bytes = serde_json::to_vec(&req_json).unwrap_or_default();
+        Box::pin(async move {
+            {
+                let cb = self.circuit.lock().unwrap_or_else(|p| p.into_inner());
+                cb.fast_fail_if_offline(&self.host_id, id::now_ms())?;
+            }
+            let _permit = self
+                .io_sem
+                .clone()
+                .acquire_owned()
+                .await
+                .map_err(|_| ApiError::internal("ssh semaphore closed"))?;
+
+            let py_q = shell_single_quote(REMOTE_FILE_READ_PY);
+            let script = format!(
+                concat!(
+                    "{bootstrap}\n",
+                    "if command -v python3 >/dev/null 2>&1; then\n",
+                    "  exec python3 -c {py_q}\n",
+                    "elif command -v python >/dev/null 2>&1; then\n",
+                    "  exec python -c {py_q}\n",
+                    "else\n",
+                    "  printf '{{\"ok\":false,\"code\":\"unavailable\",\"msg\":\"python3 is required on remote host for file preview\"}}\\n'\n",
+                    "fi\n",
+                ),
+                bootstrap = REMOTE_PATH_BOOTSTRAP,
+                py_q = py_q,
+            );
+
+            let transport = self.transport.clone();
+            let raw_res = tokio::task::spawn_blocking(move || {
+                transport.run_shell_bytes(&script, Some(&stdin_bytes), Duration::from_secs(20))
+            })
+            .await
+            .map_err(|e| ApiError::internal(format!("ssh file read join: {e}")))?;
+
+            let out = match raw_res {
+                Ok(o) => o,
+                Err(e) => {
+                    self.circuit
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .record_failure(id::now_ms(), e.to_string());
+                    return Err(ApiError::new(
+                        ErrorCode::Unavailable,
+                        format!("ssh {} file read failed: {e}", self.host_id),
+                    ));
+                }
+            };
+
+            if out.exit_code == Some(255) {
+                let msg = format!(
+                    "ssh {} connection failed: {}",
+                    self.host_id,
+                    out.stderr.trim()
+                );
+                self.circuit
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .record_failure(id::now_ms(), msg.clone());
+                return Err(ApiError::new(ErrorCode::Unavailable, msg));
+            }
+
+            self.circuit
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .record_success();
+
+            parse_remote_file_read_output(&out.stdout, &out.stderr)
+        })
+    }
+}
+
+const REMOTE_FILE_READ_PY: &str = r#"import json, os, sys
+raw_in = sys.stdin.buffer.read()
+req = json.loads(raw_in.decode("utf-8"))
+target = req.get("path", "")
+extra_roots = req.get("roots") or []
+offset = max(0, int(req.get("offset") or 0))
+max_bytes = max(0, int(req.get("max_bytes") or 0))
+list_dir = bool(req.get("list_dir"))
+
+def emit_err(code, msg):
+    hdr = json.dumps({"ok": False, "code": code, "msg": msg}, ensure_ascii=True)
+    sys.stdout.buffer.write((hdr + "\n").encode("utf-8"))
+    sys.exit(0)
+
+if not target or not target.startswith("/") or "\x00" in target:
+    emit_err("bad_request", "remote path must be an absolute path")
+
+if not os.path.exists(target):
+    emit_err("not_found", f"remote path not found: {target}")
+
+try:
+    canon = os.path.realpath(target)
+except Exception as e:
+    emit_err("bad_request", f"realpath failed: {e}")
+
+allowed = []
+for cand in [os.path.expanduser("~"), "/tmp", "/private/tmp", "/Volumes"] + list(extra_roots):
+    if cand:
+        try:
+            rc = os.path.realpath(cand)
+            if rc != "/" and os.path.exists(rc) and rc not in allowed:
+                allowed.append(rc)
+        except Exception:
+            pass
+
+def within(p, root):
+    if not root or root == "/":
+        return False
+    r = root.rstrip("/")
+    return p == r or p.startswith(r + "/")
+
+if not any(within(canon, r) for r in allowed):
+    emit_err("gate_rejected", f"remote path {canon} is outside allowed user/workspace directories")
+
+if os.path.isdir(canon):
+    entries = []
+    if list_dir:
+        try:
+            with os.scandir(canon) as it:
+                for idx, entry in enumerate(it):
+                    if idx >= 500:
+                        break
+                    try:
+                        st = entry.stat(follow_symlinks=True)
+                        is_d = entry.is_dir(follow_symlinks=True)
+                        sz = 0 if is_d else int(st.st_size)
+                    except Exception:
+                        is_d = False
+                        sz = 0
+                    entries.append({
+                        "is_dir": is_d,
+                        "name": entry.name,
+                        "path": os.path.join(canon, entry.name),
+                        "size": sz,
+                    })
+        except PermissionError:
+            emit_err("gate_rejected", f"permission denied: {canon}")
+        except Exception as e:
+            emit_err("internal", f"read_dir {canon}: {e}")
+        entries.sort(key=lambda x: (0 if x["is_dir"] else 1, x["name"]))
+    hdr = json.dumps({
+        "ok": True,
+        "canon": canon,
+        "is_dir": True,
+        "size": 0,
+        "offset": 0,
+        "len": 0,
+        "entries": entries,
+    }, ensure_ascii=True)
+    sys.stdout.buffer.write((hdr + "\n").encode("utf-8"))
+    sys.exit(0)
+
+if not os.path.isfile(canon):
+    emit_err("bad_request", f"unsupported special file: {canon}")
+
+try:
+    st_size = int(os.path.getsize(canon))
+    chunk = b""
+    if max_bytes > 0 and offset < st_size:
+        with open(canon, "rb") as f:
+            if offset > 0:
+                f.seek(offset)
+            chunk = f.read(max_bytes)
+except PermissionError:
+    emit_err("gate_rejected", f"permission denied: {canon}")
+except Exception as e:
+    emit_err("internal", f"read {canon}: {e}")
+
+hdr = json.dumps({
+    "ok": True,
+    "canon": canon,
+    "is_dir": False,
+    "size": st_size,
+    "offset": offset,
+    "len": len(chunk),
+    "entries": [],
+}, ensure_ascii=True)
+sys.stdout.buffer.write((hdr + "\n").encode("utf-8"))
+if chunk:
+    sys.stdout.buffer.write(chunk)
+sys.stdout.buffer.flush()
+"#;
+
+fn parse_remote_file_read_output(stdout: &[u8], stderr: &str) -> Result<RemoteFileRead, ApiError> {
+    let Some(nl_pos) = stdout.iter().position(|&b| b == b'\n') else {
+        let preview = if stderr.trim().is_empty() {
+            String::from_utf8_lossy(stdout).trim().to_string()
+        } else {
+            stderr.trim().to_string()
+        };
+        return Err(ApiError::internal(format!(
+            "malformed remote file response: {preview}"
+        )));
+    };
+    let hdr_bytes = &stdout[..nl_pos];
+    let body_bytes = &stdout[nl_pos + 1..];
+    let hdr: serde_json::Value = serde_json::from_slice(hdr_bytes)
+        .map_err(|e| ApiError::internal(format!("invalid remote file header JSON: {e}")))?;
+    if hdr.get("ok").and_then(|v| v.as_bool()) != Some(true) {
+        let code = hdr
+            .get("code")
+            .and_then(|v| v.as_str())
+            .unwrap_or("internal");
+        let msg = hdr
+            .get("msg")
+            .and_then(|v| v.as_str())
+            .unwrap_or("remote file error")
+            .to_string();
+        return Err(match code {
+            "not_found" => ApiError::not_found(msg),
+            "gate_rejected" => ApiError::new(ErrorCode::GateRejected, msg),
+            "bad_request" => ApiError::bad_request(msg),
+            "unavailable" => ApiError::new(ErrorCode::Unavailable, msg),
+            _ => ApiError::internal(msg),
+        });
+    }
+    let canonical_path = hdr
+        .get("canon")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let is_dir = hdr.get("is_dir").and_then(|v| v.as_bool()).unwrap_or(false);
+    let total_size = hdr.get("size").and_then(|v| v.as_u64()).unwrap_or(0);
+    let offset = hdr.get("offset").and_then(|v| v.as_u64()).unwrap_or(0);
+    let declared_len = hdr
+        .get("len")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0)
+        .min(body_bytes.len() as u64) as usize;
+    let entries: Vec<RemoteDirEntry> = hdr
+        .get("entries")
+        .cloned()
+        .and_then(|v| serde_json::from_value(v).ok())
+        .unwrap_or_default();
+    Ok(RemoteFileRead {
+        canonical_path,
+        is_dir,
+        total_size,
+        offset,
+        data: body_bytes[..declared_len].to_vec(),
+        entries,
+    })
 }
 
 const SSH_TMUX_CLIENT_FORMAT: &str =

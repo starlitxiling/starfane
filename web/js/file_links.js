@@ -78,7 +78,7 @@ function renderPopoverBody(popEl, rawUrl, res, errMsg, session) {
   if (errMsg) {
     popEl.replaceChildren(
       h('div', { class: 'file-open-head' },
-        h('strong', { class: 'file-open-title trunc' }, L('无法读取本地路径', 'Cannot resolve path')),
+        h('strong', { class: 'file-open-title trunc' }, L('无法读取文件路径', 'Cannot resolve path')),
         closeBtn),
       h('div', { class: 'file-open-path' }, pathDisplay),
       h('div', { class: 'file-open-err' }, errMsg),
@@ -94,7 +94,7 @@ function renderPopoverBody(popEl, rawUrl, res, errMsg, session) {
   if (!res) {
     popEl.replaceChildren(
       h('div', { class: 'file-open-head' },
-        h('strong', { class: 'file-open-title trunc' }, L('正在检测可用应用…', 'Checking local apps…')),
+        h('strong', { class: 'file-open-title trunc' }, L('正在检测打开方式…', 'Checking open options…')),
         closeBtn),
       h('div', { class: 'file-open-path' }, pathDisplay),
     );
@@ -104,34 +104,99 @@ function renderPopoverBody(popEl, rawUrl, res, errMsg, session) {
   if (res.is_remote) {
     const hid = res.host_id || 'remote';
     const hostLbl = res.host_display_name || hostDisplayName(hid, session);
-    const scpCmd = `scp -r ${hid}:${shellQuoteArg(res.path)} ./`;
-    popEl.replaceChildren(
+    const scpTarget = res.ssh_target || hid;
+    const scpCmd = `scp -r ${scpTarget}:${shellQuoteArg(res.path)} ./`;
+    const headIcon = res.is_dir ? '📁' : (res.preview_kind === 'video' ? '🎬' : res.preview_kind === 'image' ? '🖼' : '📄');
+    const lineTag = lineSuffix ? span('tag mono', lineSuffix.slice(1)) : null;
+
+    const remoteActions = [];
+    if (res.view_url) {
+      remoteActions.push(h('a', {
+        href: res.view_url,
+        target: '_blank',
+        rel: 'noopener noreferrer',
+        class: 'btn primary sm file-open-opt',
+        onclick: () => setTimeout(closeFileLinkPopover, 80),
+      }, span(null, '🌐 '), span(null, res.is_dir ? L('新标签页浏览远端目录', 'Browse remote folder in new tab') : L('新标签页只读预览', 'Preview remote file in new tab'))));
+    }
+    if (res.vscode_remote_url) {
+      remoteActions.push(h('a', {
+        href: res.vscode_remote_url,
+        class: 'btn sm file-open-opt',
+        onclick: () => setTimeout(closeFileLinkPopover, 80),
+      }, span(null, '📝 '), span(null, L('用 VS Code (Remote-SSH) 打开', 'Open in VS Code (Remote-SSH)'))));
+    }
+    if (res.cursor_remote_url) {
+      remoteActions.push(h('a', {
+        href: res.cursor_remote_url,
+        class: 'btn sm file-open-opt',
+        onclick: () => setTimeout(closeFileLinkPopover, 80),
+      }, span(null, '📝 '), span(null, L('用 Cursor (Remote-SSH) 打开', 'Open in Cursor (Remote-SSH)'))));
+    }
+
+    if (res.synced_local_path && Array.isArray(res.synced_options) && res.synced_options.length) {
+      remoteActions.push(h('div', { class: 'file-open-sec-lbl' },
+        L(`🔄 打开本地同步副本 (${res.synced_local_path})`, `🔄 Open local synced mirror (${res.synced_local_path})`)));
+      for (const opt of res.synced_options) {
+        remoteActions.push(btn(
+          `${iconForOption(opt)} ${opt.label}`,
+          {
+            cls: 'sm file-open-opt',
+            onclick: async () => {
+              try {
+                await api('POST', '/api/files/open', {
+                  path: `${res.synced_local_path}${lineSuffix}`,
+                  app_id: opt.id,
+                  session_id: sid || undefined,
+                });
+                toast(L(`已用 ${opt.label} 打开本地同步副本`, `Opened synced mirror with ${opt.label}`), 'ok');
+                closeFileLinkPopover();
+              } catch (err) {
+                toast(L(`打开失败：${err?.message || err}`, `Open failed: ${err?.message || err}`), 'err');
+              }
+            },
+          },
+        ));
+      }
+    }
+
+    remoteActions.push(
+      btn(L('📋 复制远端路径', '📋 Copy remote path'), {
+        cls: 'sm file-open-opt',
+        onclick: (e) => {
+          copyText(pathDisplay, e.currentTarget);
+          closeFileLinkPopover();
+        },
+      }),
+      btn(L('📋 复制 scp 下载命令', '📋 Copy scp command'), {
+        cls: 'sm file-open-opt',
+        onclick: (e) => {
+          copyText(scpCmd, e.currentTarget);
+          closeFileLinkPopover();
+        },
+      }),
+    );
+
+    popEl.replaceChildren(...[
       h('div', { class: 'file-open-head' },
         h('div', { class: 'row', style: 'min-width:0;gap:6px' },
           span('tag soft-amber', hostLbl),
-          h('strong', { class: 'file-open-title trunc' }, res.name || pathDisplay)),
+          span(null, headIcon),
+          h('strong', { class: 'file-open-title trunc' }, res.name || pathDisplay),
+          lineTag),
         closeBtn),
       h('div', { class: 'file-open-path' }, pathDisplay),
-      h('div', { class: 'file-open-hint' }, L(
-        '该路径位于远端主机，无法直接调用本机桌面应用。可先复制远端路径或使用 scp 拉取后查看。',
-        'This file lives on a remote host. Copy the remote path or pull it via scp to open locally.',
-      )),
-      h('div', { class: 'file-open-list' },
-        btn(L('📋 复制远端路径', '📋 Copy remote path'), {
-          cls: 'sm',
-          onclick: (e) => {
-            copyText(res.path, e.currentTarget);
-            closeFileLinkPopover();
-          },
-        }),
-        btn(L('📋 复制 scp 下载命令', '📋 Copy scp command'), {
-          cls: 'sm',
-          onclick: (e) => {
-            copyText(scpCmd, e.currentTarget);
-            closeFileLinkPopover();
-          },
-        })),
-    );
+      res.remote_note ? h('div', { class: 'file-open-hint' }, res.remote_note) : null,
+      h('div', { class: 'file-open-list' }, remoteActions),
+      h('div', { class: 'file-open-foot' },
+        span('muted', `SSH · ${scpTarget}`),
+        res.download_url ? h('a', {
+          href: res.download_url,
+          download: res.name || '',
+          class: 'btn xs',
+          onclick: () => setTimeout(closeFileLinkPopover, 80),
+        }, L('⬇ 下载', '⬇ Download')) : null),
+    ].filter(Boolean));
     return;
   }
 
