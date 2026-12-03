@@ -645,3 +645,33 @@ fn tmux_backup_restore_commands_roundtrip_and_legacy_compat() {
         other => panic!("unexpected variant: {other:?}"),
     }
 }
+
+#[test]
+fn memory_protocol_records_roundtrip() {
+    let rec = MemoryRecord {
+        id: "mem-01".into(),
+        scope: MemoryScope::Project,
+        project: Some("workflow".into()),
+        title: "Remote build rule".into(),
+        content: "Use ./scripts/remote-build.sh verify".into(),
+        tags: vec!["build".into(), "mac-xiling".into()],
+        source: MemorySource::Mcp,
+        source_agent: Some(AgentKind::Agy),
+        source_path: None,
+        source_hash: Some("deadbeef".into()),
+        pinned: true,
+        archived: false,
+        created_ms: 1_700_000_000_000,
+        updated_ms: 1_700_000_000_100,
+        last_accessed_ms: 1_700_000_000_200,
+    };
+    let val = serde_json::to_value(&rec).unwrap();
+    assert_eq!(val["scope"], "project");
+    assert_eq!(val["source"], "mcp");
+    assert_eq!(val["source_agent"], "agy");
+    assert_eq!(serde_json::from_value::<MemoryRecord>(val).unwrap(), rec);
+
+    let req: MemoryImportApplyRequest = serde_json::from_value(json!({})).unwrap();
+    assert!(req.candidate_ids.is_empty());
+    assert!(!req.overwrite_updated);
+}

@@ -13,6 +13,7 @@ pub mod error;
 pub mod event;
 pub mod id;
 pub mod mcp;
+pub mod memory;
 pub mod paths;
 pub mod pipeline;
 pub mod session;
@@ -35,6 +36,7 @@ pub use id::{
     SessionId,
 };
 pub use mcp::mcp_tool_schemas;
+pub use memory::*;
 pub use pipeline::*;
 pub use session::*;
 pub use sse::*;

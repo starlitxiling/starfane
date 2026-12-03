@@ -1,13 +1,14 @@
 // starfane web console — shared constants and built-in fallback catalogs
 import { L } from './i18n.js';
 
-export const VIEWS = ['workspace', 'inbox', 'pipelines', 'reviews'];
+export const VIEWS = ['workspace', 'inbox', 'pipelines', 'reviews', 'memory'];
 export function viewLabel(v) {
   return {
     workspace: L('会话对话', 'Workspace'),
     inbox: L('待处理', 'Inbox'),
     pipelines: L('流水线', 'Pipelines'),
     reviews: L('代码评审', 'Reviews'),
+    memory: L('记忆', 'Memory'),
   }[v] || String(v ?? '');
 }
 export const AGENTS = ['claude', 'codex', 'agy'];

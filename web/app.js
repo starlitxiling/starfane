@@ -12,6 +12,7 @@ import {
   loadEarlierPreview,
   loadEarlierTranscript,
   loadHandoffs,
+  loadMemories,
   loadModels,
   loadPrecision,
   loadPreview,
@@ -65,6 +66,7 @@ import {
   systemTheme,
 } from './js/store.js';
 import { renderTop, syncConnTitle } from './js/topbar.js';
+import { viewMemory } from './js/memory.js';
 import { viewInbox, viewPipelines, viewReviews } from './js/views.js';
 import { collectSessionLinkedDocs } from './js/linked_docs.js';
 import {
@@ -279,6 +281,13 @@ function computeNonWsViewSig() {
     const rSig = [...S.reviews.values()].map((r) => `${r.id}:${r.status || ''}:${(r.findings || []).map((f) => `${f.finding?.id}:${f.falsifier?.verdict || ''}:${f.feedback ? 1 : 0}`).join(';')}`).join('|');
     return hashStr(`${head}|${UI.revTab}|${UI.precAgent}|${S.reviewsState}|${S.reviewsErr || ''}|${S.precisionState}|${S.precisionErr || ''}|${S.precision?.length || 0}|${rSig}|${[...UI.open].sort().join(',')}`);
   }
+  if (UI.view === 'memory') {
+    const mSig = S.memories.map((hit) => {
+      const m = hit?.memory || hit;
+      return `${m?.id || ''}:${m?.updated_ms || 0}:${m?.pinned ? 1 : 0}:${m?.archived ? 1 : 0}`;
+    }).join('|');
+    return hashStr(`${head}|${S.memoriesState}|${S.memoriesErr || ''}|${S.memoriesStats?.total || 0}|${UI.memQuery}|${UI.memScope}|${UI.memProject}|${UI.memSource}|${UI.memTag}|${UI.memShowArchived ? 1 : 0}|${UI.memConfirmDeleteId || ''}|${[...UI.memExpanded].sort().join(',')}|${mSig}`);
+  }
   const sessSig = rootSessions().map((s) => {
     const tr = S.transcripts.get(s.session_id);
     const lt = S.liveTails.get(s.session_id);
@@ -318,7 +327,7 @@ function renderView() {
       ? errorBanner(L(`无法连接 starfane daemon：${S.loadError}`, `Cannot connect to starfane daemon: ${S.loadError}`), L('重新连接', 'Reconnect'), loadAll)
       : h('div', { class: 'card' }, skeleton(6));
   } else {
-    const fn = { inbox: viewInbox, pipelines: viewPipelines, reviews: viewReviews }[UI.view] || viewInbox;
+    const fn = { inbox: viewInbox, pipelines: viewPipelines, reviews: viewReviews, memory: viewMemory }[UI.view] || viewInbox;
     content = fn();
   }
   const nodes = [S.loaded && S.loadError ? errorBanner(L(`状态同步异常：${S.loadError}`, `State sync error: ${S.loadError}`), L('重试同步', 'Retry sync'), loadAll) : null, content].filter(Boolean);
@@ -338,6 +347,8 @@ function computeDocumentTitle(alerts) {
     baseTitle = `starfane · ${L('流水线', 'Pipelines')}`;
   } else if (UI.view === 'reviews') {
     baseTitle = `starfane · ${L('代码评审', 'Reviews')}`;
+  } else if (UI.view === 'memory') {
+    baseTitle = `starfane · ${L('记忆', 'Memory')}`;
   }
   return `${alerts ? `(${alerts}) ` : ''}${baseTitle}`;
 }
@@ -462,6 +473,9 @@ function route() {
     if (S.reviewsState === 'idle' || S.reviewsState === 'err') loadReviews();
     if (S.precisionState === 'idle') loadPrecision();
   }
+  if (UI.view === 'memory' && S.memoriesState === 'idle') {
+    loadMemories();
+  }
   const s = currentSession();
   if (UI.view === 'workspace' && s) {
     if (s.agent !== 'shell' && !S.transcripts.has(s.session_id)) loadTranscript(s.session_id, { silent: false });
@@ -500,6 +514,7 @@ Object.assign(APP, {
   loadPreview,
   loadEarlierPreview,
   loadModels,
+  loadMemories,
   loadTmuxSessions,
   loadSlashCommands,
   loadHandoffs,

@@ -15,7 +15,7 @@ use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{delete, get, post};
+use axum::routing::{delete, get, patch, post};
 use axum::Router;
 use serde::de::DeserializeOwned;
 use serde::Deserialize;
@@ -110,6 +110,11 @@ const EMBEDDED_ASSETS: &[(&str, &[u8], &str)] = &[
     (
         "js/views.js",
         include_bytes!("../embedded/web/js/views.js"),
+        "text/javascript; charset=utf-8",
+    ),
+    (
+        "js/memory.js",
+        include_bytes!("../embedded/web/js/memory.js"),
         "text/javascript; charset=utf-8",
     ),
     (
@@ -230,6 +235,14 @@ pub fn router(core: Core) -> Router {
         .route("/api/files/options", get(file_options))
         .route("/api/files/open", post(file_open))
         .route("/api/files/view", get(file_view))
+        .route("/api/memories", get(list_memories).post(create_memory))
+        .route("/api/memories/export", get(export_memories))
+        .route("/api/memories/import/scan", post(scan_memory_import))
+        .route("/api/memories/import/apply", post(apply_memory_import))
+        .route(
+            "/api/memories/{id}",
+            patch(update_memory).delete(delete_memory),
+        )
         .route("/api/feishu/test", post(feishu_test))
         .route("/api/feishu/mute", post(feishu_mute))
         .route("/api/hosts", get(list_hosts))
@@ -1844,6 +1857,156 @@ async fn file_view(
         }
         Err(e) => respond(Err(e)),
     }
+}
+
+fn opt_param<'a>(q: &'a HashMap<String, String>, key: &str) -> Option<&'a str> {
+    q.get(key).map(|s| s.trim()).filter(|s| !s.is_empty())
+}
+
+async fn list_memories(
+    State(core): State<Core>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Response {
+    let r = async {
+        let scope = match opt_param(&q, "scope") {
+            Some(raw) => Some(MemoryScope::parse(raw).ok_or_else(|| {
+                ApiError::bad_request(format!("invalid scope {raw:?} (use global|project|note)"))
+            })?),
+            None => None,
+        };
+        let source = match opt_param(&q, "source") {
+            Some(raw) => Some(
+                MemorySource::parse(raw)
+                    .ok_or_else(|| ApiError::bad_request(format!("invalid source {raw:?}")))?,
+            ),
+            None => None,
+        };
+        let include_global = q
+            .get("include_global")
+            .map(|v| !matches!(v.trim(), "0" | "false" | "FALSE"))
+            .unwrap_or(true);
+        let limit = q
+            .get("limit")
+            .and_then(|s| s.trim().parse::<usize>().ok())
+            .unwrap_or(80)
+            .clamp(1, 200);
+        let offset = q
+            .get("offset")
+            .and_then(|s| s.trim().parse::<usize>().ok())
+            .unwrap_or(0);
+        let mq = MemoryQuery {
+            query: opt_param(&q, "q").map(str::to_string),
+            scope,
+            project: opt_param(&q, "project").map(str::to_string),
+            tag: opt_param(&q, "tag").map(str::to_string),
+            source,
+            include_archived: flag(&q, "include_archived"),
+            include_global,
+            limit,
+            offset,
+        };
+        let (items, stats) = core.list_or_search_memories(mq, None, false)?;
+        serde_json::to_value(serde_json::json!({ "items": items, "stats": stats }))
+            .map_err(|e| ApiError::internal(e.to_string()))
+    };
+    respond(r.await)
+}
+
+async fn create_memory(State(core): State<Core>, body: Bytes) -> Response {
+    let r = async {
+        let input: MemoryCreateInput = parse_body(&body)?;
+        let (memory, deduplicated) = core.save_memory(input, None, None, false)?;
+        serde_json::to_value(serde_json::json!({
+            "memory": memory,
+            "deduplicated": deduplicated,
+        }))
+        .map_err(|e| ApiError::internal(e.to_string()))
+    };
+    respond(r.await)
+}
+
+async fn update_memory(State(core): State<Core>, Path(id): Path<String>, body: Bytes) -> Response {
+    let r = async {
+        let patch: MemoryUpdateInput = parse_body(&body)?;
+        let memory = core.update_memory(&id, patch)?;
+        serde_json::to_value(serde_json::json!({ "memory": memory }))
+            .map_err(|e| ApiError::internal(e.to_string()))
+    };
+    respond(r.await)
+}
+
+async fn delete_memory(
+    State(core): State<Core>,
+    Path(id): Path<String>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Response {
+    let hard = q
+        .get("hard")
+        .map(|v| !matches!(v.trim(), "0" | "false" | "FALSE"))
+        .unwrap_or(true);
+    respond(core.forget_memory(&id, hard))
+}
+
+async fn export_memories(
+    State(core): State<Core>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Response {
+    let scope = match opt_param(&q, "scope") {
+        Some(raw) => match MemoryScope::parse(raw) {
+            Some(s) => Some(s),
+            None => return respond(Err(ApiError::bad_request(format!("invalid scope {raw:?}")))),
+        },
+        None => None,
+    };
+    let project = opt_param(&q, "project");
+    let include_archived = flag(&q, "include_archived");
+    match core.export_memories_markdown(scope, project, include_archived) {
+        Ok(md) => {
+            let mut resp = Response::new(Body::from(md));
+            resp.headers_mut().insert(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("text/markdown; charset=utf-8"),
+            );
+            resp.headers_mut().insert(
+                header::CONTENT_DISPOSITION,
+                HeaderValue::from_static("attachment; filename=\"starfane-memories.md\""),
+            );
+            resp.headers_mut().insert(
+                header::X_CONTENT_TYPE_OPTIONS,
+                HeaderValue::from_static("nosniff"),
+            );
+            resp.headers_mut().insert(
+                header::CACHE_CONTROL,
+                HeaderValue::from_static("private, no-store"),
+            );
+            resp
+        }
+        Err(e) => respond(Err(e)),
+    }
+}
+
+async fn scan_memory_import(State(core): State<Core>) -> Response {
+    let r = tokio::task::spawn_blocking(move || core.scan_legacy_memories())
+        .await
+        .map_err(|e| ApiError::internal(e.to_string()))
+        .and_then(|res| res)
+        .and_then(|report| {
+            serde_json::to_value(report).map_err(|e| ApiError::internal(e.to_string()))
+        });
+    respond(r)
+}
+
+async fn apply_memory_import(State(core): State<Core>, body: Bytes) -> Response {
+    let r = async {
+        let req: MemoryImportApplyRequest = parse_body(&body)?;
+        let res = tokio::task::spawn_blocking(move || {
+            core.apply_legacy_memory_import(&req.candidate_ids, req.overwrite_updated)
+        })
+        .await
+        .map_err(|e| ApiError::internal(e.to_string()))??;
+        serde_json::to_value(res).map_err(|e| ApiError::internal(e.to_string()))
+    };
+    respond(r.await)
 }
 
 #[derive(Deserialize)]
@@ -4237,6 +4400,193 @@ exit 1
         assert!(raw_resp.starts_with("HTTP/1.1 200 OK"), "{raw_resp}");
         assert!(raw_resp.contains("&lt;tag&gt;"), "{raw_resp}");
         assert!(raw_resp.contains("id=\"L2\" class=\"hl\""), "{raw_resp}");
+
+        server.abort();
+        let _ = tokio::fs::remove_dir_all(&root).await;
+    }
+
+    #[tokio::test]
+    async fn memory_routes_crud_fts5_export_and_readonly_403() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let root = std::env::temp_dir().join(format!(
+            "starfane_mem_http_{}_{}",
+            std::process::id(),
+            id::now_ms()
+        ));
+        tokio::fs::create_dir_all(&root).await.unwrap();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let mut cfg = crate::config::StarfaneConfig::default();
+        cfg.paths.tmux = "/usr/bin/false".into();
+        cfg.paths.agy = "/usr/bin/false".into();
+        cfg.zellij.enabled = false;
+        cfg.web.port = addr.port();
+        cfg.web.auth_enabled = true;
+        cfg.web.scoped_tokens = vec![crate::config::ScopedTokenConfig {
+            label: "viewer".into(),
+            token: "ro-viewer-token".into(),
+            token_env: String::new(),
+            read_only: true,
+        }];
+        let core = Core::new(&crate::DaemonConfig {
+            state_dir: root.join("state"),
+            socket: root.join("state/starfaned.sock"),
+            config: cfg,
+            web_dir: None,
+            foreground: true,
+        })
+        .unwrap();
+        let admin_token = core.web_token().to_string();
+
+        let srv_core = core.clone();
+        let server = tokio::spawn(async move { serve_with_listener(srv_core, listener).await });
+        let host_hdr = format!("127.0.0.1:{}", addr.port());
+
+        async fn http_with_token(
+            addr: SocketAddr,
+            host_hdr: &str,
+            token: &str,
+            method: &str,
+            path: &str,
+            body: Option<&str>,
+        ) -> (u16, String, String) {
+            let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+            let b = body.unwrap_or_default();
+            let mut req = format!(
+                "{method} {path} HTTP/1.1\r\nHost: {host_hdr}\r\nAuthorization: Bearer {token}\r\nOrigin: http://{host_hdr}\r\nConnection: close\r\n"
+            );
+            if !b.is_empty() {
+                req.push_str(&format!(
+                    "Content-Type: application/json\r\nContent-Length: {}\r\n",
+                    b.len()
+                ));
+            }
+            req.push_str("\r\n");
+            req.push_str(b);
+            stream.write_all(req.as_bytes()).await.unwrap();
+            let mut raw = Vec::new();
+            stream.read_to_end(&mut raw).await.unwrap();
+            let text = String::from_utf8_lossy(&raw).into_owned();
+            let (head, rest) = text.split_once("\r\n\r\n").unwrap();
+            let status: u16 = head
+                .lines()
+                .next()
+                .unwrap()
+                .split_whitespace()
+                .nth(1)
+                .unwrap()
+                .parse()
+                .unwrap();
+            (status, head.to_string(), rest.to_string())
+        }
+
+        // Read-only token may GET /api/memories, MUST get 403 on write endpoints & import scan/apply.
+        let (ro_get_st, _, _) = http_with_token(
+            addr,
+            &host_hdr,
+            "ro-viewer-token",
+            "GET",
+            "/api/memories",
+            None,
+        )
+        .await;
+        assert_eq!(ro_get_st, 200);
+        for (method, path, body) in [
+            (
+                "POST",
+                "/api/memories",
+                Some(r#"{"title":"x","content":"y"}"#),
+            ),
+            ("POST", "/api/memories/import/scan", Some("{}")),
+            (
+                "POST",
+                "/api/memories/import/apply",
+                Some(r#"{"candidate_ids":["imp-1"]}"#),
+            ),
+        ] {
+            let (st, _, _) =
+                http_with_token(addr, &host_hdr, "ro-viewer-token", method, path, body).await;
+            assert_eq!(st, 403, "expected 403 for readonly on {method} {path}");
+        }
+
+        // Admin creates memory via POST /api/memories.
+        let create_payload = serde_json::json!({
+            "scope": "project",
+            "project": "workflow",
+            "title": "统一记忆 FTS5 规则",
+            "content": "存在 starfane.db 并支持中文双字检索。",
+            "tags": ["memory", "sqlite"],
+            "pinned": true
+        })
+        .to_string();
+        let (st_c, _, body_c) = http_with_token(
+            addr,
+            &host_hdr,
+            &admin_token,
+            "POST",
+            "/api/memories",
+            Some(&create_payload),
+        )
+        .await;
+        assert_eq!(st_c, 200, "{body_c}");
+        let vc: serde_json::Value = serde_json::from_str(&body_c).unwrap();
+        let mem_id = vc["data"]["memory"]["id"].as_str().unwrap().to_string();
+
+        // FTS5 Chinese search via GET /api/memories?q=%E6%A3%80%E7%B4%A2
+        let (st_q, _, body_q) = http_with_token(
+            addr,
+            &host_hdr,
+            &admin_token,
+            "GET",
+            "/api/memories?q=%E6%A3%80%E7%B4%A2",
+            None,
+        )
+        .await;
+        assert_eq!(st_q, 200);
+        let vq: serde_json::Value = serde_json::from_str(&body_q).unwrap();
+        assert_eq!(vq["data"]["items"].as_array().unwrap().len(), 1);
+        assert_eq!(vq["data"]["stats"]["pinned"], 1);
+
+        // PATCH updates title & pinned.
+        let mem_path = format!("/api/memories/{mem_id}");
+        let (st_u, _, body_u) = http_with_token(
+            addr,
+            &host_hdr,
+            &admin_token,
+            "PATCH",
+            &mem_path,
+            Some(r#"{"pinned":false,"title":"更新后的记忆"}"#),
+        )
+        .await;
+        assert_eq!(st_u, 200, "{body_u}");
+        let vu: serde_json::Value = serde_json::from_str(&body_u).unwrap();
+        assert_eq!(vu["data"]["memory"]["title"], "更新后的记忆");
+        assert_eq!(vu["data"]["memory"]["pinned"], false);
+
+        // GET /api/memories/export returns text/markdown + nosniff + Content-Disposition.
+        let (st_e, head_e, body_e) = http_with_token(
+            addr,
+            &host_hdr,
+            &admin_token,
+            "GET",
+            "/api/memories/export",
+            None,
+        )
+        .await;
+        assert_eq!(st_e, 200);
+        assert!(head_e.to_ascii_lowercase().contains("text/markdown"));
+        assert!(head_e.to_ascii_lowercase().contains("nosniff"));
+        assert!(body_e.contains("更新后的记忆"));
+
+        // DELETE /api/memories/{id} removes the record.
+        let (st_d, _, body_d) =
+            http_with_token(addr, &host_hdr, &admin_token, "DELETE", &mem_path, None).await;
+        assert_eq!(st_d, 200, "{body_d}");
+        let vd: serde_json::Value = serde_json::from_str(&body_d).unwrap();
+        assert_eq!(vd["data"]["deleted"], true);
 
         server.abort();
         let _ = tokio::fs::remove_dir_all(&root).await;

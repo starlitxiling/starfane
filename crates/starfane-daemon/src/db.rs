@@ -10,9 +10,15 @@ use crate::core::state::{
     State,
 };
 use crate::core::usage::{UsageLedgerData, UsageSourceEntry};
-use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
+use rusqlite::{
+    params, params_from_iter, types::Value as SqlValue, Connection, OptionalExtension, Transaction,
+    TransactionBehavior,
+};
 use serde::Serialize;
-use starfane_proto::{AgentKind, NormalizedEvent, PipelineId, SessionId};
+use starfane_proto::{
+    AgentKind, MemoryQuery, MemoryRecord, MemoryScope, MemorySearchHit, MemorySource, MemoryStats,
+    MemoryUpdateInput, NormalizedEvent, PipelineId, SessionId,
+};
 use starfane_tmux::{BackupSaveOutcome, SnapshotSummary, TmuxBackupSnapshot};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::hash::{Hash, Hasher};
@@ -20,7 +26,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-pub const SCHEMA_VERSION: i64 = 1;
+pub const SCHEMA_VERSION: i64 = 2;
 pub const DB_FILE_NAME: &str = "starfane.db";
 pub const DB_LOCATOR_MARKER: &str = "#tmux_snapshots/";
 
@@ -407,6 +413,91 @@ CREATE INDEX IF NOT EXISTS idx_events_ts ON events (ts_ms DESC);
 CREATE INDEX IF NOT EXISTS idx_events_session_ts ON events (session_id, ts_ms DESC);
 "#;
 
+const SCHEMA_V2_MEMORY_DDL: &str = r#"
+CREATE TABLE IF NOT EXISTS memories (
+    rowid INTEGER PRIMARY KEY AUTOINCREMENT,
+    id TEXT NOT NULL UNIQUE,
+    scope TEXT NOT NULL,
+    project TEXT,
+    title TEXT NOT NULL,
+    content TEXT NOT NULL,
+    tags_json TEXT NOT NULL,
+    tags_text TEXT NOT NULL,
+    cjk_terms TEXT NOT NULL,
+    source TEXT NOT NULL,
+    source_agent TEXT,
+    source_path TEXT,
+    source_hash TEXT,
+    pinned INTEGER NOT NULL DEFAULT 0,
+    archived INTEGER NOT NULL DEFAULT 0,
+    created_ms INTEGER NOT NULL,
+    updated_ms INTEGER NOT NULL,
+    last_accessed_ms INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_memories_filter
+    ON memories (archived, pinned DESC, scope, project, updated_ms DESC);
+CREATE INDEX IF NOT EXISTS idx_memories_hash ON memories (source_hash);
+CREATE INDEX IF NOT EXISTS idx_memories_path ON memories (source_path);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts USING fts5(
+    title,
+    content,
+    tags_text,
+    project,
+    cjk_terms,
+    content='memories',
+    content_rowid='rowid',
+    tokenize='unicode61 remove_diacritics 2'
+);
+
+CREATE TRIGGER IF NOT EXISTS memories_ai AFTER INSERT ON memories BEGIN
+    INSERT INTO memories_fts(rowid, title, content, tags_text, project, cjk_terms)
+    VALUES (
+        new.rowid,
+        new.title,
+        new.content,
+        new.tags_text,
+        COALESCE(new.project, ''),
+        new.cjk_terms
+    );
+END;
+
+CREATE TRIGGER IF NOT EXISTS memories_ad AFTER DELETE ON memories BEGIN
+    INSERT INTO memories_fts(memories_fts, rowid, title, content, tags_text, project, cjk_terms)
+    VALUES (
+        'delete',
+        old.rowid,
+        old.title,
+        old.content,
+        old.tags_text,
+        COALESCE(old.project, ''),
+        old.cjk_terms
+    );
+END;
+
+CREATE TRIGGER IF NOT EXISTS memories_au AFTER UPDATE ON memories BEGIN
+    INSERT INTO memories_fts(memories_fts, rowid, title, content, tags_text, project, cjk_terms)
+    VALUES (
+        'delete',
+        old.rowid,
+        old.title,
+        old.content,
+        old.tags_text,
+        COALESCE(old.project, ''),
+        old.cjk_terms
+    );
+    INSERT INTO memories_fts(rowid, title, content, tags_text, project, cjk_terms)
+    VALUES (
+        new.rowid,
+        new.title,
+        new.content,
+        new.tags_text,
+        COALESCE(new.project, ''),
+        new.cjk_terms
+    );
+END;
+"#;
+
 impl SqliteDb {
     /// Open or initialize `<db_path>` in WAL mode with v1 schema and restricted permissions (`0600`).
     pub fn open(db_path: impl Into<PathBuf>) -> io::Result<Self> {
@@ -444,11 +535,18 @@ impl SqliteDb {
             let tx = conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(map_sql_err("begin schema migration tx"))?;
-            tx.execute_batch(SCHEMA_V1_DDL)
-                .map_err(map_sql_err("apply schema v1"))?;
+            if user_ver < 1 {
+                tx.execute_batch(SCHEMA_V1_DDL)
+                    .map_err(map_sql_err("apply schema v1"))?;
+            }
+            if user_ver < 2 {
+                tx.execute_batch(SCHEMA_V2_MEMORY_DDL)
+                    .map_err(map_sql_err("apply schema v2"))?;
+            }
             tx.pragma_update(None, "user_version", SCHEMA_VERSION)
                 .map_err(map_sql_err("set user_version"))?;
-            tx.commit().map_err(map_sql_err("commit schema v1"))?;
+            tx.commit()
+                .map_err(map_sql_err("commit schema migration"))?;
         }
 
         Ok(Self {
@@ -1965,6 +2063,895 @@ fn extract_audit_fields(
     Ok((ts_ms, kind, session_id, json))
 }
 
+#[derive(Debug, Clone)]
+pub(crate) struct MemorySaveParams {
+    pub scope: MemoryScope,
+    pub project: Option<String>,
+    pub title: String,
+    pub content: String,
+    pub tags: Vec<String>,
+    pub source: MemorySource,
+    pub source_agent: Option<AgentKind>,
+    pub source_path: Option<String>,
+    pub pinned: bool,
+    pub now_ms: u64,
+    pub upsert_by_title: bool,
+    pub overwrite_same_path: bool,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct MemorySourceLookup {
+    pub by_path: HashMap<String, (String, Option<String>)>,
+    pub by_hash: HashMap<String, String>,
+}
+
+pub(crate) fn compute_memory_content_hash(content: &str) -> String {
+    let normalized = content.replace("\r\n", "\n");
+    let trimmed = normalized.trim();
+    let mut ha = Fnv1a64::new();
+    ha.write_bytes(b"mem-a:");
+    ha.write_bytes(trimmed.as_bytes());
+    let mut hb = Fnv1a64::new();
+    hb.write_bytes(b"mem-b:");
+    hb.write_bytes(trimmed.as_bytes());
+    format!(
+        "{:016x}{:016x}-{:x}",
+        ha.finish_u64(),
+        hb.finish_u64(),
+        trimmed.len()
+    )
+}
+
+pub(crate) fn normalize_memory_tags(tags: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for raw in tags {
+        let collapsed = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+        let trimmed: String = collapsed.trim().chars().take(48).collect();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let key = trimmed.to_ascii_lowercase();
+        if seen.insert(key) {
+            out.push(trimmed);
+            if out.len() >= 16 {
+                break;
+            }
+        }
+    }
+    out
+}
+
+fn clean_opt_project(project: Option<&str>) -> Option<String> {
+    project
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+fn is_cjk_char(c: char) -> bool {
+    matches!(
+        c,
+        '\u{3400}'..='\u{4DBF}'
+            | '\u{4E00}'..='\u{9FFF}'
+            | '\u{F900}'..='\u{FAFF}'
+            | '\u{3040}'..='\u{30FF}'
+            | '\u{AC00}'..='\u{D7AF}'
+    )
+}
+
+fn push_cjk_run_tokens(run: &str, out: &mut Vec<String>, seen: &mut HashSet<String>, cap: usize) {
+    let chars: Vec<char> = run.chars().collect();
+    for &c in &chars {
+        if out.len() >= cap {
+            return;
+        }
+        let uni = c.to_string();
+        if seen.insert(uni.clone()) {
+            out.push(uni);
+        }
+    }
+    for pair in chars.windows(2) {
+        if out.len() >= cap {
+            return;
+        }
+        let mut bi = String::with_capacity(6);
+        bi.push(pair[0]);
+        bi.push(pair[1]);
+        if seen.insert(bi.clone()) {
+            out.push(bi);
+        }
+    }
+}
+
+pub(crate) fn build_cjk_terms(texts: &[&str]) -> String {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    let mut run = String::new();
+    const MAX_TOKENS: usize = 1800;
+
+    for text in texts {
+        for ch in text.chars() {
+            if is_cjk_char(ch) {
+                run.push(ch);
+            } else if !run.is_empty() {
+                push_cjk_run_tokens(&run, &mut out, &mut seen, MAX_TOKENS);
+                run.clear();
+                if out.len() >= MAX_TOKENS {
+                    return out.join(" ");
+                }
+            }
+        }
+        if !run.is_empty() {
+            push_cjk_run_tokens(&run, &mut out, &mut seen, MAX_TOKENS);
+            run.clear();
+            if out.len() >= MAX_TOKENS {
+                return out.join(" ");
+            }
+        }
+    }
+    out.join(" ")
+}
+
+fn fts_quote_escaped(tok: &str) -> String {
+    let escaped = tok.replace('"', "\"\"");
+    format!("\"{escaped}\"")
+}
+
+pub(crate) fn build_fts5_query(raw: &str) -> Option<String> {
+    let mut terms: Vec<String> = Vec::new();
+    let mut seen = HashSet::new();
+    let mut word = String::new();
+    let mut cjk = String::new();
+
+    let flush_word = |w: &mut String, out: &mut Vec<String>, seen: &mut HashSet<String>| {
+        if w.is_empty() {
+            return;
+        }
+        let clause = if w.chars().count() >= 2 {
+            format!("{}*", fts_quote_escaped(w))
+        } else {
+            fts_quote_escaped(w)
+        };
+        if seen.insert(clause.clone()) && out.len() < 12 {
+            out.push(clause);
+        }
+        w.clear();
+    };
+
+    let flush_cjk = |c: &mut String, out: &mut Vec<String>, seen: &mut HashSet<String>| {
+        if c.is_empty() {
+            return;
+        }
+        let chars: Vec<char> = c.chars().collect();
+        if chars.len() == 1 {
+            let clause = fts_quote_escaped(c);
+            if seen.insert(clause.clone()) && out.len() < 12 {
+                out.push(clause);
+            }
+        } else {
+            for pair in chars.windows(2) {
+                let mut bi = String::with_capacity(6);
+                bi.push(pair[0]);
+                bi.push(pair[1]);
+                let clause = fts_quote_escaped(&bi);
+                if seen.insert(clause.clone()) && out.len() < 12 {
+                    out.push(clause);
+                }
+            }
+        }
+        c.clear();
+    };
+
+    for ch in raw.trim().chars() {
+        if is_cjk_char(ch) {
+            flush_word(&mut word, &mut terms, &mut seen);
+            cjk.push(ch);
+        } else if ch.is_alphanumeric() {
+            flush_cjk(&mut cjk, &mut terms, &mut seen);
+            word.push(ch);
+        } else {
+            flush_word(&mut word, &mut terms, &mut seen);
+            flush_cjk(&mut cjk, &mut terms, &mut seen);
+        }
+    }
+    flush_word(&mut word, &mut terms, &mut seen);
+    flush_cjk(&mut cjk, &mut terms, &mut seen);
+
+    if terms.is_empty() {
+        None
+    } else {
+        Some(terms.join(" AND "))
+    }
+}
+
+fn escape_like_pattern(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len() + 8);
+    for ch in raw.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '%' => out.push_str("\\%"),
+            '_' => out.push_str("\\_"),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+fn memory_row_from_sql(row: &rusqlite::Row<'_>) -> rusqlite::Result<MemoryRecord> {
+    let scope_s: String = row.get(1)?;
+    let scope = MemoryScope::parse(&scope_s).unwrap_or(MemoryScope::Note);
+    let tags_json: String = row.get(5)?;
+    let tags: Vec<String> = serde_json::from_str(&tags_json).unwrap_or_default();
+    let source_s: String = row.get(6)?;
+    let source = MemorySource::parse(&source_s).unwrap_or(MemorySource::Manual);
+    let source_agent_s: Option<String> = row.get(7)?;
+    let source_agent =
+        source_agent_s
+            .as_deref()
+            .and_then(|s| match s.trim().to_ascii_lowercase().as_str() {
+                "claude" => Some(AgentKind::Claude),
+                "codex" => Some(AgentKind::Codex),
+                "agy" => Some(AgentKind::Agy),
+                "shell" => Some(AgentKind::Shell),
+                _ => None,
+            });
+    let pinned_i: i64 = row.get(10)?;
+    let archived_i: i64 = row.get(11)?;
+    Ok(MemoryRecord {
+        id: row.get(0)?,
+        scope,
+        project: row.get(2)?,
+        title: row.get(3)?,
+        content: row.get(4)?,
+        tags,
+        source,
+        source_agent,
+        source_path: row.get(8)?,
+        source_hash: row.get(9)?,
+        pinned: pinned_i != 0,
+        archived: archived_i != 0,
+        created_ms: i64_to_u64(row.get(12)?),
+        updated_ms: i64_to_u64(row.get(13)?),
+        last_accessed_ms: i64_to_u64(row.get(14)?),
+    })
+}
+
+const MEMORY_SELECT_COLS: &str = "m.id, m.scope, m.project, m.title, m.content, m.tags_json, \
+    m.source, m.source_agent, m.source_path, m.source_hash, m.pinned, m.archived, \
+    m.created_ms, m.updated_ms, m.last_accessed_ms";
+
+fn memory_get_tx(conn: &Connection, id: &str) -> io::Result<Option<MemoryRecord>> {
+    let sql = format!("SELECT {MEMORY_SELECT_COLS} FROM memories m WHERE m.id = ?1");
+    conn.query_row(&sql, params![id], memory_row_from_sql)
+        .optional()
+        .map_err(map_sql_err("get memory"))
+}
+
+fn push_memory_filter_clauses(q: &MemoryQuery, wheres: &mut Vec<String>, args: &mut Vec<SqlValue>) {
+    if !q.include_archived {
+        wheres.push("m.archived = 0".into());
+    }
+    if let Some(scope) = q.scope {
+        args.push(SqlValue::Text(scope.as_str().into()));
+        wheres.push(format!("m.scope = ?{}", args.len()));
+    }
+    if let Some(project) = clean_opt_project(q.project.as_deref()) {
+        let p_low = project.to_ascii_lowercase();
+        args.push(SqlValue::Text(p_low));
+        let p_idx = args.len();
+        if q.include_global && q.scope.is_none() {
+            wheres.push(format!(
+                "(LOWER(COALESCE(m.project, '')) = ?{p_idx} OR m.scope = 'global')"
+            ));
+        } else {
+            wheres.push(format!("LOWER(COALESCE(m.project, '')) = ?{p_idx}"));
+        }
+    }
+    if let Some(source) = q.source {
+        args.push(SqlValue::Text(source.as_str().into()));
+        wheres.push(format!("m.source = ?{}", args.len()));
+    }
+    if let Some(tag) = q.tag.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let escaped = escape_like_pattern(&tag.to_ascii_lowercase());
+        args.push(SqlValue::Text(format!("%\n{escaped}\n%")));
+        let idx = args.len();
+        wheres.push(format!(
+            "LOWER('\n' || REPLACE(m.tags_text, ' | ', '\n') || '\n') LIKE ?{idx} ESCAPE '\\'"
+        ));
+    }
+}
+
+impl SqliteDb {
+    pub(crate) fn memory_save_or_upsert(
+        &self,
+        params_in: &MemorySaveParams,
+    ) -> io::Result<(MemoryRecord, bool)> {
+        let title = params_in.title.trim().to_string();
+        let content = params_in.content.trim().to_string();
+        let tags = normalize_memory_tags(&params_in.tags);
+        let tags_json = to_json(&tags)?;
+        let tags_text = tags.join(" | ");
+        let project = if params_in.scope == MemoryScope::Global {
+            None
+        } else {
+            clean_opt_project(params_in.project.as_deref())
+        };
+        let source_path = params_in
+            .source_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let source_hash = compute_memory_content_hash(&content);
+        let cjk_terms = build_cjk_terms(&[
+            &title,
+            project.as_deref().unwrap_or(""),
+            &tags_text,
+            &content,
+        ]);
+
+        let mut conn = self.conn.lock().unwrap_or_else(|p| p.into_inner());
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(map_sql_err("begin memory save tx"))?;
+
+        if let Some(ref spath) = source_path {
+            let sql = format!(
+                "SELECT {MEMORY_SELECT_COLS} FROM memories m WHERE m.source_path = ?1 LIMIT 1"
+            );
+            if let Some(existing) = tx
+                .query_row(&sql, params![spath], memory_row_from_sql)
+                .optional()
+                .map_err(map_sql_err("lookup memory by source_path"))?
+            {
+                if existing.source_hash.as_deref() == Some(source_hash.as_str()) {
+                    return Ok((existing, true));
+                }
+                if params_in.overwrite_same_path {
+                    tx.execute(
+                        "UPDATE memories SET
+                            scope = ?2,
+                            project = ?3,
+                            title = ?4,
+                            content = ?5,
+                            tags_json = ?6,
+                            tags_text = ?7,
+                            cjk_terms = ?8,
+                            source_hash = ?9,
+                            updated_ms = ?10,
+                            archived = 0
+                         WHERE id = ?1",
+                        params![
+                            existing.id,
+                            params_in.scope.as_str(),
+                            project,
+                            title,
+                            content,
+                            tags_json,
+                            tags_text,
+                            cjk_terms,
+                            source_hash,
+                            u64_to_i64(params_in.now_ms),
+                        ],
+                    )
+                    .map_err(map_sql_err("update existing memory by source_path"))?;
+                    let updated = memory_get_tx(&tx, &existing.id)?
+                        .ok_or_else(|| io_err("get updated memory", "missing after update"))?;
+                    tx.commit().map_err(map_sql_err("commit memory save tx"))?;
+                    return Ok((updated, false));
+                }
+            }
+        }
+
+        // Exact normalized content hash deduplication.
+        {
+            let sql = format!(
+                "SELECT {MEMORY_SELECT_COLS} FROM memories m WHERE m.source_hash = ?1 AND m.archived = 0 LIMIT 1"
+            );
+            if let Some(existing) = tx
+                .query_row(&sql, params![&source_hash], memory_row_from_sql)
+                .optional()
+                .map_err(map_sql_err("lookup memory by hash"))?
+            {
+                let same_scope_proj = existing.scope == params_in.scope
+                    && existing.project.as_deref().map(str::to_ascii_lowercase)
+                        == project.as_deref().map(str::to_ascii_lowercase);
+                let is_import = matches!(
+                    params_in.source,
+                    MemorySource::ImportClaude
+                        | MemorySource::ImportCodex
+                        | MemorySource::ImportAgy
+                );
+                if same_scope_proj || is_import {
+                    return Ok((existing, true));
+                }
+            }
+        }
+
+        if params_in.upsert_by_title {
+            let proj_key = project.as_deref().unwrap_or("").to_ascii_lowercase();
+            let sql = format!(
+                "SELECT {MEMORY_SELECT_COLS} FROM memories m
+                 WHERE m.archived = 0 AND m.scope = ?1
+                   AND LOWER(COALESCE(m.project, '')) = ?2
+                   AND LOWER(m.title) = LOWER(?3)
+                 LIMIT 1"
+            );
+            if let Some(existing) = tx
+                .query_row(
+                    &sql,
+                    params![params_in.scope.as_str(), proj_key, &title],
+                    memory_row_from_sql,
+                )
+                .optional()
+                .map_err(map_sql_err("lookup memory by title"))?
+            {
+                let merged_pinned = existing.pinned || params_in.pinned;
+                tx.execute(
+                    "UPDATE memories SET
+                        content = ?2,
+                        tags_json = ?3,
+                        tags_text = ?4,
+                        cjk_terms = ?5,
+                        source_hash = ?6,
+                        pinned = ?7,
+                        updated_ms = ?8,
+                        last_accessed_ms = ?8
+                     WHERE id = ?1",
+                    params![
+                        existing.id,
+                        content,
+                        tags_json,
+                        tags_text,
+                        cjk_terms,
+                        source_hash,
+                        i64::from(merged_pinned),
+                        u64_to_i64(params_in.now_ms),
+                    ],
+                )
+                .map_err(map_sql_err("upsert memory by title"))?;
+                let updated = memory_get_tx(&tx, &existing.id)?
+                    .ok_or_else(|| io_err("get upserted memory", "missing after upsert"))?;
+                tx.commit()
+                    .map_err(map_sql_err("commit memory upsert tx"))?;
+                return Ok((updated, true));
+            }
+        }
+
+        let new_id = starfane_proto::id::new_id("mem");
+        let agent_s = params_in.source_agent.map(|a| a.as_str().to_string());
+        tx.execute(
+            "INSERT INTO memories (
+                id, scope, project, title, content, tags_json, tags_text, cjk_terms,
+                source, source_agent, source_path, source_hash,
+                pinned, archived, created_ms, updated_ms, last_accessed_ms
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, 0, ?14, ?14, ?14)",
+            params![
+                new_id,
+                params_in.scope.as_str(),
+                project,
+                title,
+                content,
+                tags_json,
+                tags_text,
+                cjk_terms,
+                params_in.source.as_str(),
+                agent_s,
+                source_path,
+                source_hash,
+                i64::from(params_in.pinned),
+                u64_to_i64(params_in.now_ms),
+            ],
+        )
+        .map_err(map_sql_err("insert memory"))?;
+        let inserted = memory_get_tx(&tx, &new_id)?
+            .ok_or_else(|| io_err("get inserted memory", "missing after insert"))?;
+        tx.commit()
+            .map_err(map_sql_err("commit memory insert tx"))?;
+        Ok((inserted, false))
+    }
+
+    pub(crate) fn memory_update(
+        &self,
+        id: &str,
+        patch: &MemoryUpdateInput,
+        now_ms: u64,
+    ) -> io::Result<Option<MemoryRecord>> {
+        let mut conn = self.conn.lock().unwrap_or_else(|p| p.into_inner());
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(map_sql_err("begin memory update tx"))?;
+        let Some(mut rec) = memory_get_tx(&tx, id)? else {
+            return Ok(None);
+        };
+        if let Some(scope) = patch.scope {
+            rec.scope = scope;
+        }
+        if let Some(ref proj) = patch.project {
+            rec.project = clean_opt_project(Some(proj));
+        }
+        if rec.scope == MemoryScope::Global {
+            rec.project = None;
+        }
+        if let Some(ref title) = patch.title {
+            let t = title.trim();
+            if !t.is_empty() {
+                rec.title = t.to_string();
+            }
+        }
+        if let Some(ref content) = patch.content {
+            let c = content.trim();
+            if !c.is_empty() {
+                rec.content = c.to_string();
+            }
+        }
+        if let Some(ref tags) = patch.tags {
+            rec.tags = normalize_memory_tags(tags);
+        }
+        if let Some(pinned) = patch.pinned {
+            rec.pinned = pinned;
+        }
+        if let Some(archived) = patch.archived {
+            rec.archived = archived;
+        }
+
+        let tags_json = to_json(&rec.tags)?;
+        let tags_text = rec.tags.join(" | ");
+        let source_hash = compute_memory_content_hash(&rec.content);
+        let cjk_terms = build_cjk_terms(&[
+            &rec.title,
+            rec.project.as_deref().unwrap_or(""),
+            &tags_text,
+            &rec.content,
+        ]);
+        tx.execute(
+            "UPDATE memories SET
+                scope = ?2,
+                project = ?3,
+                title = ?4,
+                content = ?5,
+                tags_json = ?6,
+                tags_text = ?7,
+                cjk_terms = ?8,
+                source_hash = ?9,
+                pinned = ?10,
+                archived = ?11,
+                updated_ms = ?12
+             WHERE id = ?1",
+            params![
+                id,
+                rec.scope.as_str(),
+                rec.project,
+                rec.title,
+                rec.content,
+                tags_json,
+                tags_text,
+                cjk_terms,
+                source_hash,
+                i64::from(rec.pinned),
+                i64::from(rec.archived),
+                u64_to_i64(now_ms),
+            ],
+        )
+        .map_err(map_sql_err("update memory"))?;
+        let out = memory_get_tx(&tx, id)?;
+        tx.commit()
+            .map_err(map_sql_err("commit memory update tx"))?;
+        Ok(out)
+    }
+
+    pub(crate) fn memory_forget(
+        &self,
+        id: &str,
+        hard_delete: bool,
+        now_ms: u64,
+    ) -> io::Result<Option<(bool, bool)>> {
+        let mut conn = self.conn.lock().unwrap_or_else(|p| p.into_inner());
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(map_sql_err("begin memory forget tx"))?;
+        if memory_get_tx(&tx, id)?.is_none() {
+            return Ok(None);
+        }
+        if hard_delete {
+            tx.execute("DELETE FROM memories WHERE id = ?1", params![id])
+                .map_err(map_sql_err("hard delete memory"))?;
+            tx.commit()
+                .map_err(map_sql_err("commit memory delete tx"))?;
+            return Ok(Some((false, true)));
+        }
+        tx.execute(
+            "UPDATE memories SET archived = 1, updated_ms = ?2 WHERE id = ?1",
+            params![id, u64_to_i64(now_ms)],
+        )
+        .map_err(map_sql_err("archive memory"))?;
+        tx.commit()
+            .map_err(map_sql_err("commit memory archive tx"))?;
+        Ok(Some((true, false)))
+    }
+
+    pub(crate) fn memory_search(&self, q: &MemoryQuery) -> io::Result<Vec<MemorySearchHit>> {
+        let limit = q.limit.clamp(1, 200);
+        let offset = q.offset;
+        let conn = self.conn.lock().unwrap_or_else(|p| p.into_inner());
+        let raw_q = q.query.as_deref().map(str::trim).unwrap_or("");
+
+        if !raw_q.is_empty() {
+            if let Some(fts_expr) = build_fts5_query(raw_q) {
+                let mut wheres = vec!["memories_fts MATCH ?1".to_string()];
+                let mut args: Vec<SqlValue> = vec![SqlValue::Text(fts_expr)];
+                push_memory_filter_clauses(q, &mut wheres, &mut args);
+                let proj_boost = match clean_opt_project(q.project.as_deref()) {
+                    Some(p) => {
+                        args.push(SqlValue::Text(p.to_ascii_lowercase()));
+                        format!(
+                            "(CASE WHEN LOWER(COALESCE(m.project,'')) = ?{} THEN -0.6 ELSE 0.0 END)",
+                            args.len()
+                        )
+                    }
+                    None => "0.0".to_string(),
+                };
+                args.push(SqlValue::Integer(usize_to_i64(limit)));
+                let lim_idx = args.len();
+                args.push(SqlValue::Integer(usize_to_i64(offset)));
+                let off_idx = args.len();
+                let sql = format!(
+                    "SELECT {MEMORY_SELECT_COLS}, \
+                     MAX(0.01, -bm25(memories_fts, 4.0, 1.0, 2.5, 2.0, 1.5)) + \
+                     (CASE WHEN m.pinned != 0 THEN 1.5 ELSE 0.0 END) AS rank_score \
+                     FROM memories m \
+                     JOIN memories_fts ON memories_fts.rowid = m.rowid \
+                     WHERE {} \
+                     ORDER BY (bm25(memories_fts, 4.0, 1.0, 2.5, 2.0, 1.5) - (CASE WHEN m.pinned != 0 THEN 1.5 ELSE 0.0 END) + {proj_boost}) ASC, m.updated_ms DESC \
+                     LIMIT ?{lim_idx} OFFSET ?{off_idx}",
+                    wheres.join(" AND ")
+                );
+                let mut stmt = conn
+                    .prepare(&sql)
+                    .map_err(map_sql_err("prepare memory FTS5 search"))?;
+                let rows = stmt
+                    .query_map(params_from_iter(args.iter()), |row| {
+                        let rec = memory_row_from_sql(row)?;
+                        let score: f64 = row.get(15)?;
+                        Ok(MemorySearchHit { memory: rec, score })
+                    })
+                    .map_err(map_sql_err("run memory FTS5 search"))?;
+                let mut hits = Vec::new();
+                for r in rows {
+                    hits.push(r.map_err(map_sql_err("read FTS5 search hit"))?);
+                }
+                if !hits.is_empty() {
+                    return Ok(hits);
+                }
+            }
+
+            // Punctuation / substring fallback when FTS5 yields zero matches.
+            let tokens: Vec<String> = raw_q
+                .split_whitespace()
+                .filter(|s| !s.is_empty())
+                .take(6)
+                .map(|s| format!("%{}%", escape_like_pattern(&s.to_ascii_lowercase())))
+                .collect();
+            if !tokens.is_empty() {
+                let mut wheres = Vec::new();
+                let mut args: Vec<SqlValue> = Vec::new();
+                for tok in tokens {
+                    args.push(SqlValue::Text(tok));
+                    let idx = args.len();
+                    wheres.push(format!(
+                        "LOWER(m.title || ' ' || m.content || ' ' || m.tags_text || ' ' || COALESCE(m.project,'')) LIKE ?{idx} ESCAPE '\\'"
+                    ));
+                }
+                push_memory_filter_clauses(q, &mut wheres, &mut args);
+                args.push(SqlValue::Integer(usize_to_i64(limit)));
+                let lim_idx = args.len();
+                args.push(SqlValue::Integer(usize_to_i64(offset)));
+                let off_idx = args.len();
+                let sql = format!(
+                    "SELECT {MEMORY_SELECT_COLS} FROM memories m WHERE {} \
+                     ORDER BY m.pinned DESC, m.updated_ms DESC LIMIT ?{lim_idx} OFFSET ?{off_idx}",
+                    wheres.join(" AND ")
+                );
+                let mut stmt = conn
+                    .prepare(&sql)
+                    .map_err(map_sql_err("prepare memory LIKE search"))?;
+                let rows = stmt
+                    .query_map(params_from_iter(args.iter()), memory_row_from_sql)
+                    .map_err(map_sql_err("run memory LIKE search"))?;
+                let mut hits = Vec::new();
+                for r in rows {
+                    let rec = r.map_err(map_sql_err("read LIKE search hit"))?;
+                    let score = if rec.pinned { 1.5 } else { 0.5 };
+                    hits.push(MemorySearchHit { memory: rec, score });
+                }
+                return Ok(hits);
+            }
+        }
+
+        let mut wheres = Vec::new();
+        let mut args: Vec<SqlValue> = Vec::new();
+        push_memory_filter_clauses(q, &mut wheres, &mut args);
+        let where_sql = if wheres.is_empty() {
+            "1=1".to_string()
+        } else {
+            wheres.join(" AND ")
+        };
+        let proj_order = match clean_opt_project(q.project.as_deref()) {
+            Some(p) => {
+                args.push(SqlValue::Text(p.to_ascii_lowercase()));
+                format!(
+                    "(CASE WHEN LOWER(COALESCE(m.project,'')) = ?{} THEN 1 ELSE 0 END) DESC, ",
+                    args.len()
+                )
+            }
+            None => String::new(),
+        };
+        args.push(SqlValue::Integer(usize_to_i64(limit)));
+        let lim_idx = args.len();
+        args.push(SqlValue::Integer(usize_to_i64(offset)));
+        let off_idx = args.len();
+        let sql = format!(
+            "SELECT {MEMORY_SELECT_COLS} FROM memories m WHERE {where_sql} \
+             ORDER BY m.pinned DESC, {proj_order}m.updated_ms DESC LIMIT ?{lim_idx} OFFSET ?{off_idx}"
+        );
+        let mut stmt = conn
+            .prepare(&sql)
+            .map_err(map_sql_err("prepare memory list query"))?;
+        let rows = stmt
+            .query_map(params_from_iter(args.iter()), memory_row_from_sql)
+            .map_err(map_sql_err("run memory list query"))?;
+        let mut hits = Vec::new();
+        for r in rows {
+            let rec = r.map_err(map_sql_err("read memory list hit"))?;
+            let score = if rec.pinned { 2.0 } else { 1.0 };
+            hits.push(MemorySearchHit { memory: rec, score });
+        }
+        Ok(hits)
+    }
+
+    pub(crate) fn memory_touch_accessed(&self, ids: &[String], now_ms: u64) -> io::Result<()> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let mut conn = self.conn.lock().unwrap_or_else(|p| p.into_inner());
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(map_sql_err("begin memory touch tx"))?;
+        {
+            let mut stmt = tx
+                .prepare("UPDATE memories SET last_accessed_ms = ?2 WHERE id = ?1")
+                .map_err(map_sql_err("prepare memory touch"))?;
+            let ts = u64_to_i64(now_ms);
+            for id in ids {
+                stmt.execute(params![id, ts])
+                    .map_err(map_sql_err("execute memory touch"))?;
+            }
+        }
+        tx.commit().map_err(map_sql_err("commit memory touch tx"))
+    }
+
+    pub(crate) fn memory_stats(&self) -> io::Result<MemoryStats> {
+        let conn = self.conn.lock().unwrap_or_else(|p| p.into_inner());
+        let mut stats = MemoryStats::default();
+        let mut projects = BTreeMap::<String, String>::new();
+        let mut tags = BTreeMap::<String, String>::new();
+        let mut stmt = conn
+            .prepare("SELECT scope, project, tags_json, source, pinned, archived FROM memories")
+            .map_err(map_sql_err("prepare memory stats"))?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, Option<String>>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, i64>(4)? != 0,
+                    row.get::<_, i64>(5)? != 0,
+                ))
+            })
+            .map_err(map_sql_err("query memory stats"))?;
+
+        for r in rows {
+            let (scope, project, tags_json, source, pinned, archived) =
+                r.map_err(map_sql_err("read memory stats row"))?;
+            stats.total += 1;
+            if archived {
+                stats.archived += 1;
+            } else {
+                stats.active += 1;
+                if pinned {
+                    stats.pinned += 1;
+                }
+                match MemoryScope::parse(&scope).unwrap_or(MemoryScope::Note) {
+                    MemoryScope::Global => stats.global_count += 1,
+                    MemoryScope::Project => stats.project_count += 1,
+                    MemoryScope::Note => stats.note_count += 1,
+                }
+                *stats.by_source.entry(source).or_insert(0) += 1;
+                if let Some(p) = clean_opt_project(project.as_deref()) {
+                    projects.entry(p.to_ascii_lowercase()).or_insert(p);
+                }
+                if let Ok(parsed_tags) = serde_json::from_str::<Vec<String>>(&tags_json) {
+                    for t in parsed_tags {
+                        let clean = t.trim();
+                        if !clean.is_empty() {
+                            tags.entry(clean.to_ascii_lowercase())
+                                .or_insert_with(|| clean.to_string());
+                        }
+                    }
+                }
+            }
+        }
+        stats.projects = projects.into_values().collect();
+        stats.tags = tags.into_values().collect();
+        Ok(stats)
+    }
+
+    pub(crate) fn memory_source_index(&self) -> io::Result<MemorySourceLookup> {
+        let conn = self.conn.lock().unwrap_or_else(|p| p.into_inner());
+        let mut by_path = HashMap::new();
+        let mut by_hash = HashMap::new();
+        let mut stmt = conn
+            .prepare("SELECT id, source_path, source_hash FROM memories")
+            .map_err(map_sql_err("prepare memory source index"))?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, Option<String>>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                ))
+            })
+            .map_err(map_sql_err("query memory source index"))?;
+        for r in rows {
+            let (id, path, hash) = r.map_err(map_sql_err("read memory source index row"))?;
+            if let Some(p) = path.filter(|s| !s.is_empty()) {
+                by_path.insert(p, (id.clone(), hash.clone()));
+            }
+            if let Some(h) = hash.filter(|s| !s.is_empty()) {
+                by_hash.entry(h).or_insert(id);
+            }
+        }
+        Ok(MemorySourceLookup { by_path, by_hash })
+    }
+
+    pub(crate) fn memory_list_for_export(
+        &self,
+        scope: Option<MemoryScope>,
+        project: Option<&str>,
+        include_archived: bool,
+    ) -> io::Result<Vec<MemoryRecord>> {
+        let q = MemoryQuery {
+            query: None,
+            scope,
+            project: project.map(str::to_string),
+            tag: None,
+            source: None,
+            include_archived,
+            include_global: true,
+            limit: 200,
+            offset: 0,
+        };
+        let mut out = Vec::new();
+        let mut off = 0usize;
+        loop {
+            let page_q = MemoryQuery {
+                offset: off,
+                ..q.clone()
+            };
+            let batch = self.memory_search(&page_q)?;
+            let count = batch.len();
+            out.extend(batch.into_iter().map(|h| h.memory));
+            if count < 200 {
+                break;
+            }
+            off += count;
+        }
+        Ok(out)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2309,6 +3296,174 @@ mod tests {
         assert_eq!(ev_cnt, 1);
         assert_eq!(aud_cnt, 1);
         drop(conn);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn schema_v1_migrates_to_v2_and_memories_fts5_handles_cjk_english_and_updates() {
+        let dir = temp_dir("mem-v2");
+        let db_path = dir.join(DB_FILE_NAME);
+
+        // Simulate an existing v1 database with persisted rows before opening with v2.
+        {
+            let mut conn = Connection::open(&db_path).unwrap();
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .unwrap();
+            tx.execute_batch(SCHEMA_V1_DDL).unwrap();
+            tx.execute(
+                "INSERT INTO meta (key, value) VALUES ('legacy_check', 'preserved')",
+                [],
+            )
+            .unwrap();
+            tx.pragma_update(None, "user_version", 1i64).unwrap();
+            tx.commit().unwrap();
+        }
+
+        let db = SqliteDb::open(&db_path).unwrap();
+        assert_eq!(
+            db.meta_get("legacy_check").unwrap().as_deref(),
+            Some("preserved")
+        );
+        {
+            let conn = db.conn.lock().unwrap();
+            let ver: i64 = conn
+                .query_row("PRAGMA user_version", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(ver, 2);
+        }
+
+        // Save Chinese + English records across scopes.
+        let (rec1, dup1) = db
+            .memory_save_or_upsert(&MemorySaveParams {
+                scope: MemoryScope::Project,
+                project: Some("workflow".into()),
+                title: "飞书文档关联与 401 瞬时容错约定".into(),
+                content: "所有 Rust 验证全部在 mac-xiling 远端执行，本机不保留 target 目录。"
+                    .into(),
+                tags: vec!["feishu".into(), "401".into(), "构建".into()],
+                source: MemorySource::Mcp,
+                source_agent: Some(AgentKind::Claude),
+                source_path: None,
+                pinned: true,
+                now_ms: 1_000,
+                upsert_by_title: true,
+                overwrite_same_path: false,
+            })
+            .unwrap();
+        assert!(!dup1);
+        assert!(rec1.pinned);
+
+        let (rec2, dup2) = db
+            .memory_save_or_upsert(&MemorySaveParams {
+                scope: MemoryScope::Global,
+                project: Some("ignored-for-global".into()),
+                title: "Global commit rule".into(),
+                content: "Never push secrets or .starfane local notes to GitHub.".into(),
+                tags: vec!["git".into()],
+                source: MemorySource::Manual,
+                source_agent: None,
+                source_path: None,
+                pinned: false,
+                now_ms: 2_000,
+                upsert_by_title: false,
+                overwrite_same_path: false,
+            })
+            .unwrap();
+        assert!(!dup2);
+        assert_eq!(rec2.project, None);
+
+        // Exact content hash dedup on re-save.
+        let (rec1_again, dup_again) = db
+            .memory_save_or_upsert(&MemorySaveParams {
+                scope: MemoryScope::Project,
+                project: Some("workflow".into()),
+                title: "Duplicate".into(),
+                content: "所有 Rust 验证全部在 mac-xiling 远端执行，本机不保留 target 目录。"
+                    .into(),
+                tags: vec![],
+                source: MemorySource::ImportClaude,
+                source_agent: Some(AgentKind::Claude),
+                source_path: None,
+                pinned: false,
+                now_ms: 3_000,
+                upsert_by_title: false,
+                overwrite_same_path: false,
+            })
+            .unwrap();
+        assert!(dup_again);
+        assert_eq!(rec1_again.id, rec1.id);
+
+        // CJK bigram FTS5 queries ("飞书", "容错", "远端") & English queries ("xiling", "github") hit accurately.
+        for q_text in ["飞书", "容错", "远端", "mac-xiling", "workflow"] {
+            let hits = db
+                .memory_search(&MemoryQuery {
+                    query: Some(q_text.into()),
+                    ..Default::default()
+                })
+                .unwrap();
+            assert!(
+                hits.iter().any(|h| h.memory.id == rec1.id),
+                "expected query `{q_text}` to match rec1"
+            );
+        }
+
+        let proj_hits = db
+            .memory_search(&MemoryQuery {
+                project: Some("workflow".into()),
+                include_global: true,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(proj_hits.len(), 2);
+        assert_eq!(proj_hits[0].memory.id, rec1.id); // pinned comes first
+
+        // Update triggers FTS5 index refresh synchronously.
+        db.memory_update(
+            &rec1.id,
+            &MemoryUpdateInput {
+                content: Some("改为使用 remote-build.sh deploy 发布。".into()),
+                ..Default::default()
+            },
+            4_000,
+        )
+        .unwrap();
+        let after_update_old = db
+            .memory_search(&MemoryQuery {
+                query: Some("target".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(after_update_old.is_empty());
+        let after_update_new = db
+            .memory_search(&MemoryQuery {
+                query: Some("发布".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(after_update_new.len(), 1);
+
+        // Soft forget archives; hard delete removes from both table & FTS5.
+        assert_eq!(
+            db.memory_forget(&rec2.id, false, 5_000).unwrap(),
+            Some((true, false))
+        );
+        let active_stats = db.memory_stats().unwrap();
+        assert_eq!(active_stats.active, 1);
+        assert_eq!(active_stats.archived, 1);
+        assert_eq!(
+            db.memory_forget(&rec2.id, true, 6_000).unwrap(),
+            Some((false, true))
+        );
+        assert!(db
+            .memory_search(&MemoryQuery {
+                query: Some("Global".into()),
+                include_archived: true,
+                ..Default::default()
+            })
+            .unwrap()
+            .is_empty());
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

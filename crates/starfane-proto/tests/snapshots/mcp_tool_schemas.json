@@ -1159,5 +1159,172 @@
       "type": "object"
     },
     "name": "spawn_session"
+  },
+  {
+    "description": "Search shared cross-agent memories (Claude Code, Codex, AGY) stored in starfane.db using FTS5 full-text search (supports Chinese & English) plus scope/project/tag filters. Omit `query` to list top pinned/recent memories.",
+    "inputSchema": {
+      "properties": {
+        "from_session": {
+          "description": "Optional explicit caller session id; overrides the cached identity.",
+          "type": "string"
+        },
+        "include_archived": {
+          "type": "boolean"
+        },
+        "limit": {
+          "description": "Maximum number of hits to return (1-50, default 20).",
+          "maximum": 50,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "project": {
+          "description": "Optional project filter (returns matching project entries plus pinned/global context when relevant).",
+          "type": "string"
+        },
+        "query": {
+          "description": "Optional full-text query (Chinese or English keywords/phrases).",
+          "type": "string"
+        },
+        "scope": {
+          "description": "Optional scope filter: 'global', 'project', or 'note'.",
+          "enum": [
+            "global",
+            "project",
+            "note"
+          ],
+          "type": "string"
+        },
+        "tag": {
+          "description": "Optional exact tag filter.",
+          "type": "string"
+        }
+      },
+      "required": [],
+      "type": "object"
+    },
+    "name": "memory_search"
+  },
+  {
+    "description": "Save or upsert a shared cross-agent memory into starfane.db so Claude Code, Codex, and AGY can all retrieve it. Deduplicates identical content or matching (scope, project, title).",
+    "inputSchema": {
+      "properties": {
+        "content": {
+          "description": "Markdown body of the memory (rules, architecture facts, pitfalls, decisions).",
+          "type": "string"
+        },
+        "from_session": {
+          "description": "Optional explicit caller session id; overrides the cached identity.",
+          "type": "string"
+        },
+        "pinned": {
+          "type": "boolean"
+        },
+        "project": {
+          "description": "Optional project name/repo; inferred from caller session cwd when omitted for project/note scopes.",
+          "type": "string"
+        },
+        "scope": {
+          "description": "Memory layer: 'global', 'project', or 'note' (defaults to 'project' when project is known, else 'note').",
+          "enum": [
+            "global",
+            "project",
+            "note"
+          ],
+          "type": "string"
+        },
+        "tags": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "title": {
+          "description": "Concise memory title.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "title",
+        "content"
+      ],
+      "type": "object"
+    },
+    "name": "memory_save"
+  },
+  {
+    "description": "Update fields, tags, scope, pinned flag, or archived status of an existing unified memory in starfane.db by id.",
+    "inputSchema": {
+      "properties": {
+        "archived": {
+          "type": "boolean"
+        },
+        "content": {
+          "description": "Updated Markdown content.",
+          "type": "string"
+        },
+        "from_session": {
+          "description": "Optional explicit caller session id; overrides the cached identity.",
+          "type": "string"
+        },
+        "id": {
+          "description": "Target memory record id (e.g. 'mem-...').",
+          "type": "string"
+        },
+        "pinned": {
+          "type": "boolean"
+        },
+        "project": {
+          "description": "Updated project name (pass empty string to clear).",
+          "type": "string"
+        },
+        "scope": {
+          "description": "Updated memory scope.",
+          "enum": [
+            "global",
+            "project",
+            "note"
+          ],
+          "type": "string"
+        },
+        "tags": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "title": {
+          "description": "Updated title.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "id"
+      ],
+      "type": "object"
+    },
+    "name": "memory_update"
+  },
+  {
+    "description": "Archive (soft-delete by default) or permanently remove a shared memory entry in starfane.db by id.",
+    "inputSchema": {
+      "properties": {
+        "from_session": {
+          "description": "Optional explicit caller session id; overrides the cached identity.",
+          "type": "string"
+        },
+        "hard_delete": {
+          "type": "boolean"
+        },
+        "id": {
+          "description": "Target memory record id.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "id"
+      ],
+      "type": "object"
+    },
+    "name": "memory_forget"
   }
 ]

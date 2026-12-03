@@ -140,6 +140,13 @@ function mobileTabIcon(v) {
       svgNode('path', { d: 'M18.25 10V12.25A4.5 4.5 0 0 1 14.75 16.75' }),
     ]);
   }
+  if (v === 'memory') {
+    return svgNode('svg', base, [
+      svgNode('path', { d: 'M4.5 5.5A2.5 2.5 0 0 1 7 3h12.5v16.5H7A2.5 2.5 0 0 0 4.5 22z' }),
+      svgNode('path', { d: 'M4.5 19.5A2.5 2.5 0 0 1 7 17h12.5' }),
+      svgNode('path', { d: 'M9 8.5h6M9 12h4' }),
+    ]);
+  }
   return svgNode('svg', base, [
     svgNode('path', { d: 'M12 3L19 6V11.5C19 16 16 19.2 12 21C8 19.2 5 16 5 11.5V6L12 3Z' }),
     svgNode('path', { d: 'M9 12L11 14L15.5 9.5' }),
@@ -152,6 +159,7 @@ function mobileViewLabel(v) {
     inbox: L('待处理', 'Inbox'),
     pipelines: L('流水线', 'Pipelines'),
     reviews: L('评审', 'Reviews'),
+    memory: L('记忆', 'Memory'),
   }[v] || viewLabel(v);
 }
 

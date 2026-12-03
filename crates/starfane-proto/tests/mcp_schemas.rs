@@ -30,7 +30,7 @@ fn required(t: &Value) -> Vec<String> {
 }
 
 #[test]
-fn ten_tools_with_frozen_names() {
+fn fourteen_tools_with_frozen_names() {
     let names: Vec<String> = tools()
         .iter()
         .map(|t| t["name"].as_str().unwrap().to_string())
@@ -48,6 +48,10 @@ fn ten_tools_with_frozen_names() {
             "report_milestone",
             "start_pipeline",
             "spawn_session",
+            "memory_search",
+            "memory_save",
+            "memory_update",
+            "memory_forget",
         ]
     );
 }
@@ -98,6 +102,10 @@ fn required_fields_match_contract() {
         ("report_milestone", &["kind"]),
         ("start_pipeline", &["goal"]),
         ("spawn_session", &["agent"]),
+        ("memory_search", &[]),
+        ("memory_save", &["title", "content"]),
+        ("memory_update", &["id"]),
+        ("memory_forget", &["id"]),
     ];
     for (name, req) in cases {
         let got = required(&tool(name));
@@ -354,4 +362,113 @@ fn spawn_session_schema_and_command_roundtrip() {
         }
         other => panic!("unexpected {other:?}"),
     }
+}
+
+#[test]
+fn memory_tools_schema_and_command_roundtrip() {
+    for (name, keys) in [
+        (
+            "memory_search",
+            [
+                "query",
+                "scope",
+                "project",
+                "tag",
+                "include_archived",
+                "limit",
+                "from_session",
+            ]
+            .as_slice(),
+        ),
+        (
+            "memory_save",
+            &[
+                "title",
+                "content",
+                "scope",
+                "project",
+                "tags",
+                "pinned",
+                "from_session",
+            ],
+        ),
+        (
+            "memory_update",
+            &[
+                "id",
+                "title",
+                "content",
+                "scope",
+                "project",
+                "tags",
+                "pinned",
+                "archived",
+                "from_session",
+            ],
+        ),
+        ("memory_forget", &["id", "hard_delete", "from_session"]),
+    ] {
+        let schema = tool(name);
+        let props = schema["inputSchema"]["properties"].as_object().unwrap();
+        for key in keys {
+            assert!(props.contains_key(*key), "{name} missing prop {key}");
+        }
+    }
+
+    let save_cmd: DaemonCommand = serde_json::from_value(json!({
+        "cmd": "memory_save",
+        "scope": "project",
+        "project": "workflow",
+        "title": "Build on mac-xiling",
+        "content": "Always run ./scripts/remote-build.sh verify",
+        "tags": ["build", "remote"],
+        "pinned": true,
+        "source_agent": "claude",
+        "from_session": "s-mem-1"
+    }))
+    .unwrap();
+    assert_eq!(save_cmd.name(), "memory_save");
+    match save_cmd {
+        DaemonCommand::MemorySave {
+            scope,
+            project,
+            title,
+            pinned,
+            source_agent,
+            ..
+        } => {
+            assert_eq!(scope, Some(MemoryScope::Project));
+            assert_eq!(project.as_deref(), Some("workflow"));
+            assert_eq!(title, "Build on mac-xiling");
+            assert!(pinned);
+            assert_eq!(source_agent, Some(AgentKind::Claude));
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+
+    let search_cmd: DaemonCommand = serde_json::from_value(json!({
+        "cmd": "memory_search",
+        "query": "飞书",
+        "scope": "global",
+        "limit": 10
+    }))
+    .unwrap();
+    assert_eq!(search_cmd.name(), "memory_search");
+
+    let update_cmd: DaemonCommand = serde_json::from_value(json!({
+        "cmd": "memory_update",
+        "id": "mem-1",
+        "pinned": false,
+        "archived": true
+    }))
+    .unwrap();
+    assert_eq!(update_cmd.name(), "memory_update");
+
+    let forget_cmd: DaemonCommand = serde_json::from_value(json!({
+        "cmd": "memory_forget",
+        "id": "mem-1",
+        "hard_delete": true
+    }))
+    .unwrap();
+    assert_eq!(forget_cmd.name(), "memory_forget");
 }

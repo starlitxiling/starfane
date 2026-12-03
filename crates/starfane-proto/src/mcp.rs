@@ -11,7 +11,7 @@ pub const MCP_PROTOCOL_VERSIONS: [&str; 3] = ["2024-11-05", "2025-03-26", "2025-
 pub const MCP_LATEST_PROTOCOL_VERSION: &str = "2025-06-18";
 
 /// Tool names in `tools/list` order.
-pub const MCP_TOOL_NAMES: [&str; 10] = [
+pub const MCP_TOOL_NAMES: [&str; 14] = [
     "list_sessions",
     "create_handoff",
     "read_inbox",
@@ -22,6 +22,10 @@ pub const MCP_TOOL_NAMES: [&str; 10] = [
     "report_milestone",
     "start_pipeline",
     "spawn_session",
+    "memory_search",
+    "memory_save",
+    "memory_update",
+    "memory_forget",
 ];
 
 /// Pick the protocol version to answer `initialize` with.
@@ -448,6 +452,77 @@ pub fn mcp_tool_schemas() -> Value {
                 "from_session": from_session()
             }),
             &["agent"],
+        ),
+        tool(
+            "memory_search",
+            "Search shared cross-agent memories (Claude Code, Codex, AGY) stored in starfane.db using FTS5 full-text search (supports Chinese & English) plus scope/project/tag filters. Omit `query` to list top pinned/recent memories.",
+            json!({
+                "query": string_desc("Optional full-text query (Chinese or English keywords/phrases)."),
+                "scope": {
+                    "type": "string",
+                    "enum": ["global", "project", "note"],
+                    "description": "Optional scope filter: 'global', 'project', or 'note'."
+                },
+                "project": string_desc("Optional project filter (returns matching project entries plus pinned/global context when relevant)."),
+                "tag": string_desc("Optional exact tag filter."),
+                "include_archived": boolean(),
+                "limit": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 50,
+                    "description": "Maximum number of hits to return (1-50, default 20)."
+                },
+                "from_session": from_session()
+            }),
+            &[],
+        ),
+        tool(
+            "memory_save",
+            "Save or upsert a shared cross-agent memory into starfane.db so Claude Code, Codex, and AGY can all retrieve it. Deduplicates identical content or matching (scope, project, title).",
+            json!({
+                "title": string_desc("Concise memory title."),
+                "content": string_desc("Markdown body of the memory (rules, architecture facts, pitfalls, decisions)."),
+                "scope": {
+                    "type": "string",
+                    "enum": ["global", "project", "note"],
+                    "description": "Memory layer: 'global', 'project', or 'note' (defaults to 'project' when project is known, else 'note')."
+                },
+                "project": string_desc("Optional project name/repo; inferred from caller session cwd when omitted for project/note scopes."),
+                "tags": string_array(),
+                "pinned": boolean(),
+                "from_session": from_session()
+            }),
+            &["title", "content"],
+        ),
+        tool(
+            "memory_update",
+            "Update fields, tags, scope, pinned flag, or archived status of an existing unified memory in starfane.db by id.",
+            json!({
+                "id": string_desc("Target memory record id (e.g. 'mem-...')."),
+                "title": string_desc("Updated title."),
+                "content": string_desc("Updated Markdown content."),
+                "scope": {
+                    "type": "string",
+                    "enum": ["global", "project", "note"],
+                    "description": "Updated memory scope."
+                },
+                "project": string_desc("Updated project name (pass empty string to clear)."),
+                "tags": string_array(),
+                "pinned": boolean(),
+                "archived": boolean(),
+                "from_session": from_session()
+            }),
+            &["id"],
+        ),
+        tool(
+            "memory_forget",
+            "Archive (soft-delete by default) or permanently remove a shared memory entry in starfane.db by id.",
+            json!({
+                "id": string_desc("Target memory record id."),
+                "hard_delete": boolean(),
+                "from_session": from_session()
+            }),
+            &["id"],
         ),
     ];
     Value::Array(tools)

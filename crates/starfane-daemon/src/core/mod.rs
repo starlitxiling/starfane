@@ -8,6 +8,7 @@ mod engine;
 mod ingest;
 pub(crate) mod linked_docs;
 pub(crate) mod local_files;
+pub(crate) mod memory;
 pub(crate) mod metrics;
 pub(crate) mod models;
 pub(crate) mod quota;
@@ -4139,6 +4140,87 @@ impl Core {
                 }
             }
             C::GetMigrationJob { job_id } => self.get_migration_job(&job_id).and_then(to_json),
+            C::MemorySearch {
+                query,
+                scope,
+                project,
+                tag,
+                include_archived,
+                limit,
+                from_session,
+            } => {
+                let mq = MemoryQuery {
+                    query,
+                    scope,
+                    project,
+                    tag,
+                    source: None,
+                    include_archived,
+                    include_global: true,
+                    limit: limit.unwrap_or(20).clamp(1, 50),
+                    offset: 0,
+                };
+                self.list_or_search_memories(mq, from_session.as_ref(), true)
+                    .map(|(hits, stats)| serde_json::json!({ "hits": hits, "stats": stats }))
+            }
+            C::MemorySave {
+                scope,
+                project,
+                title,
+                content,
+                tags,
+                pinned,
+                source_agent,
+                from_session,
+            } => self
+                .save_memory(
+                    MemoryCreateInput {
+                        scope,
+                        project,
+                        title,
+                        content,
+                        tags,
+                        pinned,
+                        source: Some(MemorySource::Mcp),
+                        source_agent,
+                        source_path: None,
+                    },
+                    from_session.as_ref(),
+                    None,
+                    true,
+                )
+                .map(|(memory, deduplicated)| {
+                    serde_json::json!({ "memory": memory, "deduplicated": deduplicated })
+                }),
+            C::MemoryUpdate {
+                id,
+                scope,
+                project,
+                title,
+                content,
+                tags,
+                pinned,
+                archived,
+                from_session: _,
+            } => self
+                .update_memory(
+                    &id,
+                    MemoryUpdateInput {
+                        scope,
+                        project,
+                        title,
+                        content,
+                        tags,
+                        pinned,
+                        archived,
+                    },
+                )
+                .map(|memory| serde_json::json!({ "memory": memory })),
+            C::MemoryForget {
+                id,
+                hard_delete,
+                from_session: _,
+            } => self.forget_memory(&id, hard_delete),
             C::Shutdown => {
                 self.request_shutdown();
                 Ok(serde_json::json!({}))

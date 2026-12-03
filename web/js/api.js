@@ -2989,3 +2989,92 @@ export function recoveryCancelApi(sessionId) {
   }, L('已取消自动重试', 'Auto-retry cancelled'));
 }
 
+export async function loadMemories({ silent = false } = {}) {
+  if (!silent && !S.memories.length) {
+    S.memoriesState = 'loading';
+    APP.schedule();
+  }
+  const params = new URLSearchParams();
+  if (UI.memQuery.trim()) params.set('q', UI.memQuery.trim());
+  if (UI.memScope) params.set('scope', UI.memScope);
+  if (UI.memProject) params.set('project', UI.memProject);
+  if (UI.memSource) params.set('source', UI.memSource);
+  if (UI.memTag) params.set('tag', UI.memTag);
+  if (UI.memShowArchived) params.set('include_archived', '1');
+  params.set('limit', '120');
+  try {
+    const d = await api('GET', `/api/memories?${params.toString()}`);
+    S.memories = Array.isArray(d?.items) ? d.items : [];
+    if (d?.stats && typeof d.stats === 'object') {
+      S.memoriesStats = d.stats;
+    }
+    S.memoriesState = 'ok';
+    S.memoriesErr = null;
+  } catch (e) {
+    S.memoriesState = 'err';
+    S.memoriesErr = errText(e);
+  }
+  APP.schedule();
+}
+
+export function createMemoryApi(payload) {
+  return act('mem-save', async () => {
+    const res = await api('POST', '/api/memories', payload);
+    await loadMemories({ silent: true });
+    return res;
+  }, (res) => (
+    res?.deduplicated
+      ? L('检测到相同内容，已复用现有记忆', 'Duplicate matched — existing memory reused')
+      : L('记忆已保存到 starfane.db', 'Memory saved to starfane.db')
+  ));
+}
+
+export function updateMemoryApi(id, patch, okMsg = L('记忆已更新', 'Memory updated')) {
+  return act(`mem-upd:${id}`, async () => {
+    const res = await api('PATCH', `/api/memories/${enc(id)}`, patch);
+    await loadMemories({ silent: true });
+    return res;
+  }, okMsg);
+}
+
+export function deleteMemoryApi(id, hard = true) {
+  return act(`mem-del:${id}`, async () => {
+    const res = await api('DELETE', `/api/memories/${enc(id)}?hard=${hard ? 1 : 0}`);
+    await loadMemories({ silent: true });
+    return res;
+  }, hard ? L('记忆已永久删除', 'Memory deleted') : L('记忆已归档', 'Memory archived'));
+}
+
+export function scanMemoryImportApi() {
+  return act('mem-scan', async () => {
+    const rep = await api('POST', '/api/memories/import/scan', {});
+    UI.memImport = rep || null;
+    UI.memImportFilter = 'all';
+    const nextSel = new Set();
+    for (const c of (rep?.candidates || [])) {
+      if (c.status === 'new' && !c.is_rollout_summary) {
+        nextSel.add(c.candidate_id);
+      }
+    }
+    UI.memImportSelected = nextSel;
+    UI.memImportExpanded = new Set();
+    return rep;
+  });
+}
+
+export function applyMemoryImportApi(candidateIds, overwriteUpdated = true) {
+  return act('mem-import-apply', async () => {
+    const res = await api('POST', '/api/memories/import/apply', {
+      candidate_ids: candidateIds,
+      overwrite_updated: Boolean(overwriteUpdated),
+    });
+    UI.memImport = null;
+    UI.memImportSelected = new Set();
+    UI.modal = null;
+    await loadMemories({ silent: true });
+    return res;
+  }, (res) => L(
+    `导入完成：新增 ${res?.inserted || 0} 条，更新 ${res?.updated || 0} 条，跳过重复 ${res?.skipped_duplicate || 0} 条`,
+    `Imported ${res?.inserted || 0} new, ${res?.updated || 0} updated, ${res?.skipped_duplicate || 0} duplicate skipped`,
+  ));
+}

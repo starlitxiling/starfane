@@ -14,8 +14,8 @@ use starfane_proto::{
     mcp_tool_schemas, AgentKind, ApiError, ArtifactPayload, AuthorRef, BindToken,
     CreatePipelineReq, DaemonCommand, Effort, EvidenceQuote, FalsifierSubmission, FalsifierVerdict,
     FinalReport, FindingId, HandoffDraft, HandoffId, HandoffStatus, HostId, IdentityResolution,
-    PaneId, PipelineSource, PlanDoc, PlaybookKind, RcaReport, ReviewId, ReviewReport, SessionId,
-    SessionRecord, Severity, StageBinding, StageKind, TriageReport, Via, LOCAL_HOST_ID,
+    MemoryScope, PaneId, PipelineSource, PlanDoc, PlaybookKind, RcaReport, ReviewId, ReviewReport,
+    SessionId, SessionRecord, Severity, StageBinding, StageKind, TriageReport, Via, LOCAL_HOST_ID,
 };
 use std::collections::BTreeMap;
 use std::fmt;
@@ -93,6 +93,7 @@ fn is_idempotent_read(cmd: &DaemonCommand) -> bool {
             | DaemonCommand::ListPipelines { .. }
             | DaemonCommand::GetPipeline { .. }
             | DaemonCommand::GetArtifact { .. }
+            | DaemonCommand::MemorySearch { .. }
             | DaemonCommand::ListHandoffs { .. }
             | DaemonCommand::GetReview { .. }
             | DaemonCommand::ListReviews { .. }
@@ -627,6 +628,10 @@ impl<T: Transport> McpServer<T> {
             "submit_falsifier_verdict" => self.tool_falsifier(args),
             "start_pipeline" => self.tool_start_pipeline(args),
             "spawn_session" => self.tool_spawn_session(args),
+            "memory_search" => self.tool_memory_search(args),
+            "memory_save" => self.tool_memory_save(args),
+            "memory_update" => self.tool_memory_update(args),
+            "memory_forget" => self.tool_memory_forget(args),
             other => Err(ToolError::new(format!("unknown tool: {other}"))),
         }
     }
@@ -932,6 +937,178 @@ impl<T: Transport> McpServer<T> {
             from_session,
         })
     }
+
+    fn opt_memory_scope(args: &Args, key: &str) -> Result<Option<MemoryScope>, ToolError> {
+        match opt_str(args, key)?.map(str::trim).filter(|s| !s.is_empty()) {
+            None => Ok(None),
+            Some(raw) => MemoryScope::parse(raw).map(Some).ok_or_else(|| {
+                ToolError::new(format!(
+                    "argument `{key}` must be one of global|project|note, got {raw:?}"
+                ))
+            }),
+        }
+    }
+
+    fn opt_string_vec(args: &Args, key: &str) -> Result<Option<Vec<String>>, ToolError> {
+        match args.get(key) {
+            None | Some(Value::Null) => Ok(None),
+            Some(Value::Array(items)) => {
+                let mut out = Vec::with_capacity(items.len());
+                for item in items {
+                    let s = item.as_str().ok_or_else(|| {
+                        ToolError::new(format!(
+                            "argument `{key}` items must be strings, got {}",
+                            type_name(item)
+                        ))
+                    })?;
+                    let clean = s.trim();
+                    if !clean.is_empty() {
+                        out.push(clean.to_string());
+                    }
+                }
+                Ok(Some(out))
+            }
+            Some(other) => Err(ToolError::new(format!(
+                "argument `{key}` must be an array of strings, got {}",
+                type_name(other)
+            ))),
+        }
+    }
+
+    fn opt_limit_clamped(args: &Args) -> Result<Option<usize>, ToolError> {
+        match args.get("limit") {
+            None | Some(Value::Null) => Ok(None),
+            Some(Value::Number(n)) => {
+                let Some(u) = n.as_u64() else {
+                    return Err(ToolError::new(
+                        "argument `limit` must be a positive integer",
+                    ));
+                };
+                if u == 0 || u > 50 {
+                    return Err(ToolError::new("argument `limit` must be between 1 and 50"));
+                }
+                Ok(Some(u as usize))
+            }
+            Some(other) => Err(ToolError::new(format!(
+                "argument `limit` must be an integer, got {}",
+                type_name(other)
+            ))),
+        }
+    }
+
+    fn infer_project_from_env_cwd(&self) -> Option<String> {
+        let cwd = self.env.cwd.as_deref()?;
+        let home = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("/nonexistent-home"));
+        crate::core::memory::infer_project_from_cwd_path(&home, cwd)
+    }
+
+    fn tool_memory_search(&mut self, args: &Args) -> Result<Value, ToolError> {
+        let query = opt_str(args, "query")?
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let scope = Self::opt_memory_scope(args, "scope")?;
+        let project = match opt_str(args, "project")?
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(p) if p.eq_ignore_ascii_case("current") => self.infer_project_from_env_cwd(),
+            Some(p) => Some(p.to_string()),
+            None => None,
+        };
+        let tag = opt_str(args, "tag")?
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let include_archived = opt_bool(args, "include_archived")?.unwrap_or(false);
+        let limit = Self::opt_limit_clamped(args)?;
+        let from_session = self.known_caller(args)?;
+        self.call(DaemonCommand::MemorySearch {
+            query,
+            scope,
+            project,
+            tag,
+            include_archived,
+            limit,
+            from_session,
+        })
+    }
+
+    fn tool_memory_save(&mut self, args: &Args) -> Result<Value, ToolError> {
+        let title = req_str(args, "title", "")?.trim().to_string();
+        let content = req_str(args, "content", "")?.trim().to_string();
+        let scope = Self::opt_memory_scope(args, "scope")?;
+        let explicit_proj = opt_str(args, "project")?
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let project = if scope == Some(MemoryScope::Global) {
+            None
+        } else {
+            explicit_proj.or_else(|| self.infer_project_from_env_cwd())
+        };
+        let tags = Self::opt_string_vec(args, "tags")?.unwrap_or_default();
+        let pinned = opt_bool(args, "pinned")?.unwrap_or(false);
+        let from_session = self.known_caller(args)?;
+        self.call(DaemonCommand::MemorySave {
+            scope,
+            project,
+            title,
+            content,
+            tags,
+            pinned,
+            source_agent: Some(self.agent),
+            from_session,
+        })
+    }
+
+    fn tool_memory_update(&mut self, args: &Args) -> Result<Value, ToolError> {
+        let id = req_str(args, "id", "")?.trim().to_string();
+        let scope = Self::opt_memory_scope(args, "scope")?;
+        let project = opt_str(args, "project")?.map(|s| s.trim().to_string());
+        let title = match opt_str(args, "title")? {
+            None => None,
+            Some(s) if s.trim().is_empty() => {
+                return Err(ToolError::new("argument `title` must not be empty"))
+            }
+            Some(s) => Some(s.trim().to_string()),
+        };
+        let content = match opt_str(args, "content")? {
+            None => None,
+            Some(s) if s.trim().is_empty() => {
+                return Err(ToolError::new("argument `content` must not be empty"))
+            }
+            Some(s) => Some(s.trim().to_string()),
+        };
+        let tags = Self::opt_string_vec(args, "tags")?;
+        let pinned = opt_bool(args, "pinned")?;
+        let archived = opt_bool(args, "archived")?;
+        let from_session = self.known_caller(args)?;
+        self.call(DaemonCommand::MemoryUpdate {
+            id,
+            scope,
+            project,
+            title,
+            content,
+            tags,
+            pinned,
+            archived,
+            from_session,
+        })
+    }
+
+    fn tool_memory_forget(&mut self, args: &Args) -> Result<Value, ToolError> {
+        let id = req_str(args, "id", "")?.trim().to_string();
+        let hard_delete = opt_bool(args, "hard_delete")?.unwrap_or(false);
+        let from_session = self.known_caller(args)?;
+        self.call(DaemonCommand::MemoryForget {
+            id,
+            hard_delete,
+            from_session,
+        })
+    }
 }
 
 fn req_value_of(obj: &Value, key: &str, what: &str) -> Result<Value, ToolError> {
@@ -1085,13 +1262,13 @@ mod tests {
     }
 
     #[test]
-    fn tools_list_has_ten_tools() {
+    fn tools_list_has_fourteen_tools() {
         let mut s = server(default_responder());
         let r = s
             .handle_line(r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#)
             .unwrap();
         let tools = r["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 10);
+        assert_eq!(tools.len(), 14);
         let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
         assert_eq!(names, MCP_TOOL_NAMES);
         assert!(tools.iter().all(|t| t["inputSchema"]["type"] == "object"));
@@ -1640,5 +1817,101 @@ mod tests {
         std::fs::create_dir_all(dir.join(".git")).unwrap();
         assert_eq!(git_root_of(&nested), dir);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn memory_tools_validate_and_forward_to_daemon() {
+        let mut s = McpServer::new(
+            AgentKind::Agy,
+            CallerEnv {
+                cwd: Some("/Users/someone/Work/workflow".into()),
+                pane: None,
+                bind_token: None,
+                pid_chain: Vec::new(),
+            },
+            StubTransport {
+                calls: Vec::new(),
+                responder: Box::new(|_| Ok(json!({ "ok": true }))),
+            },
+        );
+
+        assert_eq!(
+            call_tool(&mut s, "memory_save", json!({ "title": "x" }))["isError"],
+            true
+        );
+        assert_eq!(
+            call_tool(
+                &mut s,
+                "memory_search",
+                json!({ "scope": "invalid", "query": "a" })
+            )["isError"],
+            true
+        );
+        assert_eq!(
+            call_tool(&mut s, "memory_search", json!({ "limit": 99 }))["isError"],
+            true
+        );
+
+        let save = call_tool(
+            &mut s,
+            "memory_save",
+            json!({
+                "title": "Build rule",
+                "content": "Use remote-build.sh verify",
+                "tags": ["build", "mac-xiling"],
+                "pinned": true
+            }),
+        );
+        assert_eq!(save["isError"], false, "{save}");
+        assert!(matches!(
+            s.transport.calls.last(),
+            Some(DaemonCommand::MemorySave {
+                title,
+                project: Some(proj),
+                source_agent: Some(AgentKind::Agy),
+                pinned: true,
+                ..
+            }) if title == "Build rule" && proj == "workflow"
+        ));
+
+        let search = call_tool(&mut s, "memory_search", json!({ "query": "飞书" }));
+        assert_eq!(search["isError"], false, "{search}");
+        assert!(matches!(
+            s.transport.calls.last(),
+            Some(DaemonCommand::MemorySearch {
+                query: Some(q),
+                project: None,
+                ..
+            }) if q == "飞书"
+        ));
+
+        let search_cur = call_tool(
+            &mut s,
+            "memory_search",
+            json!({ "query": "飞书", "project": "current" }),
+        );
+        assert_eq!(search_cur["isError"], false, "{search_cur}");
+        assert!(matches!(
+            s.transport.calls.last(),
+            Some(DaemonCommand::MemorySearch {
+                query: Some(q),
+                project: Some(proj),
+                ..
+            }) if q == "飞书" && proj == "workflow"
+        ));
+
+        let upd = call_tool(
+            &mut s,
+            "memory_update",
+            json!({ "id": "mem-1", "pinned": false }),
+        );
+        assert_eq!(upd["isError"], false, "{upd}");
+
+        let fgt = call_tool(
+            &mut s,
+            "memory_forget",
+            json!({ "id": "mem-1", "hard_delete": false }),
+        );
+        assert_eq!(fgt["isError"], false, "{fgt}");
     }
 }

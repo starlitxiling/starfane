@@ -13,6 +13,7 @@ use crate::artifact::{AuthorRef, TestRun};
 use crate::id::{
     ArtifactId, BindToken, FindingId, HandoffId, HostId, PaneId, PipelineId, ReviewId, SessionId,
 };
+use crate::memory::MemoryScope;
 use crate::pipeline::{
     ArtifactKind, PipelineOptions, PipelineSource, PipelineSpec, PlaybookKind, StageBinding,
     StageKind,
@@ -268,6 +269,68 @@ pub enum DaemonCommand {
     },
     /// -> `MigrateJobRecord`
     GetMigrationJob { job_id: String },
+    /// -> `{"hits": Vec<MemorySearchHit>, "stats": MemoryStats}`
+    MemorySearch {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        query: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        scope: Option<MemoryScope>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        project: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tag: Option<String>,
+        #[serde(default)]
+        include_archived: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limit: Option<usize>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from_session: Option<SessionId>,
+    },
+    /// -> `{"memory": MemoryRecord, "deduplicated": bool}`
+    MemorySave {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        scope: Option<MemoryScope>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        project: Option<String>,
+        title: String,
+        content: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        tags: Vec<String>,
+        #[serde(default)]
+        pinned: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source_agent: Option<AgentKind>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from_session: Option<SessionId>,
+    },
+    /// -> `{"memory": MemoryRecord}`
+    MemoryUpdate {
+        id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        scope: Option<MemoryScope>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        project: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        content: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tags: Option<Vec<String>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pinned: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        archived: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from_session: Option<SessionId>,
+    },
+    /// -> `{"id": String, "archived": bool, "deleted": bool}`
+    MemoryForget {
+        id: String,
+        #[serde(default)]
+        hard_delete: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from_session: Option<SessionId>,
+    },
     /// -> `{}`
     Shutdown,
 }
@@ -309,6 +372,10 @@ impl DaemonCommand {
             DaemonCommand::MigratePreflight { .. } => "migrate_preflight",
             DaemonCommand::MigrateSession { .. } => "migrate_session",
             DaemonCommand::GetMigrationJob { .. } => "get_migration_job",
+            DaemonCommand::MemorySearch { .. } => "memory_search",
+            DaemonCommand::MemorySave { .. } => "memory_save",
+            DaemonCommand::MemoryUpdate { .. } => "memory_update",
+            DaemonCommand::MemoryForget { .. } => "memory_forget",
             DaemonCommand::Shutdown => "shutdown",
         }
     }

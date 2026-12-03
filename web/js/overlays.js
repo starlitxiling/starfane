@@ -2,6 +2,7 @@
 import { AGENTS, AGENT_DISPLAY, NON_TMUX_GROUP, PLAYBOOK_STAGES, SEVERITIES, TOKEN_KEY, effortLabel } from './constants.js';
 import { L, getLang, localeTag } from './i18n.js';
 import { linkedDocsSig, renderLinkedDocRow } from './linked_docs.js';
+import { computeMemoryModalSig, memoryModalBody } from './memory.js';
 import {
   $,
   agentTag,
@@ -1241,6 +1242,13 @@ export function renderModal() {
     lastModalCoreSig = sig;
     lastModalListSig = '';
     d.replaceChildren(migrateModalBody());
+  } else if (want === 'memory-edit' || want === 'memory-import' || want === 'memory-guide') {
+    const sig = computeMemoryModalSig(want);
+    if (wasOpen && lastModalKey === want && lastModalCoreSig === sig) return;
+    lastModalKey = want;
+    lastModalCoreSig = sig;
+    lastModalListSig = '';
+    d.replaceChildren(memoryModalBody(want));
   } else {
     const pv = UI.parsePreviews[`modal:${want}`];
     const sig = `${want}|${getLang()}|${UI.autoConfirm ? 1 : 0}|${UI.busy.has(`mcreate:${want}`) ? 1 : 0}|${JSON.stringify(pv?.data?.resolved || null)}`;
