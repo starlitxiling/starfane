@@ -14,10 +14,10 @@ use starfane_proto::{
     AccessMode, AgentKind, ArtifactHeader, ArtifactKind, AuthorRef, Category, CodeRef,
     EvidenceIssue, EvidenceQuote, EvidenceRef, EvidenceVerdict, FalsifierSubmission,
     FalsifierVerdict, FinalReport, FindingId, FixRef, HandoffId, HandoffIntent, HandoffPacket,
-    HandoffStatus, HandoffTarget, Hypothesis, HypothesisKind, LocationRange, PlanDoc, PlanTask,
-    RcaReport, Repro, ReproKind, ReviewDepth, ReviewFinding, ReviewId, ReviewReport, RootCause,
-    RuledOut, SessionId, Severity, TestOutcome, TestRun, TriageReport, VerificationMethod,
-    PROTO_VERSION,
+    HandoffStatus, HandoffTarget, Hypothesis, HypothesisKind, LocationRange, PipelineId, PlanDoc,
+    PlanTask, RcaReport, Repro, ReproKind, ReviewDepth, ReviewFinding, ReviewId, ReviewReport,
+    RootCause, RuledOut, SessionId, Severity, TestOutcome, TestRun, TriageReport,
+    VerificationMethod, PROTO_VERSION,
 };
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -965,6 +965,7 @@ fn g1_other_artifact_validators() {
     assert!(!validate_g1_plan(&plan).ok());
 
     // 2. Handoff (Review intent requires self_test)
+    // 2. Handoff: ad-hoc review does not require self_test, while pipeline review requires it.
     let mut handoff = HandoffPacket {
         v: PROTO_VERSION,
         id: HandoffId::new("H-1"),
@@ -989,6 +990,8 @@ fn g1_other_artifact_validators() {
         status: HandoffStatus::Pending,
         created_ms: 1,
     };
+    assert!(validate_g1_handoff(&handoff).ok());
+    handoff.pipeline_id = Some(PipelineId::new("P-1"));
     assert!(!validate_g1_handoff(&handoff).ok());
     handoff.self_test = Some(TestRun {
         cmd: "cargo test".into(),

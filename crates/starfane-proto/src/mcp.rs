@@ -321,7 +321,7 @@ pub fn mcp_tool_schemas() -> Value {
     let tools = vec![
         tool(
             "list_sessions",
-            "List agent sessions known to starfane (agent, pane, state, model, pipeline stage).",
+            "List live agent sessions known to starfane (session_id, agent, model, state, pane, tmux_target, cwd, host_id, pipeline stage). Call this FIRST whenever the user asks to hand off, forward context to, consult, or review with another agent/model (e.g. carbon, neon, claude, opus, codex, agy) so you can target its session_id directly instead of asking the user to copy-paste.",
             json!({
                 "project": string_desc("Git root path or project name filter."),
                 "include_subagents": boolean()
@@ -330,7 +330,7 @@ pub fn mcp_tool_schemas() -> Value {
         ),
         tool(
             "create_handoff",
-            "Hand work or context to another agent session. The body is stored by starfane; the target only receives a one-line pointer. Builders finish the implement stage with intent=review and a self_test.",
+            "Deliver work, incident context, or a review request directly to another agent session via starfane — NEVER tell the user to copy-paste to another agent when you can call this tool. First find a live (non-suspended) target via list_sessions (or launch one with spawn_session), then pass its session_id in 'to'. Starfane stores body_md and wakes the target pane with a pointer. Pipeline implement->review stages require self_test; ad-hoc cross-agent reviews do not.",
             json!({
                 "to": {
                     "type": "object",
@@ -354,7 +354,7 @@ pub fn mcp_tool_schemas() -> Value {
         ),
         tool(
             "read_inbox",
-            "Fetch tasks, handoffs, messages and review requests addressed to this session.",
+            "Fetch handoffs, tasks, messages, and review requests addressed to this session. Call immediately whenever notified by a 'starfane:' handoff pointer.",
             json!({
                 "mark_delivered": json!({"type": "boolean", "default": true}),
                 "from_session": from_session()
@@ -431,7 +431,7 @@ pub fn mcp_tool_schemas() -> Value {
         ),
         tool(
             "spawn_session",
-            "Spawn a live interactive coding-agent session (claude, codex, or agy) in a tmux window and return its session_id, pane_id, tmux_target, tmux_label, agent, model, effort, and cwd so you can immediately collaborate via create_handoff or list_sessions.",
+            "Spawn a live interactive coding-agent session (claude, codex, or agy) in a tmux window when no suitable live session exists in list_sessions, returning session_id, pane_id, tmux_target, tmux_label, agent, model, effort, and cwd so you can immediately collaborate via create_handoff.",
             json!({
                 "agent": {
                     "type": "string",

@@ -302,6 +302,12 @@ pub fn router(core: Core) -> Router {
         .route("/api/migrations", get(list_migrations))
         .route("/api/migrations/{job_id}", get(get_migration_job))
         .route("/api/pair/create", post(pair_create))
+        .route(
+            "/mcp",
+            post(mcp_http_post)
+                .get(mcp_http_get)
+                .delete(mcp_http_delete),
+        )
         .layer(middleware::from_fn_with_state(core.clone(), auth));
     Router::new()
         .route("/", get(index))
@@ -2562,6 +2568,129 @@ async fn pair_create(State(core): State<Core>, headers: HeaderMap, body: Bytes) 
             serde_json::to_value(v).map_err(|e| ApiError::internal(format!("serialize: {e}")))
         });
     respond(res)
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct McpHttpQuery {
+    #[serde(default)]
+    agent: Option<String>,
+    #[serde(default)]
+    host: Option<String>,
+    #[serde(default)]
+    pane: Option<String>,
+    #[serde(default)]
+    session_id: Option<String>,
+}
+
+fn non_empty_opt(v: Option<&str>) -> Option<String> {
+    v.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+fn header_opt(headers: &HeaderMap, name: &str) -> Option<String> {
+    non_empty_opt(headers.get(name).and_then(|v| v.to_str().ok()))
+}
+
+async fn mcp_http_get() -> Response {
+    let mut resp = StatusCode::METHOD_NOT_ALLOWED.into_response();
+    resp.headers_mut()
+        .insert(header::ALLOW, HeaderValue::from_static("POST, DELETE"));
+    resp
+}
+
+async fn mcp_http_delete() -> Response {
+    StatusCode::NO_CONTENT.into_response()
+}
+
+async fn mcp_http_post(
+    State(core): State<Core>,
+    Query(q): Query<McpHttpQuery>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let agent_raw =
+        non_empty_opt(q.agent.as_deref()).or_else(|| header_opt(&headers, "x-starfane-agent"));
+    let agent = agent_raw
+        .as_deref()
+        .and_then(AgentKind::parse)
+        .filter(|a| !a.is_shell())
+        .unwrap_or(AgentKind::Agy);
+    let host_raw =
+        non_empty_opt(q.host.as_deref()).or_else(|| header_opt(&headers, "x-starfane-host"));
+    let host_id = host_raw.filter(|h| h != LOCAL_HOST_ID).map(HostId::new);
+    let pane = non_empty_opt(q.pane.as_deref())
+        .or_else(|| header_opt(&headers, "x-starfane-pane"))
+        .map(PaneId::new);
+    let session_hint = non_empty_opt(q.session_id.as_deref())
+        .or_else(|| header_opt(&headers, "x-starfane-session"))
+        .map(SessionId::new);
+
+    let msg: serde_json::Value = match serde_json::from_slice(&body) {
+        Ok(v) => v,
+        Err(e) => {
+            return json_response(
+                StatusCode::OK,
+                serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": serde_json::Value::Null,
+                    "error": { "code": -32700, "message": format!("parse error: {e}") }
+                }),
+            );
+        }
+    };
+
+    let caller_env = crate::mcp::CallerEnv {
+        cwd: None,
+        pane,
+        bind_token: None,
+        pid_chain: Vec::new(),
+        host_id,
+        session_hint,
+    };
+    let handle = tokio::runtime::Handle::current();
+    let res = tokio::task::spawn_blocking(move || {
+        let mut srv = crate::mcp::McpServer::new(
+            agent,
+            caller_env,
+            crate::mcp::CoreTransport::new(core, handle),
+        );
+        match msg {
+            serde_json::Value::Array(items) => {
+                if items.is_empty() {
+                    return Some(serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": serde_json::Value::Null,
+                        "error": { "code": -32600, "message": "empty batch request" }
+                    }));
+                }
+                let replies: Vec<serde_json::Value> = items
+                    .into_iter()
+                    .filter_map(|item| srv.handle_value(item))
+                    .collect();
+                if replies.is_empty() {
+                    None
+                } else {
+                    Some(serde_json::Value::Array(replies))
+                }
+            }
+            single => srv.handle_value(single),
+        }
+    })
+    .await;
+
+    match res {
+        Ok(Some(reply)) => json_response(StatusCode::OK, reply),
+        Ok(None) => StatusCode::ACCEPTED.into_response(),
+        Err(e) => json_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": serde_json::Value::Null,
+                "error": { "code": -32603, "message": format!("internal error: {e}") }
+            }),
+        ),
+    }
 }
 
 async fn pair_redeem(State(core): State<Core>, req: Request) -> Response {
@@ -5631,6 +5760,131 @@ exit 1
         let v_ports: serde_json::Value = serde_json::from_str(&body_ports).unwrap();
         assert_eq!(v_ports["data"]["host_id"], "local");
         assert!(v_ports["data"]["ports"].is_array());
+
+        server.abort();
+        let _ = tokio::fs::remove_dir_all(&root).await;
+    }
+
+    #[tokio::test]
+    async fn mcp_streamable_http_endpoint_serves_jsonrpc_over_post() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let root = std::env::temp_dir().join(format!(
+            "starfane-web-mcp-http-{}-{}",
+            std::process::id(),
+            id::now_ms()
+        ));
+        tokio::fs::create_dir_all(&root).await.unwrap();
+
+        let mut cfg = crate::config::StarfaneConfig::default();
+        cfg.paths.tmux = "/usr/bin/false".into();
+        cfg.paths.agy = "/usr/bin/false".into();
+        cfg.zellij.enabled = false;
+        cfg.web.port = addr.port();
+        let core = Core::new(&crate::DaemonConfig {
+            state_dir: root.join("state"),
+            socket: root.join("state/starfaned.sock"),
+            config: cfg,
+            web_dir: None,
+            foreground: true,
+        })
+        .unwrap();
+        {
+            let mut st = core.inner.state.lock().unwrap();
+            let rec: SessionRecord = serde_json::from_value(serde_json::json!({
+                "session_id": "mac-xiling:s-http-1",
+                "host_id": "mac-xiling",
+                "agent": "agy",
+                "state": "idle",
+                "cwd": "/Users/xiling/Work/app",
+            }))
+            .unwrap();
+            st.sessions
+                .insert(SessionId::new("mac-xiling:s-http-1"), rec);
+        }
+        let token = core.web_token().to_string();
+        let srv_core = core.clone();
+        let server = tokio::spawn(async move { serve_with_listener(srv_core, listener).await });
+        let host_hdr = format!("127.0.0.1:{}", addr.port());
+
+        let send_raw = |method: &str, path: &str, body_str: &str| {
+            let host_hdr = host_hdr.clone();
+            let token = token.clone();
+            let method = method.to_string();
+            let path = path.to_string();
+            let body_str = body_str.to_string();
+            async move {
+                let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+                let raw_req = format!(
+                    "{method} {path} HTTP/1.1\r\nHost: {host_hdr}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body_str}",
+                    body_str.len()
+                );
+                stream.write_all(raw_req.as_bytes()).await.unwrap();
+                let mut buf = Vec::new();
+                stream.read_to_end(&mut buf).await.unwrap();
+                let text = String::from_utf8_lossy(&buf).into_owned();
+                let (head, body) = text.split_once("\r\n\r\n").unwrap();
+                let code: u16 = head
+                    .lines()
+                    .next()
+                    .unwrap()
+                    .split_whitespace()
+                    .nth(1)
+                    .unwrap()
+                    .parse()
+                    .unwrap();
+                (code, body.to_string())
+            }
+        };
+
+        let (st_get, _) = send_raw("GET", "/mcp", "").await;
+        assert_eq!(st_get, 405);
+
+        let (st_init, body_init) = send_raw(
+            "POST",
+            "/mcp?host=mac-xiling&agent=agy",
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26"}}"#,
+        )
+        .await;
+        assert_eq!(st_init, 200, "{body_init}");
+        let v_init: serde_json::Value = serde_json::from_str(&body_init).unwrap();
+        assert_eq!(v_init["result"]["serverInfo"]["name"], "starfane");
+        assert!(v_init["result"]["instructions"]
+            .as_str()
+            .unwrap()
+            .contains("create_handoff"));
+
+        let (st_notif, _) = send_raw(
+            "POST",
+            "/mcp?host=mac-xiling&agent=agy",
+            r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+        )
+        .await;
+        assert_eq!(st_notif, 202);
+
+        let (st_list, body_list) = send_raw(
+            "POST",
+            "/mcp?host=mac-xiling&agent=agy",
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}"#,
+        )
+        .await;
+        assert_eq!(st_list, 200, "{body_list}");
+        let v_list: serde_json::Value = serde_json::from_str(&body_list).unwrap();
+        assert_eq!(v_list["result"]["tools"].as_array().unwrap().len(), 14);
+
+        let (st_call, body_call) = send_raw(
+            "POST",
+            "/mcp?host=mac-xiling&agent=agy",
+            r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"list_sessions","arguments":{}}}"#,
+        )
+        .await;
+        assert_eq!(st_call, 200, "{body_call}");
+        let v_call: serde_json::Value = serde_json::from_str(&body_call).unwrap();
+        assert_eq!(v_call["result"]["isError"], false, "{v_call}");
+        let text = v_call["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("mac-xiling:s-http-1"), "{text}");
 
         server.abort();
         let _ = tokio::fs::remove_dir_all(&root).await;

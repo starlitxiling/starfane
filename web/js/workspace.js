@@ -2430,10 +2430,13 @@ function reconcileSidebarGroup(W, hbId, g, list, isCollapsed, activeRootId, curI
   const hasSel = list.some((s) => s.session_id === activeRootId);
   const attnSess = list.find((s) => ['needs_permission', 'needs_input', 'error'].includes(s.state))
     || list.find((s) => s.state === 'working');
-  const headSig = `${lang}|${isCollapsed ? 1 : 0}|${hasSel ? 1 : 0}|${attnSess?.state || ''}|${list.length}|${groupDisplayName(g)}`;
+  const activeList = list.filter((s) => s.state !== 'ended');
+  const suspCount = activeList.filter((s) => s.state === 'suspended').length;
+  const allSuspended = activeList.length > 0 && suspCount === activeList.length;
+  const headSig = `${lang}|${isCollapsed ? 1 : 0}|${hasSel ? 1 : 0}|${attnSess?.state || ''}|${allSuspended ? 1 : 0}|${suspCount}/${activeList.length}|${list.length}|${groupDisplayName(g)}`;
   if (entry.headSig !== headSig) {
     entry.headSig = headSig;
-    const wantGroupCls = `ws-group${isCollapsed ? ' is-collapsed' : ' is-open'}${hasSel ? ' has-sel' : ''}`;
+    const wantGroupCls = `ws-group${isCollapsed ? ' is-collapsed' : ' is-open'}${hasSel ? ' has-sel' : ''}${allSuspended ? ' is-all-suspended' : ''}`;
     if (entry.groupEl.className !== wantGroupCls) entry.groupEl.className = wantGroupCls;
     entry.btnEl.setAttribute('aria-expanded', String(!isCollapsed));
     entry.caretEl.textContent = isCollapsed ? '▸' : '▾';
@@ -2444,9 +2447,21 @@ function reconcileSidebarGroup(W, hbId, g, list, isCollapsed, activeRootId, curI
       const wantAttnTip = stateText(attnSess.state);
       if (entry.attnDotEl.className !== wantAttnCls) entry.attnDotEl.className = wantAttnCls;
       if (entry.attnDotEl.title !== wantAttnTip) entry.attnDotEl.title = wantAttnTip;
+    } else if (isCollapsed && allSuspended) {
+      const wantAttnCls = 'dot dot-suspended';
+      const wantAttnTip = L('全部已休眠', 'All suspended');
+      if (entry.attnDotEl.className !== wantAttnCls) entry.attnDotEl.className = wantAttnCls;
+      if (entry.attnDotEl.title !== wantAttnTip) entry.attnDotEl.title = wantAttnTip;
     } else {
       entry.attnDotEl.classList.add('ws-hidden');
+      if (entry.attnDotEl.title) entry.attnDotEl.title = '';
     }
+    const wantBtnTip = allSuspended
+      ? L('全部已休眠', 'All suspended')
+      : (suspCount > 0 && suspCount < activeList.length
+        ? L(`${suspCount}/${activeList.length} 已休眠`, `${suspCount}/${activeList.length} suspended`)
+        : '');
+    if (entry.btnEl.title !== wantBtnTip) entry.btnEl.title = wantBtnTip;
     const cntStr = String(list.length);
     if (entry.cntEl.textContent !== cntStr) entry.cntEl.textContent = cntStr;
     entry.bodyEl.classList.toggle('ws-hidden', isCollapsed);

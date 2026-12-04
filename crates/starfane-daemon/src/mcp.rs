@@ -15,7 +15,8 @@ use starfane_proto::{
     CreatePipelineReq, DaemonCommand, Effort, EvidenceQuote, FalsifierSubmission, FalsifierVerdict,
     FinalReport, FindingId, HandoffDraft, HandoffId, HandoffStatus, HostId, IdentityResolution,
     MemoryScope, PaneId, PipelineSource, PlanDoc, PlaybookKind, RcaReport, ReviewId, ReviewReport,
-    SessionId, SessionRecord, Severity, StageBinding, StageKind, TriageReport, Via, LOCAL_HOST_ID,
+    SessionId, SessionRecord, SessionState, Severity, StageBinding, StageKind, TriageReport, Via,
+    LOCAL_HOST_ID,
 };
 use std::collections::BTreeMap;
 use std::fmt;
@@ -30,6 +31,19 @@ const INVALID_PARAMS: i64 = -32602;
 const SERVER_NAME: &str = "starfane";
 const IDENTITY_HINT: &str =
     "Retry the tool call with `from_session` set to your own session id (see candidates).";
+const SERVER_INSTRUCTIONS: &str = "\
+Starfane connects live coding-agent sessions (claude, codex, agy) across tmux/zellij panes and remote hosts.\n\
+\n\
+Sending work / handoffs / review requests:\n\
+- When the user asks to hand off, forward context/incidents to, consult, or have another agent or model (e.g. carbon, neon, claude, opus, codex, agy, or another pane/window) review or continue work, NEVER ask the user to copy-paste.\n\
+- Follow this sequence directly:\n\
+  1. Call `list_sessions` to find a live target session (prefer non-ended, non-suspended) matching the requested agent, `model` substring (e.g. `carbon`, `opus`, `gpt`), or project.\n\
+  2. If no suitable live session exists, launch one with `spawn_session` (`agent`, `model`, `effort`, `project_root`).\n\
+  3. Call `create_handoff` with `to: { session_id }`, structured full context in `body_md`, a concise `summary`, `intent` (`review` | `ask` | `continue` | `implement` | `fyi`), and `mode` (`read_only` | `write`). Note: ad-hoc cross-agent reviews (outside a formal pipeline) do NOT require `self_test`.\n\
+  4. Report the `handoff_id`, target (`tmux_target` / `model`), and `delivery.status` to the user.\n\
+\n\
+Receiving handoffs:\n\
+- Whenever you are woken with a `starfane:` handoff pointer, immediately call `read_inbox`, call `ack_handoff(status=\"acked\")` before starting work, and call `ack_handoff(status=\"done\")` when finished.";
 
 // ---------------------------------------------------------------------------
 // Transport
@@ -145,6 +159,27 @@ impl Transport for UdsTransport {
 // Caller environment
 // ---------------------------------------------------------------------------
 
+/// In-process daemon transport for the Streamable HTTP `/mcp` endpoint.
+/// Must be used from a blocking thread (`tokio::task::spawn_blocking`).
+pub struct CoreTransport {
+    core: crate::core::Core,
+    handle: tokio::runtime::Handle,
+}
+
+impl CoreTransport {
+    pub fn new(core: crate::core::Core, handle: tokio::runtime::Handle) -> Self {
+        Self { core, handle }
+    }
+}
+
+impl Transport for CoreTransport {
+    fn call(&mut self, cmd: DaemonCommand) -> Result<Value, CallError> {
+        self.handle
+            .block_on(self.core.handle(cmd))
+            .map_err(CallError::Api)
+    }
+}
+
 /// Identity inputs captured once at startup (`ResolveIdentity` arguments).
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct CallerEnv {
@@ -154,6 +189,10 @@ pub struct CallerEnv {
     /// Ancestor PID chain (`self -> ppid -> ...`) for deterministic tmux/zellij pane matching
     /// when an agent CLI (e.g. Codex) strips `TMUX_PANE` from MCP subprocesses.
     pub pid_chain: Vec<u32>,
+    /// Optional remote host id for HTTP `/mcp` callers (e.g. `mac-xiling`).
+    pub host_id: Option<HostId>,
+    /// Optional explicit session id hint from HTTP `/mcp?session_id=...`.
+    pub session_hint: Option<SessionId>,
 }
 
 impl CallerEnv {
@@ -174,6 +213,8 @@ impl CallerEnv {
                 .or_else(|| non_empty_env("BATON_BIND"))
                 .map(BindToken::new),
             pid_chain,
+            host_id: None,
+            session_hint: None,
         }
     }
 }
@@ -445,6 +486,11 @@ impl<T: Transport> McpServer<T> {
         }
     }
 
+    /// Handle one parsed JSON-RPC message value; `None` for notifications and client responses.
+    pub fn handle_value(&mut self, msg: Value) -> Option<Value> {
+        self.handle_message(msg)
+    }
+
     fn handle_message(&mut self, msg: Value) -> Option<Value> {
         let Value::Object(obj) = msg else {
             return Some(rpc_error(
@@ -480,7 +526,8 @@ impl<T: Transport> McpServer<T> {
                     json!({
                         "protocolVersion": negotiate_protocol_version(requested),
                         "capabilities": { "tools": {} },
-                        "serverInfo": { "name": SERVER_NAME, "version": starfane_proto::VERSION }
+                        "serverInfo": { "name": SERVER_NAME, "version": starfane_proto::VERSION },
+                        "instructions": SERVER_INSTRUCTIONS
                     }),
                 )
             }
@@ -536,6 +583,9 @@ impl<T: Transport> McpServer<T> {
         if let Some(id) = &self.identity {
             return Ok(id.clone());
         }
+        if let Some(host_id) = self.env.host_id.clone() {
+            return self.resolve_remote_caller(&host_id);
+        }
         let resolution = self.call(DaemonCommand::ResolveIdentity {
             agent: self.agent,
             cwd: self.env.cwd.clone(),
@@ -570,6 +620,94 @@ impl<T: Transport> McpServer<T> {
                 json!({ "candidates": [], "hint": IDENTITY_HINT }),
             )),
         }
+    }
+
+    fn resolve_remote_caller(&mut self, host_id: &HostId) -> Result<SessionId, ToolError> {
+        if self.env.session_hint.is_some() || self.env.pane.is_some() {
+            let prefixed_pane = self.env.pane.as_ref().map(|p| {
+                let s = p.as_str();
+                if s.contains(':') {
+                    p.clone()
+                } else {
+                    PaneId::new(format!("{host_id}:{s}"))
+                }
+            });
+            let resolution = self.call(DaemonCommand::ResolveIdentity {
+                agent: self.agent,
+                cwd: self.env.cwd.clone(),
+                pane: prefixed_pane,
+                bind_token: self.env.bind_token.clone(),
+                session_hint: self.env.session_hint.clone(),
+                pid_chain: Vec::new(),
+            })?;
+            let resolution: IdentityResolution = parse_as(resolution, "identity resolution")?;
+            if let IdentityResolution::Resolved { session_id, .. } = resolution {
+                return Ok(session_id);
+            }
+        }
+
+        let sessions_val = self.call(DaemonCommand::ListSessions {
+            project: None,
+            include_subagents: false,
+            include_ended: false,
+        })?;
+        let sessions: Vec<SessionRecord> = parse_as(sessions_val, "sessions")?;
+        let host_sessions: Vec<SessionRecord> = sessions
+            .into_iter()
+            .filter(|s| {
+                !s.is_subagent
+                    && s.agent == self.agent
+                    && s.host_id.as_ref().is_some_and(|h| h == host_id)
+            })
+            .collect();
+        let awake: Vec<SessionRecord> = host_sessions
+            .iter()
+            .filter(|s| s.state != SessionState::Suspended)
+            .cloned()
+            .collect();
+        let working: Vec<SessionRecord> = awake
+            .iter()
+            .filter(|s| s.state == SessionState::Working)
+            .cloned()
+            .collect();
+        if working.len() == 1 {
+            return Ok(working[0].session_id.clone());
+        }
+        if awake.len() == 1 {
+            return Ok(awake[0].session_id.clone());
+        }
+        if awake.len() > 1 {
+            return Err(ToolError::with_data(
+                format!(
+                    "cannot tell which {} session on host {} this is ({} active candidates):\n{}\n{IDENTITY_HINT}",
+                    self.agent.as_str(),
+                    host_id,
+                    awake.len(),
+                    describe_candidates(&awake)
+                ),
+                json!({ "candidates": awake, "hint": IDENTITY_HINT }),
+            ));
+        }
+        if !host_sessions.is_empty() {
+            return Err(ToolError::with_data(
+                format!(
+                    "no awake {} session on host {} ({} suspended candidates):\n{}\n{IDENTITY_HINT}",
+                    self.agent.as_str(),
+                    host_id,
+                    host_sessions.len(),
+                    describe_candidates(&host_sessions)
+                ),
+                json!({ "candidates": host_sessions, "hint": IDENTITY_HINT }),
+            ));
+        }
+        Err(ToolError::with_data(
+            format!(
+                "starfane found no active {} session on host {}. {IDENTITY_HINT}",
+                self.agent.as_str(),
+                host_id
+            ),
+            json!({ "candidates": [], "hint": IDENTITY_HINT }),
+        ))
     }
 
     /// Optional caller for informational fields: never triggers a resolution.
@@ -1182,6 +1320,8 @@ mod tests {
                 pane: Some(PaneId::new("%3")),
                 bind_token: None,
                 pid_chain: vec![4200, 4100],
+                host_id: None,
+                session_hint: None,
             },
             StubTransport {
                 calls: Vec::new(),
@@ -1222,6 +1362,13 @@ mod tests {
             r["result"]["serverInfo"]["version"],
             starfane_proto::VERSION
         );
+        let instructions = r["result"]["instructions"]
+            .as_str()
+            .expect("initialize must return instructions");
+        assert!(instructions.contains("list_sessions"));
+        assert!(instructions.contains("create_handoff"));
+        assert!(instructions.contains("spawn_session"));
+        assert!(instructions.contains("read_inbox"));
         let r = s
             .handle_line(r#"{"jsonrpc":"2.0","id":2,"method":"initialize","params":{"protocolVersion":"1999-01-01"}}"#)
             .unwrap();
@@ -1780,6 +1927,8 @@ mod tests {
                 pane: None,
                 bind_token: None,
                 pid_chain: vec![55000, 28301, 8403],
+                host_id: None,
+                session_hint: None,
             },
             StubTransport {
                 calls: Vec::new(),
@@ -1828,6 +1977,8 @@ mod tests {
                 pane: None,
                 bind_token: None,
                 pid_chain: Vec::new(),
+                host_id: None,
+                session_hint: None,
             },
             StubTransport {
                 calls: Vec::new(),
@@ -1913,5 +2064,102 @@ mod tests {
             json!({ "id": "mem-1", "hard_delete": false }),
         );
         assert_eq!(fgt["isError"], false, "{fgt}");
+    }
+
+    fn remote_test_session(
+        id: &str,
+        host: &str,
+        agent: AgentKind,
+        state: SessionState,
+    ) -> SessionRecord {
+        serde_json::from_value(json!({
+            "session_id": id,
+            "host_id": host,
+            "agent": agent,
+            "state": state,
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn remote_host_caller_prefers_single_working_session() {
+        let mut s = McpServer::new(
+            AgentKind::Agy,
+            CallerEnv {
+                host_id: Some(HostId::new("mac-xiling")),
+                ..CallerEnv::default()
+            },
+            StubTransport {
+                calls: Vec::new(),
+                responder: Box::new(|cmd| match cmd {
+                    DaemonCommand::ListSessions { .. } => Ok(json!([
+                        remote_test_session(
+                            "local-w",
+                            "local",
+                            AgentKind::Agy,
+                            SessionState::Working
+                        ),
+                        remote_test_session(
+                            "mx-idle",
+                            "mac-xiling",
+                            AgentKind::Agy,
+                            SessionState::Idle
+                        ),
+                        remote_test_session(
+                            "mx-work",
+                            "mac-xiling",
+                            AgentKind::Agy,
+                            SessionState::Working
+                        ),
+                    ])),
+                    DaemonCommand::ReadInbox { .. } => Ok(json!([])),
+                    _ => Ok(json!({})),
+                }),
+            },
+        );
+        let r = call_tool(&mut s, "read_inbox", json!({}));
+        assert_eq!(r["isError"], false, "{r}");
+        assert!(matches!(
+            s.transport.calls.last(),
+            Some(DaemonCommand::ReadInbox { session_id, .. }) if session_id.as_str() == "mx-work"
+        ));
+    }
+
+    #[test]
+    fn remote_host_caller_lists_host_candidates_when_ambiguous() {
+        let mut s = McpServer::new(
+            AgentKind::Agy,
+            CallerEnv {
+                host_id: Some(HostId::new("mac-xiling")),
+                ..CallerEnv::default()
+            },
+            StubTransport {
+                calls: Vec::new(),
+                responder: Box::new(|cmd| match cmd {
+                    DaemonCommand::ListSessions { .. } => Ok(json!([
+                        remote_test_session("local-1", "local", AgentKind::Agy, SessionState::Idle),
+                        remote_test_session(
+                            "mx-1",
+                            "mac-xiling",
+                            AgentKind::Agy,
+                            SessionState::Idle
+                        ),
+                        remote_test_session(
+                            "mx-2",
+                            "mac-xiling",
+                            AgentKind::Agy,
+                            SessionState::Idle
+                        ),
+                    ])),
+                    _ => Ok(json!({})),
+                }),
+            },
+        );
+        let r = call_tool(&mut s, "read_inbox", json!({}));
+        assert_eq!(r["isError"], true, "{r}");
+        let text = r["content"][0]["text"].as_str().unwrap_or("");
+        assert!(text.contains("mac-xiling"), "{text}");
+        assert!(text.contains("mx-1") && text.contains("mx-2"), "{text}");
+        assert!(!text.contains("local-1"), "{text}");
     }
 }

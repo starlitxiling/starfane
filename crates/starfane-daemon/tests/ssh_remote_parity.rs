@@ -2155,6 +2155,8 @@ async fn test_09_mcp_spawn_session_with_host_id_no_local_cwd_leak() {
             pane: Some(PaneId::new("%1")),
             bind_token: None,
             pid_chain: Vec::new(),
+            host_id: None,
+            session_hint: None,
         },
         CoreBridgeTransport {
             core: core.clone(),

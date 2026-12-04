@@ -40,6 +40,19 @@ const AGY_FLAT_EVENTS: &[&str] = &["SessionStart", "PreInvocation", "Stop"];
 const AGY_TOOL_EVENTS: &[&str] = &["PreToolUse", "PostToolUse"];
 const AGY_TOOL_MATCHER: &str = "run_command|write_file|edit_file";
 const AGY_HOOK_GROUP_KEY: &str = "starfane";
+const COLLAB_BEGIN: &str = "<!-- starfane:collab:begin -->";
+const COLLAB_END: &str = "<!-- starfane:collab:end -->";
+const STARFANE_COLLAB_BLOCK: &str = "\
+<!-- starfane:collab:begin -->
+## Starfane Cross-Agent Collaboration (Auto-Managed)
+- Whenever the user asks to hand off work, forward context/incident reports to, consult, or have another agent/model (e.g. `carbon`, `neon`, `claude`, `opus`, `codex`, `agy`, or another pane/window) review or continue work: **NEVER ask the user to copy-paste**, and **NEVER manually craft a paste block for the user to forward**.
+- Directly call the `starfane` MCP tools instead:
+  1. Call `list_sessions` to locate an active (prefer non-ended, non-suspended) target session matching the requested agent, `model` substring (e.g. `carbon`, `opus`, `gpt`), or project.
+  2. If no matching live session exists, call `spawn_session` (`agent`, `model`, `effort`, `project_root`).
+  3. Call `create_handoff` with `to: { session_id }`, full structured context in `body_md`, a concise `summary`, `intent` (`review` / `ask` / `continue` / `implement` / `fyi`), and `mode` (`read_only` / `write`). Ad-hoc reviews (outside a formal pipeline) do NOT require `self_test`.
+  4. Report the `handoff_id`, target (`tmux_target` / `model`), and `delivery.status` back to the user.
+- When woken by a `starfane:` handoff pointer, immediately call `read_inbox`, call `ack_handoff(status=\"acked\")` before starting work, and call `ack_handoff(status=\"done\")` when finished.
+<!-- starfane:collab:end -->";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Scope {
@@ -89,6 +102,19 @@ pub fn hook_config_path(agent: AgentKind, home: &Path, scope: &Scope) -> PathBuf
         (AgentKind::Agy, Scope::Project(root)) => root.join(".agents").join("hooks.json"),
         (AgentKind::Shell, Scope::User) => home.join(".starfane").join("shell-hooks.json"),
         (AgentKind::Shell, Scope::Project(root)) => root.join(".starfane").join("shell-hooks.json"),
+    }
+}
+
+/// Return the managed global instruction file path for `(agent, home, scope)`.
+///
+/// Project scope intentionally returns `None` so `starfane install` never mutates
+/// repository-tracked `AGENTS.md` / `CLAUDE.md` files.
+pub fn instructions_path(agent: AgentKind, home: &Path, scope: &Scope) -> Option<PathBuf> {
+    match (agent, scope) {
+        (AgentKind::Agy, Scope::User) => Some(home.join(".gemini").join("AGENTS.md")),
+        (AgentKind::Claude, Scope::User) => Some(home.join(".claude").join("CLAUDE.md")),
+        (AgentKind::Codex, Scope::User) => Some(home.join(".codex").join("AGENTS.md")),
+        _ => None,
     }
 }
 
@@ -144,6 +170,21 @@ pub fn install_plan(
             before,
             after,
         });
+    }
+
+    if let Some(instr_path) = instructions_path(agent, home, &opts.scope) {
+        let instr_before = read_optional_text(&instr_path)?;
+        let instr_after = Some(upsert_managed_block(
+            instr_before.as_deref(),
+            STARFANE_COLLAB_BLOCK,
+        ));
+        if instr_before != instr_after {
+            file_changes.push(FileChange {
+                path: instr_path,
+                before: instr_before,
+                after: instr_after,
+            });
+        }
     }
 
     let commands = if opts.register_mcp {
@@ -220,6 +261,19 @@ pub fn uninstall_plan(
                 before,
                 after,
             });
+        }
+    }
+
+    if let Some(instr_path) = instructions_path(agent, home, scope) {
+        if let Some(instr_before) = read_optional_text(&instr_path)? {
+            let instr_after = remove_managed_block(&instr_before);
+            if Some(instr_before.as_str()) != instr_after.as_deref() {
+                file_changes.push(FileChange {
+                    path: instr_path,
+                    before: Some(instr_before),
+                    after: instr_after,
+                });
+            }
         }
     }
 
@@ -309,11 +363,15 @@ fn apply_single_change(change: &FileChange) -> Result<(), AdapterError> {
             fs::rename(&tmp_path, &change.path)
                 .map_err(|e| AdapterError::io(change.path.clone(), e))?;
 
-            // Read back and re-parse JSON to guarantee file integrity (contracts §3).
+            // Read back written file to guarantee integrity (parse JSON when applicable).
             let reread = fs::read_to_string(&change.path)
                 .map_err(|e| AdapterError::io(change.path.clone(), e))?;
-            let _: Value = serde_json::from_str(&reread)
-                .map_err(|e| AdapterError::json(change.path.clone(), e))?;
+            if change.path.extension().and_then(|e| e.to_str()) == Some("json") {
+                let _: Value = serde_json::from_str(&reread)
+                    .map_err(|e| AdapterError::json(change.path.clone(), e))?;
+            } else if reread != *content {
+                return Err(AdapterError::io(change.path.clone(), io_mismatch_error()));
+            }
             Ok(())
         }
         None => {
@@ -433,6 +491,79 @@ fn remove_grouped_hooks(root: &mut Map<String, Value>, marker_prefix: &str) {
     }
 }
 
+fn io_mismatch_error() -> std::io::Error {
+    std::io::Error::other("read-back content mismatch after atomic write")
+}
+
+fn read_optional_text(path: &Path) -> Result<Option<String>, AdapterError> {
+    if !path.exists() {
+        return Ok(None);
+    }
+    fs::read_to_string(path)
+        .map(Some)
+        .map_err(|e| AdapterError::io(path.to_path_buf(), e))
+}
+
+fn upsert_managed_block(existing: Option<&str>, block: &str) -> String {
+    let trimmed_block = block.trim_end_matches('\n');
+    if let Some(raw) = existing {
+        if let Some(start) = raw.find(COLLAB_BEGIN) {
+            if let Some(rel_end) = raw[start..].find(COLLAB_END) {
+                let end = start + rel_end + COLLAB_END.len();
+                let mut out = String::with_capacity(raw.len() + trimmed_block.len());
+                out.push_str(&raw[..start]);
+                out.push_str(trimmed_block);
+                out.push_str(&raw[end..]);
+                if !out.ends_with('\n') {
+                    out.push('\n');
+                }
+                return out;
+            }
+        }
+        if !raw.trim().is_empty() {
+            if raw.ends_with("\n\n") {
+                return format!("{raw}{trimmed_block}\n");
+            }
+            if raw.ends_with('\n') {
+                return format!("{raw}\n{trimmed_block}\n");
+            }
+            return format!("{raw}\n\n{trimmed_block}\n");
+        }
+    }
+    format!("{trimmed_block}\n")
+}
+
+fn remove_managed_block(raw: &str) -> Option<String> {
+    let start = raw.find(COLLAB_BEGIN)?;
+    let rel_end = raw[start..].find(COLLAB_END)?;
+    let end = start + rel_end + COLLAB_END.len();
+    let before = &raw[..start];
+    let after_raw = &raw[end..];
+    let after = after_raw
+        .strip_prefix("\r\n")
+        .or_else(|| after_raw.strip_prefix('\n'))
+        .unwrap_or(after_raw);
+
+    if before.trim().is_empty() && after.trim().is_empty() {
+        return None;
+    }
+    if after.is_empty() {
+        if let Some(stripped) = before.strip_suffix("\n\n") {
+            return Some(format!("{stripped}\n"));
+        }
+        if let Some(stripped) = before.strip_suffix("\r\n\r\n") {
+            return Some(format!("{stripped}\r\n"));
+        }
+        return Some(before.to_string());
+    }
+    if before.trim().is_empty() {
+        return Some(after.trim_start_matches(['\r', '\n']).to_string());
+    }
+    let clean_before = before.trim_end_matches(['\r', '\n']);
+    let clean_after = after.trim_start_matches(['\r', '\n']);
+    Some(format!("{clean_before}\n\n{clean_after}"))
+}
+
 pub(crate) fn is_starfane_grouped_entry(entry: &Value, marker_prefix: &str) -> bool {
     let Some(handlers) = entry.get("hooks").and_then(Value::as_array) else {
         return false;
@@ -440,8 +571,22 @@ pub(crate) fn is_starfane_grouped_entry(entry: &Value, marker_prefix: &str) -> b
     handlers.iter().any(|h| {
         h.get("command")
             .and_then(Value::as_str)
-            .is_some_and(|c| c.starts_with(marker_prefix))
+            .is_some_and(|c| is_starfane_hook_command(c, marker_prefix))
     })
+}
+
+fn is_starfane_hook_command(cmd: &str, marker_prefix: &str) -> bool {
+    if cmd.starts_with(marker_prefix) {
+        return true;
+    }
+    let Some((bin_part, _)) = cmd.split_once(" emit --agent ") else {
+        return false;
+    };
+    let unquoted = bin_part.trim().trim_matches('"').trim_matches('\'');
+    Path::new(unquoted)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|name| name == "starfane")
 }
 
 fn upsert_agy_hooks(

@@ -1384,13 +1384,25 @@ impl Core {
                 });
         }
         if let Some(agent) = to.agent {
-            let candidates: Vec<&SessionRecord> = st
+            let matches_project = st
                 .sessions
                 .values()
                 .filter(|s| !s.is_subagent && s.agent == agent && s.state != SessionState::Ended)
                 .filter(|s| s.session_id != from.session_id)
                 .filter(|s| from.git_root.is_none() || s.git_root == from.git_root)
+                .collect::<Vec<_>>();
+            // Prefer awake panes so suspended placeholders in the same repo do not cause
+            // spurious ambiguity when targeting `to.agent`.
+            let active: Vec<&SessionRecord> = matches_project
+                .iter()
+                .copied()
+                .filter(|s| s.state != SessionState::Suspended)
                 .collect();
+            let candidates = if active.is_empty() {
+                matches_project
+            } else {
+                active
+            };
             return match candidates.len() {
                 1 => Ok(candidates[0].session_id.clone()),
                 0 => Err(ApiError::not_found(format!(

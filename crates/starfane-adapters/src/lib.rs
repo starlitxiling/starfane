@@ -20,8 +20,8 @@ pub use custom::{
 pub use doctor::{doctor_checks, resolve_agent_bin, DoctorEnv, DoctorFinding, Level};
 pub use error::AdapterError;
 pub use install::{
-    apply_plan, hook_config_path, install_plan, uninstall_plan, FileChange, InstallOptions,
-    InstallPlan, Scope,
+    apply_plan, hook_config_path, install_plan, instructions_path, uninstall_plan, FileChange,
+    InstallOptions, InstallPlan, Scope,
 };
 pub use normalize::{normalize_hook, normalize_request};
 pub use spawn::{

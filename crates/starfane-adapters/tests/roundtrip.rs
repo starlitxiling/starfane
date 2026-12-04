@@ -2,8 +2,8 @@
 
 use serde_json::json;
 use starfane_adapters::{
-    apply_plan, doctor_checks, hook_config_path, install_plan, uninstall_plan, DoctorEnv,
-    InstallOptions, Level, Scope,
+    apply_plan, doctor_checks, hook_config_path, install_plan, instructions_path, uninstall_plan,
+    DoctorEnv, InstallOptions, Level, Scope,
 };
 use starfane_proto::{id::now_ms, AgentKind};
 use std::fs;
@@ -32,6 +32,9 @@ fn claude_install_uninstall_roundtrip_is_byte_identical() {
 
     let settings_path = hook_config_path(AgentKind::Claude, &home, &Scope::User);
     fs::create_dir_all(settings_path.parent().unwrap()).unwrap();
+    let claude_md_path = instructions_path(AgentKind::Claude, &home, &Scope::User).unwrap();
+    let original_claude_md = "# User Rules\n\nKeep everything concise.\n";
+    fs::write(&claude_md_path, original_claude_md).unwrap();
 
     // Realistic existing user config with PostToolUse fix-after-edit hook.
     let original = pretty(&json!({
@@ -63,9 +66,12 @@ fn claude_install_uninstall_roundtrip_is_byte_identical() {
     };
 
     let plan = install_plan(AgentKind::Claude, &home, &opts).unwrap();
-    assert_eq!(plan.file_changes.len(), 1);
+    assert_eq!(plan.file_changes.len(), 2);
     let backup_dir = apply_plan(&plan, &backups).unwrap();
     assert!(backup_dir.exists());
+    let installed_md = fs::read_to_string(&claude_md_path).unwrap();
+    assert!(installed_md.starts_with(original_claude_md));
+    assert!(installed_md.contains("<!-- starfane:collab:begin -->"));
 
     // Idempotent second install yields zero file changes.
     let plan2 = install_plan(AgentKind::Claude, &home, &opts).unwrap();
@@ -89,6 +95,11 @@ fn claude_install_uninstall_roundtrip_is_byte_identical() {
     assert_eq!(
         after_uninstall, original,
         "Claude settings.json must match original byte-for-byte after install -> uninstall"
+    );
+    assert_eq!(
+        fs::read_to_string(&claude_md_path).unwrap(),
+        original_claude_md,
+        "CLAUDE.md must match original byte-for-byte after install -> uninstall"
     );
 
     let _ = fs::remove_dir_all(&home);
@@ -147,8 +158,10 @@ trusted_hash = "sha256:deadbeef"
         !plan.notes.is_empty(),
         "Codex plan must include trust-hash note"
     );
-    assert_eq!(plan.file_changes.len(), 1);
+    assert_eq!(plan.file_changes.len(), 2);
     assert_eq!(plan.file_changes[0].path, hooks_path);
+    let codex_agents_md = instructions_path(AgentKind::Codex, &home, &Scope::User).unwrap();
+    assert_eq!(plan.file_changes[1].path, codex_agents_md);
     apply_plan(&plan, &backups).unwrap();
 
     // Verify config.toml is untouched byte-for-byte!
@@ -179,6 +192,11 @@ trusted_hash = "sha256:deadbeef"
     assert_eq!(
         fs::read_to_string(&config_toml_path).unwrap(),
         original_toml
+    );
+    let codex_agents_md = instructions_path(AgentKind::Codex, &home, &Scope::User).unwrap();
+    assert!(
+        !codex_agents_md.exists(),
+        "uninstall must remove newly created Codex AGENTS.md"
     );
 
     let _ = fs::remove_dir_all(&home);
@@ -249,6 +267,62 @@ fn agy_install_uninstall_removes_created_file_and_preserves_existing_groups() {
     apply_plan(&uplan2, &backups).unwrap();
 
     assert_eq!(fs::read_to_string(&hooks_path).unwrap(), original);
+    assert!(
+        !instructions_path(AgentKind::Agy, &home, &Scope::User)
+            .unwrap()
+            .exists(),
+        "uninstall must delete newly created AGY AGENTS.md"
+    );
+
+    let _ = fs::remove_dir_all(&home);
+}
+
+#[test]
+fn claude_install_replaces_stale_binary_path_hooks_without_duplication() {
+    let home = temp_home("claude-stale");
+    let backups = home.join("backups");
+    let new_bin = PathBuf::from("/Users/demo/.local/bin/starfane");
+    let settings_path = hook_config_path(AgentKind::Claude, &home, &Scope::User);
+    fs::create_dir_all(settings_path.parent().unwrap()).unwrap();
+
+    fs::write(
+        &settings_path,
+        pretty(&json!({
+            "hooks": {
+                "Stop": [
+                    {
+                        "hooks": [{
+                            "command": "/old/target/release/starfane emit --agent claude --event Stop",
+                            "timeout": 5,
+                            "type": "command"
+                        }]
+                    }
+                ]
+            }
+        })),
+    )
+    .unwrap();
+
+    let opts = InstallOptions {
+        scope: Scope::User,
+        dry_run: false,
+        starfane_bin: new_bin,
+        agy_permission_heuristic: false,
+        register_mcp: false,
+    };
+    let plan = install_plan(AgentKind::Claude, &home, &opts).unwrap();
+    apply_plan(&plan, &backups).unwrap();
+
+    let saved: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&settings_path).unwrap()).unwrap();
+    let stops = saved["hooks"]["Stop"].as_array().unwrap();
+    assert_eq!(
+        stops.len(),
+        1,
+        "stale starfane Stop hook must be replaced, not duplicated"
+    );
+    let cmd = stops[0]["hooks"][0]["command"].as_str().unwrap();
+    assert!(cmd.starts_with("/Users/demo/.local/bin/starfane emit --agent claude --event Stop"));
 
     let _ = fs::remove_dir_all(&home);
 }

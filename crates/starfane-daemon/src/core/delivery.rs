@@ -1134,6 +1134,72 @@ impl Core {
 
         if allow.contains(&DeliveryLevel::L2Inject) {
             if let Some(pane) = session.pane.clone() {
+                let (host_opt, local_pane) = {
+                    let (h, p) = starfane_tmux::split_host_prefix(pane.as_str());
+                    (h.map(str::to_string), p.to_string())
+                };
+                if let Some(host) = host_opt {
+                    if matches!(session.state, SessionState::Suspended | SessionState::Ended) {
+                        return DeliveryReport {
+                            level: DeliveryLevel::L0Inbox,
+                            status: DeliveryStatus::Queued,
+                            gate: None,
+                            pane: Some(pane),
+                            ack: Some(format!("remote:{host}:not_awake")),
+                        };
+                    }
+                    let core_key = Arc::as_ptr(&self.inner) as usize;
+                    let pane_lock = acquire_pane_inject_lock(core_key, &pane);
+                    let _pane_guard = pane_lock.lock().await;
+                    let Some(provider) = self.inner.remote_nodes.get(&HostId::new(&host)).cloned()
+                    else {
+                        return DeliveryReport {
+                            level: DeliveryLevel::L0Inbox,
+                            status: DeliveryStatus::Queued,
+                            gate: None,
+                            pane: Some(pane),
+                            ack: Some(format!("unknown_remote_host:{host}")),
+                        };
+                    };
+                    let remote_sid = session_id
+                        .as_str()
+                        .strip_prefix(&format!("{host}:"))
+                        .map(SessionId::new);
+                    let settle_ms = self.gate_config().paste_settle_ms;
+                    return match provider
+                        .dispatch_interactive(
+                            remote_sid.as_ref(),
+                            &PaneId::new(&local_pane),
+                            line,
+                            settle_ms,
+                        )
+                        .await
+                    {
+                        Ok(_) => {
+                            self.mark_inbox_poked(session_id);
+                            DeliveryReport {
+                                level: DeliveryLevel::L2Inject,
+                                status: DeliveryStatus::Delivered,
+                                gate: None,
+                                pane: Some(pane),
+                                ack: Some(format!("remote:{host}")),
+                            }
+                        }
+                        Err(e) => {
+                            log::warn!(
+                                "remote handoff deliver to {host}/{local_pane} failed: {}",
+                                e.message
+                            );
+                            DeliveryReport {
+                                level: DeliveryLevel::L0Inbox,
+                                status: DeliveryStatus::Queued,
+                                gate: None,
+                                pane: Some(pane),
+                                ack: Some(format!("remote_err:{}", e.message)),
+                            }
+                        }
+                    };
+                }
                 let gate = self.check_gate(&session, &pane).await;
                 if gate.passed {
                     let ack = self.register_ack(session_id);

@@ -170,10 +170,10 @@ pub fn validate_g1_handoff(p: &HandoffPacket) -> G1Result {
     }
 
     match (&p.intent, &p.self_test) {
-        (HandoffIntent::Review, None) => {
+        (HandoffIntent::Review, None) if p.pipeline_id.is_some() => {
             res.report.push(G1Issue::new(
                 "self_test",
-                "self_test is required when intent is review",
+                "self_test is required when intent is review in a pipeline",
             ));
         }
         (_, Some(st)) => {
