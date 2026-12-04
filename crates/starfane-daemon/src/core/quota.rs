@@ -27,7 +27,6 @@ pub(crate) const AGY_PRINT_TIMEOUT_ARG: &str = "18s";
 const AGY_EXEC_TIMEOUT: Duration = Duration::from_secs(22);
 const ERROR_PREVIEW_BYTES: usize = 280;
 const MAX_PIPE_CAPTURE_BYTES: usize = 512 * 1024;
-const META_QUOTA_CACHE_V1: &str = "quota.cache_v1";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -839,12 +838,11 @@ impl Drop for InFlightGuard<'_> {
     }
 }
 
-/// In-memory + SQLite-backed cache & singleflight coordinator for strictly on-demand quota queries.
+/// In-memory cache & singleflight coordinator for strictly on-demand quota queries.
 pub struct QuotaManager {
     registry: QuotaRegistry,
     cache: Mutex<HashMap<(String, AgentKind), AgentQuotaReport>>,
     in_flight: InFlightQuotaMap,
-    db: Option<Arc<crate::db::SqliteDb>>,
 }
 
 impl Default for QuotaManager {
@@ -855,69 +853,10 @@ impl Default for QuotaManager {
 
 impl QuotaManager {
     pub fn new() -> Self {
-        Self::with_db(None)
-    }
-
-    pub fn with_db(db: Option<Arc<crate::db::SqliteDb>>) -> Self {
-        let mut initial_cache = HashMap::new();
-        if let Some(ref db_ref) = db {
-            match db_ref.meta_get(META_QUOTA_CACHE_V1) {
-                Ok(Some(raw)) if !raw.trim().is_empty() => {
-                    match serde_json::from_str::<Vec<AgentQuotaReport>>(&raw) {
-                        Ok(entries) => {
-                            for mut rep in entries {
-                                if rep.status == QuotaStatus::Ok && !rep.host_id.trim().is_empty() {
-                                    rep.cached = true;
-                                    initial_cache.insert((rep.host_id.clone(), rep.agent), rep);
-                                }
-                            }
-                        }
-                        Err(e) => {
-                            log::warn!("ignoring malformed {META_QUOTA_CACHE_V1} in sqlite: {e}");
-                        }
-                    }
-                }
-                Ok(_) => {}
-                Err(e) => {
-                    log::warn!("failed loading {META_QUOTA_CACHE_V1} from sqlite: {e}");
-                }
-            }
-        }
         Self {
             registry: QuotaRegistry::new(),
-            cache: Mutex::new(initial_cache),
+            cache: Mutex::new(HashMap::new()),
             in_flight: Mutex::new(HashMap::new()),
-            db,
-        }
-    }
-
-    fn persist_ok_cache(&self) {
-        let Some(ref db) = self.db else {
-            return;
-        };
-        let entries: Vec<AgentQuotaReport> = {
-            let guard = lock(&self.cache);
-            let mut list: Vec<AgentQuotaReport> = guard
-                .values()
-                .filter(|r| r.status == QuotaStatus::Ok)
-                .cloned()
-                .collect();
-            list.sort_by(|a, b| {
-                a.host_id
-                    .cmp(&b.host_id)
-                    .then_with(|| a.agent.as_str().cmp(b.agent.as_str()))
-            });
-            list
-        };
-        match serde_json::to_string(&entries) {
-            Ok(raw) => {
-                if let Err(e) = db.meta_set(META_QUOTA_CACHE_V1, &raw) {
-                    log::warn!("failed persisting {META_QUOTA_CACHE_V1} to sqlite: {e}");
-                }
-            }
-            Err(e) => {
-                log::warn!("failed serializing {META_QUOTA_CACHE_V1}: {e}");
-            }
         }
     }
 
@@ -1034,15 +973,10 @@ impl QuotaManager {
             };
             let mut report = fetcher().await;
             report.cached = false;
-            let should_persist =
-                matches!(report.status, QuotaStatus::Ok | QuotaStatus::NotConfigured);
             {
                 let mut cache_entry = report.clone();
                 cache_entry.cached = true;
                 lock(&self.cache).insert(key.clone(), cache_entry);
-            }
-            if should_persist {
-                self.persist_ok_cache();
             }
             let _ = tx.send(Some(report.clone()));
             return report;
@@ -1233,13 +1167,9 @@ __SF_QUOTA_CREDITS_END__
     }
 
     #[tokio::test]
-    async fn quota_manager_persists_ok_snapshots_across_restarts_and_exposes_host_map() {
-        let tmp_dir = std::env::temp_dir().join(format!("sf-quota-persist-{}", id::now_ms()));
-        std::fs::create_dir_all(&tmp_dir).unwrap();
-        let db = Arc::new(crate::db::SqliteDb::open(tmp_dir.join("starfane.db")).unwrap());
-
-        let mgr1 = QuotaManager::with_db(Some(db.clone()));
-        let live = mgr1
+    async fn quota_manager_exposes_in_memory_host_map_without_disk_io() {
+        let mgr = QuotaManager::new();
+        let live = mgr
             .refresh_agent_with("local", AgentKind::Agy, || async {
                 parse_agy_usage_json(SAMPLE_USAGE_JSON, "local", 1_796_123_456_000, 120).unwrap()
             })
@@ -1247,9 +1177,7 @@ __SF_QUOTA_CREDITS_END__
         assert_eq!(live.status, QuotaStatus::Ok);
         assert!(!live.cached);
 
-        // Simulate daemon restart by constructing a brand-new QuotaManager on the same SQLite DB.
-        let mgr2 = QuotaManager::with_db(Some(db.clone()));
-        let map = mgr2.cached_snapshots_by_host(["local", "mac-xiling"]);
+        let map = mgr.cached_snapshots_by_host(["local", "mac-xiling"]);
         assert_eq!(map.len(), 2);
 
         let local_snap = map.get("local").expect("local snapshot");
@@ -1261,18 +1189,5 @@ __SF_QUOTA_CREDITS_END__
         let remote_snap = map.get("mac-xiling").expect("remote idle snapshot");
         assert_eq!(remote_snap.updated_ms, None);
         assert_eq!(remote_snap.agents[0].status, QuotaStatus::Idle);
-
-        // Logging out (`NotConfigured`) evicts the stale persisted Ok entry from SQLite.
-        let _ = mgr2
-            .refresh_agent_with("local", AgentKind::Agy, || async {
-                not_configured_report(AgentKind::Agy, "local", "agy_cli", "logged out", Some(10))
-            })
-            .await;
-        let mgr3 = QuotaManager::with_db(Some(db));
-        let evicted = mgr3.cached_snapshot("local", None);
-        assert_eq!(evicted.agents[0].status, QuotaStatus::Idle);
-        assert!(evicted.updated_ms.is_none());
-
-        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

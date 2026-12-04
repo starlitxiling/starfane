@@ -2177,16 +2177,19 @@ async fn scan_memory_import(State(core): State<Core>) -> Response {
 }
 
 async fn sync_memories(State(core): State<Core>) -> Response {
-    let r = async move {
-        let res = core.sync_all_native_memories().await?;
+    let r = tokio::task::spawn_blocking(move || {
+        let res = core.sync_local_native_memories()?;
         let sync = core.memory_sync_status();
         serde_json::to_value(serde_json::json!({
             "result": res,
             "sync": sync,
         }))
         .map_err(|e| ApiError::internal(e.to_string()))
-    };
-    respond(r.await)
+    })
+    .await
+    .map_err(|e| ApiError::internal(e.to_string()))
+    .and_then(|res| res);
+    respond(r)
 }
 
 async fn apply_memory_import(State(core): State<Core>, body: Bytes) -> Response {

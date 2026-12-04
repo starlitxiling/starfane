@@ -675,12 +675,6 @@ pub trait NodeProvider: Send + Sync {
         None
     }
 
-    fn fetch_native_memories(
-        &self,
-    ) -> BoxFuture<'_, Option<crate::core::memory::RemoteMemoryScanPayload>> {
-        Box::pin(async { None })
-    }
-
     fn capture_pane<'a>(
         &'a self,
         local_pane: &'a PaneId,
@@ -9767,92 +9761,6 @@ printf 'STATUS:OK\n'
             );
             rep.source = "ssh_agy_cli".to_string();
             Ok(rep)
-        })
-    }
-
-    fn fetch_native_memories(
-        &self,
-    ) -> BoxFuture<'_, Option<crate::core::memory::RemoteMemoryScanPayload>> {
-        Box::pin(async move {
-            if self.circuit_status() != HostStatus::Online {
-                return None;
-            }
-            let _permit = self.io_sem.clone().acquire_owned().await.ok()?;
-            let py_script = r#"python3 -c '
-import glob, json, os, sys
-home = os.path.expanduser("~")
-MAX_B = 256 * 1024
-MAX_F = 48
-cands = [
-    os.path.join(home, ".claude", "CLAUDE.md"),
-    os.path.join(home, ".codex", "AGENTS.md"),
-    os.path.join(home, ".gemini", "AGENTS.md"),
-    os.path.join(home, ".gemini", "GEMINI.md"),
-    os.path.join(home, ".gemini", "config", "AGENTS.md"),
-    os.path.join(home, ".gemini", "config", "GEMINI.md"),
-]
-cands.extend(sorted(glob.glob(os.path.join(home, ".claude", "projects", "*", "memory", "*.md"))))
-best_sum = None
-for sub in ("memories", "memories_v2"):
-    sp = os.path.join(home, ".codex", sub, "memory_summary.md")
-    if os.path.isfile(sp):
-        try:
-            mt = os.path.getmtime(sp)
-            if best_sum is None or mt > best_sum[0]:
-                best_sum = (mt, sp)
-        except OSError:
-            pass
-if best_sum is not None:
-    cands.append(best_sum[1])
-for root_rel in ((".gemini", "config", "rules"), (".gemini", "antigravity-cli", "knowledge"), (".gemini", "antigravity", "knowledge")):
-    rdir = os.path.join(home, *root_rel)
-    if os.path.isdir(rdir):
-        for cur, dirs, fnames in os.walk(rdir):
-            dirs.sort()
-            for fn in sorted(fnames):
-                if fn.endswith(".md"):
-                    cands.append(os.path.join(cur, fn))
-seen = set()
-files = []
-for fp in cands:
-    if len(files) >= MAX_F:
-        break
-    try:
-        rp = os.path.realpath(fp)
-        if rp in seen or not os.path.isfile(fp):
-            continue
-        st = os.stat(fp)
-        if st.st_size <= 0 or st.st_size > MAX_B:
-            continue
-        with open(fp, "rb") as f:
-            raw = f.read(MAX_B + 1)
-        if len(raw) > MAX_B or b"\x00" in raw:
-            continue
-        txt = raw.decode("utf-8")
-        if not txt.strip():
-            continue
-        seen.add(rp)
-        files.append({"path": fp, "mtime_ms": int(st.st_mtime * 1000), "content": txt})
-    except Exception:
-        continue
-sys.stdout.write("__SF_MEM_BEGIN__\n" + json.dumps({"home": home, "files": files}) + "\n__SF_MEM_END__\n")
-' 2>/dev/null || true"#;
-            let out = self
-                .conduit_pool
-                .exec_text(
-                    ConduitLane::Background,
-                    py_script,
-                    None,
-                    Duration::from_secs(5),
-                )
-                .await
-                .ok()?;
-            let json_sec = crate::core::quota::extract_delimited_section(
-                &out.stdout,
-                "__SF_MEM_BEGIN__",
-                "__SF_MEM_END__",
-            )?;
-            serde_json::from_str::<crate::core::memory::RemoteMemoryScanPayload>(json_sec).ok()
         })
     }
 

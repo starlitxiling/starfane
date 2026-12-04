@@ -1480,8 +1480,8 @@ function renderQuotaAgentCard(rep, hid) {
         `Querying live ${title} quota on "${hostName}"…`,
       )),
       h('div', { class: 'quota-idle-sub' }, L(
-        '正在启动 AGY CLI 只读查询 5 小时 / 周限额窗口与 AI Credits（首次冷启动约需 4–6 秒，完成后自动持久化到 SQLite 秒开缓存）。',
-        'Running read-only AGY CLI query for 5h/weekly windows and AI Credits (~4–6s cold start; persisted to SQLite for instant subsequent opens).',
+        '正在启动 AGY CLI 只读查询 5 小时 / 周限额窗口与 AI Credits（冷启动约需 4–6 秒，查询结果仅缓存在当前进程内存）。',
+        'Running read-only AGY CLI query for 5h/weekly windows and AI Credits (~4–6s cold start; cached in process memory only).',
       )),
       h('div', { class: 'quota-query-progress', 'aria-hidden': 'true' },
         h('div', { class: 'quota-query-progress-bar' })));
@@ -1489,8 +1489,8 @@ function renderQuotaAgentCard(rep, hid) {
     bodyEl = h('div', { class: 'quota-idle-box' },
       h('div', { class: 'quota-idle-title' }, L(`尚未在「${hostName}」查询 ${title} 额度`, `${title} quota has not been queried on "${hostName}" yet`)),
       h('div', { class: 'quota-idle-sub' }, L(
-        '严格按需触发（打开弹窗不发外部请求）。点击「查询额度」将调用只读 CLI 采集 5 小时 / 周额度窗口与 AI Credits，消耗 0 模型额度，并自动落盘缓存供后续秒开。',
-        'Strictly on-demand (opening this view runs zero CLI queries). Click "Query Quota" to fetch 5h/weekly windows and AI Credits read-only with 0 token spend and cache it locally.',
+        '严格按需触发（打开弹窗不发外部请求）。点击「查询额度」将调用只读 CLI 采集 5 小时 / 周额度窗口与 AI Credits，消耗 0 模型额度。',
+        'Strictly on-demand (opening this view runs zero CLI queries). Click "Query Quota" to fetch 5h/weekly windows and AI Credits read-only with 0 token spend.',
       )));
   } else if (rep?.status === 'not_implemented') {
     bodyEl = h('div', { class: 'quota-stub-box' },
@@ -1516,7 +1516,7 @@ function renderQuotaAgentCard(rep, hid) {
       isFin(rep.duration_ms) ? span('mono', L(`耗时 ${fmtMs(rep.duration_ms)}`, `${fmtMs(rep.duration_ms)}`)) : null,
       rep.source ? span('tag soft-slate', quotaSourceLabel(rep.source)) : null,
       rep.status === 'ok'
-        ? span(`tag ${rep.cached ? 'soft-amber' : 'soft-green'}`, rep.cached ? L('缓存快照', 'Cached') : L('本次实时', 'Live'))
+        ? span(`tag ${rep.cached ? 'soft-amber' : 'soft-green'}`, rep.cached ? L('内存缓存', 'Cached') : L('本次实时', 'Live'))
         : null)
     : null;
 
@@ -1662,13 +1662,13 @@ function usageModalBody() {
         snap?.updated_ms
           ? h('span', { class: 'muted tabular', style: 'font-size:12px;margin-right:auto' }, L(
             agyRep?.cached
-              ? `上次采集 ${clock(snap.updated_ms)}（${ago(snap.updated_ms)}）· 已落盘缓存秒开`
+              ? `进程内存缓存 · 上次查询 ${clock(snap.updated_ms)}（${ago(snap.updated_ms)}）`
               : `最近实时查询 ${clock(snap.updated_ms)}（${ago(snap.updated_ms)}）`,
             agyRep?.cached
-              ? `Cached from ${clock(snap.updated_ms)} (${ago(snap.updated_ms)}) · instant load`
+              ? `In-memory cache · queried ${clock(snap.updated_ms)} (${ago(snap.updated_ms)})`
               : `Queried live ${clock(snap.updated_ms)} (${ago(snap.updated_ms)})`,
           ))
-          : h('span', { class: 'muted', style: 'font-size:12px;margin-right:auto' }, L('按需实时查询 · 尚未采集该主机配额快照', 'On-demand · no quota snapshot collected for this host yet')),
+          : h('span', { class: 'muted', style: 'font-size:12px;margin-right:auto' }, L('按需实时查询 · 本次进程尚未采集该主机配额', 'On-demand · no quota fetched in this daemon run yet')),
         btn(L('关闭', 'Close'), { cls: 'primary', onclick: closeModal })));
   }
 

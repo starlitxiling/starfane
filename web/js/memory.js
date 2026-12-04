@@ -303,12 +303,12 @@ export function viewMemory() {
 
   const byHost = st.by_host || {};
   const knownHostIds = new Set(['local']);
-  for (const hr of sortedHosts()) {
-    if (hr?.id) knownHostIds.add(hr.id);
-  }
   for (const hk of Object.keys(byHost)) {
-    if (hk && hk !== 'shared') knownHostIds.add(hk);
+    if (hk && hk !== 'shared' && (byHost[hk] > 0 || UI.memHost === hk)) {
+      knownHostIds.add(hk);
+    }
   }
+  if (UI.memHost && UI.memHost !== 'shared') knownHostIds.add(UI.memHost);
   const orderedHostIds = ['local', ...[...knownHostIds].filter((k) => k !== 'local')];
 
   const hostSelect = h('select', {
@@ -402,20 +402,18 @@ export function viewMemory() {
 
   const sync = S.memorySync;
   const syncTone = sync?.last_error ? 'warn' : (sync?.enabled !== false ? 'ok' : 'muted');
-  const syncedHostNames = (Array.isArray(sync?.synced_hosts) && sync.synced_hosts.length ? sync.synced_hosts : ['local'])
-    .map((hid) => hostDisplayName(hid))
-    .join(' + ');
+  const localName = hostDisplayName('local');
   const syncText = sync?.enabled === false
-    ? L('核心记忆自动同步已关闭', 'Core-memory auto-sync disabled')
+    ? L(`本机（${localName}）自动同步已关闭`, `Local (${localName}) auto-sync disabled`)
     : sync?.last_sync_ms
       ? L(
-        `核心记忆自动同步（${syncedHostNames}）· 检查于 ${ago(sync.last_sync_ms)}（监听 ${sync.watched_candidates || 0} 项）`,
-        `Auto-sync (${syncedHostNames}) · checked ${ago(sync.last_sync_ms)} (${sync.watched_candidates || 0} watched)`,
+        `本机（${localName}）核心记忆自动同步 · 检查于 ${ago(sync.last_sync_ms)}（监听 ${sync.watched_candidates || 0} 项）`,
+        `Local (${localName}) auto-sync · checked ${ago(sync.last_sync_ms)} (${sync.watched_candidates || 0} watched)`,
       )
-      : L(`核心记忆自动同步中（${syncedHostNames}）…`, `Core-memory auto-sync (${syncedHostNames})…`);
+      : L(`本机（${localName}）核心记忆自动同步中…`, `Local (${localName}) auto-sync active…`);
   const syncTip = L(
-    '只读同步本机及在线远端 SSH 主机的 ~/.claude/projects/*/memory、~/.codex/memories*/memory_summary.md、~/.gemini 规则/知识（排除 rollout_summaries，绝不改写原文件），每条记忆自动标记来源主机',
-    'Read-only incremental sync across local & online SSH hosts for Claude auto-memory, Codex memory_summary.md, and AGY rules/knowledge (never writes back to disk)',
+    `仅只读监听本机（${localName}）的 ~/.claude/projects/*/memory、~/.codex/memories*/memory_summary.md、~/.gemini 规则/知识及本地工作区 .agents/rules（绝不自动抓取远端 SSH 主机磁盘文件，也绝不改写原文件）`,
+    `Read-only sync of local (${localName}) Claude, Codex, and AGY memories only (never scrapes remote SSH host files or modifies disk)`,
   );
 
   return h('div', { class: 'mem-shell' },
@@ -423,15 +421,15 @@ export function viewMemory() {
       h('div', null,
         h('h1', null, L('统一记忆中心', 'Unified Memory')),
         h('p', { class: 'muted mem-sub' }, L(
-          '自动只读汇总本机与在线远端主机的 Claude Code 自动记忆、Codex 归纳摘要与 AGY 规则/知识（清晰标注每条记忆所属机器，手改自动锁定、归档记墓碑防复活），并通过中心 MCP 跨机跨端共享检索。',
-          'Read-only auto-sync of local & remote host Claude, Codex, and AGY memories into starfane.db with explicit host attribution and shared MCP search.',
+          `仅自动只读同步本机（${localName}）的 Claude Code 自动记忆、Codex 归纳摘要与 AGY 规则/知识（不自动拉取远端 SSH 主机文件；卡片清晰标注所属机器，手改自动锁定、归档记墓碑防复活），并通过 MCP 按需共享检索。`,
+          `Read-only auto-sync of local (${localName}) Claude, Codex, and AGY memories only (remote SSH hosts are never scraped automatically), with explicit host badges and MCP search.`,
         ))),
       h('div', { class: 'mem-head-actions' },
         btn(L('+ 新建记忆', '+ New Memory'), {
           cls: 'primary sm',
           onclick: () => openCreateMemoryModal(),
         }),
-        btn(L('立即同步各机记忆', 'Sync Host Memories'), {
+        btn(L('立即同步本机记忆', 'Sync Local Memories'), {
           cls: 'sm',
           busyKey: 'mem-sync',
           title: syncTip,

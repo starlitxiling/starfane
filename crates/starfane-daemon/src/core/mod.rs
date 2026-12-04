@@ -9,7 +9,7 @@ pub mod git_diff;
 mod ingest;
 pub(crate) mod linked_docs;
 pub(crate) mod local_files;
-pub mod memory;
+pub(crate) mod memory;
 pub(crate) mod metrics;
 pub(crate) mod models;
 pub mod net_probe;
@@ -559,7 +559,6 @@ impl Core {
             .and_then(|d| d.memory_stats().ok())
             .map(|s| s.active)
             .unwrap_or(0);
-        let quota_db = store.db().ok();
         let memory_sync = Mutex::new(memory::MemorySyncRuntime::new(
             &cfg.config.memory,
             initial_mem_active,
@@ -603,7 +602,7 @@ impl Core {
                 recovery: Mutex::new(recovery::RecoveryTracker::default()),
                 discovery_cache: Mutex::new(discover::DiscoveryScanCache::default()),
                 usage_ledger,
-                quota: Arc::new(quota::QuotaManager::with_db(quota_db)),
+                quota: Arc::new(quota::QuotaManager::new()),
                 sync_client: crate::sync::MutagenClient::new(cfg.config.effective_sync_config()),
                 migrations: Mutex::new(HashMap::new()),
                 remote_auto_restored: Mutex::new(HashSet::new()),
@@ -4807,11 +4806,13 @@ pub(crate) async fn run(cfg: DaemonConfig) -> Result<(), DaemonError> {
         tokio::spawn(async move {
             let mut shut = c.subscribe_shutdown();
             let run_once = |core_ref: Core| async move {
-                match core_ref.sync_all_native_memories().await {
-                    Ok(res) => {
+                match tokio::task::spawn_blocking(move || core_ref.sync_local_native_memories())
+                    .await
+                {
+                    Ok(Ok(res)) => {
                         if res.inserted > 0 || res.updated > 0 {
                             log::info!(
-                                "core memories auto-synced: inserted={} updated={} unchanged={} active={}",
+                                "local core memories auto-synced: inserted={} updated={} unchanged={} active={}",
                                 res.inserted,
                                 res.updated,
                                 res.unchanged,
@@ -4819,7 +4820,8 @@ pub(crate) async fn run(cfg: DaemonConfig) -> Result<(), DaemonError> {
                             );
                         }
                     }
-                    Err(e) => log::warn!("core memory auto-sync failed: {}", e.message),
+                    Ok(Err(e)) => log::warn!("local core memory auto-sync failed: {}", e.message),
+                    Err(e) => log::warn!("local core memory auto-sync task panicked: {e}"),
                 }
             };
 

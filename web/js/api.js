@@ -3120,12 +3120,12 @@ export function syncLocalMemoriesApi() {
   }, (res) => (
     (res?.inserted || res?.updated)
       ? L(
-        `跨主机核心记忆同步完成：新增 ${res.inserted || 0} 条，更新 ${res.updated || 0} 条`,
-        `Synced host core memories: ${res.inserted || 0} new, ${res.updated || 0} updated`,
+        `本机核心记忆同步完成：新增 ${res.inserted || 0} 条，更新 ${res.updated || 0} 条`,
+        `Synced local memories: ${res.inserted || 0} new, ${res.updated || 0} updated`,
       )
       : L(
-        `各主机核心记忆已是最新（监听 ${res?.watched_candidates || 0} 个记忆源）`,
-        `Host memories up to date (${res?.watched_candidates || 0} sources watched)`,
+        `本机核心记忆已是最新（监听 ${res?.watched_candidates || 0} 个记忆源）`,
+        `Local memories up to date (${res?.watched_candidates || 0} sources watched)`,
       )
   ));
 }
