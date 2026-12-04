@@ -265,7 +265,8 @@ export async function syncStateSilent({ refreshActive = false } = {}) {
     if (typeof st.memory_count === 'number') S.memoryActiveCount = st.memory_count;
     if (st.memory_sync && typeof st.memory_sync === 'object') S.memorySync = st.memory_sync;
     const memChanged = prevMemCount !== S.memoryActiveCount || prevMemChangeMs !== (S.memorySync?.last_change_ms || 0);
-    const changed = prevSig !== nextSig || prevHostsSig !== nextHostsSig || prevPolSig !== nextPolSig || prevCustomSig !== nextCustomSig || prevPipe !== nextPipe || prevAttnSig !== nextAttnSig || notifyChanged || prevTodayTok !== nextTodayTok || memChanged;
+    const quotaChanged = applyQuotaSnapshots(st.quota_snapshots);
+    const changed = prevSig !== nextSig || prevHostsSig !== nextHostsSig || prevPolSig !== nextPolSig || prevCustomSig !== nextCustomSig || prevPipe !== nextPipe || prevAttnSig !== nextAttnSig || notifyChanged || prevTodayTok !== nextTodayTok || memChanged || quotaChanged;
     S.lastSeq = Math.max(S.lastSeq, st.event_seq || 0);
     if (st.terminal_font || st.has_user_term_font) applyTerminalFontConfig(st.terminal_font || '', !!st.has_user_term_font);
     if (changed) {
@@ -336,6 +337,7 @@ export async function loadAll() {
     (st.pipelines || []).forEach(upsertPipeline);
     S.attention = st.attention || [];
     S.todayUsage = st.today_usage || null;
+    applyQuotaSnapshots(st.quota_snapshots);
     if (typeof st.memory_count === 'number') S.memoryActiveCount = st.memory_count;
     if (st.memory_sync && typeof st.memory_sync === 'object') S.memorySync = st.memory_sync;
     applyNotifiersSnapshot(st);
@@ -1693,6 +1695,33 @@ function mergeQuotaSnapshot(prevSnap, nextSnap, hostId) {
   };
 }
 
+function quotaSnapDiffSig(snap) {
+  if (!snap || typeof snap !== 'object') return '';
+  const agents = Array.isArray(snap.agents)
+    ? snap.agents.map((a) => `${a?.agent || ''}:${a?.status || ''}:${a?.cached ? 1 : 0}:${a?.fetched_at_ms || 0}`).join(',')
+    : '';
+  return `${snap.host_id || ''}|${snap.updated_ms || 0}|${agents}`;
+}
+
+function applyQuotaSnapshots(rawMap) {
+  if (!rawMap || typeof rawMap !== 'object') return false;
+  let changed = false;
+  for (const [hostId, snap] of Object.entries(rawMap)) {
+    const hid = String(hostId || '').trim();
+    if (!hid || !snap || typeof snap !== 'object') continue;
+    const hasInFlight = [...S.quotaLoading].some((k) => k.startsWith(`${hid}:`));
+    if (hasInFlight) continue;
+    const prev = S.quotaByHost.get(hid);
+    // Keep fresher live data if client just finished a refresh after `/api/state` was sampled.
+    if ((prev?.updated_ms || 0) > (snap?.updated_ms || 0)) continue;
+    if (quotaSnapDiffSig(prev) !== quotaSnapDiffSig(snap)) {
+      S.quotaByHost.set(hid, snap);
+      changed = true;
+    }
+  }
+  return changed;
+}
+
 /** Pure read-only cache lookup (`GET /api/quota`). Never triggers background CLI queries. */
 export async function loadQuotaCache(hostId = S.quotaHost) {
   const hid = String(hostId || 'local').trim() || 'local';
@@ -1705,7 +1734,7 @@ export async function loadQuotaCache(hostId = S.quotaHost) {
     S.quotaErrByHost.set(hid, errText(e));
     return undefined;
   } finally {
-    APP.schedulePassive();
+    APP.schedule();
   }
 }
 
@@ -1717,7 +1746,7 @@ export async function refreshQuota(hostId = S.quotaHost, agent = null) {
   if (S.quotaLoading.has(busyKey)) return undefined;
   S.quotaLoading.add(busyKey);
   S.quotaErrByHost.delete(hid);
-  APP.schedulePassive();
+  APP.schedule();
   try {
     const body = agent ? { host_id: hid, agent: agKey } : { host_id: hid };
     const res = await api('POST', '/api/quota/refresh', body);
@@ -1738,7 +1767,7 @@ export async function refreshQuota(hostId = S.quotaHost, agent = null) {
     return undefined;
   } finally {
     S.quotaLoading.delete(busyKey);
-    APP.schedulePassive();
+    APP.schedule();
   }
 }
 
@@ -3027,6 +3056,7 @@ export async function loadMemories({ silent = false } = {}) {
   if (UI.memScope) params.set('scope', UI.memScope);
   if (UI.memProject) params.set('project', UI.memProject);
   if (UI.memSource) params.set('source', UI.memSource);
+  if (UI.memHost) params.set('host', UI.memHost);
   if (UI.memTag) params.set('tag', UI.memTag);
   if (UI.memShowArchived) params.set('include_archived', '1');
   params.set('limit', '120');
@@ -3090,12 +3120,12 @@ export function syncLocalMemoriesApi() {
   }, (res) => (
     (res?.inserted || res?.updated)
       ? L(
-        `本机核心记忆同步完成：新增 ${res.inserted || 0} 条，更新 ${res.updated || 0} 条`,
-        `Synced local memories: ${res.inserted || 0} new, ${res.updated || 0} updated`,
+        `跨主机核心记忆同步完成：新增 ${res.inserted || 0} 条，更新 ${res.updated || 0} 条`,
+        `Synced host core memories: ${res.inserted || 0} new, ${res.updated || 0} updated`,
       )
       : L(
-        `本机核心记忆已是最新（监听 ${res?.watched_candidates || 0} 个记忆源）`,
-        `Local memories up to date (${res?.watched_candidates || 0} sources watched)`,
+        `各主机核心记忆已是最新（监听 ${res?.watched_candidates || 0} 个记忆源）`,
+        `Host memories up to date (${res?.watched_candidates || 0} sources watched)`,
       )
   ));
 }

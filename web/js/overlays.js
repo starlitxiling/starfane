@@ -467,7 +467,7 @@ function computeDrawerSig(d) {
       ? `1:${hRec?.has_ssh_target ? 1 : 0}:${syncOverviewSig({ available: true, version: S.sync?.version || '', syncs: sessSyncs })}`
       : '0';
     const evs = (S.activity || []).filter((e) => e.session_id === d.sessionId || (s?.pane && e.pane === s.pane)).slice(0, 15);
-    return `session|${lang}|${d.sessionId}|${s?.state || ''}|${s?.agent || ''}|${s?.is_subagent ? 1 : 0}|${s?.last_event_ms || 0}|${s?.last_error || ''}|${s?.recovery?.status || ''}|${s?.recovery?.attempt || 0}|${s?.recovery?.next_retry_ms || 0}|${s?.tmux_target || ''}|${s?.pane || ''}|${s?.suspended_at_ms || 0}|${s?.metrics?.context_used_tokens || 0}|${s?.metrics?.total_output_tokens || 0}|${ho?.state || ''}|${ho?.items?.length || 0}|${evs.map((e) => e.id).join(',')}|${syncSig}|${S.hosts.size}|${hRec?.rtt_ms ?? ''}|${hRec?.sync_ms ?? ''}|${S.hubRttMs ?? ''}|${S.conn}|${busySig}`;
+    return `session|${lang}|${d.sessionId}|${s?.state || ''}|${s?.agent || ''}|${s?.is_subagent ? 1 : 0}|${s?.last_event_ms || 0}|${s?.last_error || ''}|${s?.recovery?.status || ''}|${s?.recovery?.attempt || 0}|${s?.recovery?.next_retry_ms || 0}|${s?.tmux_target || ''}|${s?.pane || ''}|${s?.suspended_at_ms || 0}|${s?.metrics?.context_used_tokens || 0}|${s?.metrics?.total_output_tokens || 0}|${ho?.state || ''}|${ho?.items?.length || 0}|${evs.map((e) => e.id).join(',')}|${syncSig}|${S.hosts.size}|${hRec?.status || ''}|${busySig}`;
   }
   if (d.kind === 'terminal') {
     const dMode = UI.drawerPvLines;
@@ -1204,6 +1204,7 @@ export function renderModal() {
         const sessDl = d.querySelector('#sp-sessions');
         if (sessDl) sessDl.replaceChildren(...sessionCandidates.map((s) => h('option', { value: s })));
       }
+      patchSpawnHostChips(d, ctx);
       return;
     }
     lastModalKey = 'spawn';
@@ -1249,8 +1250,11 @@ export function renderModal() {
     const tab = UI.usageTab === 'quota' ? 'quota' : 'tokens';
     const hid = S.quotaHost || 'local';
     const qSnap = S.quotaByHost.get(hid);
+    const qAgentsSig = qSnap
+      ? `loaded:${(qSnap.agents || []).map((a) => `${a?.agent || ''}:${a?.status || ''}:${a?.cached ? 1 : 0}:${a?.fetched_at_ms || 0}`).join(',')}`
+      : 'empty';
     const sig = tab === 'quota'
-      ? `usage|quota|${getLang()}|${hid}|${qSnap?.updated_ms || 0}|${S.quotaErrByHost.get(hid) || ''}|${[...S.quotaLoading].sort().join(',')}|${S.hosts.size}`
+      ? `usage|quota|${getLang()}|${hid}|${qSnap?.updated_ms || 0}|${qAgentsSig}|${S.quotaErrByHost.get(hid) || ''}|${[...S.quotaLoading].sort().join(',')}|${S.hosts.size}`
       : `usage|tokens|${getLang()}|${S.usageDays || 14}|${S.usageState}|${S.usageErr || ''}|${S.usageSelDate || ''}|${S.usage?.daily?.length || 0}|${S.usage?.today?.total_tokens ?? ''}|${S.usage?.range_totals?.total_tokens ?? ''}`;
     if (wasOpen && lastModalKey === 'usage' && lastModalCoreSig === sig) return;
     lastModalKey = 'usage';
@@ -1455,18 +1459,38 @@ function renderQuotaAgentCard(rep, hid) {
   if (rep?.status === 'ok') {
     const groups = Array.isArray(rep.groups) ? rep.groups : [];
     bodyEl = h('div', { class: 'stack' },
+      busy
+        ? h('div', { class: 'quota-refreshing-bar', role: 'status', 'aria-live': 'polite' },
+          h('span', { class: 'quota-refresh-dot', 'aria-hidden': 'true' }),
+          span(null, L(
+            '正在通过 AGY CLI 同步最新实时配额（约需 4–5 秒），下方先展示上次缓存快照…',
+            'Syncing live quota via AGY CLI (~4–5s) — showing cached snapshot meanwhile…',
+          )))
+        : null,
       rep.plan_note
         ? h('div', { class: 'quota-plan-note' }, rep.plan_note)
         : null,
       groups.length
         ? h('div', { class: 'quota-groups' }, groups.map(renderQuotaGroup))
         : emptyState(L('暂无分组配额数据', 'No quota groups returned'), L('CLI 未返回模型池明细。', 'No model pools were present in the CLI output.')));
+  } else if (busy && rep?.supported) {
+    bodyEl = h('div', { class: 'quota-querying-box', role: 'status', 'aria-live': 'polite' },
+      h('div', { class: 'quota-idle-title' }, L(
+        `正在实时查询「${hostName}」的 ${title} 账户配额…`,
+        `Querying live ${title} quota on "${hostName}"…`,
+      )),
+      h('div', { class: 'quota-idle-sub' }, L(
+        '正在启动 AGY CLI 只读查询 5 小时 / 周限额窗口与 AI Credits（首次冷启动约需 4–6 秒，完成后自动持久化到 SQLite 秒开缓存）。',
+        'Running read-only AGY CLI query for 5h/weekly windows and AI Credits (~4–6s cold start; persisted to SQLite for instant subsequent opens).',
+      )),
+      h('div', { class: 'quota-query-progress', 'aria-hidden': 'true' },
+        h('div', { class: 'quota-query-progress-bar' })));
   } else if (rep?.status === 'idle') {
     bodyEl = h('div', { class: 'quota-idle-box' },
       h('div', { class: 'quota-idle-title' }, L(`尚未在「${hostName}」查询 ${title} 额度`, `${title} quota has not been queried on "${hostName}" yet`)),
       h('div', { class: 'quota-idle-sub' }, L(
-        '严格按需触发（打开弹窗不发外部请求）。点击「查询额度」将调用只读 CLI 采集 5 小时 / 周额度窗口与 AI Credits，消耗 0 模型额度。',
-        'Strictly on-demand (opening this view runs zero CLI queries). Click "Query Quota" to fetch 5h/weekly windows and AI Credits read-only with 0 token spend.',
+        '严格按需触发（打开弹窗不发外部请求）。点击「查询额度」将调用只读 CLI 采集 5 小时 / 周额度窗口与 AI Credits，消耗 0 模型额度，并自动落盘缓存供后续秒开。',
+        'Strictly on-demand (opening this view runs zero CLI queries). Click "Query Quota" to fetch 5h/weekly windows and AI Credits read-only with 0 token spend and cache it locally.',
       )));
   } else if (rep?.status === 'not_implemented') {
     bodyEl = h('div', { class: 'quota-stub-box' },
@@ -1492,7 +1516,7 @@ function renderQuotaAgentCard(rep, hid) {
       isFin(rep.duration_ms) ? span('mono', L(`耗时 ${fmtMs(rep.duration_ms)}`, `${fmtMs(rep.duration_ms)}`)) : null,
       rep.source ? span('tag soft-slate', quotaSourceLabel(rep.source)) : null,
       rep.status === 'ok'
-        ? span(`tag ${rep.cached ? 'soft-amber' : 'soft-green'}`, rep.cached ? L('内存缓存', 'Cached') : L('本次实时', 'Live'))
+        ? span(`tag ${rep.cached ? 'soft-amber' : 'soft-green'}`, rep.cached ? L('缓存快照', 'Cached') : L('本次实时', 'Live'))
         : null)
     : null;
 
@@ -1636,8 +1660,15 @@ function usageModalBody() {
       h('div', { class: 'modal-body stack' }, quotaTabBody()),
       h('div', { class: 'modal-foot' },
         snap?.updated_ms
-          ? h('span', { class: 'muted tabular', style: 'font-size:12px;margin-right:auto' }, L(`最近查询 ${clock(snap.updated_ms)}（${ago(snap.updated_ms)}）`, `Last queried ${clock(snap.updated_ms)} (${ago(snap.updated_ms)})`))
-          : h('span', { class: 'muted', style: 'font-size:12px;margin-right:auto' }, L('按需实时查询 · 尚未拉取本次会话快照', 'On-demand · no live fetch yet in this session')),
+          ? h('span', { class: 'muted tabular', style: 'font-size:12px;margin-right:auto' }, L(
+            agyRep?.cached
+              ? `上次采集 ${clock(snap.updated_ms)}（${ago(snap.updated_ms)}）· 已落盘缓存秒开`
+              : `最近实时查询 ${clock(snap.updated_ms)}（${ago(snap.updated_ms)}）`,
+            agyRep?.cached
+              ? `Cached from ${clock(snap.updated_ms)} (${ago(snap.updated_ms)}) · instant load`
+              : `Queried live ${clock(snap.updated_ms)} (${ago(snap.updated_ms)})`,
+          ))
+          : h('span', { class: 'muted', style: 'font-size:12px;margin-right:auto' }, L('按需实时查询 · 尚未采集该主机配额快照', 'On-demand · no quota snapshot collected for this host yet')),
         btn(L('关闭', 'Close'), { cls: 'primary', onclick: closeModal })));
   }
 
@@ -2452,8 +2483,11 @@ function buildSpawnModalContext() {
 }
 
 function computeSpawnModalSigs(ctx) {
+  // IMPORTANT: Never include volatile telemetry (`S.hubRttMs`, `hr.rtt_ms`, `hr.sync_ms`, `S.conn`)
+  // in `coreSig` — replacing `<dialog>` children while a native `<select>` dropdown is open
+  // forcefully closes the dropdown menu in browsers! Host chip RTT labels are patched in-place.
   const hostMetaSig = ctx.hasMultiHosts
-    ? `${S.hubRttMs ?? ''}|${S.conn}|` + sortedHosts().map((hr) => `${hr.id}:${hostDisplayName(hr.id)}:${hr.status || 'online'}:${hr.rtt_ms ?? ''}:${hr.sync_ms ?? ''}:${hr.has_ssh_target ? 1 : 0}:${hr.auto_suspend_idle_mins ?? ''}:${hr.error || ''}`).join('|')
+    ? sortedHosts().map((hr) => `${hr.id}:${hostDisplayName(hr.id)}:${hr.status || 'online'}:${hr.has_ssh_target ? 1 : 0}:${hr.auto_suspend_idle_mins ?? ''}:${hr.error || ''}`).join('|')
     : 'single';
   const missingSig = UI.spawnMissingDir ? `${UI.spawnMissingDir.hostId}:${UI.spawnMissingDir.path}` : '';
   const coreSig = [
@@ -2483,6 +2517,52 @@ function computeSpawnModalSigs(ctx) {
     projects: ctx.projects,
     sessionCandidates: ctx.sessionCandidates,
   };
+}
+
+function patchSpawnHostChips(dialogEl, ctx) {
+  if (!dialogEl || !ctx?.hasMultiHosts) return;
+  for (const btnEl of dialogEl.querySelectorAll('.sp-host-chip[data-sp-host]')) {
+    const hid = btnEl.getAttribute('data-sp-host');
+    if (!hid) continue;
+    const hr = S.hosts.get(hid);
+    if (!hr) continue;
+    const st = hr.status || 'online';
+    const allowed = ctx.allowedHosts.length === 0 || ctx.allowedHosts.includes(hid);
+    const lat = hostLatencyInfo(hid, hr);
+    const rttLabel = lat.show ? fmtRtt(lat.rttMs) : '';
+    const syncLabel = hid !== 'local' && st !== 'offline' && isFin(hr.sync_ms) && hr.sync_ms >= 0
+      ? L(`同步 ${fmtRtt(hr.sync_ms)}`, `Sync ${fmtRtt(hr.sync_ms)}`)
+      : '';
+    const autoSuspHint = hr.auto_suspend_idle_mins > 0
+      ? L(`闲置 ${hr.auto_suspend_idle_mins}m 自动休眠`, `Auto-suspend ${hr.auto_suspend_idle_mins}m idle`)
+      : '';
+    const disallowedTip = !allowed
+      ? L(`禁用: [agents.${ctx.agent}].allowed_hosts`, `Disabled by [agents.${ctx.agent}].allowed_hosts`)
+      : '';
+    const tip = [
+      `${hostDisplayName(hid)} (${hid})`,
+      hostStatusLabel(st),
+      lat.title || rttLabel,
+      syncLabel,
+      autoSuspHint,
+      disallowedTip,
+    ].filter(Boolean).join(' · ');
+    if (btnEl.title !== tip) btnEl.title = tip;
+    const badgeText = st === 'offline'
+      ? L('离线', 'Offline')
+      : (rttLabel || (st === 'degraded' ? L('降级', 'Degraded') : ''));
+    let rttEl = btnEl.querySelector('.sp-host-rtt');
+    if (badgeText) {
+      if (!rttEl) {
+        rttEl = span('sp-host-rtt tabular', badgeText);
+        btnEl.appendChild(rttEl);
+      } else if (rttEl.textContent !== badgeText) {
+        rttEl.textContent = badgeText;
+      }
+    } else if (rttEl) {
+      rttEl.remove();
+    }
+  }
 }
 
 function spawnModalBody(ctx = buildSpawnModalContext()) {
@@ -2916,7 +2996,7 @@ function computeMigrateModalSig() {
   const selHost = draft('sp/mig:host');
   const { mode, codeSync, suspendSource } = resolveMigrateChoices(pf);
   const job = UI.migrateJobId ? S.migrations.get(UI.migrateJobId) : null;
-  const hostsSig = `${S.hubRttMs ?? ''}|${S.conn}|` + sortedHosts().map((x) => `${x.id}:${x.status}:${x.display_name || ''}:${x.rtt_ms ?? ''}:${x.sync_ms ?? ''}`).join(',');
+  const hostsSig = sortedHosts().map((x) => `${x.id}:${x.status}:${x.display_name || ''}`).join(',');
   const pfSig = pf
     ? `${pf.target_host}:${pf.suggested_target_dir || ''}:${pf.target_dir || ''}:${pf.can_native ? 1 : 0}:${pf.native_block_reason || ''}:${pf.can_rsync ? 1 : 0}:${pf.rsync_block_reason || ''}:${pf.agent_allowed_on_target ? 1 : 0}:${pf.target_dir_exists ? 1 : 0}:${pf.target_dir_has_files ? 1 : 0}:${pf.estimated_code_bytes ?? ''}:${(pf.warnings || []).join(';')}`
     : '';

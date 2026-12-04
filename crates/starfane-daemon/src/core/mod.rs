@@ -9,7 +9,7 @@ pub mod git_diff;
 mod ingest;
 pub(crate) mod linked_docs;
 pub(crate) mod local_files;
-pub(crate) mod memory;
+pub mod memory;
 pub(crate) mod metrics;
 pub(crate) mod models;
 pub mod net_probe;
@@ -559,6 +559,7 @@ impl Core {
             .and_then(|d| d.memory_stats().ok())
             .map(|s| s.active)
             .unwrap_or(0);
+        let quota_db = store.db().ok();
         let memory_sync = Mutex::new(memory::MemorySyncRuntime::new(
             &cfg.config.memory,
             initial_mem_active,
@@ -602,7 +603,7 @@ impl Core {
                 recovery: Mutex::new(recovery::RecoveryTracker::default()),
                 discovery_cache: Mutex::new(discover::DiscoveryScanCache::default()),
                 usage_ledger,
-                quota: Arc::new(quota::QuotaManager::new()),
+                quota: Arc::new(quota::QuotaManager::with_db(quota_db)),
                 sync_client: crate::sync::MutagenClient::new(cfg.config.effective_sync_config()),
                 migrations: Mutex::new(HashMap::new()),
                 remote_auto_restored: Mutex::new(HashSet::new()),
@@ -1253,6 +1254,22 @@ impl Core {
     ) -> Result<quota::QuotaSnapshotResponse, ApiError> {
         let host = self.resolve_quota_host(host_id)?;
         Ok(self.inner.quota.cached_snapshot(&host, filter_agent))
+    }
+
+    pub(crate) fn quota_snapshots_map(&self) -> HashMap<String, quota::QuotaSnapshotResponse> {
+        let mut host_ids = Vec::with_capacity(1 + self.inner.remote_nodes.len());
+        host_ids.push(LOCAL_HOST_ID.to_string());
+        for hid in self.inner.remote_nodes.keys() {
+            host_ids.push(hid.as_str().to_string());
+        }
+        for hid in lock(&self.inner.state).hosts.keys() {
+            if !host_ids.iter().any(|h| h == hid.as_str()) {
+                host_ids.push(hid.as_str().to_string());
+            }
+        }
+        self.inner
+            .quota
+            .cached_snapshots_by_host(host_ids.iter().map(String::as_str))
     }
 
     /// Explicitly query live account quota on `host_id` for `agent` (or all supported agents).
@@ -3162,6 +3179,10 @@ impl Core {
                 serde_json::to_value(self.today_usage()).unwrap_or(serde_json::Value::Null),
             );
             obj.insert(
+                "quota_snapshots".into(),
+                serde_json::to_value(self.quota_snapshots_map()).unwrap_or(serde_json::Value::Null),
+            );
+            obj.insert(
                 "memory_count".into(),
                 serde_json::Value::from(self.memory_active_count()),
             );
@@ -4215,6 +4236,7 @@ impl Core {
                     project,
                     tag,
                     source: None,
+                    host: None,
                     include_archived,
                     include_global: true,
                     limit: limit.unwrap_or(20).clamp(1, 50),
@@ -4243,6 +4265,7 @@ impl Core {
                         pinned,
                         source: Some(MemorySource::Mcp),
                         source_agent,
+                        source_host: None,
                         source_path: None,
                     },
                     from_session.as_ref(),
@@ -4274,6 +4297,7 @@ impl Core {
                         pinned,
                         archived,
                         sync_locked: None,
+                        source_host: None,
                     },
                 )
                 .map(|memory| serde_json::json!({ "memory": memory })),
@@ -4783,13 +4807,11 @@ pub(crate) async fn run(cfg: DaemonConfig) -> Result<(), DaemonError> {
         tokio::spawn(async move {
             let mut shut = c.subscribe_shutdown();
             let run_once = |core_ref: Core| async move {
-                match tokio::task::spawn_blocking(move || core_ref.sync_local_native_memories())
-                    .await
-                {
-                    Ok(Ok(res)) => {
+                match core_ref.sync_all_native_memories().await {
+                    Ok(res) => {
                         if res.inserted > 0 || res.updated > 0 {
                             log::info!(
-                                "local core memories auto-synced: inserted={} updated={} unchanged={} active={}",
+                                "core memories auto-synced: inserted={} updated={} unchanged={} active={}",
                                 res.inserted,
                                 res.updated,
                                 res.unchanged,
@@ -4797,8 +4819,7 @@ pub(crate) async fn run(cfg: DaemonConfig) -> Result<(), DaemonError> {
                             );
                         }
                     }
-                    Ok(Err(e)) => log::warn!("local core memory auto-sync failed: {}", e.message),
-                    Err(e) => log::warn!("local core memory auto-sync task panicked: {e}"),
+                    Err(e) => log::warn!("core memory auto-sync failed: {}", e.message),
                 }
             };
 

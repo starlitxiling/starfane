@@ -32,6 +32,20 @@ const MAX_IMPORT_FILE_BYTES: u64 = 512 * 1024;
 const MAX_IMPORT_SCAN_CANDIDATES: usize = 600;
 const MCP_SEARCH_TOUCH_CAP: usize = 25;
 
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct RemoteMemoryFileBlob {
+    pub path: String,
+    pub mtime_ms: u64,
+    pub content: String,
+}
+
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct RemoteMemoryScanPayload {
+    pub home: String,
+    #[serde(default)]
+    pub files: Vec<RemoteMemoryFileBlob>,
+}
+
 pub(crate) struct MemorySyncRuntime {
     pub active_count: usize,
     pub status: MemoryAutoSyncStatus,
@@ -172,6 +186,12 @@ impl Core {
         }
 
         let mut inferred_agent = input.source_agent;
+        let mut inferred_host = input
+            .source_host
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("shared"))
+            .map(str::to_string);
         let mut inferred_project = input
             .project
             .as_deref()
@@ -184,6 +204,14 @@ impl Core {
             if let Some(s) = st.sessions.get(sid) {
                 if inferred_agent.is_none() {
                     inferred_agent = Some(s.agent);
+                }
+                if inferred_host.is_none() {
+                    inferred_host = Some(
+                        s.host_id
+                            .as_ref()
+                            .map(|h| h.as_str().to_string())
+                            .unwrap_or_else(|| "local".to_string()),
+                    );
                 }
                 if inferred_project.is_none() {
                     inferred_project = project_from_session_record(s);
@@ -229,6 +257,7 @@ impl Core {
                 tags: input.tags,
                 source: input.source.unwrap_or(MemorySource::Manual),
                 source_agent: inferred_agent,
+                source_host: inferred_host,
                 source_path: input.source_path,
                 source_mtime_ms: 0,
                 created_ms: None,
@@ -392,6 +421,9 @@ impl Core {
                     rt.status.updated_total = rt.status.updated_total.saturating_add(res.updated);
                     rt.status.locked_count = res.skipped_locked;
                     rt.status.tombstoned_count = res.skipped_tombstoned;
+                    if !rt.status.synced_hosts.iter().any(|h| h == "local") {
+                        rt.status.synced_hosts.insert(0, "local".to_string());
+                    }
                     rt.status.last_error = None;
                     if changed {
                         rt.status.last_change_ms = res.synced_ms;
@@ -413,6 +445,81 @@ impl Core {
                 Err(ApiError::internal(msg))
             }
         }
+    }
+
+    /// Read-only incremental sync of local + online remote SSH hosts' core memories into `starfane.db`.
+    pub(crate) async fn sync_all_native_memories(&self) -> Result<MemorySyncResult, ApiError> {
+        let core_local = self.clone();
+        let mut combined =
+            tokio::task::spawn_blocking(move || core_local.sync_local_native_memories())
+                .await
+                .map_err(|e| ApiError::internal(e.to_string()))??;
+
+        let mut synced_hosts = vec!["local".to_string()];
+        let remote_targets: Vec<(String, Arc<dyn crate::nodes::NodeProvider>)> = self
+            .inner
+            .remote_nodes
+            .iter()
+            .filter(|(_, p)| p.circuit_status() == starfane_proto::HostStatus::Online)
+            .map(|(hid, p)| (hid.as_str().to_string(), p.clone()))
+            .collect();
+
+        for (hid, provider) in remote_targets {
+            let Ok(Some(payload)) = tokio::time::timeout(
+                std::time::Duration::from_secs(6),
+                provider.fetch_native_memories(),
+            )
+            .await
+            else {
+                continue;
+            };
+            let core_rem = self.clone();
+            let hid_owned = hid.clone();
+            if let Ok(Ok(rem_res)) =
+                tokio::task::spawn_blocking(move || -> io::Result<MemorySyncResult> {
+                    let db = core_rem.inner.store.db()?;
+                    sync_remote_native_memories_in(
+                        &hid_owned,
+                        Path::new(&payload.home),
+                        &payload.files,
+                        &db,
+                        now_ms(),
+                    )
+                })
+                .await
+            {
+                synced_hosts.push(hid);
+                combined.watched_candidates += rem_res.watched_candidates;
+                combined.inserted += rem_res.inserted;
+                combined.updated += rem_res.updated;
+                combined.unchanged += rem_res.unchanged;
+                combined.skipped_locked += rem_res.skipped_locked;
+                combined.skipped_tombstoned += rem_res.skipped_tombstoned;
+                combined.active_total = rem_res.active_total;
+            }
+        }
+
+        let remote_changed = combined.inserted > 0 || combined.updated > 0;
+        let (active_count, status_snap) = {
+            let mut rt = lock(&self.inner.memory_sync);
+            rt.active_count = combined.active_total;
+            rt.status.watched_candidates = combined.watched_candidates;
+            rt.status.synced_hosts = synced_hosts;
+            rt.status.last_inserted = combined.inserted;
+            rt.status.last_updated = combined.updated;
+            if remote_changed {
+                rt.status.last_change_ms = combined.synced_ms;
+            }
+            (rt.active_count, rt.status.clone())
+        };
+        if remote_changed {
+            self.publish(|seq| DaemonEvent::Memories {
+                seq,
+                active_count,
+                sync: status_snap,
+            });
+        }
+        Ok(combined)
     }
 
     /// Strictly read-only scan of `~/.claude`, `~/.codex`, `~/.gemini`, and local `.agents/rules` files
@@ -504,6 +611,7 @@ impl Core {
                     tags: cand.tags.clone(),
                     source: cand.source,
                     source_agent: Some(cand.source_agent),
+                    source_host: Some(cand.source_host.clone().unwrap_or_else(|| "local".into())),
                     source_path: Some(cand.source_path.clone()),
                     source_mtime_ms: cand.updated_ms,
                     created_ms: Some(effective_ts),
@@ -1401,6 +1509,7 @@ pub(crate) fn sync_native_core_memories_in(
             tags: parsed.tags,
             source: spec.source,
             source_agent: Some(spec.source_agent),
+            source_host: Some("local".into()),
             source_path: Some(source_path),
             source_mtime_ms: file_mtime_ms,
             created_ms: Some(effective_ts),
@@ -1430,6 +1539,268 @@ pub(crate) fn sync_native_core_memories_in(
         }
     }
 
+    res.active_total = db.memory_stats().map(|s| s.active).unwrap_or(0);
+    Ok(res)
+}
+
+fn classify_remote_memory_spec(
+    remote_home: &Path,
+    file_path: &Path,
+    has_claude_siblings: bool,
+) -> Option<DiscoveredMemoryFile> {
+    let rel = file_path.strip_prefix(remote_home).ok()?;
+    let rel_s = rel.to_string_lossy().replace('\\', "/");
+    if rel_s == ".claude/CLAUDE.md" {
+        return Some(DiscoveredMemoryFile {
+            path: file_path.to_path_buf(),
+            source: MemorySource::ImportClaude,
+            source_agent: AgentKind::Claude,
+            source_kind: "claude_rules",
+            is_rollout_summary: false,
+            pinned_default: true,
+            parser: DiscoveredFileParser::FixedGlobalRule {
+                title: "Claude 全局指令 (CLAUDE.md)".into(),
+                tags: vec!["global-rules".into(), "claude".into()],
+            },
+        });
+    }
+    if let Some(rest) = rel_s.strip_prefix(".claude/projects/") {
+        if let Some((slug, tail)) = rest.split_once("/memory/") {
+            if !tail.contains('/') && tail.ends_with(".md") {
+                let inferred_proj = infer_project_from_claude_slug(remote_home, slug);
+                return Some(DiscoveredMemoryFile {
+                    path: file_path.to_path_buf(),
+                    source: MemorySource::ImportClaude,
+                    source_agent: AgentKind::Claude,
+                    source_kind: "claude_memory",
+                    is_rollout_summary: false,
+                    pinned_default: false,
+                    parser: DiscoveredFileParser::ClaudeTopic {
+                        inferred_project: inferred_proj,
+                        skip_if_pure_index: tail == "MEMORY.md" && has_claude_siblings,
+                    },
+                });
+            }
+        }
+    }
+    if rel_s == ".codex/AGENTS.md" {
+        return Some(DiscoveredMemoryFile {
+            path: file_path.to_path_buf(),
+            source: MemorySource::ImportCodex,
+            source_agent: AgentKind::Codex,
+            source_kind: "codex_rules",
+            is_rollout_summary: false,
+            pinned_default: true,
+            parser: DiscoveredFileParser::FixedGlobalRule {
+                title: "Codex 全局指令 (AGENTS.md)".into(),
+                tags: vec!["global-rules".into(), "codex".into()],
+            },
+        });
+    }
+    if rel_s == ".codex/memories/memory_summary.md"
+        || rel_s == ".codex/memories_v2/memory_summary.md"
+    {
+        let sub = if rel_s.contains("memories_v2") {
+            "memories_v2"
+        } else {
+            "memories"
+        };
+        return Some(DiscoveredMemoryFile {
+            path: file_path.to_path_buf(),
+            source: MemorySource::ImportCodex,
+            source_agent: AgentKind::Codex,
+            source_kind: "codex_summary",
+            is_rollout_summary: false,
+            pinned_default: false,
+            parser: DiscoveredFileParser::CodexSummary {
+                tags: vec!["codex".into(), "auto-memory".into(), sub.into()],
+            },
+        });
+    }
+    for (gem_rel, label) in [
+        (".gemini/AGENTS.md", "AGY 全局指令 (AGENTS.md)"),
+        (".gemini/GEMINI.md", "AGY 全局指令 (GEMINI.md)"),
+        (
+            ".gemini/config/AGENTS.md",
+            "AGY 全局配置规则 (config/AGENTS.md)",
+        ),
+        (
+            ".gemini/config/GEMINI.md",
+            "AGY 全局配置规则 (config/GEMINI.md)",
+        ),
+    ] {
+        if rel_s == gem_rel {
+            return Some(DiscoveredMemoryFile {
+                path: file_path.to_path_buf(),
+                source: MemorySource::ImportAgy,
+                source_agent: AgentKind::Agy,
+                source_kind: "agy_rules",
+                is_rollout_summary: false,
+                pinned_default: true,
+                parser: DiscoveredFileParser::FixedGlobalRule {
+                    title: label.into(),
+                    tags: vec!["global-rules".into(), "agy".into()],
+                },
+            });
+        }
+    }
+    if rel_s.starts_with(".gemini/config/rules/") && rel_s.ends_with(".md") {
+        return Some(DiscoveredMemoryFile {
+            path: file_path.to_path_buf(),
+            source: MemorySource::ImportAgy,
+            source_agent: AgentKind::Agy,
+            source_kind: "agy_rules",
+            is_rollout_summary: false,
+            pinned_default: false,
+            parser: DiscoveredFileParser::AgyRuleOrKnowledge {
+                scope: MemoryScope::Global,
+                project: None,
+                tags: vec!["agy".into(), "rule".into()],
+            },
+        });
+    }
+    if (rel_s.starts_with(".gemini/antigravity-cli/knowledge/")
+        || rel_s.starts_with(".gemini/antigravity/knowledge/"))
+        && rel_s.ends_with(".md")
+    {
+        return Some(DiscoveredMemoryFile {
+            path: file_path.to_path_buf(),
+            source: MemorySource::ImportAgy,
+            source_agent: AgentKind::Agy,
+            source_kind: "agy_knowledge",
+            is_rollout_summary: false,
+            pinned_default: false,
+            parser: DiscoveredFileParser::AgyRuleOrKnowledge {
+                scope: MemoryScope::Note,
+                project: None,
+                tags: vec!["agy".into(), "knowledge".into()],
+            },
+        });
+    }
+    None
+}
+
+pub(crate) fn sync_remote_native_memories_in(
+    host_id: &str,
+    remote_home: &Path,
+    blobs: &[RemoteMemoryFileBlob],
+    db: &SqliteDb,
+    synced_ms: u64,
+) -> io::Result<MemorySyncResult> {
+    let lookup = db.memory_source_index()?;
+    let mut res = MemorySyncResult {
+        synced_ms,
+        ..Default::default()
+    };
+    let mut seen_hashes = HashSet::<String>::new();
+
+    // Detect Claude project memory dirs that contain non-index topic files.
+    let mut claude_dirs_with_siblings = HashSet::<PathBuf>::new();
+    for b in blobs {
+        let p = Path::new(&b.path);
+        if p.file_name().and_then(|n| n.to_str()) != Some("MEMORY.md") {
+            if let Some(parent) = p.parent() {
+                claude_dirs_with_siblings.insert(parent.to_path_buf());
+            }
+        }
+    }
+
+    for blob in blobs {
+        if blob.content.trim().is_empty() || blob.content.len() > MAX_IMPORT_FILE_BYTES as usize {
+            continue;
+        }
+        let fp = Path::new(&blob.path);
+        let has_sib = fp
+            .parent()
+            .is_some_and(|d| claude_dirs_with_siblings.contains(d));
+        let Some(spec) = classify_remote_memory_spec(remote_home, fp, has_sib) else {
+            continue;
+        };
+        let qualified_path = format!("{host_id}:{}", blob.path);
+        if lookup.tombstones.contains(&qualified_path) {
+            res.watched_candidates += 1;
+            res.skipped_tombstoned += 1;
+            continue;
+        }
+        let existing = lookup.by_path.get(&qualified_path);
+        if let Some(ent) = existing {
+            if ent.archived {
+                res.watched_candidates += 1;
+                res.skipped_tombstoned += 1;
+                continue;
+            }
+            if ent.sync_locked {
+                res.watched_candidates += 1;
+                res.skipped_locked += 1;
+                continue;
+            }
+            if blob.mtime_ms > 0 && ent.source_mtime_ms == blob.mtime_ms {
+                res.watched_candidates += 1;
+                res.unchanged += 1;
+                continue;
+            }
+        }
+        let Some(parsed) = parse_discovered_memory_file(remote_home, &spec, &blob.content) else {
+            continue;
+        };
+        res.watched_candidates += 1;
+        let content_hash = compute_memory_content_hash(&parsed.content);
+        if !seen_hashes.insert(content_hash.clone()) {
+            res.unchanged += 1;
+            continue;
+        }
+        if let Some(ent) = existing {
+            if ent.source_hash.as_deref() == Some(content_hash.as_str()) {
+                if blob.mtime_ms > 0 && ent.source_mtime_ms != blob.mtime_ms {
+                    let _ = db.memory_touch_source_mtime(&ent.id, blob.mtime_ms);
+                }
+                res.unchanged += 1;
+                continue;
+            }
+        }
+        let effective_ts = if blob.mtime_ms > 0 {
+            blob.mtime_ms
+        } else {
+            synced_ms
+        };
+        let was_existing = existing.is_some();
+        match db.memory_save_or_upsert(&MemorySaveParams {
+            scope: parsed.scope,
+            project: parsed.project,
+            title: truncate_chars(parsed.title.trim(), 160),
+            content: parsed.content,
+            tags: parsed.tags,
+            source: spec.source,
+            source_agent: Some(spec.source_agent),
+            source_host: Some(host_id.to_string()),
+            source_path: Some(qualified_path),
+            source_mtime_ms: blob.mtime_ms,
+            created_ms: Some(effective_ts),
+            pinned: spec.pinned_default,
+            now_ms: effective_ts,
+            upsert_by_title: false,
+            overwrite_same_path: true,
+            respect_lock_and_archive: true,
+            clear_tombstone: false,
+        }) {
+            Ok((rec, dedup)) => {
+                if rec.archived {
+                    res.skipped_tombstoned += 1;
+                } else if rec.sync_locked {
+                    res.skipped_locked += 1;
+                } else if dedup {
+                    res.unchanged += 1;
+                } else if was_existing {
+                    res.updated += 1;
+                } else {
+                    res.inserted += 1;
+                }
+            }
+            Err(_) => {
+                res.skipped_tombstoned += 1;
+            }
+        }
+    }
     res.active_total = db.memory_stats().map(|s| s.active).unwrap_or(0);
     Ok(res)
 }
@@ -1494,6 +1865,7 @@ pub(crate) fn scan_legacy_memories_with_roots(
             candidate_id: candidate_id_for(spec.source, &source_path),
             source: spec.source,
             source_agent: spec.source_agent,
+            source_host: Some("local".into()),
             source_kind: spec.source_kind.into(),
             is_rollout_summary: spec.is_rollout_summary,
             scope: parsed.scope,
@@ -1961,5 +2333,84 @@ mod tests {
         assert_eq!(r6.active_total, 1);
 
         let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn remote_memory_sync_attributes_host_and_filters_by_host() {
+        let dir = std::env::temp_dir().join(format!("sf-rem-mem-{}", now_ms()));
+        fs::create_dir_all(&dir).unwrap();
+        let db = SqliteDb::open(dir.join("starfane.db")).unwrap();
+
+        let blobs = vec![
+            RemoteMemoryFileBlob {
+                path: "/Users/xiling/.claude/CLAUDE.md".into(),
+                mtime_ms: 5_000,
+                content: "# Remote Claude Rule\nAlways run tests on mac-xiling.\n".into(),
+            },
+            RemoteMemoryFileBlob {
+                path: "/Users/xiling/.codex/memories_v2/memory_summary.md".into(),
+                mtime_ms: 6_000,
+                content: "v1\n\n## Summary\nRemote Codex memory on xiling.\n".into(),
+            },
+        ];
+
+        let r1 = sync_remote_native_memories_in(
+            "mac-xiling",
+            Path::new("/Users/xiling"),
+            &blobs,
+            &db,
+            10_000,
+        )
+        .unwrap();
+        assert_eq!(r1.inserted, 2);
+        assert_eq!(r1.active_total, 2);
+
+        // Save a shared manual memory (`source_host = None`) and a local memory (`source_host = "local"`).
+        db.memory_save_or_upsert(&MemorySaveParams {
+            scope: MemoryScope::Global,
+            project: None,
+            title: "Shared team convention".into(),
+            content: "Shared across all machines.".into(),
+            tags: vec!["team".into()],
+            source: MemorySource::Manual,
+            source_agent: None,
+            source_host: None,
+            source_path: None,
+            source_mtime_ms: 0,
+            created_ms: None,
+            pinned: false,
+            now_ms: 11_000,
+            upsert_by_title: false,
+            overwrite_same_path: false,
+            respect_lock_and_archive: false,
+            clear_tombstone: false,
+        })
+        .unwrap();
+
+        let stats = db.memory_stats().unwrap();
+        assert_eq!(stats.by_host.get("mac-xiling"), Some(&2));
+        assert_eq!(stats.by_host.get("shared"), Some(&1));
+
+        let xiling_hits = db
+            .memory_search(&MemoryQuery {
+                host: Some("mac-xiling".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(xiling_hits.len(), 2);
+        assert!(xiling_hits
+            .iter()
+            .all(|h| h.memory.source_host.as_deref() == Some("mac-xiling")));
+
+        let shared_hits = db
+            .memory_search(&MemoryQuery {
+                host: Some("shared".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(shared_hits.len(), 1);
+        assert_eq!(shared_hits[0].memory.source_host, None);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

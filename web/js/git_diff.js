@@ -561,7 +561,7 @@ function renderGitDiffDialog() {
   [3, 8, 15].map((n) => h('option', { value: String(n), selected: modalState.context === n }, L(`上下文 ${n} 行`, `${n} ctx lines`))));
 
   const wrapBtn = btn(modalState.wrapLines ? L('自动换行：开', 'Wrap: On') : L('自动换行', 'Wrap'), {
-    cls: `ghost xs${modalState.wrapLines ? ' on' : ''}`,
+    cls: modalState.wrapLines ? 'primary sm' : 'sm',
     onclick: () => {
       modalState.wrapLines = !modalState.wrapLines;
       renderGitDiffDialog();
@@ -688,7 +688,9 @@ function renderGitDiffDialog() {
             },
           }),
         ]
-        : span('muted gdiff-foot-hint', L('点击任意代码行右侧「+ 批注」或行号可添加多文件行级审查意见并一键回传给 Agent', 'Click "+ Note" or a line number to attach inline review comments and send them back to the session'))),
+        : (d?.is_git_repo && Array.isArray(d.files) && d.files.length > 0
+          ? span('muted gdiff-foot-hint', L('点击任意代码行右侧「+ 批注」或行号可添加多文件行级审查意见并一键回传给 Agent', 'Click "+ Note" or a line number to attach inline review comments and send them back to the session'))
+          : span('muted gdiff-foot-hint', L('当前无未提交代码差异可供批注', 'No uncommitted diff lines to annotate')))),
     h('div', { class: 'gdiff-foot-acts' },
       commentCount > 0 ? btn(L('填入输入框', 'Insert into Composer'), {
         cls: 'sm',
@@ -705,13 +707,17 @@ function renderGitDiffDialog() {
           onclick: () => handleSendAllComments(),
         },
       ) : btn(L('关闭', 'Close'), {
-        cls: 'ghost sm',
+        cls: 'sm',
         onclick: () => closeGitDiffModal(),
       })),
   );
 
   dialogEl.replaceChildren(
-    h('div', { class: 'gdiff-shell' }, topBar, mainBody, footer),
+    h('div', { class: 'gdiff-shell' },
+      h('div', { class: 'sheet-handle', 'aria-hidden': 'true' }),
+      topBar,
+      mainBody,
+      footer),
   );
 }
 

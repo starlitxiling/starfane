@@ -115,6 +115,8 @@ pub struct MemoryRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_agent: Option<AgentKind>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_host: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_path: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_hash: Option<String>,
@@ -150,6 +152,8 @@ pub struct MemoryCreateInput {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_agent: Option<AgentKind>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_host: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_path: Option<String>,
 }
 
@@ -172,6 +176,8 @@ pub struct MemoryUpdateInput {
     pub archived: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sync_locked: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_host: Option<String>,
 }
 
 /// Query parameters for FTS5 + structured filtering across `memories`.
@@ -187,6 +193,8 @@ pub struct MemoryQuery {
     pub tag: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<MemorySource>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
     #[serde(default)]
     pub include_archived: bool,
     #[serde(default = "default_true_bool")]
@@ -213,6 +221,7 @@ impl Default for MemoryQuery {
             project: None,
             tag: None,
             source: None,
+            host: None,
             include_archived: false,
             include_global: true,
             limit: default_memory_limit(),
@@ -247,6 +256,8 @@ pub struct MemoryStats {
     pub tags: Vec<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub by_source: BTreeMap<String, usize>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub by_host: BTreeMap<String, usize>,
 }
 
 /// Single candidate discovered by read-only scanning of Claude Code / Codex / AGY files.
@@ -255,6 +266,8 @@ pub struct MemoryImportCandidate {
     pub candidate_id: String,
     pub source: MemorySource,
     pub source_agent: AgentKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_host: Option<String>,
     pub source_kind: String,
     #[serde(default)]
     pub is_rollout_summary: bool,
@@ -328,6 +341,8 @@ pub struct MemoryAutoSyncStatus {
     pub last_sync_ms: u64,
     pub last_change_ms: u64,
     pub watched_candidates: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub synced_hosts: Vec<String>,
     pub inserted_total: usize,
     pub updated_total: usize,
     pub last_inserted: usize,

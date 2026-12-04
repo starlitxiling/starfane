@@ -21,9 +21,51 @@ import {
 } from './dom.js';
 import { L, getLang } from './i18n.js';
 import { renderMarkdown } from './markdown.js';
-import { APP, S, UI } from './store.js';
+import { APP, S, UI, hostDisplayName, sortedHosts } from './store.js';
 
 let searchDebounceTimer = 0;
+
+function memoryHostMeta(rawHost) {
+  const hid = String(rawHost || '').trim();
+  if (!hid || hid.toLowerCase() === 'shared') {
+    return {
+      key: 'shared',
+      cls: 'is-shared',
+      label: L('☁ 跨机共享', '☁ All Hosts'),
+      tip: L('中心共享记忆（starfane.db），本机与所有远端主机上的 Agent 均可统一检索', 'Shared across all hosts in starfane.db'),
+    };
+  }
+  if (hid === 'local') {
+    const name = hostDisplayName('local');
+    return {
+      key: 'local',
+      cls: 'is-local',
+      label: L(`🖥 本机 · ${name}`, `🖥 Local · ${name}`),
+      tip: L(`同步或写入自本机「${name}」（点击按该机器筛选）`, `Synced or saved from local host "${name}"`),
+    };
+  }
+  const name = hostDisplayName(hid);
+  return {
+    key: hid,
+    cls: 'is-remote',
+    label: `🌐 ${name}`,
+    tip: L(`同步或写入自远端主机「${name}」(${hid})（点击按该机器筛选）`, `Synced or saved from remote host "${name}" (${hid})`),
+  };
+}
+
+function formatMemorySourcePath(sourcePath, sourceHost) {
+  if (!sourcePath) return '';
+  let clean = String(sourcePath);
+  const hid = String(sourceHost || '').trim();
+  if (hid && hid !== 'local' && clean.startsWith(`${hid}:`)) {
+    clean = clean.slice(hid.length + 1);
+  }
+  clean = clean.replace(/^\/Users\/[^/]+\//, '~/').replace(/^\/home\/[^/]+\//, '~/');
+  if (hid && hid !== 'shared') {
+    return `${hostDisplayName(hid)} · ${clean}`;
+  }
+  return clean;
+}
 
 function scopeLabel(scope) {
   return {
@@ -72,6 +114,7 @@ function openCreateMemoryModal(preset = null) {
     id: preset?.id || '',
     scope: preset?.scope || (UI.memScope || (UI.memProject ? 'project' : 'global')),
     project: preset?.project ?? (UI.memProject || ''),
+    sourceHost: preset?.source_host || (UI.memHost && UI.memHost !== 'shared' ? UI.memHost : 'shared'),
     title: preset?.title || '',
     tagsStr: Array.isArray(preset?.tags) ? preset.tags.join(', ') : '',
     content: preset?.content || '',
@@ -97,6 +140,7 @@ function resetFilters() {
   UI.memScope = '';
   UI.memProject = '';
   UI.memSource = '';
+  UI.memHost = '';
   UI.memTag = '';
   UI.memShowArchived = false;
   loadMemories();
@@ -118,6 +162,8 @@ function renderMemoryCard(hit) {
     ? `${m.content.split('\n').slice(0, 8).join('\n').slice(0, 360)}…`
     : m.content;
   const confirmDel = UI.memConfirmDeleteId === m.id;
+  const hostMeta = memoryHostMeta(m.source_host);
+  const hostFilterActive = UI.memHost === hostMeta.key;
 
   return h('article', {
     class: `card mem-card${m.pinned ? ' is-pinned' : ''}${m.archived ? ' is-archived' : ''}`,
@@ -126,6 +172,16 @@ function renderMemoryCard(hit) {
   h('div', { class: 'mem-card-head' },
     h('div', { class: 'mem-card-title-wrap' },
       h('div', { class: 'mem-card-badges' },
+        h('button', {
+          type: 'button',
+          class: `mem-host-pill ${hostMeta.cls}${hostFilterActive ? ' is-active' : ''}`,
+          title: hostMeta.tip,
+          onclick: () => {
+            UI.memHost = hostFilterActive ? '' : hostMeta.key;
+            loadMemories({ silent: true });
+            APP.rerender();
+          },
+        }, hostMeta.label),
         span(`mem-scope-pill is-${m.scope || 'note'}`, scopeLabel(m.scope)),
         m.project ? span('tag mem-proj-pill', m.project) : null,
         m.source_agent ? agentTag(m.source_agent) : null,
@@ -220,7 +276,9 @@ function renderMemoryCard(hit) {
         },
       }, `#${t}`))),
     h('div', { class: 'mem-meta-right muted tabular' },
-      m.source_path ? h('span', { class: 'mem-src-path trunc', title: m.source_path }, m.source_path) : null,
+      m.source_path
+        ? h('span', { class: 'mem-src-path trunc', title: m.source_path }, formatMemorySourcePath(m.source_path, m.source_host))
+        : null,
       h('span', null, L(`更新于 ${ago(m.updated_ms)}`, `Updated ${ago(m.updated_ms)}`)),
       hit?.score && UI.memQuery.trim()
         ? span('mem-score-pill', `score ${Number(hit.score).toFixed(2)}`)
@@ -238,9 +296,41 @@ export function viewMemory() {
     || UI.memScope
     || UI.memProject
     || UI.memSource
+    || UI.memHost
     || UI.memTag
     || UI.memShowArchived,
   );
+
+  const byHost = st.by_host || {};
+  const knownHostIds = new Set(['local']);
+  for (const hr of sortedHosts()) {
+    if (hr?.id) knownHostIds.add(hr.id);
+  }
+  for (const hk of Object.keys(byHost)) {
+    if (hk && hk !== 'shared') knownHostIds.add(hk);
+  }
+  const orderedHostIds = ['local', ...[...knownHostIds].filter((k) => k !== 'local')];
+
+  const hostSelect = h('select', {
+    class: 'inp sm mem-filter-sel mem-host-sel',
+    'aria-label': L('按机器筛选记忆', 'Filter memories by host'),
+    value: UI.memHost || '',
+    onchange: (e) => {
+      UI.memHost = e.target.value || '';
+      loadMemories({ silent: true });
+      APP.rerender();
+    },
+  },
+  h('option', { value: '' }, L('全部机器', 'All Hosts')),
+  ...orderedHostIds.map((hid) => {
+    const cnt = byHost[hid] || 0;
+    const prefix = hid === 'local' ? '🖥 ' : '🌐 ';
+    const lbl = hid === 'local'
+      ? `${prefix}${L('本机', 'Local')} · ${hostDisplayName('local')} (${cnt})`
+      : `${prefix}${hostDisplayName(hid)} (${cnt})`;
+    return h('option', { value: hid, selected: UI.memHost === hid }, lbl);
+  }),
+  h('option', { value: 'shared', selected: UI.memHost === 'shared' }, L(`☁ 跨机共享 (${byHost.shared || 0})`, `☁ Shared (${byHost.shared || 0})`)));
 
   const scopeOptions = [
     ['', L('全部层级', 'All')],
@@ -312,17 +402,20 @@ export function viewMemory() {
 
   const sync = S.memorySync;
   const syncTone = sync?.last_error ? 'warn' : (sync?.enabled !== false ? 'ok' : 'muted');
+  const syncedHostNames = (Array.isArray(sync?.synced_hosts) && sync.synced_hosts.length ? sync.synced_hosts : ['local'])
+    .map((hid) => hostDisplayName(hid))
+    .join(' + ');
   const syncText = sync?.enabled === false
-    ? L('本机自动同步已关闭', 'Local auto-sync disabled')
+    ? L('核心记忆自动同步已关闭', 'Core-memory auto-sync disabled')
     : sync?.last_sync_ms
       ? L(
-        `本机核心记忆自动同步 · 检查于 ${ago(sync.last_sync_ms)}（监听 ${sync.watched_candidates || 0} 项）`,
-        `Local auto-sync · checked ${ago(sync.last_sync_ms)} (${sync.watched_candidates || 0} watched)`,
+        `核心记忆自动同步（${syncedHostNames}）· 检查于 ${ago(sync.last_sync_ms)}（监听 ${sync.watched_candidates || 0} 项）`,
+        `Auto-sync (${syncedHostNames}) · checked ${ago(sync.last_sync_ms)} (${sync.watched_candidates || 0} watched)`,
       )
-      : L('本机核心记忆自动同步中…', 'Local core-memory auto-sync active…');
+      : L(`核心记忆自动同步中（${syncedHostNames}）…`, `Core-memory auto-sync (${syncedHostNames})…`);
   const syncTip = L(
-    '只读监听本机 ~/.claude/projects/*/memory、~/.codex/memories/memory_summary.md、~/.gemini 规则/知识及项目 .agents/rules（排除 rollout_summaries，绝不改写原文件）',
-    'Read-only incremental sync of local Claude auto-memory, Codex memory_summary.md, and AGY rules/knowledge (rollout_summaries excluded; never writes back to disk)',
+    '只读同步本机及在线远端 SSH 主机的 ~/.claude/projects/*/memory、~/.codex/memories*/memory_summary.md、~/.gemini 规则/知识（排除 rollout_summaries，绝不改写原文件），每条记忆自动标记来源主机',
+    'Read-only incremental sync across local & online SSH hosts for Claude auto-memory, Codex memory_summary.md, and AGY rules/knowledge (never writes back to disk)',
   );
 
   return h('div', { class: 'mem-shell' },
@@ -330,15 +423,15 @@ export function viewMemory() {
       h('div', null,
         h('h1', null, L('统一记忆中心', 'Unified Memory')),
         h('p', { class: 'muted mem-sub' }, L(
-          '自动只读同步本机 Claude Code 自动记忆、Codex 后台归纳摘要与 AGY 规则/知识（手改自动锁定、归档/删除记墓碑防复活），并通过 MCP 跨三端实时检索读写。',
-          'Read-only auto-sync of local Claude auto-memory, Codex consolidated summaries, and AGY rules/knowledge into starfane.db (SQLite WAL + FTS5), shared across all agents via MCP.',
+          '自动只读汇总本机与在线远端主机的 Claude Code 自动记忆、Codex 归纳摘要与 AGY 规则/知识（清晰标注每条记忆所属机器，手改自动锁定、归档记墓碑防复活），并通过中心 MCP 跨机跨端共享检索。',
+          'Read-only auto-sync of local & remote host Claude, Codex, and AGY memories into starfane.db with explicit host attribution and shared MCP search.',
         ))),
       h('div', { class: 'mem-head-actions' },
         btn(L('+ 新建记忆', '+ New Memory'), {
           cls: 'primary sm',
           onclick: () => openCreateMemoryModal(),
         }),
-        btn(L('立即同步本机记忆', 'Sync Local Now'), {
+        btn(L('立即同步各机记忆', 'Sync Host Memories'), {
           cls: 'sm',
           busyKey: 'mem-sync',
           title: syncTip,
@@ -409,6 +502,7 @@ export function viewMemory() {
             },
           }, lbl))),
         h('div', { class: 'mem-filter-extras' },
+          hostSelect,
           projectSelect,
           sourceSelect,
           UI.memTag ? h('button', {
@@ -438,7 +532,7 @@ export function computeMemoryModalSig(want) {
   ].join(':');
   if (want === 'memory-edit') {
     const ed = UI.memEditor || {};
-    return `memory-edit|${getLang()}|${ed.mode || 'create'}|${ed.id || ''}|${ed.scope || ''}|${ed.pinned ? 1 : 0}|${busy}`;
+    return `memory-edit|${getLang()}|${ed.mode || 'create'}|${ed.id || ''}|${ed.scope || ''}|${ed.sourceHost || 'shared'}|${ed.pinned ? 1 : 0}|${busy}`;
   }
   if (want === 'memory-import') {
     const rep = UI.memImport;
@@ -455,6 +549,7 @@ function buildEditMemoryModalBody() {
     id: '',
     scope: 'project',
     project: '',
+    sourceHost: 'shared',
     title: '',
     tagsStr: '',
     content: '',
@@ -462,10 +557,21 @@ function buildEditMemoryModalBody() {
   });
   const isEdit = ed.mode === 'edit' && ed.id;
   const projects = Array.isArray(S.memoriesStats?.projects) ? S.memoriesStats.projects : [];
+  const hostChoices = [
+    ['shared', L('☁ 跨机共享（全部主机通用）', '☁ All Hosts (Shared)')],
+    ['local', `🖥 ${L('本机', 'Local')} · ${hostDisplayName('local')}`],
+    ...sortedHosts()
+      .filter((hr) => hr?.id && hr.id !== 'local')
+      .map((hr) => [hr.id, `🌐 ${hostDisplayName(hr.id)}`]),
+  ];
+  if (ed.sourceHost && ed.sourceHost !== 'shared' && !hostChoices.some(([k]) => k === ed.sourceHost)) {
+    hostChoices.push([ed.sourceHost, `🌐 ${hostDisplayName(ed.sourceHost)}`]);
+  }
   const submit = async () => {
     const title = (ed.title || '').trim();
     const content = (ed.content || '').trim();
     if (!title || !content) return;
+    const pickedHost = (ed.sourceHost || 'shared').trim();
     const payload = {
       scope: ed.scope || 'note',
       project: ed.scope === 'global' ? '' : (ed.project || '').trim(),
@@ -473,6 +579,7 @@ function buildEditMemoryModalBody() {
       content,
       tags: parseTagsCsv(ed.tagsStr),
       pinned: Boolean(ed.pinned),
+      source_host: pickedHost === 'shared' ? 'shared' : pickedHost,
     };
     if (isEdit) {
       await updateMemoryApi(ed.id, payload, L('记忆已更新', 'Memory updated'));
@@ -480,6 +587,7 @@ function buildEditMemoryModalBody() {
       await createMemoryApi({
         ...payload,
         project: payload.project || undefined,
+        source_host: pickedHost === 'shared' ? undefined : pickedHost,
       });
     }
     UI.memEditor = null;
@@ -487,15 +595,26 @@ function buildEditMemoryModalBody() {
     APP.rerender();
   };
 
-  return h('div', { class: 'modal-box mem-modal-box' },
+  return h('div', { class: 'modal-shell mem-modal-box' },
+    h('div', { class: 'sheet-handle', 'aria-hidden': 'true' }),
     h('div', { class: 'modal-head' },
       h('h3', null, isEdit ? L('编辑统一记忆', 'Edit Memory') : L('新建统一记忆', 'New Memory')),
       btn('×', {
-        cls: 'xs ghost modal-close',
+        cls: 'ghost sm modal-x-btn',
         onclick: () => { UI.modal = null; APP.rerender(); },
       })),
     h('div', { class: 'modal-body mem-form' },
-      h('div', { class: 'mem-form-grid' },
+      h('div', { class: 'mem-form-grid mem-form-grid-3' },
+        h('label', { class: 'mem-field' },
+          span('mem-lbl', L('关联机器 / 共享范围', 'Host / Scope Target')),
+          h('select', {
+            class: 'inp',
+            value: ed.sourceHost || 'shared',
+            onchange: (e) => {
+              ed.sourceHost = e.target.value || 'shared';
+            },
+          },
+          ...hostChoices.map(([val, lbl]) => h('option', { value: val, selected: (ed.sourceHost || 'shared') === val }, lbl)))),
         h('label', { class: 'mem-field' },
           span('mem-lbl', L('记忆层级', 'Scope')),
           h('select', {
@@ -603,11 +722,12 @@ function buildImportModalBody() {
     APP.rerender();
   };
 
-  return h('div', { class: 'modal-box mem-modal-box mem-import-box' },
+  return h('div', { class: 'modal-shell mem-modal-box mem-import-box' },
+    h('div', { class: 'sheet-handle', 'aria-hidden': 'true' }),
     h('div', { class: 'modal-head' },
-      h('h3', null, L('导入三端历史记忆（只读预览）', 'Import Legacy Memories (Read-Only Preview)')),
+      h('h3', null, L(`导入本机（${hostDisplayName('local')}）三端历史记忆（只读预览）`, `Import Local (${hostDisplayName('local')}) Legacy Memories`)),
       btn('×', {
-        cls: 'xs ghost modal-close',
+        cls: 'ghost sm modal-x-btn',
         onclick: () => { UI.modal = null; APP.rerender(); },
       })),
     h('div', { class: 'modal-body mem-import-body' },
@@ -680,6 +800,7 @@ function buildImportModalBody() {
                   }),
                   h('div', { class: 'mem-imp-meta' },
                     h('div', { class: 'mem-imp-badges' },
+                      span(`mem-host-pill ${memoryHostMeta(c.source_host || 'local').cls}`, memoryHostMeta(c.source_host || 'local').label),
                       span(`tag ${statusCls}`, statusLbl),
                       agentTag(c.source_agent),
                       span(`mem-scope-pill is-${c.scope}`, scopeLabel(c.scope)),
@@ -736,11 +857,12 @@ function buildGuideModalBody() {
   });
   copyBtnRef = copyBtn;
 
-  return h('div', { class: 'modal-box mem-modal-box' },
+  return h('div', { class: 'modal-shell mem-modal-box' },
+    h('div', { class: 'sheet-handle', 'aria-hidden': 'true' }),
     h('div', { class: 'modal-head' },
       h('h3', null, L('Claude Code · Codex · AGY 统一记忆 MCP 接入说明', 'Cross-Agent MCP Memory Guide')),
       btn('×', {
-        cls: 'xs ghost modal-close',
+        cls: 'ghost sm modal-x-btn',
         onclick: () => { UI.modal = null; APP.rerender(); },
       })),
     h('div', { class: 'modal-body stack-md' },

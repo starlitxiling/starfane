@@ -124,9 +124,9 @@ function renderReachableUrlsSection(rep) {
         const isOverlay = prio(item.kind) === 0;
         const copyBtn = h('button', {
           type: 'button',
-          class: 'btn xs ghost',
+          class: 'btn xs net-ov-copy-url-btn',
           onclick: (ev) => copyText(item.url, ev.currentTarget),
-        }, L('复制链接', 'Copy URL'));
+        }, L('复制', 'Copy'));
         return h('div', { class: `net-ov-url-row${isOverlay ? ' is-overlay' : ''}` },
           h('div', { class: 'net-ov-url-main' },
             h('div', { class: 'row', style: 'gap:6px' },
@@ -320,8 +320,8 @@ export function renderNetOverlayModal() {
             }, L('复制跨网开放配置', 'Copy Multi-Preset [web]')))
           : null),
       renderReachableUrlsSection(rep),
-      h('div', { class: 'row', style: 'justify-content:space-between;align-items:center' },
-        h('div', { class: 'view-seg', role: 'tablist', 'aria-label': L('接入类型筛选', 'Filter category') },
+      h('div', { class: 'net-ov-filter-bar' },
+        h('div', { class: 'view-seg net-ov-seg', role: 'tablist', 'aria-label': L('接入类型筛选', 'Filter category') },
           filterTabs.map(([id, lbl]) => h('button', {
             type: 'button',
             role: 'tab',
@@ -332,7 +332,7 @@ export function renderNetOverlayModal() {
               renderNetOverlayModal();
             },
           }, lbl))),
-        span('muted net-ov-sub', L('配置文件路径：~/.config/starfane/config.toml', 'Config path: ~/.config/starfane/config.toml'))),
+        span('muted net-ov-sub net-ov-cfg-hint', L('配置文件路径：~/.config/starfane/config.toml', 'Config path: ~/.config/starfane/config.toml'))),
       NET_STATE.filter !== 'bridge'
         ? h('section', { class: 'net-ov-sec' },
           h('div', { class: 'net-ov-sec-head' },
@@ -360,7 +360,7 @@ export function renderNetOverlayModal() {
     head,
     h('div', { class: 'modal-body stack' }, ...bodyKids),
     h('div', { class: 'modal-foot' },
-      btn(L('关闭', 'Close'), { cls: 'ghost', onclick: closeNetOverlayModal })));
+      btn(L('关闭', 'Close'), { cls: 'sm', onclick: closeNetOverlayModal })));
 
   dlg.replaceChildren(shell);
 }

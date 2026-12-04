@@ -26,7 +26,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-pub const SCHEMA_VERSION: i64 = 3;
+pub const SCHEMA_VERSION: i64 = 4;
 pub const DB_FILE_NAME: &str = "starfane.db";
 pub const DB_LOCATOR_MARKER: &str = "#tmux_snapshots/";
 
@@ -508,6 +508,15 @@ CREATE TABLE IF NOT EXISTS memory_sync_tombstones (
 );
 "#;
 
+const SCHEMA_V4_MEMORY_HOST_DDL: &str = r#"
+ALTER TABLE memories ADD COLUMN source_host TEXT;
+UPDATE memories
+   SET source_host = 'local'
+ WHERE source_host IS NULL
+   AND source IN ('import_claude', 'import_codex', 'import_agy');
+CREATE INDEX IF NOT EXISTS idx_memories_host ON memories (source_host);
+"#;
+
 impl SqliteDb {
     /// Open or initialize `<db_path>` in WAL mode with v1 schema and restricted permissions (`0600`).
     pub fn open(db_path: impl Into<PathBuf>) -> io::Result<Self> {
@@ -556,6 +565,10 @@ impl SqliteDb {
             if user_ver < 3 {
                 tx.execute_batch(SCHEMA_V3_MEMORY_SYNC_DDL)
                     .map_err(map_sql_err("apply schema v3"))?;
+            }
+            if user_ver < 4 {
+                tx.execute_batch(SCHEMA_V4_MEMORY_HOST_DDL)
+                    .map_err(map_sql_err("apply schema v4"))?;
             }
             tx.pragma_update(None, "user_version", SCHEMA_VERSION)
                 .map_err(map_sql_err("set user_version"))?;
@@ -2086,6 +2099,7 @@ pub(crate) struct MemorySaveParams {
     pub tags: Vec<String>,
     pub source: MemorySource,
     pub source_agent: Option<AgentKind>,
+    pub source_host: Option<String>,
     pub source_path: Option<String>,
     pub source_mtime_ms: u64,
     pub created_ms: Option<u64>,
@@ -2327,6 +2341,12 @@ fn memory_row_from_sql(row: &rusqlite::Row<'_>) -> rusqlite::Result<MemoryRecord
     let pinned_i: i64 = row.get(10)?;
     let archived_i: i64 = row.get(11)?;
     let sync_locked_i: i64 = row.get(16)?;
+    let raw_host: Option<String> = row.get(17)?;
+    let source_host = raw_host
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("shared"))
+        .map(str::to_string);
     Ok(MemoryRecord {
         id: row.get(0)?,
         scope,
@@ -2336,6 +2356,7 @@ fn memory_row_from_sql(row: &rusqlite::Row<'_>) -> rusqlite::Result<MemoryRecord
         tags,
         source,
         source_agent,
+        source_host,
         source_path: row.get(8)?,
         source_hash: row.get(9)?,
         source_mtime_ms: i64_to_u64(row.get(15)?),
@@ -2350,8 +2371,8 @@ fn memory_row_from_sql(row: &rusqlite::Row<'_>) -> rusqlite::Result<MemoryRecord
 
 const MEMORY_SELECT_COLS: &str = "m.id, m.scope, m.project, m.title, m.content, m.tags_json, \
     m.source, m.source_agent, m.source_path, m.source_hash, m.pinned, m.archived, \
-    m.created_ms, m.updated_ms, m.last_accessed_ms, m.source_mtime_ms, m.sync_locked";
-const MEMORY_COL_COUNT: usize = 17;
+    m.created_ms, m.updated_ms, m.last_accessed_ms, m.source_mtime_ms, m.sync_locked, m.source_host";
+const MEMORY_COL_COUNT: usize = 18;
 
 fn memory_get_tx(conn: &Connection, id: &str) -> io::Result<Option<MemoryRecord>> {
     let sql = format!("SELECT {MEMORY_SELECT_COLS} FROM memories m WHERE m.id = ?1");
@@ -2384,6 +2405,17 @@ fn push_memory_filter_clauses(q: &MemoryQuery, wheres: &mut Vec<String>, args: &
         args.push(SqlValue::Text(source.as_str().into()));
         wheres.push(format!("m.source = ?{}", args.len()));
     }
+    if let Some(host_raw) = q.host.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if host_raw.eq_ignore_ascii_case("shared") {
+            wheres.push("(m.source_host IS NULL OR m.source_host = '')".into());
+        } else {
+            args.push(SqlValue::Text(host_raw.to_ascii_lowercase()));
+            wheres.push(format!(
+                "LOWER(COALESCE(m.source_host, '')) = ?{}",
+                args.len()
+            ));
+        }
+    }
     if let Some(tag) = q.tag.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         let escaped = escape_like_pattern(&tag.to_ascii_lowercase());
         args.push(SqlValue::Text(format!("%\n{escaped}\n%")));
@@ -2414,6 +2446,12 @@ impl SqliteDb {
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let source_host = params_in
+            .source_host
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("shared"))
             .map(str::to_string);
         let source_hash = compute_memory_content_hash(&content);
         let cjk_terms = build_cjk_terms(&[
@@ -2517,7 +2555,8 @@ impl SqliteDb {
                             updated_ms = ?10,
                             archived = ?11,
                             sync_locked = ?12,
-                            source_mtime_ms = ?13
+                            source_mtime_ms = ?13,
+                            source_host = COALESCE(?14, source_host)
                          WHERE id = ?1",
                         params![
                             existing.id,
@@ -2533,6 +2572,7 @@ impl SqliteDb {
                             i64::from(next_archived),
                             i64::from(next_locked),
                             u64_to_i64(next_mtime),
+                            source_host,
                         ],
                     )
                     .map_err(map_sql_err("update existing memory by source_path"))?;
@@ -2563,7 +2603,8 @@ impl SqliteDb {
                         | MemorySource::ImportCodex
                         | MemorySource::ImportAgy
                 );
-                if same_scope_proj || is_import {
+                let same_host = existing.source_host.as_deref() == source_host.as_deref();
+                if (is_import && same_host) || (!is_import && same_scope_proj) {
                     return Ok((existing, true));
                 }
             }
@@ -2625,9 +2666,9 @@ impl SqliteDb {
         tx.execute(
             "INSERT INTO memories (
                 id, scope, project, title, content, tags_json, tags_text, cjk_terms,
-                source, source_agent, source_path, source_hash, source_mtime_ms, sync_locked,
+                source, source_agent, source_host, source_path, source_hash, source_mtime_ms, sync_locked,
                 pinned, archived, created_ms, updated_ms, last_accessed_ms
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, 0, ?14, 0, ?15, ?16, ?16)",
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, 0, ?15, 0, ?16, ?17, ?17)",
             params![
                 new_id,
                 params_in.scope.as_str(),
@@ -2639,6 +2680,7 @@ impl SqliteDb {
                 cjk_terms,
                 params_in.source.as_str(),
                 agent_s,
+                source_host,
                 source_path,
                 source_hash,
                 u64_to_i64(params_in.source_mtime_ms),
@@ -2698,6 +2740,14 @@ impl SqliteDb {
         if let Some(archived) = patch.archived {
             rec.archived = archived;
         }
+        if let Some(ref host_val) = patch.source_host {
+            let trimmed = host_val.trim();
+            if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("shared") {
+                rec.source_host = None;
+            } else {
+                rec.source_host = Some(trimmed.to_string());
+            }
+        }
         let edited_body_or_meta = patch.scope.is_some()
             || patch.project.is_some()
             || patch.title.is_some()
@@ -2735,7 +2785,8 @@ impl SqliteDb {
                 archived = ?11,
                 updated_ms = ?12,
                 sync_locked = ?13,
-                source_mtime_ms = ?14
+                source_mtime_ms = ?14,
+                source_host = ?15
              WHERE id = ?1",
             params![
                 id,
@@ -2752,6 +2803,7 @@ impl SqliteDb {
                 u64_to_i64(now_ms),
                 i64::from(rec.sync_locked),
                 u64_to_i64(rec.source_mtime_ms),
+                rec.source_host,
             ],
         )
         .map_err(map_sql_err("update memory"))?;
@@ -2965,7 +3017,7 @@ impl SqliteDb {
         let mut projects = BTreeMap::<String, String>::new();
         let mut tags = BTreeMap::<String, String>::new();
         let mut stmt = conn
-            .prepare("SELECT scope, project, tags_json, source, pinned, archived, sync_locked FROM memories")
+            .prepare("SELECT scope, project, tags_json, source, pinned, archived, sync_locked, source_host FROM memories")
             .map_err(map_sql_err("prepare memory stats"))?;
         let rows = stmt
             .query_map([], |row| {
@@ -2977,12 +3029,13 @@ impl SqliteDb {
                     row.get::<_, i64>(4)? != 0,
                     row.get::<_, i64>(5)? != 0,
                     row.get::<_, i64>(6)? != 0,
+                    row.get::<_, Option<String>>(7)?,
                 ))
             })
             .map_err(map_sql_err("query memory stats"))?;
 
         for r in rows {
-            let (scope, project, tags_json, source, pinned, archived, sync_locked) =
+            let (scope, project, tags_json, source, pinned, archived, sync_locked, source_host) =
                 r.map_err(map_sql_err("read memory stats row"))?;
             stats.total += 1;
             if archived {
@@ -3001,6 +3054,13 @@ impl SqliteDb {
                     MemoryScope::Note => stats.note_count += 1,
                 }
                 *stats.by_source.entry(source).or_insert(0) += 1;
+                let host_bucket = source_host
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("shared"))
+                    .unwrap_or("shared")
+                    .to_string();
+                *stats.by_host.entry(host_bucket).or_insert(0) += 1;
                 if let Some(p) = clean_opt_project(project.as_deref()) {
                     projects.entry(p.to_ascii_lowercase()).or_insert(p);
                 }
@@ -3104,6 +3164,7 @@ impl SqliteDb {
             project: project.map(str::to_string),
             tag: None,
             source: None,
+            host: None,
             include_archived,
             include_global: true,
             limit: 200,
@@ -3522,6 +3583,7 @@ mod tests {
                 tags: vec!["feishu".into(), "401".into(), "构建".into()],
                 source: MemorySource::Mcp,
                 source_agent: Some(AgentKind::Claude),
+                source_host: Some("local".into()),
                 source_path: None,
                 source_mtime_ms: 0,
                 created_ms: None,
@@ -3545,6 +3607,7 @@ mod tests {
                 tags: vec!["git".into()],
                 source: MemorySource::Manual,
                 source_agent: None,
+                source_host: None,
                 source_path: None,
                 source_mtime_ms: 0,
                 created_ms: None,
@@ -3570,6 +3633,7 @@ mod tests {
                 tags: vec![],
                 source: MemorySource::ImportClaude,
                 source_agent: Some(AgentKind::Claude),
+                source_host: Some("local".into()),
                 source_path: None,
                 source_mtime_ms: 0,
                 created_ms: None,

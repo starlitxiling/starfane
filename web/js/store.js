@@ -285,6 +285,7 @@ export const UI = {
   memScope: '',
   memProject: '',
   memSource: '',
+  memHost: '',
   memTag: '',
   memShowArchived: false,
   memExpanded: new Set(),

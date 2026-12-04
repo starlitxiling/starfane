@@ -2078,6 +2078,7 @@ async fn list_memories(
             project: opt_param(&q, "project").map(str::to_string),
             tag: opt_param(&q, "tag").map(str::to_string),
             source,
+            host: opt_param(&q, "host").map(str::to_string),
             include_archived: flag(&q, "include_archived"),
             include_global,
             limit,
@@ -2176,19 +2177,16 @@ async fn scan_memory_import(State(core): State<Core>) -> Response {
 }
 
 async fn sync_memories(State(core): State<Core>) -> Response {
-    let r = tokio::task::spawn_blocking(move || {
-        let res = core.sync_local_native_memories()?;
+    let r = async move {
+        let res = core.sync_all_native_memories().await?;
         let sync = core.memory_sync_status();
         serde_json::to_value(serde_json::json!({
             "result": res,
             "sync": sync,
         }))
         .map_err(|e| ApiError::internal(e.to_string()))
-    })
-    .await
-    .map_err(|e| ApiError::internal(e.to_string()))
-    .and_then(|res| res);
-    respond(r)
+    };
+    respond(r.await)
 }
 
 async fn apply_memory_import(State(core): State<Core>, body: Bytes) -> Response {

@@ -659,6 +659,7 @@ fn memory_protocol_records_roundtrip() {
         tags: vec!["build".into(), "mac-xiling".into()],
         source: MemorySource::Mcp,
         source_agent: Some(AgentKind::Agy),
+        source_host: Some("mac-xiling".into()),
         source_path: None,
         source_hash: Some("deadbeef".into()),
         source_mtime_ms: 0,
