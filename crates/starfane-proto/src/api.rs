@@ -1,7 +1,9 @@
 //! `DaemonCommand` — shared by UDS, REST, Feishu and CLI (contracts §1.8).
 
 use crate::agent::{AgentKind, Effort};
-use crate::artifact::handoff::{AccessMode, HandoffIntent, HandoffStatus, HandoffTarget};
+use crate::artifact::handoff::{
+    AccessMode, HandoffIntent, HandoffPacket, HandoffStatus, HandoffStatusEntry, HandoffTarget,
+};
 use crate::artifact::plan::PlanDoc;
 use crate::artifact::rca::RcaReport;
 use crate::artifact::report::FinalReport;
@@ -18,7 +20,7 @@ use crate::pipeline::{
     ArtifactKind, PipelineOptions, PipelineSource, PipelineSpec, PlaybookKind, StageBinding,
     StageKind,
 };
-use crate::session::{PaneResolution, SessionRecord, StageRef};
+use crate::session::{HostRecord, PaneResolution, SessionRecord, StageRef};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -41,10 +43,54 @@ pub enum DaemonCommand {
     ListSessions {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         project: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        host_id: Option<HostId>,
         #[serde(default)]
         include_subagents: bool,
         #[serde(default)]
         include_ended: bool,
+    },
+    /// -> `ListHostsResponse`
+    ListHosts {
+        #[serde(default = "default_true")]
+        include_policies: bool,
+        #[serde(default = "default_true")]
+        include_syncs: bool,
+    },
+    /// -> `SessionFilesResponse`
+    SessionFiles {
+        session_id: SessionId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        query: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        grep: Option<String>,
+        #[serde(default)]
+        regex: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        path_prefix: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limit: Option<usize>,
+    },
+    /// -> `SessionFileReadResponse`
+    ReadSessionFile {
+        session_id: SessionId,
+        path: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        line_start: Option<usize>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        line_end: Option<usize>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_bytes: Option<usize>,
+    },
+    /// -> `SessionGitDiffResponse`
+    SessionGitDiff {
+        session_id: SessionId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        file: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        context: Option<usize>,
+        #[serde(default)]
+        stat_only: bool,
     },
     /// -> `SessionRecord`
     AckSession { session_id: SessionId },
@@ -191,6 +237,8 @@ pub enum DaemonCommand {
         model: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         effort: Option<Effort>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        service_tier: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         project_root: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -342,6 +390,10 @@ impl DaemonCommand {
             DaemonCommand::Ping => "ping",
             DaemonCommand::GetState => "get_state",
             DaemonCommand::ListSessions { .. } => "list_sessions",
+            DaemonCommand::ListHosts { .. } => "list_hosts",
+            DaemonCommand::SessionFiles { .. } => "session_files",
+            DaemonCommand::ReadSessionFile { .. } => "read_session_file",
+            DaemonCommand::SessionGitDiff { .. } => "session_git_diff",
             DaemonCommand::AckSession { .. } => "ack_session",
             DaemonCommand::ResolveIdentity { .. } => "resolve_identity",
             DaemonCommand::ReadInbox { .. } => "read_inbox",
@@ -446,6 +498,26 @@ pub struct HandoffDraft {
     pub refs: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub self_test: Option<TestRun>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub include_diff: Option<bool>,
+}
+
+/// Request body for `POST /api/peer/handoffs/deliver` (Hub -> Peer handoff deposit).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PeerHandoffDeliverRequest {
+    /// Unqualified local `session_id` on the receiving peer.
+    pub target_session_id: SessionId,
+    pub packet: HandoffPacket,
+    pub inbox_item: InboxItem,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wake_line: Option<String>,
+}
+
+/// Response payload for `POST /api/peer/handoffs/deliver`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeerHandoffDeliverResponse {
+    pub handoff_id: HandoffId,
+    pub delivery: DeliveryReport,
 }
 
 /// Return data of `CreateHandoff`.
@@ -677,6 +749,174 @@ pub struct StateSnapshot {
     #[serde(default)]
     pub attention: Vec<AttentionItem>,
     pub event_seq: u64,
+    /// Active handoff statuses (`handoff_id -> {status, updated_ms}`) for peer sync.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub handoff_statuses: BTreeMap<HandoffId, HandoffStatusEntry>,
+}
+
+/// Configured `[agents.<kind>]` host routing policy returned by `list_hosts`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentHostPolicyInfo {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_host: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allowed_hosts: Vec<String>,
+}
+
+/// In-memory Mutagen sync mapping summary returned by `list_hosts`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostSyncSummary {
+    pub id: String,
+    pub session_id: SessionId,
+    pub host_id: HostId,
+    pub local_path: String,
+    pub remote_path: String,
+    #[serde(default)]
+    pub paused_by_suspend: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+}
+
+/// Host entry in `ListHostsResponse`, flattening [`HostRecord`] with known project roots.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostListItem {
+    #[serde(flatten)]
+    pub host: HostRecord,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub known_projects: Vec<String>,
+}
+
+/// Return data of `DaemonCommand::ListHosts`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListHostsResponse {
+    #[serde(default)]
+    pub hosts: Vec<HostListItem>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub agent_policies: BTreeMap<String, AgentHostPolicyInfo>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub syncs: Vec<HostSyncSummary>,
+}
+
+/// Workspace file entry returned by `DaemonCommand::SessionFiles` when `grep` is omitted.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionFileItem {
+    pub path: String,
+    pub name: String,
+    pub dir: String,
+    /// `"prefix"`, `"substring"`, `"fuzzy"`, or `"top"`.
+    pub match_kind: String,
+}
+
+/// Workspace grep match returned by `DaemonCommand::SessionFiles` when `grep` is set.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionGrepMatch {
+    pub path: String,
+    pub line: usize,
+    pub text: String,
+}
+
+/// Return data of `DaemonCommand::SessionFiles`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionFilesResponse {
+    pub session_id: SessionId,
+    pub host_id: String,
+    pub is_remote: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root: Option<String>,
+    #[serde(default)]
+    pub query: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grep: Option<String>,
+    #[serde(default)]
+    pub total_indexed: usize,
+    #[serde(default)]
+    pub truncated: bool,
+    /// `"git"`, `"walk"`, `"remote_git"`, `"remote_walk"`, `"grep"`, `"remote_grep"`, or `"none"`.
+    pub source: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub items: Vec<SessionFileItem>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub matches: Vec<SessionGrepMatch>,
+}
+
+/// Return data of `DaemonCommand::ReadSessionFile`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionFileReadResponse {
+    pub session_id: SessionId,
+    pub host_id: String,
+    pub path: String,
+    pub canonical_path: String,
+    pub line_start: usize,
+    pub line_end: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_lines: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_bytes: Option<u64>,
+    #[serde(default)]
+    pub truncated: bool,
+    pub content: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionGitDiffSummary {
+    pub files_changed: usize,
+    pub insertions: usize,
+    pub deletions: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionGitDiffLine {
+    /// `"ctx"`, `"add"`, or `"del"`.
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub old_lineno: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub new_lineno: Option<u32>,
+    pub content: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionGitDiffHunk {
+    pub header: String,
+    pub old_start: u32,
+    pub new_start: u32,
+    #[serde(default)]
+    pub lines: Vec<SessionGitDiffLine>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionGitDiffFile {
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub old_path: Option<String>,
+    /// `"modified" | "added" | "deleted" | "renamed" | "copied" | "untracked"`
+    pub status: String,
+    pub insertions: usize,
+    pub deletions: usize,
+    #[serde(default)]
+    pub binary: bool,
+    #[serde(default)]
+    pub truncated: bool,
+    #[serde(default)]
+    pub hunks: Vec<SessionGitDiffHunk>,
+}
+
+/// Return data of `DaemonCommand::SessionGitDiff`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionGitDiffResponse {
+    pub session_id: String,
+    pub host_id: String,
+    pub is_git_repo: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo_root: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    #[serde(default)]
+    pub summary: SessionGitDiffSummary,
+    #[serde(default)]
+    pub files: Vec<SessionGitDiffFile>,
+    #[serde(default)]
+    pub truncated: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

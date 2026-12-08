@@ -534,6 +534,9 @@ fn extract_native_mode(lower: &str) -> Option<NativeMode> {
 
 fn extract_effort(lower: &str) -> Option<Effort> {
     // Check specific multi-char and ASCII keywords first.
+    if contains_ascii_word(lower, "ultra") {
+        return Some(Effort::Ultra);
+    }
     if contains_ascii_word(lower, "xhigh") || lower.contains("超高") {
         return Some(Effort::Xhigh);
     }

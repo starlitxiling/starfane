@@ -45,12 +45,13 @@ const COLLAB_END: &str = "<!-- starfane:collab:end -->";
 const STARFANE_COLLAB_BLOCK: &str = "\
 <!-- starfane:collab:begin -->
 ## Starfane Cross-Agent Collaboration (Auto-Managed)
-- Whenever the user asks to hand off work, forward context/incident reports to, consult, or have another agent/model (e.g. `carbon`, `neon`, `claude`, `opus`, `codex`, `agy`, or another pane/window) review or continue work: **NEVER ask the user to copy-paste**, and **NEVER manually craft a paste block for the user to forward**.
-- Directly call the `starfane` MCP tools instead:
-  1. Call `list_sessions` to locate an active (prefer non-ended, non-suspended) target session matching the requested agent, `model` substring (e.g. `carbon`, `opus`, `gpt`), or project.
-  2. If no matching live session exists, call `spawn_session` (`agent`, `model`, `effort`, `project_root`).
-  3. Call `create_handoff` with `to: { session_id }`, full structured context in `body_md`, a concise `summary`, `intent` (`review` / `ask` / `continue` / `implement` / `fyi`), and `mode` (`read_only` / `write`). Ad-hoc reviews (outside a formal pipeline) do NOT require `self_test`.
-  4. Report the `handoff_id`, target (`tmux_target` / `model`), and `delivery.status` back to the user.
+- Whenever the user asks to hand off work, forward context/incident reports to, consult, or have another agent/model (e.g. `claude`, `codex`, `agy`, `opus`, `sonnet`, `gpt-5`, `gemini-2.5-pro`, or another pane/host) review or continue work: **NEVER ask the user to copy-paste**, **NEVER manually craft a paste block for the user to forward**, and **NEVER ask the user to SSH or paste remote files**.
+- Directly call the `starfane` MCP tools instead (across local, SSH, peer, and bridge hosts):
+  1. Call `list_sessions` (optionally filtered by `project` or `host_id`) to locate an active peer (prefer non-ended, non-suspended, and prefer reusing an already-idle peer in the same project/host before opening new windows). Use `list_hosts` to inspect configured nodes, `[agents]` host policies, and active Mutagen sync mappings.
+  2. Only if no suitable awake idle session exists (or parallel isolation is required), call `spawn_session` (`agent`, optional `host_id`, `model`, `effort`, `project_root`; pass `reuse_idle=true` when unsure). Remote hosts have separate filesystems from your local cwd (`project_root` maps through active syncs when available).
+  3. Inspect remote/peer session workspaces read-only with `session_files`, `read_session_file`, and `session_git_diff` instead of raw SSH commands.
+  4. Call `create_handoff` with `to: { session_id }`, full structured context in `body_md`, repo-relative `refs`, a concise `summary`, `intent` (`review` / `ask` / `continue` / `implement` / `fyi`), `mode` (`read_only` / `write`), and optional `include_diff=true` when cross-host diff context helps. Ad-hoc reviews (outside a formal pipeline) do NOT require `self_test`.
+  5. Report the `handoff_id`, target (`host_id` / `tmux_target` / `model`), and `delivery.status` back to the user.
 - When woken by a `starfane:` handoff pointer, immediately call `read_inbox`, call `ack_handoff(status=\"acked\")` before starting work, and call `ack_handoff(status=\"done\")` when finished.
 <!-- starfane:collab:end -->";
 
@@ -716,5 +717,35 @@ fn mcp_remove_command(agent: AgentKind, scope: &Scope) -> Vec<String> {
             "starfane".into(),
         ],
         AgentKind::Shell => Vec::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::STARFANE_COLLAB_BLOCK;
+
+    #[test]
+    fn collab_block_scrubs_internal_nicknames_and_teaches_cross_node_mcp() {
+        let lower = STARFANE_COLLAB_BLOCK.to_ascii_lowercase();
+        assert!(!lower.contains("carbon"));
+        assert!(!lower.contains("neon"));
+        for required in [
+            "list_sessions",
+            "list_hosts",
+            "spawn_session",
+            "host_id",
+            "session_files",
+            "read_session_file",
+            "session_git_diff",
+            "create_handoff",
+            "include_diff",
+            "read_inbox",
+            "ack_handoff",
+        ] {
+            assert!(
+                STARFANE_COLLAB_BLOCK.contains(required),
+                "STARFANE_COLLAB_BLOCK missing {required}"
+            );
+        }
     }
 }

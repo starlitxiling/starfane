@@ -987,8 +987,10 @@ fn g1_other_artifact_validators() {
         self_test: None,
         todo: vec![],
         refs: vec![],
+        diff: None,
         status: HandoffStatus::Pending,
         created_ms: 1,
+        updated_ms: None,
     };
     assert!(validate_g1_handoff(&handoff).ok());
     handoff.pipeline_id = Some(PipelineId::new("P-1"));

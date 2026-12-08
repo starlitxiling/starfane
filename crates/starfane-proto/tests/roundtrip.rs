@@ -281,6 +281,7 @@ fn state_snapshot_and_sse_roundtrip() {
             since_ms: 5,
         }],
         event_seq: 9,
+        handoff_statuses: BTreeMap::new(),
     };
     let back: StateSnapshot = serde_json::from_str(&serde_json::to_string(&snap).unwrap()).unwrap();
     assert_eq!(back, snap);
@@ -679,4 +680,188 @@ fn memory_protocol_records_roundtrip() {
     let req: MemoryImportApplyRequest = serde_json::from_value(json!({})).unwrap();
     assert!(req.candidate_ids.is_empty());
     assert!(!req.overwrite_updated);
+}
+
+#[test]
+fn cross_host_handoff_and_inspection_payloads_roundtrip() {
+    let list_hosts = ListHostsResponse {
+        hosts: vec![HostListItem {
+            host: HostRecord {
+                id: HostId::new("peer-a"),
+                display_name: "Peer A".into(),
+                kind: HostKind::Peer,
+                status: HostStatus::Online,
+                active_endpoint: Some("http://10.0.0.2:4132".into()),
+                last_seen_ms: Some(1_700_000_000_000),
+                error: None,
+                session_count: 2,
+                rtt_ms: Some(12),
+                sync_ms: Some(30),
+                next_retry_ms: None,
+                retry_paused: false,
+                has_ssh_target: false,
+                auto_suspend_idle_mins: Some(20),
+            },
+            known_projects: vec!["/srv/repo".into()],
+        }],
+        agent_policies: BTreeMap::from([(
+            "codex".into(),
+            AgentHostPolicyInfo {
+                default_host: Some("peer-a".into()),
+                allowed_hosts: vec!["local".into(), "peer-a".into()],
+            },
+        )]),
+        syncs: vec![HostSyncSummary {
+            id: "sync-1".into(),
+            session_id: SessionId::new("s-1"),
+            host_id: HostId::new("peer-a"),
+            local_path: "/Users/dev/repo".into(),
+            remote_path: "/srv/repo".into(),
+            paused_by_suspend: false,
+            status: Some("watching".into()),
+        }],
+    };
+    let list_hosts_json = serde_json::to_value(&list_hosts).unwrap();
+    assert_eq!(list_hosts_json["hosts"][0]["id"], "peer-a");
+    assert_eq!(
+        serde_json::from_value::<ListHostsResponse>(list_hosts_json).unwrap(),
+        list_hosts
+    );
+
+    let files = SessionFilesResponse {
+        session_id: SessionId::new("peer-a:s-1"),
+        host_id: "peer-a".into(),
+        is_remote: true,
+        root: Some("/srv/repo".into()),
+        query: String::new(),
+        grep: Some("fn main".into()),
+        total_indexed: 1,
+        truncated: false,
+        source: "remote_grep".into(),
+        items: vec![],
+        matches: vec![SessionGrepMatch {
+            path: "src/main.rs".into(),
+            line: 1,
+            text: "fn main() {}".into(),
+        }],
+    };
+    assert_eq!(
+        serde_json::from_value::<SessionFilesResponse>(serde_json::to_value(&files).unwrap())
+            .unwrap(),
+        files
+    );
+
+    let read_resp = SessionFileReadResponse {
+        session_id: SessionId::new("peer-a:s-1"),
+        host_id: "peer-a".into(),
+        path: "src/main.rs".into(),
+        canonical_path: "/srv/repo/src/main.rs".into(),
+        line_start: 1,
+        line_end: 1,
+        total_lines: Some(10),
+        total_bytes: Some(128),
+        truncated: false,
+        content: "fn main() {}".into(),
+    };
+    assert_eq!(
+        serde_json::from_value::<SessionFileReadResponse>(
+            serde_json::to_value(&read_resp).unwrap()
+        )
+        .unwrap(),
+        read_resp
+    );
+
+    let diff_resp = SessionGitDiffResponse {
+        session_id: "peer-a:s-1".into(),
+        host_id: "peer-a".into(),
+        is_git_repo: true,
+        repo_root: Some("/srv/repo".into()),
+        branch: Some("main".into()),
+        summary: SessionGitDiffSummary {
+            files_changed: 1,
+            insertions: 2,
+            deletions: 1,
+        },
+        files: vec![SessionGitDiffFile {
+            path: "src/main.rs".into(),
+            old_path: None,
+            status: "modified".into(),
+            insertions: 2,
+            deletions: 1,
+            binary: false,
+            truncated: false,
+            hunks: vec![],
+        }],
+        truncated: false,
+    };
+    assert_eq!(
+        serde_json::from_value::<SessionGitDiffResponse>(serde_json::to_value(&diff_resp).unwrap())
+            .unwrap(),
+        diff_resp
+    );
+
+    let packet = HandoffPacket {
+        v: PROTO_VERSION,
+        id: HandoffId::new("H-1"),
+        pipeline_id: None,
+        from: AuthorRef {
+            agent: AgentKind::Claude,
+            session_id: SessionId::new("s-from"),
+            model: None,
+        },
+        to: HandoffTarget {
+            session_id: Some(SessionId::new("s-to")),
+            ..Default::default()
+        },
+        intent: HandoffIntent::Review,
+        mode: AccessMode::ReadOnly,
+        repo: None,
+        summary: "check patch".into(),
+        body_md: "body".into(),
+        self_test: None,
+        todo: vec![],
+        refs: vec![],
+        diff: Some(HandoffDiffAttachment {
+            stat: Some("1 file changed".into()),
+            patch: Some("+fn ok() {}".into()),
+            truncated: false,
+        }),
+        status: HandoffStatus::Delivered,
+        created_ms: 100,
+        updated_ms: Some(200),
+    };
+    let deliver_req = PeerHandoffDeliverRequest {
+        target_session_id: SessionId::new("s-to"),
+        packet: packet.clone(),
+        inbox_item: InboxItem {
+            id: "H-1".into(),
+            kind: InboxKind::Handoff,
+            from: Some(packet.from.clone()),
+            created_ms: 100,
+            title: "check patch".into(),
+            body_md: "body".into(),
+            stage: None,
+            artifact: None,
+            handoff_id: Some(HandoffId::new("H-1")),
+            review_id: None,
+        },
+        wake_line: Some("starfane: read_inbox".into()),
+    };
+    assert_eq!(
+        serde_json::from_value::<PeerHandoffDeliverRequest>(
+            serde_json::to_value(&deliver_req).unwrap()
+        )
+        .unwrap(),
+        deliver_req
+    );
+
+    let status_entry = HandoffStatusEntry {
+        status: HandoffStatus::Acked,
+        updated_ms: 250,
+    };
+    assert_eq!(
+        serde_json::from_value::<HandoffStatusEntry>(serde_json::to_value(status_entry).unwrap())
+            .unwrap(),
+        status_entry
+    );
 }

@@ -92,6 +92,7 @@ pub enum Effort {
     High,
     Xhigh,
     Max,
+    Ultra,
 }
 
 impl Effort {
@@ -102,16 +103,33 @@ impl Effort {
             Effort::High => "high",
             Effort::Xhigh => "xhigh",
             Effort::Max => "max",
+            Effort::Ultra => "ultra",
+        }
+    }
+
+    /// Resolve the closest reasoning effort token supported by `agent`'s CLI.
+    pub fn for_agent(self, agent: AgentKind) -> &'static str {
+        match agent {
+            AgentKind::Codex => self.as_str(),
+            AgentKind::Claude => match self {
+                Effort::Ultra => "max",
+                other => other.as_str(),
+            },
+            AgentKind::Agy | AgentKind::Shell => match self {
+                Effort::Ultra => "xhigh",
+                other => other.as_str(),
+            },
         }
     }
 
     pub fn parse(s: &str) -> Option<Self> {
         match s.trim().to_ascii_lowercase().as_str() {
             "low" => Some(Effort::Low),
-            "medium" => Some(Effort::Medium),
+            "medium" | "med" => Some(Effort::Medium),
             "high" => Some(Effort::High),
-            "xhigh" => Some(Effort::Xhigh),
+            "xhigh" | "extra_high" | "extra-high" => Some(Effort::Xhigh),
             "max" => Some(Effort::Max),
+            "ultra" => Some(Effort::Ultra),
             _ => None,
         }
     }

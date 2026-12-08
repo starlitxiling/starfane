@@ -492,6 +492,7 @@ mod tests {
             "claude /subagents",
             "same_as:plan",
             "agy@xhigh /boost",
+            "codex:gpt-6.2-sol@ultra",
         ] {
             let b = StageBinding::from_shorthand(s).unwrap();
             assert_eq!(b.to_shorthand(), s, "roundtrip {s}");
@@ -509,7 +510,7 @@ mod tests {
             "",
             "gpt",
             "claude:",
-            "claude@ultra",
+            "claude@extreme",
             "claude codex",
             "/swarm",
             "agy /swarm /boost",

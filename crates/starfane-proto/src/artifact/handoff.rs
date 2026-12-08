@@ -66,6 +66,26 @@ pub struct RepoState {
     pub dirty: Vec<String>,
 }
 
+/// Bounded git diff summary and patch attached to a handoff when `include_diff` is set.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HandoffDiffAttachment {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stat: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub patch: Option<String>,
+    #[serde(default)]
+    pub truncated: bool,
+}
+
+/// Lightweight handoff status entry piggybacked on `/api/state` (`handoff_statuses`)
+/// for Peer-to-Hub status reconciliation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HandoffStatusEntry {
+    pub status: HandoffStatus,
+    #[serde(default)]
+    pub updated_ms: u64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HandoffPacket {
     pub v: u32,
@@ -89,6 +109,12 @@ pub struct HandoffPacket {
     pub todo: Vec<String>,
     #[serde(default)]
     pub refs: Vec<String>,
+    /// Optional bounded git diff attachment when `include_diff` was requested.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diff: Option<HandoffDiffAttachment>,
     pub status: HandoffStatus,
     pub created_ms: u64,
+    /// Epoch ms when `status` last changed (used for cross-host peer sync reconciliation).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_ms: Option<u64>,
 }

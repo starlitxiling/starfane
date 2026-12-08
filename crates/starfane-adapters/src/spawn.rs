@@ -18,6 +18,41 @@ pub struct SpawnRequest {
     pub extra_args: Vec<String>,
 }
 
+/// Canonicalize a Codex `service_tier` value into the CLI/config keyword expected by `codex`.
+/// Accepts `"default"` / `"standard"` -> `"default"`, `"fast"` / `"priority"` -> `"priority"`,
+/// and `"ultrafast"` -> `"ultrafast"`.
+pub fn normalize_codex_service_tier(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "default" | "standard" => Some("default"),
+        "fast" | "priority" => Some("priority"),
+        "ultrafast" => Some("ultrafast"),
+        _ => None,
+    }
+}
+
+/// Append `-c service_tier="<tier>"` for Codex spawns when `service_tier` is specified and `extra`
+/// does not already configure `service_tier`.
+pub fn push_codex_service_tier_arg(
+    agent: AgentKind,
+    service_tier: Option<&str>,
+    extra: &mut Vec<String>,
+) {
+    if agent != AgentKind::Codex {
+        return;
+    }
+    let Some(tier) = service_tier.and_then(normalize_codex_service_tier) else {
+        return;
+    };
+    let already_set = extra.iter().any(|arg| {
+        let a = arg.trim();
+        a.starts_with("service_tier=") || a.starts_with("-c service_tier=")
+    });
+    if !already_set {
+        extra.push("-c".into());
+        extra.push(format!("service_tier=\"{tier}\""));
+    }
+}
+
 /// True for AGY models that have a fixed reasoning configuration (e.g. Orchestrator variants)
 /// and must NOT receive a `-<effort>` suffix or `--effort` flag.
 pub fn is_fixed_effort_agy_model(model: &str) -> bool {
@@ -140,7 +175,7 @@ pub fn build_l4_spawn_cmd(req: &SpawnRequest) -> Result<Vec<String>, AdapterErro
             }
             if let Some(e) = req.effort {
                 argv.push("--effort".into());
-                argv.push(e.as_str().to_string());
+                argv.push(e.for_agent(AgentKind::Claude).to_string());
             }
             if let Some(n) = req.name.as_deref().filter(|s| !s.trim().is_empty()) {
                 argv.push("-n".into());
@@ -155,12 +190,7 @@ pub fn build_l4_spawn_cmd(req: &SpawnRequest) -> Result<Vec<String>, AdapterErro
                 argv.push(m.to_string());
             }
             if let Some(e) = req.effort {
-                let mapped = match e {
-                    Effort::Low => "low",
-                    Effort::Medium => "medium",
-                    Effort::High => "high",
-                    Effort::Xhigh | Effort::Max => "xhigh",
-                };
+                let mapped = e.for_agent(AgentKind::Codex);
                 argv.push("-c".into());
                 argv.push(format!("model_reasoning_effort=\"{mapped}\""));
             }
@@ -183,7 +213,7 @@ pub fn build_l4_spawn_cmd(req: &SpawnRequest) -> Result<Vec<String>, AdapterErro
             if let Some(e) = req.effort {
                 if !fixed {
                     argv.push("--effort".into());
-                    argv.push(e.as_str().to_string());
+                    argv.push(e.for_agent(AgentKind::Agy).to_string());
                 }
             }
             argv.extend(req.extra_args.iter().cloned());
@@ -227,15 +257,7 @@ pub fn shell_single_quote(s: &str) -> String {
 }
 
 fn normalize_resume_effort(raw: Option<&str>) -> Option<Effort> {
-    let s = raw.map(str::trim).filter(|s| !s.is_empty())?;
-    match s.to_ascii_lowercase().as_str() {
-        "low" => Some(Effort::Low),
-        "medium" => Some(Effort::Medium),
-        "high" => Some(Effort::High),
-        "xhigh" => Some(Effort::Xhigh),
-        "max" => Some(Effort::Max),
-        _ => None,
-    }
+    Effort::parse(raw?)
 }
 
 /// Build an interactive agent resume argv (`claude --resume`, `codex resume`, `agy --resume`).
@@ -276,7 +298,7 @@ pub fn build_resume_cmd(req: &ResumeRequest) -> Result<Vec<String>, AdapterError
             }
             if let Some(e) = parsed_effort {
                 argv.push("--effort".into());
-                argv.push(e.as_str().to_string());
+                argv.push(e.for_agent(AgentKind::Claude).to_string());
             }
             if req.bypass_permissions {
                 argv.push("--dangerously-skip-permissions".into());
@@ -295,12 +317,7 @@ pub fn build_resume_cmd(req: &ResumeRequest) -> Result<Vec<String>, AdapterError
                 argv.push(m.to_string());
             }
             if let Some(e) = parsed_effort {
-                let mapped = match e {
-                    Effort::Low => "low",
-                    Effort::Medium => "medium",
-                    Effort::High => "high",
-                    Effort::Xhigh | Effort::Max => "xhigh",
-                };
+                let mapped = e.for_agent(AgentKind::Codex);
                 argv.push("-c".into());
                 argv.push(format!("model_reasoning_effort=\"{mapped}\""));
             }
@@ -329,7 +346,7 @@ pub fn build_resume_cmd(req: &ResumeRequest) -> Result<Vec<String>, AdapterError
             if let Some(e) = parsed_effort {
                 if !fixed {
                     argv.push("--effort".into());
-                    argv.push(e.as_str().to_string());
+                    argv.push(e.for_agent(AgentKind::Agy).to_string());
                 }
             }
             if req.bypass_permissions {
@@ -425,12 +442,24 @@ mod tests {
                 "-m",
                 "gpt-6.2-sol",
                 "-c",
-                "model_reasoning_effort=\"xhigh\"",
+                "model_reasoning_effort=\"max\"",
                 "-C",
                 "/repo",
                 "starfane: read_inbox",
             ]
         );
+        let ultra_argv = build_l4_spawn_cmd(&SpawnRequest {
+            agent: AgentKind::Codex,
+            bin: PathBuf::from("/usr/local/bin/codex"),
+            cwd: PathBuf::from("/repo"),
+            model: Some("gpt-6.2-sol".into()),
+            effort: Some(Effort::Ultra),
+            name: None,
+            prompt: "starfane: read_inbox".into(),
+            extra_args: vec![],
+        })
+        .unwrap();
+        assert_eq!(ultra_argv[4], "model_reasoning_effort=\"ultra\"");
     }
 
     #[test]
@@ -604,7 +633,7 @@ mod tests {
                 "-m",
                 "gpt-6.2-sol",
                 "-c",
-                "model_reasoning_effort=\"xhigh\"",
+                "model_reasoning_effort=\"max\"",
                 "-C",
                 "/repo's path",
                 "--dangerously-bypass-approvals-and-sandbox",
@@ -649,5 +678,32 @@ mod tests {
         assert!(waiter.contains("'/repo'\\''s path'"));
         assert!(waiter.contains("'019d-thread'"));
         assert!(waiter.contains("IFS= read -r _sf_key"));
+    }
+
+    #[test]
+    fn codex_service_tier_normalizes_fast_priority_and_ultrafast_idempotently() {
+        assert_eq!(normalize_codex_service_tier("fast"), Some("priority"));
+        assert_eq!(normalize_codex_service_tier("PRIORITY"), Some("priority"));
+        assert_eq!(normalize_codex_service_tier("ultrafast"), Some("ultrafast"));
+        assert_eq!(normalize_codex_service_tier("standard"), Some("default"));
+        assert_eq!(normalize_codex_service_tier("bogus"), None);
+
+        let mut extra = vec!["--dangerously-bypass-approvals-and-sandbox".into()];
+        push_codex_service_tier_arg(AgentKind::Codex, Some("fast"), &mut extra);
+        assert_eq!(
+            extra,
+            vec![
+                "--dangerously-bypass-approvals-and-sandbox",
+                "-c",
+                "service_tier=\"priority\"",
+            ]
+        );
+        // Existing explicit service_tier override in extra is not duplicated.
+        push_codex_service_tier_arg(AgentKind::Codex, Some("ultrafast"), &mut extra);
+        assert_eq!(extra.len(), 3);
+
+        let mut agy_extra = Vec::new();
+        push_codex_service_tier_arg(AgentKind::Agy, Some("ultrafast"), &mut agy_extra);
+        assert!(agy_extra.is_empty());
     }
 }

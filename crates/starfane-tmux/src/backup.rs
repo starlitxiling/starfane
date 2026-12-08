@@ -454,7 +454,7 @@ pub fn build_resume_argv(
             }
             if let Some(e) = parsed_effort {
                 argv.push("--effort".into());
-                argv.push(e.as_str().to_string());
+                argv.push(e.for_agent(AgentKind::Claude).to_string());
             }
             if opts.restore_bypass_permissions {
                 argv.push("--dangerously-skip-permissions".into());
@@ -468,12 +468,7 @@ pub fn build_resume_argv(
                 argv.push(m.to_string());
             }
             if let Some(e) = parsed_effort {
-                let mapped = match e {
-                    Effort::Low => "low",
-                    Effort::Medium => "medium",
-                    Effort::High => "high",
-                    Effort::Xhigh | Effort::Max => "xhigh",
-                };
+                let mapped = e.for_agent(AgentKind::Codex);
                 argv.push("-c".into());
                 argv.push(format!("model_reasoning_effort=\"{mapped}\""));
             }
@@ -1996,7 +1991,7 @@ mod tests {
                 "-m",
                 "gpt-6.2-sol",
                 "-c",
-                "model_reasoning_effort=\"xhigh\"",
+                "model_reasoning_effort=\"max\"",
                 "-C",
                 "/repo's dir",
                 "--dangerously-bypass-approvals-and-sandbox",

@@ -64,8 +64,8 @@ pub use mux::{
 pub use resolve::{pid_ancestors, resolve_pane, PaneHint};
 pub use transient_error::{
     check_tail_idle_for_recovery_continue, classify_error_text, detect_cli_feedback_survey,
-    detect_tail_transient_error, is_heuristic_transient_error_reason, DetectedTransientError,
-    TransientErrorKind,
+    detect_tail_active_busy, detect_tail_transient_error, is_heuristic_transient_error_reason,
+    DetectedTransientError, TransientErrorKind,
 };
 pub use zellij::{
     parse_zellij_clients_text, parse_zellij_panes_json, parse_zellij_sessions,
@@ -82,6 +82,7 @@ use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub const DEFAULT_DETACHED_SESSION: &str = "agent-session";
+pub const DEFAULT_AGENT_AUTO_SESSION: &str = "starfane-sessions";
 
 /// Pane user options written by [`Tmux::set_status`].
 pub const OPT_STATE: &str = "@starfane_state";

@@ -447,11 +447,56 @@ pub fn is_heuristic_transient_error_reason(reason: Option<&str>) -> bool {
             || t.contains("认证/配额错误"))
 }
 
+fn is_braille_spinner_char(c: char) -> bool {
+    ('\u{2801}'..='\u{28FF}').contains(&c)
+}
+
+/// True when the bottom tail lines show an unambiguous active working/loading/compacting/retrying
+/// TUI chrome indicator (so heuristic tail-hash polling will NOT prematurely settle `Working` to `Idle`).
+pub fn detect_tail_active_busy(agent: AgentKind, tail: &str) -> bool {
+    if agent == AgentKind::Shell || tail.trim().is_empty() {
+        return false;
+    }
+    let clean = strip_ansi_escapes(tail);
+    let non_empty: Vec<&str> = clean
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    if non_empty.is_empty() {
+        return false;
+    }
+    let bottom = &non_empty[non_empty.len().saturating_sub(8)..];
+    bottom.iter().any(|line| {
+        let lower = line.to_ascii_lowercase();
+        let has_braille_status = line.chars().any(is_braille_spinner_char)
+            && line.chars().any(|c| c.is_ascii_alphabetic());
+        if has_braille_status {
+            return true;
+        }
+        // Ignore interactive selection footers like `Enter to submit · Esc to cancel`.
+        if (lower.contains("esc to cancel") || lower.contains("esc cancel"))
+            && !(lower.contains("enter to submit")
+                || lower.contains("enter submit")
+                || lower.contains("space to toggle"))
+        {
+            return true;
+        }
+        [
+            "esc to interrupt",
+            "ctrl+c to interrupt",
+            "compacting conversation",
+            "loading...",
+            "generating...",
+            "retrying in ",
+        ]
+        .iter()
+        .any(|p| lower.contains(p))
+    })
+}
+
 fn is_active_busy_or_retrying_line(line: &str) -> bool {
-    if line
-        .chars()
-        .any(|c| matches!(c, '⠋' | '⠙' | '⠹' | '⠸' | '⠼' | '⠴' | '⠦' | '⠧' | '⠇' | '⠏'))
-    {
+    if line.chars().any(is_braille_spinner_char) {
         return true;
     }
     let lower = line.to_ascii_lowercase();
@@ -461,6 +506,8 @@ fn is_active_busy_or_retrying_line(line: &str) -> bool {
         "ctrl+c to interrupt",
         "reconnecting",
         "retrying in",
+        "compacting conversation",
+        "loading...",
         "reading file...",
         "thinking...",
         "working...",
@@ -932,6 +979,19 @@ Error ID: abcdef12-3456-7890-abcd-ef1234567890
 esc to cancel                                        auto · Gemini 4 Carbon · high
 ";
         assert_eq!(detect_tail_transient_error(AgentKind::Agy, agy_busy), None);
+        assert!(detect_tail_active_busy(AgentKind::Agy, agy_busy));
+        assert!(detect_tail_active_busy(
+            AgentKind::Agy,
+            "⢿  Loading...\n────────────────────────────────────\nesc to cancel   auto · Gemini 4 Neon · xhigh\n"
+        ));
+        assert!(detect_tail_active_busy(
+            AgentKind::Agy,
+            "⣽  Compacting conversation… (23s · esc to cancel)\n"
+        ));
+        assert!(!detect_tail_active_busy(
+            AgentKind::Agy,
+            "› Ask anything\n? for shortcuts\n"
+        ));
         assert!(!detect_cli_feedback_survey(agy_with_bg_task_bar));
     }
 }

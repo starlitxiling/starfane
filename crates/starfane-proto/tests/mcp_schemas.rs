@@ -1,6 +1,6 @@
 //! MCP tool schema contract tests (contracts §7.3 / §10).
 //!
-//! * exactly 10 tools with the frozen names and required fields;
+//! * exactly 18 tools with the frozen names and required fields;
 //! * snapshot of the full schema at `tests/snapshots/mcp_tool_schemas.json`
 //!   (regenerate with `STARFANE_UPDATE_SNAPSHOTS=1 cargo test -p starfane-proto`);
 //! * example tool arguments deserialize into the proto types.
@@ -30,7 +30,7 @@ fn required(t: &Value) -> Vec<String> {
 }
 
 #[test]
-fn fourteen_tools_with_frozen_names() {
+fn eighteen_tools_with_frozen_names() {
     let names: Vec<String> = tools()
         .iter()
         .map(|t| t["name"].as_str().unwrap().to_string())
@@ -39,6 +39,10 @@ fn fourteen_tools_with_frozen_names() {
         names,
         vec![
             "list_sessions",
+            "list_hosts",
+            "session_files",
+            "read_session_file",
+            "session_git_diff",
             "create_handoff",
             "read_inbox",
             "ack_handoff",
@@ -73,8 +77,15 @@ fn every_schema_is_well_formed() {
                 "{name}: required {r} not in properties"
             );
         }
-        // every tool except list_sessions acts as the caller and accepts from_session
-        if name != "list_sessions" {
+        // Read-only discovery/inspection tools do not require caller session identity.
+        if !matches!(
+            name,
+            "list_sessions"
+                | "list_hosts"
+                | "session_files"
+                | "read_session_file"
+                | "session_git_diff"
+        ) {
             assert!(
                 props.contains_key("from_session"),
                 "{name} lacks from_session"
@@ -87,6 +98,10 @@ fn every_schema_is_well_formed() {
 fn required_fields_match_contract() {
     let cases: &[(&str, &[&str])] = &[
         ("list_sessions", &[]),
+        ("list_hosts", &[]),
+        ("session_files", &["session_id"]),
+        ("read_session_file", &["session_id", "path"]),
+        ("session_git_diff", &["session_id"]),
         (
             "create_handoff",
             &["to", "intent", "mode", "summary", "body_md"],
@@ -268,10 +283,17 @@ fn handoff_args_map_to_draft() {
     let d: HandoffDraft = serde_json::from_value(draft_json).unwrap();
     assert_eq!(d.intent, HandoffIntent::Review);
     assert_eq!(d.mode, AccessMode::ReadOnly);
+    assert_eq!(d.include_diff, None);
     assert_eq!(
         d.to.stage.as_ref().map(|s| s.stage),
         Some(StageKind::TestReview)
     );
+
+    let mut diff_json = args;
+    diff_json["from_session"] = json!("s1");
+    diff_json["include_diff"] = json!(true);
+    let d2: HandoffDraft = serde_json::from_value(diff_json).unwrap();
+    assert_eq!(d2.include_diff, Some(true));
 }
 
 #[test]
@@ -293,7 +315,7 @@ fn spawn_session_schema_and_command_roundtrip() {
     assert_eq!(props["agent"]["enum"], json!(["claude", "codex", "agy"]));
     assert_eq!(
         props["effort"]["enum"],
-        json!(["low", "medium", "high", "xhigh", "max"])
+        json!(["low", "medium", "high", "xhigh", "max", "ultra"])
     );
     for key in [
         "agent",
@@ -328,6 +350,7 @@ fn spawn_session_schema_and_command_roundtrip() {
             host_id,
             model,
             effort,
+            service_tier,
             project_root,
             tmux_session,
             name,
@@ -338,6 +361,7 @@ fn spawn_session_schema_and_command_roundtrip() {
             assert_eq!(host_id, None);
             assert_eq!(model.as_deref(), Some("gpt-6.2-astra"));
             assert_eq!(effort, Some(Effort::Xhigh));
+            assert_eq!(service_tier, None);
             assert_eq!(project_root.as_deref(), Some("/repo"));
             assert_eq!(tmux_session.as_deref(), Some("agent-session"));
             assert_eq!(name.as_deref(), Some("codex-audit"));
@@ -471,4 +495,115 @@ fn memory_tools_schema_and_command_roundtrip() {
     }))
     .unwrap();
     assert_eq!(forget_cmd.name(), "memory_forget");
+}
+
+#[test]
+fn cross_host_inspection_schemas_and_commands_roundtrip() {
+    let list_sessions_props = tool("list_sessions")["inputSchema"]["properties"]
+        .as_object()
+        .unwrap()
+        .clone();
+    for key in ["project", "host_id", "include_subagents"] {
+        assert!(
+            list_sessions_props.contains_key(key),
+            "list_sessions missing {key}"
+        );
+    }
+
+    for (name, keys) in [
+        (
+            "list_hosts",
+            ["include_policies", "include_syncs"].as_slice(),
+        ),
+        (
+            "session_files",
+            &[
+                "session_id",
+                "query",
+                "grep",
+                "regex",
+                "path_prefix",
+                "limit",
+            ],
+        ),
+        (
+            "read_session_file",
+            &["session_id", "path", "line_start", "line_end", "max_bytes"],
+        ),
+        (
+            "session_git_diff",
+            &["session_id", "file", "context", "stat_only"],
+        ),
+    ] {
+        let props = tool(name)["inputSchema"]["properties"]
+            .as_object()
+            .unwrap()
+            .clone();
+        for key in keys {
+            assert!(props.contains_key(*key), "{name} missing prop {key}");
+        }
+    }
+
+    let list_sessions_cmd: DaemonCommand = serde_json::from_value(json!({
+        "cmd": "list_sessions",
+        "host_id": "remote-gpu",
+        "project": "workflow"
+    }))
+    .unwrap();
+    assert_eq!(list_sessions_cmd.name(), "list_sessions");
+    match list_sessions_cmd {
+        DaemonCommand::ListSessions {
+            host_id, project, ..
+        } => {
+            assert_eq!(host_id, Some(HostId::new("remote-gpu")));
+            assert_eq!(project.as_deref(), Some("workflow"));
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+
+    let list_hosts_default: DaemonCommand =
+        serde_json::from_value(json!({ "cmd": "list_hosts" })).unwrap();
+    assert_eq!(list_hosts_default.name(), "list_hosts");
+    match list_hosts_default {
+        DaemonCommand::ListHosts {
+            include_policies,
+            include_syncs,
+        } => {
+            assert!(include_policies);
+            assert!(include_syncs);
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+
+    let files_cmd: DaemonCommand = serde_json::from_value(json!({
+        "cmd": "session_files",
+        "session_id": "peer-1:s-1",
+        "grep": "fn handle",
+        "regex": false,
+        "path_prefix": "src",
+        "limit": 50
+    }))
+    .unwrap();
+    assert_eq!(files_cmd.name(), "session_files");
+
+    let read_cmd: DaemonCommand = serde_json::from_value(json!({
+        "cmd": "read_session_file",
+        "session_id": "peer-1:s-1",
+        "path": "src/lib.rs",
+        "line_start": 1,
+        "line_end": 40,
+        "max_bytes": 4096
+    }))
+    .unwrap();
+    assert_eq!(read_cmd.name(), "read_session_file");
+
+    let diff_cmd: DaemonCommand = serde_json::from_value(json!({
+        "cmd": "session_git_diff",
+        "session_id": "peer-1:s-1",
+        "file": "src/lib.rs",
+        "context": 5,
+        "stat_only": true
+    }))
+    .unwrap();
+    assert_eq!(diff_cmd.name(), "session_git_diff");
 }
