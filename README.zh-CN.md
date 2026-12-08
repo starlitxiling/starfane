@@ -5,7 +5,7 @@
 <h1 align="center">starfane</h1>
 
 <p align="center">
-  <strong>轻量级 Rust 单二进制多 Agent 控制面：跨 <code>tmux</code>、<code>zellij</code>（0.44+）与多机联邦节点统一编排 Claude Code、Codex CLI、Antigravity (<code>agy</code>) 与可选 Shell 窗格。</strong>
+  <strong>轻量级 Rust 单二进制多 Agent 控制面：跨 <code>tmux</code>、<code>zellij</code>（0.44+）与多机联邦节点统一编排 Claude Code、Codex CLI、Antigravity (<code>agy</code>)、DeepSeek Harness (<code>dsh</code>)、外部自定义 CLI 与可选 Shell 窗格。</strong>
 </p>
 
 <p align="center">
@@ -57,28 +57,30 @@
 | **平台与自启服务** | Linux（`x86_64` / `aarch64`）编译与自动化测试 | **🧪 自动化测试通过（实机未充分验证）** | 仅通过 GitHub Actions `ubuntu-24.04` CI 全量测试，尚未在真实 Linux 桌面/服务器实机跑通 |
 | **平台与自启服务** | Linux `systemd --user`（`starfane service install`）与 macOS Intel（`x86_64`） | **🚧 仅代码与 Mock 单测（未实机接通）** | 仅做了配置生成单元测试，未在真实 `systemd --user` 或 Intel Mac 上实机跑通 |
 | **平台与自启服务** | Homebrew Tap 一键安装（`brew install starlitxiling/tap/starfane`） | **✅ 已实机跑通** | `Formula/starfane.rb` 已锚定 GitHub Releases 四架构校验值并同步至 `starlitxiling/homebrew-tap`（`service do` 段已通过语法检查；macOS 日常自启推荐 `starfane service install` `LaunchAgent`） |
-| **终端复用与 Agent** | `tmux`（本机 & 远端 SSH）+ `agy` / `claude` / `codex` / `shell` 窗格 | **✅ 已实机跑通** | 日常实机跑通发现、7 重安全门禁、休眠/唤醒、多选/Write-in 交互、对话与滚动历史 |
-| **终端复用与 Agent** | 声明式外部编码 CLI 适配器（`[[custom_agents]]` / `adapters/*.toml`，含 `aider` / `opencode` / `goose` / `qwen-code` 预设） | **🧪 自动化测试通过（实机未充分验证）** | 已覆盖预设展开、交互启动/休眠恢复、进程发现与 JSON Hook 归一化集成测试 |
+| **终端复用与 Agent** | `tmux`（本机 & 远端 SSH）+ `agy` / `claude` / `codex` / `dsh` / `shell` 窗格 | **✅ 已实机跑通** | 日常实机跑通发现、7 重安全门禁、休眠/唤醒、多选/Write-in 交互、`dsh` ACP 桥接（默认 `workspace-write`）与 `.zstd` 用量回填、跨 Agent `/rewind` 及跨端全链路子会话静默 |
+| **终端复用与 Agent** | 声明式外部编码 CLI 适配器（`[[custom_agents]]` / `adapters/*.toml`，含 `aider` / `opencode` / `goose` / `qwen-code` 预设） | **🧪 自动化测试通过（实机未充分验证）** | 已覆盖预设展开、交互启动/休眠恢复、进程发现与 JSON Hook 归一化（含 `subagent_id` 提取）集成测试 |
 | **终端复用与 Agent** | 多 Agent 瞬时 `401` / `404` / `429` / `5xx` / 断流自动容错（`[recovery]`） | **✅ 已实机跑通** | 7 重安全门禁守卫自动 `continue`、行内满意度问卷自动按 `0` 跳过、指数退避与每小时熔断转人工 |
-| **终端复用与 Agent** | `zellij`（`>= 0.44`，本机、远端 SSH 与 KDL 布局备份恢复） | **🧪 自动化测试通过（实机未充分验证）** | 已通过单元测试与模拟 CLI 校验，尚未在日常高频 Zellij 工作流中长期实机验证 |
+| **终端复用与 Agent** | `zellij`（`>= 0.44`，可与 `tmux` 同时共存：本机、远端 SSH 与 KDL 布局备份恢复） | **🧪 自动化测试通过（实机未充分验证）** | 经 `LocalMuxPool` 与 `tmux` 并存（`%N` vs `zj:` 命名空间）；单元测试与模拟 CLI 通过，尚未高频实战 |
 | **存储与重启保持** | 单文件 SQLite WAL（`~/.local/state/starfane/starfane.db`） | **✅ 已实机跑通** | 自动迁移旧 `state.json` / `usage_daily.json` / `audit.jsonl` / `tmux-backups` 并定期清理过期数据 |
-| **存储与重启保持** | 跨 Agent 统一记忆管理（`starfane.db` v3 中英文 FTS5 全文索引、本机核心记忆只读自动同步、墓碑防复活与手改锁定） | **✅ 已实机跑通** | 自动监听本机 Claude 自动记忆、Codex 后台归纳摘要与 AGY 规则/知识，并通过 `memory_search`/`save`/`update`/`forget` 4 个 MCP 工具跨三端共享 |
+| **存储与重启保持** | 跨 Agent 统一记忆管理（`starfane.db` v3 中英文 FTS5 全文索引、本机核心记忆只读自动同步、墓碑防复活与手改锁定） | **✅ 已实机跑通** | 自动监听本机 Claude 自动记忆、Codex 后台归纳摘要与 AGY 规则/知识，并通过 `memory_search`/`save`/`update`/`forget` 4 个 MCP 工具跨端共享 |
 | **存储与重启保持** | 多机 `tmux` 布局与多 Agent 备份恢复（`preserve` / `suspended` / `active`、`--all-hosts`） | **✅ 已实机跑通** | 空列表防覆盖与飞书话题锚点跨重启自动续接均已在本机 + 远端 SSH 实机跑通 |
-| **Web 控制台与观测** | 内嵌 Web 控制台（桌面/移动端、明暗主题、TOC、贴图、Nerd Font/PUA、单 Leader SSE、跨端端到端 RTT 延迟、用量统计、**AGY** 配额） | **✅ 已实机跑通** | 已通过真实桌面/手机/Windows 浏览器、无头 Playwright 截图校验及日常多机实机运行 |
-| **Web 控制台与观测** | 会话级通用「关联文档」面板（`[docs]`）+ 反引号网址新标签页跳转 & 本机/远端 `file://` 打开方式与 SSH 只读预览 | **✅ 已实机跑通** | 内置飞书/Lark（按需 `lark-cli` 标题回填已实机跑通）、企微/腾讯文档、钉钉、Notion、语雀、Google Docs、Confluence 与私有域名识别；远端 `file://` 支持新标签页按需 SSH 预览、VS Code/Cursor Remote-SSH 与 `scp` |
-| **Web 控制台与观测** | 跨主机会话正文全局搜索（`⌘K`）、输入框 `@file` 自动补全、内置 Git Diff 逐行批注回传、开发监听端口探测预览、移动端扫码 / 6 位短码配对 | **✅ 已实机跑通** | 已在本机守护进程 + 桌面/移动端浏览器实机端到端验证并含完整单元/HTTP 集成测试 |
-| **Web 控制台与观测** | Claude & Codex 账号配额实时查询 | **🚧 仅代码与 Mock 单测（未实机接通）** | 目前仅预留 `QuotaProvider` 接口/Stub，实际仅实现了 **AGY** 配额查询 |
-| **多机联邦与组网** | 免安装 SSH `ControlMaster`（`kind = "ssh"`、窗格发现、增量日志镜像、休眠/唤醒、远端快照） | **✅ 已实机跑通** | 已在真实局域网多台 macOS 主机间日常长期运行并验证熔断恢复 |
+| **Web 控制台与观测** | 内嵌 Web 控制台（桌面/手机/iPad、三态主题、TOC、贴图、Nerd Font/PUA、单 Leader SSE、端到端 RTT、按工作区归组、`dsh`/跨端 `/rewind`） | **✅ 已实机跑通** | 已通过真实桌面/手机浏览器、无头 Chrome/Playwright 视觉自检及日常多机运行；含 `starfane-sessions` 自动派生 LRU 休眠与 `codex archive` |
+| **Web 控制台与观测** | 会话级通用「关联文档」面板（`[docs]`）+ 反引号网址新标签页跳转 & 4 项自选 `file://` 弹窗（含按需 SSH 预览） | **✅ 已实机跑通** | 内置飞书/Lark、企微/腾讯文档、钉钉、Notion、语雀、Google Docs、Confluence 与私有域名识别；远端 `file://` 定型保留四类动作供用户按需选择（SSH 预览、Remote-SSH IDE、同步副本、复制路径/`scp`） |
+| **Web 控制台与观测** | 跨主机会话正文全局搜索（`⌘K`）、输入框 `@file` 自动补全、内置 Git Diff 逐行批注回传、本机/云端端口探测预览、移动端扫码 / 6 位短码配对 | **✅ 已实机跑通** | 已在本机守护进程 + 桌面/移动端浏览器实机端到端验证并含完整单元/HTTP 集成测试 |
+| **Web 控制台与观测** | 多 Agent 账号配额与用量明细按需查询（**AGY**、**Codex** + `/ultrafast` 与重置券兑换、**DSH** 钱包/API 余额） | **✅ 已实机跑通** | AGY、Codex（`account/usage/read` + `rateLimitResetCredit/consume`）与 DeepSeek Harness 均已实机跑通，严格只读按需触发 |
+| **Web 控制台与观测** | **Claude** 账号配额实时查询 | **🚧 仅代码与 Mock 单测（未实机接通）** | 目前仅在 `QuotaProvider` 预留接口占位（`StubQuotaProvider`） |
+| **多机联邦与组网** | 免安装 SSH `ControlMaster`（`kind = "ssh"`、窗格发现、增量日志镜像、休眠/唤醒、远端快照、远端 HTTP `/mcp` 与跨机文件读/Diff） | **✅ 已实机跑通** | 已在真实局域网多台 macOS 主机间长期运行 `session_files` / `read_session_file` / `session_git_diff` 与熔断恢复 |
 | **多机联邦与组网** | EasyTier 私有组网（`allow_easytier` / `presets = ["easytier"]`）、只读组网环境探测（`GET /api/network/probe`）与 `AccessGate` | **✅ 已实机跑通** | 已长期用于手机/多机经 EasyTier 访问控制台与飞书卡片直达链接，含测试覆盖 |
+| **多机联邦与组网** | 对称 Mutagen 双向文件同步（`[sync]`） | **✅ 已实机跑通** | 已用 `mutagen 0.18.1` 在本机与 SSH 主机间实机跑通工作区双向同步与跨机算力路由 |
 | **多机联邦与组网** | Tailscale / ZeroTier / WireGuard / Headscale / frp / Cloudflare Tunnel 预设（`[web].presets`）与 `scoped_tokens` | **🧪 自动化测试通过（实机未充分验证）** | 已通过 `AccessGate` CIDR/Host 与反向隧道强制鉴权校验测试，尚未在真实公网隧道长期实测 |
 | **多机联邦与组网** | 泛用远控与隧道桥接节点（`kind = "bridge"`：ToDesk / 向日葵 / UU远程 / `cloudflared` / `frp` / 自定义命令） | **🧪 自动化测试通过（实机未充分验证）** | 已通过非 stdin 模拟桥接器发现、7 重门禁与分块 Base64+SHA256 文件往返测试，未接真实商用远控客户端长期实测 |
 | **多机联邦与组网** | 对等 Peer `starfaned` 联邦（`kind = "peer"`、Split Ownership、多端点切换） | **🧪 自动化测试通过（实机未充分验证）** | 仅通过 `ssh_conduit_v2.rs` 等本地回环集成测试，未在跨机公网/内网对等节点实机部署 |
 | **多机联邦与组网** | 跨主机对话转移（`starfane migrate` — Native Protobuf 重编码与 Handoff） | **🧪 自动化测试通过（实机未充分验证）** | 已通过单元及临时目录迁移测试，尚未在异构真实机器间高频实战 |
-| **多机联邦与组网** | Mutagen 双向文件同步（`[sync]`） | **🚧 仅代码与 Mock 单测（未实机接通）** | 测试主机未安装 `mutagen` CLI，尚未接通真实 `mutagen` 守护进程验证 |
-| **通知与移动交互** | 飞书 / Lark（`[feishu]` 经 `lark-cli`：1 窗格 = 1 话题、Card 2.0 审批、`/snap`/`/stop`/`/suspend`/`/wake`/`/quota`/`/spawn`、单聊兜底、`overflow_mode = "web"`） | **✅ 已实机跑通** | 已通过真实 `lark-cli` 机器人长连接（`card.action.trigger` + `im.message.receive_v1`）日常高频实机验证 |
+| **通知与移动交互** | 飞书 / Lark（`[feishu]` 经 `lark-cli`：1 窗格 = 1 话题、Card 2.0 审批、`/snap`/`/stop`/`/suspend`/`/wake`/`/quota`/`/spawn`、单聊兜底、`overflow_mode = "web"`）与无限期/定时静音 | **✅ 已实机跑通** | 已通过真实 `lark-cli` 机器人长连接（`card.action.trigger` + `im.message.receive_v1`）日常高频实机验证，支持按渠道/全局禁用直到手动开启 |
+| **通知与移动交互** | **Slack**（Socket Mode）与 **Discord**（Gateway v10 Forum/频道双向线程）+ `silent = true` 隔离 | **✅ 已实机跑通** | 已接入真实 Slack 与 Discord 实机跑通（1 窗格 = 1 线程/Forum 帖、原地更新锚点、审批按钮、`/snap`/`/stop`/`/suspend`/`/wake`/`/bind`/`/spawn`/`/mute`）；入站图片/文件下载转发为 **🧪 自动化测试覆盖**（Slack 需 `files:read` 权限）；`.md` 附件外发与原地翻页按钮仍在 Roadmap |
 | **通知与移动交互** | 飞书 `overflow_mode = "doc"` / `"attachment"` / `"cards"` | **🧪 自动化测试通过（实机未充分验证）** | 已通过自动化测试，日常实机主用 `"web"` 模式 |
-| **通知与移动交互** | Slack、Discord、Telegram、企业微信、QQ（OneBot v11）、通用 Webhook、macOS 原生通知 | **🚧 仅代码与 Mock 单测（未实机接通）** | 仅在 `notify_channels.rs` 中对接本地 Mock HTTP Server 通过单测，**未接入真实外部账号/机器人验证** |
-| **Hook、MCP 与编排** | `starfane emit`（`<10ms`）、`install`/`uninstall`/`doctor`、stdio MCP（`list_sessions`、`spawn_session` 等） | **✅ 已实机跑通** | 已在真实 `claude`、`codex`、`agy` 日常会话中持续验证 |
+| **通知与移动交互** | Telegram、企业微信、QQ（OneBot v11）、通用 Webhook、macOS 原生通知 | **🚧 仅代码与 Mock 单测（未实机接通）** | 仅在 `notify_channels.rs` 中对接本地 Mock HTTP Server 通过单测，**未接入真实外部账号/机器人验证** |
+| **Hook、MCP 与编排** | `starfane emit`（`<10ms`）、`install`/`uninstall`/`doctor`、18 工具 stdio & HTTP `/mcp`（`list_sessions`、`list_hosts`、`session_files`、`spawn_session`、`memory_*` 等） | **✅ 已实机跑通** | 已在真实 `claude`、`codex`、`agy`、`dsh` 日常会话中持续验证 |
 | **Hook、MCP 与编排** | Feature Pipeline（`starfane pipeline`）、两速查错（`starfane debug`）、`handoff`/`review` 证据门禁 | **🧪 自动化测试通过（实机未充分验证）** | 已通过 `tools/fake-agent` 沙箱与集成测试，生产环境高强度实战较少 |
 
 ---
@@ -96,7 +98,7 @@ Agent 会先**只读体检本机环境**，再像安装向导一样逐项**给�
 先静默检查并汇总给我看（暂不修改任何文件）：
 - 操作系统 / 架构、是否已安装 brew / git / rustc & cargo (>= 1.82)
 - 终端复用器：tmux 与 zellij (>= 0.44) 版本及当前是否已有运行中的会话
-- 已安装的编码 Agent CLI：claude / codex / agy（以及是否已登录）
+- 已安装的编码 Agent CLI：claude / codex / agy / dsh（以及是否已登录）
 - 可选工具与组网：lark-cli 是否已安装及授权状态；是否检测到 EasyTier (10.144.144.x) 或 Tailscale (100.64.x / fd7a:) 网卡
 
 ### 第 2 步：向我提供清晰选项并等待我选择（支持单选、多选组合与「自定义」）
@@ -104,12 +106,12 @@ Agent 会先**只读体检本机环境**，再像安装向导一样逐项**给�
 
 1. **安装方式**
    - [A] 下载 GitHub Releases 预编译包（`v0.3.2` 推荐：支持 macOS Apple Silicon/Intel 与 Linux x86_64/ARM64：https://github.com/starlitxiling/starfane/releases/latest）
-   - [B] 通过 Cargo 安装或从 `main` 源码编译（`cargo install starfane` 或克隆后 `cargo build --release --bin starfane`；若无 Rust 1.82+ 先请求授权再装）
+   - [B] 通过 Cargo 安装或从 `main` 源码编译（`cargo install starfane` 安装 `crates.io v0.3.2`，或克隆后 `cargo build --release --bin starfane`；若无 Rust 1.82+ 先请求授权再装）
    - [C] Homebrew Tap 一键安装（`brew install starlitxiling/tap/starfane`，macOS / Linux 推荐）
    - [自定义] 例如自定义安装目录或使用 release-fast 本地构建
 
 2. **Agent 纳管与终端持久化**（可多选，默认开启已检测到的全部 CLI）
-   - [A] 纳管已检测到的 claude / codex / agy 官方 Hook 与 stdio MCP [tmux 已实机跑通；Zellij 仅自动化测试覆盖]
+   - [A] 纳管已检测到的 claude / codex / agy / dsh 官方 Hook 与 stdio MCP [tmux 已实机跑通；Zellij 可并存但仅自动化测试覆盖]
    - [B] 同时开启普通 Shell/监控/脚本窗格发现（[discovery] include_shell_panes = true）
    - [C] 开启 tmux 定期布局备份与重启后自动恢复会话（[tmux.backup] enabled + auto_restore_on_start）[已实机跑通]
    - [自定义] 指定仅安装某几个 Agent 或仅限某个项目目录（--scope project）
@@ -166,8 +168,8 @@ Agent 会先**只读体检本机环境**，再像安装向导一样逐项**给�
 | 用途 | 官方直达链接 | 实测状态与说明 |
 | :--- | :--- | :--- |
 | **飞书开放平台 / Lark** | [open.feishu.cn/app](https://open.feishu.cn/app) · [Lark](https://open.larksuite.com/app) | **已实机跑通。** 开启机器人能力；话题群/回复需 `im:message` / `im:chat:create` / `cardkit:card:write`；云文档模式（`overflow_mode = "doc"`）需用户侧 `docx:document`；配合 `lark-cli` 使用 |
-| **Slack Apps** | [api.slack.com/apps](https://api.slack.com/apps) | **仅 Mock 单测，未实机验证。** 开启 Incoming Webhooks 或获取 `Bot User OAuth Token`（`STARFANE_SLACK_WEBHOOK` / `STARFANE_SLACK_BOT_TOKEN`） |
-| **Discord** | [discord.com/developers/applications](https://discord.com/developers/applications) | **仅 Mock 单测，未实机验证。** 在目标频道「编辑频道 → 整合 → Webhook」复制 URL（`STARFANE_DISCORD_WEBHOOK`），支持论坛子线程 `thread_id` |
+| **Slack Apps** | [api.slack.com/apps](https://api.slack.com/apps) | **Socket Mode 已实机跑通。** 推荐开启 Socket Mode 双向控制（`xapp-...` + `xoxb-...`，权限 `chat:write` / `channels:history` / `groups:history` / `commands`，接收附件需加 `files:read`），亦支持 Incoming Webhook |
+| **Discord** | [discord.com/developers/applications](https://discord.com/developers/applications) | **Gateway v10 已实机跑通。** 支持 Bot Gateway 双向模式（`bot_token` + `forum_channel_id` 1 窗格 1 帖及状态 Tag，或普通频道 `channel`；需勾 `Message Content Intent`），亦支持 Webhook（`STARFANE_DISCORD_WEBHOOK`） |
 | **Telegram** | [t.me/BotFather](https://t.me/BotFather) | **仅 Mock 单测，未实机验证。** `/newbot` 获取 Token（`STARFANE_TG_TOKEN`），支持群组论坛话题 `thread_id` |
 | **企业微信** | [work.weixin.qq.com](https://work.weixin.qq.com/wework_admin/frame) | **仅 Mock 单测，未实机验证。** 在企微群「添加群机器人」复制 Webhook 地址（`STARFANE_WECOM_WEBHOOK`） |
 | **QQ (OneBot v11)** | [github.com/NapNeko/NapCatQQ](https://github.com/NapNeko/NapCatQQ) | **仅 Mock 单测，未实机验证。** 启用 OneBot v11 HTTP API（如 `http://127.0.0.1:3000`）并填写 `group_id` / `user_id` |
@@ -179,12 +181,12 @@ Agent 会先**只读体检本机环境**，再像安装向导一样逐项**给�
 
 ## 核心特性
 
-- **零 Headless · BYO-`tmux` 与 `zellij`（0.44+）**：通过统一的 `TerminalMux` 抽象同时支持 `tmux` *（已实机跑通）* 与 `zellij >= 0.44` *（仅自动化测试覆盖）*，保留你长期运行的交互式 `claude`、`codex` 与 `agy` 窗格；启用 `[discovery] include_shell_panes = true` 后可一并纳管普通终端/训练/监控窗格（`shell`）；新建交互会话默认工作目录 `~/.agent_session`（指定目录时尊重用户目录）。
+- **零 Headless · BYO-`tmux` 与 `zellij`（0.44+）共存**：通过统一的 `TerminalMux` 抽象与 `LocalMuxPool` 同时并存运行 `tmux` *（已实机跑通）* 与 `zellij >= 0.44` *（仅自动化测试覆盖）*，保留你长期运行的交互式 `claude`、`codex`、`agy` 与 `dsh` 窗格；启用 `[discovery] include_shell_panes = true` 后可一并纳管普通终端/训练/监控窗格（`shell`）；新建交互会话默认工作目录 `~/.agent_session`（MCP 自动派生会话可隔离在 `starfane-sessions`，支持 LRU 闲置休眠与 `codex archive`）。
 - **亚 10ms Hook 热路径**：`starfane emit` 仅依赖 Rust 标准库（无异步运行时冷启动开销），通过本地 UDS（`starfaned.sock`）上报事件，守护进程重启期间自动落盘 spool 补传。
 - **单文件 SQLite WAL 元数据存储（`starfane.db`）**：将状态快照、每日 Token 账本、审计日志、Hook 事件与多机 `tmux` 备份统一存入 `<state_dir>/starfane.db`，支持旧版 JSON/JSONL 首次启动无感自动导入及定期清理保留策略。
-- **全量历史浏览、双语部署与零乱码内嵌 Web 控制台**：前端拆分为零构建原生 ES Modules（`web/app.js` + `web/js/*.js`）并支持零拷贝 ETag `304` 缓存；支持部署期指定界面语言（`[web] lang = "zh" | "en"` 或 `starfane daemon --lang zh|en`，默认中文 `"zh"`，不在网页内混杂切换按钮）；支持游标分页全量对话记录（`加载全部` / 加载更早历史）与全量终端滚动历史（`tmux capture-pane -S -` / `zellij dump-screen --full`，按 200 行分块配合 `content-visibility: auto` 流畅渲染 50,000+ 行）；内置离屏 `<canvas>` Nerd Font 探测与 Powerline/P10k/Starship PUA 私有图标兼容映射（右上角支持 `图标: 兼容 / 原始` 切换，亦支持 `[web] terminal_font` 或 `~/.config/starfane/fonts/terminal.woff2` / `.ttf` 自定义字体），彻底消除终端字体方块乱码。
-- **多机联邦纳管（`[[nodes]]`）**：支持在同一台 Hub 上混搭 **SSH ControlMaster 免安装节点**（`kind = "ssh"` *已实机跑通*；远端 `zellij >= 0.44` 控制能力*仅自动化测试覆盖*）与 **对等 `starfaned` 联邦节点**（`kind = "peer"` *仅集成测试覆盖，未跨机实测*，支持多候选出站 `endpoints` 自动故障切换与对话记录代理）；侧边栏按主机分组展示，并支持在页面中实时重命名主机展示名（`POST /api/hosts/{id}/rename` 持久化）。
-- **按需启用多渠道通知路由与 Split Ownership**：全新安装默认零通知通道且保持静默。`[feishu]` 飞书双向卡片**已实机跑通**（Card 2.0 审批/多选/Write-in 回调、话题快捷指令 `/snap`/`/stop`/`/suspend`/`/wake`/`/quota`/`/spawn`、锚点快捷按钮、图片/文件暂存转发、Web 已读回执与未读转 Inbox 升级及通道诊断面板）。`[[notifiers]]` 其余扩展通道（`telegram`、`discord`、`slack`、`wecom`、`qq` OneBot v11、`webhook`、`macos`）及 `[[notify_routes]]` / `.starfane/team.toml` 路由均已实现并通过本地 Mock 集成测试 *（🚧 尚未接入真实外部平台验证）*；基于 **Split Ownership（`node_local` / `hub`）** 隔离节点凭证，防止重复推送。
+- **全量历史浏览、双语部署与零乱码内嵌 Web 控制台**：前端拆分为零构建原生 ES Modules（`web/app.js` + `web/js/*.js`）并支持零拷贝 ETag `304` 缓存；支持部署期指定界面语言（`[web] lang = "zh" | "en"` 或 `starfane daemon --lang zh|en`，默认中文 `"zh"`），支持工作区优先归组、游标分页全量对话记录 + 逐轮真实模型/推理档位标注、全量终端滚动历史、跨 Agent `/rewind`（AGY/Claude 原生 + Codex `thread/revert`）、按需 **AGY / Codex（含重置券兑换）/ DSH** 配额查询，以及离屏 `<canvas>` Nerd Font 探测与 PUA 兼容映射。
+- **多机联邦（`[[nodes]]`）与对称 Mutagen 工作区同步（`[sync]`）**：支持在同一台 Hub 上混搭 **SSH ControlMaster 免安装节点**（`kind = "ssh"` *已实机跑通*；远端 `zellij >= 0.44` *仅自动化测试覆盖*）与 **对等 `starfaned` 联邦节点**（`kind = "peer"` *仅集成测试覆盖*），配合对称 **Mutagen 双向工作区同步（`[sync]` *已实机跑通*）** 与远端 HTTP `/mcp` 文件/Diff 工具（`session_files` / `read_session_file` / `session_git_diff`），实现灵活跨机算力组合。
+- **按需启用多渠道双向控制与跨 Agent 子会话静默**：全新安装默认静默。`[feishu]` 飞书双向卡片、**Slack Socket Mode** 与 **Discord Gateway v10** 均已**实机跑通**（1 窗格 = 1 话题/Forum 帖、审批按钮与 `/snap`/`/stop`/`/suspend`/`/wake`/`/bind`/`/spawn`/`/mute`、按渠道/全局「禁用直到手动开启」以及 `silent = true` 测试隔离）；其余通道（`telegram`、`wecom`、`qq` OneBot v11、`webhook`、`macos`）通过本地 Mock 集成测试 *（🚧 尚未实机验证）*。跨 Agent 子会话全链路静默与 **Split Ownership** 机制严格屏蔽 Worker 噪音并隔离节点凭证。
 - **原生 `tmux` 与 `Zellij` 定期快照与重启自动恢复**：内置 `[tmux.backup]` 支持定期保存去重后的多机 `tmux` 会话/窗口/分屏布局与本机 `Zellij` KDL 布局快照至 `starfane.db`，支持守护进程启动时在空环境下自动重建现场（`auto_restore_on_start = true`）并按 `preserve` / `suspended` / `active` 模式恢复 `agy --resume` / `claude --resume` / `codex resume`（`starfane tmux backup | restore | backups`）；配合 `starfane service install` 实现开机自启（macOS `LaunchAgent` *已实机跑通*，Linux `systemd --user` *未实机验证*）。
 - **Swarm 子会话可观测与防误报证据门禁**：自动折叠父子会话与 Swarm Worker，实时展示上下文占比与生成速度（`tok/s`）；内置 **新功能协作（Feature Pipeline）** 与 **两速查错（Two-Speed Debug）**，支持自然语言阶段模型绑定与确定性 G1/G2/G3 证据核验 *（自动化测试覆盖）*。
 - **组网无关通用访问门禁（`AccessGate`）**：启动期预编译 IPv4/IPv6 `allowed_cidrs`、精确与 `*.suffix` 通配 `allowed_hosts`（适配反向代理 80/443/自定义端口）、具名 `presets`（`easytier` *已实机跑通* / `tailscale` *仅测试覆盖*）以及 `[[web.scoped_tokens]]` *（仅测试覆盖）*，在网关层严格拦截未授权局域网与公网访问（`403`）。
@@ -196,7 +198,7 @@ Agent 会先**只读体检本机环境**，再像安装向导一样逐项**给�
 `starfane` 坚持 **100% 本地优先（Local-First）**，郑重承诺**绝不收集、上传、追踪或利用任何用户数据**：
 
 - **彻底零遥测（不是默认开启再让你关）**：代码中不含任何埋点、统计分析或错误上报 SDK（无 PostHog / Sentry / Axiom / 第三方遥测端点），无联网检查更新，Web 前端零外部 CDN 与外链字体，且响应头强制开启严格 CSP（`default-src 'self'; connect-src 'self'`）。
-- **代码、对话与凭证绝不出本机**：`starfane` 不会上传你的 Prompt、转录对话、代码内容、本地目录路径、用量统计，更不会读取或哈希你的 `claude` / `codex` / `agy` 登录凭证来生成跨设备追踪 ID；不依赖、也不提供任何云端中继服务器。
+- **代码、对话与凭证绝不出本机**：`starfane` 不会上传你的 Prompt、转录对话、代码内容、本地目录路径、用量统计，更不会读取或哈希你的 `claude` / `codex` / `agy` / `dsh` 登录凭证来生成跨设备追踪 ID；不依赖、也不提供任何云端中继服务器。
 - **默认零外联请求**：默认配置下（未配置 `[[nodes]]` 与通知渠道时），`starfaned` **不会发起任何一条外部网络连接**，所有状态与数据均仅保存在本机 Unix Socket（`starfaned.sock`）与 `~/.local/state/starfane/` 目录内。
 - **所有出网行为均显式配置、清晰可审计**：只有当你在 `~/.config/starfane/config.toml` 中主动填写目标地址时，程序才会连接你自己指定的远端主机（`crates/starfane-daemon/src/nodes.rs`）或你自己配置的通知通道（`crates/starfane-daemon/src/notify.rs`、`lark.rs`）；多机协同默认采用凭证本地隔离（Split Ownership），工作机密钥绝不跨机同步。
 - **不必轻信口号，随时可验证**：整个项目为轻量单二进制 Rust 工程 + 零 `node_modules` 前端，完全支持断网 / 离线环境运行；你可以直接审查上述出网代码，我们也承诺未来版本绝不静默引入任何形式的遥测或数据收集。
@@ -223,7 +225,7 @@ Agent 会先**只读体检本机环境**，再像安装向导一样逐项**给�
 
 - **Rust `1.82+`** 与 Cargo *（当前已在 macOS Apple Silicon 实机验证；Linux 仅经 GitHub Actions `ubuntu-24.04` CI 编译测试）*
 - **`tmux`** *（已实机跑通）* 与/或 **`zellij` `>= 0.44`** *（可选；已安装时自动识别，当前仅自动化测试覆盖）*
-- 已安装并登录至少一个编码 Agent CLI：[`claude`](https://docs.anthropic.com/en/docs/claude-code)、[`codex`](https://developers.openai.com/codex/cli) 或 `agy`
+- 已安装并登录至少一个编码 Agent CLI：[`claude`](https://docs.anthropic.com/en/docs/claude-code)、[`codex`](https://developers.openai.com/codex/cli)、`agy` 或 `dsh`（DeepSeek Harness）
 - *（可选）* `lark-cli`（若需要飞书双向卡片通知）
 
 #### 1. 安装
@@ -238,7 +240,7 @@ mkdir -p ~/.local/bin
 install -m 755 starfane-*/starfane ~/.local/bin/starfane
 ```
 
-**从 `crates.io`（`v0.3.0`）安装或从源码编译（Rust `1.82+`）**：
+**从 `crates.io`（`v0.3.2`）安装或从源码编译（Rust `1.82+`）**：
 
 ```bash
 # 从 crates.io 直接安装：
@@ -274,7 +276,7 @@ starfane install --all --dry-run
 starfane install --all
 ```
 
-> 也可通过 `--agent claude|codex|agy` 单独安装，或 `--scope project` 仅安装到当前仓库；随时可执行 `starfane uninstall --all` 完整无损回滚。
+> 也可通过 `--agent claude|codex|agy|dsh` 单独安装，或 `--scope project` 仅安装到当前仓库；随时可执行 `starfane uninstall --all` 完整无损回滚。
 
 ### 3. 启动守护进程并打开控制台
 
@@ -348,7 +350,7 @@ p2p_fallback_tmux_session = "starfane-p2p"
 mention_in_topic_replies = true # 在话题卡片/文本回复前自动附带 <at user_id="..."> 触发飞书强提醒推送
 mention_open_ids = []           # 显式指定 @提醒 的 open_id 列表（留空自动取话题触发者或 allow_open_ids）
 
-# 按需启用的多渠道插件通知（除 feishu 外其余均仅通过本地 Mock 单测，尚未实机验证：telegram / discord / slack / wecom / qq / webhook / macos）
+# 按需启用的多渠道插件通知（Feishu、Slack Socket Mode 与 Discord Gateway v10 已实机跑通；其余通道仅通过本地 Mock 单测）
 # [[notifiers]]
 # id = "feishu-work"
 # kind = "feishu"
@@ -366,23 +368,27 @@ mention_open_ids = []           # 显式指定 @提醒 的 open_id 列表（留�
 # ownership = "hub"             # 允许在 Hub 侧为 SSH 免安装节点代发通知
 #
 # [[notifiers]]
-# id = "discord-ops"
+# id = "discord-dev"
 # kind = "discord"
-# webhook_url_env = "STARFANE_DISCORD_WEBHOOK"
-# username = "starfane"         # 可选 Webhook 展示名（默认 "starfane"）
-# thread_id = "1234567890123456789" # 可选论坛/子线程 ID（附加 ?thread_id=...）
+# interactive = true            # 双向 Gateway v10（亦可用 `webhook_url_env` 配单向 Webhook）
+# silent = true                 # 测试隔离：仅转发已绑定 / IM 启动 / test_tmux_sessions 的会话
+# bot_token_env = "STARFANE_DISCORD_BOT_TOKEN"
+# forum_channel_id = "1234567890123456789" # Forum 1 窗格 1 帖动态状态 Tag（或改填 `channel` 走普通频道子线程）
 # ownership = "hub"
 #
 # [[notifiers]]
 # id = "slack-ops"
 # kind = "slack"
-# webhook_url_env = "STARFANE_SLACK_WEBHOOK" # Incoming Webhook 模式（Block Kit）
+# webhook_url_env = "STARFANE_SLACK_WEBHOOK" # 单向 Incoming Webhook 模式（Block Kit）
 # ownership = "hub"
 #
 # [[notifiers]]
-# id = "slack-bot"
+# id = "slack-dev"
 # kind = "slack"
-# bot_token_env = "STARFANE_SLACK_BOT_TOKEN" # 或 Bot Web API（chat.postMessage）模式
+# interactive = true            # 双向 Socket Mode（原地更新锚点、审批按钮、指令与入站附件）
+# silent = true
+# app_token_env = "STARFANE_SLACK_APP_TOKEN" # xapp-...
+# bot_token_env = "STARFANE_SLACK_BOT_TOKEN" # xoxb-...
 # channel = "C01234567"
 # api_base_url = "https://slack.com/api"
 # ownership = "hub"
@@ -421,11 +427,17 @@ mention_open_ids = []           # 显式指定 @提醒 的 open_id 列表（留�
 claude = "claude"
 codex = "codex"
 agy = "agy"
+dsh = "dsh"
 tmux = "tmux"
 zellij = "zellij"
 
+[agents]
+force_auto_session_group = false # 设为 true 时强制所有 MCP 派生会话统一落入 `starfane-sessions`
+
 [discovery]
 include_shell_panes = false     # 设为 true 可在控制台一并显示普通 tmux/zellij shell 与脚本窗格
+auto_spawned_idle_suspend_mins = 20        # Agent 自动派生会话闲置超时自动休眠分钟数（0 为关闭）
+auto_spawned_max_awake_idle_per_host = 6   # 单机自动派生清醒空闲会话 LRU 上限（0 为关闭）
 
 [tmux]
 socket_name = ""                # 可选 `tmux -L <name>`
@@ -480,7 +492,7 @@ display_name = "Local"          # 运行期可通过 Web 弹窗或 POST /api/hos
 # preset = "aider"                # 内置预设："aider" | "opencode" | "goose" | "qwen-code"
 ```
 
-> **Mutagen 双向同步说明（`[sync]`）**：仓库同时支持可选的 `[sync]` Mutagen 双向同步配置，但该模块目前处于**未实机验证**状态（测试主机尚未安装 `mutagen` CLI/守护进程，详见上方状态表）。
+> **多机灵活算力路由与对称 Mutagen 同步（`[agents]` + `[sync]`）**：`kind = "ssh"` 跨机算力路由与 `[sync]` Mutagen 工作区双向同步（`mutagen 0.18.1`）均**已实机跑通**；用户也可按习惯自由组合任意 Agent 所在主机，配合远端 HTTP `/mcp` 只读文件/Diff 协作。
 
 > **项目级通知路由（`.starfane/team.toml`）**：仓库内可通过 `[notify] notifiers = ["feishu-work"]` 或 `[[notify.routes]]` 仅引用逻辑通知 ID；配置解析器会严格拒绝任何内嵌 `token`、`secret`、`url`、`chat_id` 等敏感字段，杜绝密钥入库。
 
@@ -507,17 +519,20 @@ display_name = "Local"          # 运行期可通过 Web 弹窗或 POST /api/hos
 | `starfane pipeline new "<说明>"` | 解析自然语言阶段/模型绑定并拉起 Feature 工作流（自动化测试覆盖） |
 | `starfane debug "<现象; 绑定>"` | 启动两速查错流程（支持 `continue <id>` / `stop <id>`；自动化测试覆盖） |
 | `starfane review <show\|feedback\|verdict\|precision>` | 查看带证据校验的评审结论与历史误报率（自动化测试覆盖） |
-| `starfane mcp --agent <claude\|codex\|agy>` | 启动 stdio MCP 服务（由已注册的 Agent 自动拉起） |
+| `starfane dsh-session [--bin P] [--permission-mode M]` | 运行交互式 DeepSeek Harness (`dsh`) tmux ACP 桥接器 |
+| `starfane mcp --agent <claude\|codex\|agy\|dsh>` | 启动 stdio MCP 服务（由已注册的 Agent 自动拉起；亦支持远端 HTTP `/mcp`） |
 
-### MCP 工具清单（`starfane mcp`）
+### MCP 工具清单（`starfane mcp` 与 HTTP `/mcp`）
 
-已注册的 `claude`、`codex`、`agy` 会话可直接调用 10 个原生 MCP 工具：
+已注册的 `claude`、`codex`、`agy`、`dsh` 会话可直接调用 18 个原生 MCP 工具：
 
-- **`list_sessions`** — 查询活跃会话、窗格、模型、状态与流水线阶段
-- **`spawn_session`** — 在 `tmux` 中一键拉起交互式对等 Agent 会话（支持 `agent`、`model`、`effort`、`project_root`、`tmux_session`、`name`、`prompt`），返回 `session_id`、`pane_id`、`tmux_target`、`tmux_label`、`agent`、`model`、`effort` 与 `cwd`
-- **`create_handoff` / `read_inbox` / `ack_handoff`** — 跨 Agent 结构化交接与收件箱确认
+- **`list_sessions` / `list_hosts`** — 查询活跃会话、SSH/Peer/Bridge 节点、`[agents]` 路由策略与活跃 Mutagen 同步映射
+- **`session_files` / `read_session_file` / `session_git_diff`** — 跨本机与远端会话工作区的只读文件检索/grep、按行读取与 Git Diff 查看
+- **`spawn_session`** — 在本机或远端拉起交互式对等 Agent 会话（支持 `agent`、`host_id`、`model`、`effort`、`project_root`、`tmux_session`、`name`、`prompt`）
+- **`create_handoff` / `read_inbox` / `ack_handoff`** — 跨 Agent、跨主机结构化交接与收件箱确认
 - **`submit_review` / `submit_falsifier_verdict` / `submit_triage` / `report_milestone`** — 提交带证据核验的评审、证伪、快筛、计划、根因分析与终报
 - **`start_pipeline`** — 解析自然语言绑定并发起需人工确认的 Feature / Debug 工作流
+- **`memory_search` / `memory_save` / `memory_update` / `memory_forget`** — `starfane.db` 跨端中英文 FTS5 统一记忆检索与管理
 
 新增核心 Web / 联邦接口：`GET /api/hosts`、`POST /api/hosts/{id}/rename`、`GET /api/notifiers`、`POST /api/notifiers/mute`、`POST /api/notifiers/{id}/test`、跨主机转移（`POST /api/sessions/{id}/migrate/preflight`、`POST /api/sessions/{id}/migrate`、`GET /api/migrations`）、游标分页 `GET /api/sessions/{id}/transcript?limit=&before=&all=1`，以及全量滚动抓取 `GET /api/panes/{pane_id}/preview?lines=&before_line=&all=1`。Web 控制台同时提供「会话详情 -> 转移主机」向导，并通过单 Leader 多标签页 `BroadcastChannel` 共享 SSE 连接，彻底避免浏览器同源 6 连接挂死问题。
 
@@ -529,11 +544,11 @@ display_name = "Local"          # 运行期可通过 Web 弹窗或 POST /api/hos
 crates/
   starfane-proto      # 共享协议类型、HostRecord/HostId、状态机转换与 Schema（纯 serde）
   starfane-emit       # 纯 std Hook 热路径（<10ms）与离线 spool 落盘
-  starfane-adapters   # claude / codex / agy Hook 安装、事件归一化、L4 启动参数组装与 doctor 自检
-  starfane-tmux       # TerminalMux 抽象、tmux + Zellij（>= 0.44）后端、本机/SSH 执行层、7 重安全注入门禁与快照备份
+  starfane-adapters   # claude / codex / agy / dsh / custom 适配器、Hook 安装、事件归一化、L4 参数组装与 doctor
+  starfane-tmux       # TerminalMux 抽象、tmux + Zellij（>= 0.44）并存后端、本机/SSH 执行层、7 重安全注入门禁与快照备份
   starfane-evidence   # Review / Triage / RCA 的 G1/G2 确定性证据校验器
   starfane-binding    # 自然语言工作流阶段-模型绑定解析器
-  starfane-daemon     # tokio + axum 控制面守护进程（REST/SSE、AccessGate、NotifyRouter、多机 NodeProvider、对话遥测、MCP、飞书）
+  starfane-daemon     # tokio + axum 控制面守护进程（REST/SSE、AccessGate、NotifyRouter、im/ Slack+Discord WSS、NodeProvider、MCP、飞书）
 bin/starfane          # 单二进制 CLI 主入口
 tools/fake-agent      # 交互式 TUI 与 Hook 沙箱测试工具
 web/                  # 零构建内嵌 Web 控制台（原生 HTML/CSS + ES Modules）
@@ -561,24 +576,24 @@ cargo test -p starfane-tmux -- --include-ignored
 
 完整规划与优先级拆解见 [docs/roadmap.md](docs/roadmap.md)；当前阶段以**飞书话题群旗舰闭环与全平台统一话题模型演进**为开发主线。具体每项能力的实测分级详见顶部 [功能验证状态](#feature-verification-status)。
 
-### v0.1 – v0.3 Phase 1 — 控制面基线、多机联邦与飞书话题控制台 *(已实机验证核心能力)*
-- [x] BYO-`tmux` 实时窗格发现、7 重安全注入门禁、以及 `claude` / `codex` / `agy` 官方 Hook 与 stdio MCP（`starfane emit` `<10ms`）*（`Zellij 0.44+` 当前仅自动化测试覆盖）*
+### v0.1 – v0.3.2 已交付基线 — 控制面、四大原生 Agent、对称同步与飞书/Slack/Discord 双向闭环 *(核心能力已实机跑通)*
+- [x] BYO-`tmux` 与 `Zellij (0.44+)` 并存实时发现、7 重安全门禁、`claude` / `codex` / `agy` / `dsh` 官方 Hook 与 18 工具 stdio/HTTP MCP（`starfane emit` `<10ms`）、跨 Agent `/rewind` 及跨端全链路子会话静默 *（`Zellij` 仅自动化测试覆盖）*
 - [x] 单文件 SQLite WAL（`starfane.db`）存储与多机 `tmux` 重启保持（`starfane service install` `LaunchAgent` 与多机快照恢复已实机跑通；Linux `systemd --user` 未实机验证）
-- [x] 多机联邦（`[[nodes]]`）：免安装 SSH `ControlMaster` 增量日志镜像与熔断保护*（已实机跑通）*；对等 Peer `starfaned` 多端点切换与会话代理*（仅集成测试覆盖）*
-- [x] Web 控制台核心体验：全量对话/终端滚动、提问目录、休眠/唤醒、多选/Write-in 交互直答、每日/会话 Token 与缓存命中率、按需 **AGY** 账号额度查询（Claude/Codex 仅预留接口 Stub）、主题切换
-- [x] **飞书话题群「1 窗格 = 1 话题」控制面**：锚点状态卡原地 `patch` 更新（`/clear` 或重启续用原话题）、三档渐进式输出（`web` 模式*已实机跑通*；`doc` / `attachment` / `cards` *仅测试覆盖*），以及单聊独立兜底助手与 `@机器人`/卡片输入回复
+- [x] 多机联邦（`[[nodes]]`）：免安装 SSH `ControlMaster` + 对称 Mutagen 工作区双向同步（`[sync]`）*（已实机跑通）*；对等 Peer `starfaned` 多端点切换*（仅集成测试覆盖）*
+- [x] Web 控制台：工作区优先归组、全量对话 + 逐轮模型/档位标注、终端滚动历史、提问目录、休眠/唤醒 + `starfane-sessions` LRU 休眠与 `codex archive`、多选/Write-in 交互直答、每日/会话 Token 与缓存命中率、按需 **AGY / Codex（含重置券兑换）/ DSH** 额度查询，以及三态主题切换
+- [x] **飞书话题控制台 & Slack / Discord 双向网关**：飞书 Card 2.0 审批、`/snap` / `/stop` / `/suspend` / `/wake` / `/quota` / `/spawn`、单聊兜底与 Web 已读回执*（已实机跑通）*；**Slack Socket Mode** 与 **Discord Gateway v10** Forum/频道双向线程、按钮审批、指令、`silent = true` 隔离*（已实机跑通）*、入站图片/文件暂存转发*（自动化测试覆盖）*，以及单渠道/全局无限期静音*（已实机跑通）*
 
-### v0.3 Phase 2 — 移动审批深度闭环与 6 平台统一话题演进 *(当前主线)*
-- [x] **飞书交互审批、快捷控制与富媒体** — Card 2.0 权限确认/多选题/Write-in 回调、话题快捷指令（`/snap`、`/stop`、`/suspend`、`/wake`、`/quota`、`/spawn`）、Web 已读回执与未读转 Inbox 升级、图片/文件跨机暂存转发及 Web 诊断面板 *（已实机跑通）*
-- [ ] **全平台统一话题与超长策略对齐** — 将「锚点卡 + 三档输出 + 原地分页/附件」模型扩展并**实机接通** **QQ（OneBot v11）**、**企业微信**、**Telegram（Forum Topics）**、**Discord（Threads）** 与 **Slack（Channel Threads）** *（目前其余平台仅完成基础 Webhook/Bot API 代码与本地 Mock 单测，尚未实机验证）*
+### 剩余待办主线 — 其余 IM 双向补齐与 Claude 额度
+- [ ] **Slack / Discord 外发 `.md` 附件与原地翻页对齐** — 补齐超长输出的 `.md` 文件直传（Slack `files.uploadV2` / Discord multipart）与多页卡片原地翻页按钮
+- [ ] **Telegram、企业微信与 QQ（OneBot v11）双向话题控制** — 将其余 3 个通道从 Mock 单测平滑接入实机双向线程/话题、交互审批与附件转发
+- [ ] **Claude 账号额度按需查询** — 基于现有 `QuotaProvider` 接口接入 `Claude` 额度实现（`AGY`、`Codex`、`DSH` 均已实机接通）
 
-### v0.4 – v0.5+ — 跨机转移、编码效率、异构组网与扩展生态 *(大部分已交付)*
+### v0.4 – v0.5+ — 跨机转移、编码效率、异构组网与扩展生态 *(已交付)*
 - [x] **跨主机对话转移（Session Migration）** — 支持 Handoff 续聊与 Protobuf Wire Format 路径无损重编码迁移（`starfane migrate` + Web 向导，*仅单元/迁移测试覆盖*）
 - [x] **远程 SSH `Zellij (0.44+)` 纳管与 KDL 布局备份** — 远端 SSH `Zellij` 发现控制与本机 KDL 快照恢复（*仅自动化测试覆盖*）
-- [x] **Web 编码效率套件与移动端扫码配对** — 跨主机会话正文全局搜索（`⌘K`）、输入框 `@file` 路径自动补全、内置只读 Git Diff 视图与行内批注一键回传、本机/远端开发端口自动探测预览、以及纯 Rust QR SVG / 6 位短码一次性安全配对 *（已实机验证）*
+- [x] **Web 编码效率套件与移动端扫码配对** — 跨主机会话正文全局搜索（`⌘K`）、输入框 `@file` 路径自动补全、内置只读 Git Diff 视图与行内批注一键回传、本机/远端/云端开发端口自动探测预览、以及纯 Rust QR SVG / 6 位短码一次性安全配对 *（已实机验证）*
 - [x] **泛用远程打洞与远控软件传输生态适配** — `[web].presets` 扩展 **ZeroTier**、**WireGuard**、**Headscale**、**frp / Cloudflare Tunnel**（强制鉴权保护），内置只读组网探测面板（`/api/network/probe`）与 `kind = "bridge"` 远控/隧道桥接节点（适配 **ToDesk**、**向日葵**、**UU远程** 与 `cloudflared`）
 - [x] **Homebrew Tap 一键分发与外部 CLI 适配器协议** — 官方 `starlitxiling/tap/starfane` Formula 自动发布同步，以及零改代码的声明式 `[[custom_agents]]` / `adapters/*.toml` 扩展协议（内置 `aider` / `opencode` / `goose` / `qwen-code` 预设）
-- [ ] **Claude & Codex 额度查询接入** — 接入 `QuotaProvider` 后端实测实现
 
 ---
 
