@@ -102,7 +102,7 @@ Inspect and summarize (without modifying any files):
 Present these 6 choice groups cleanly (marking recommended defaults) and wait for me to reply with my selections or custom requirements:
 
 1. **Install Method**
-   - [A] Prebuilt GitHub Release binary (`v0.3.1` Recommended — macOS Apple Silicon/Intel & Linux x86_64/ARM64: https://github.com/starlitxiling/starfane/releases/latest)
+   - [A] Prebuilt GitHub Release binary (`v0.3.2` Recommended — macOS Apple Silicon/Intel & Linux x86_64/ARM64: https://github.com/starlitxiling/starfane/releases/latest)
    - [B] Install via Cargo (`cargo install starfane` from crates.io `v0.3.0`, or clone `main` & `cargo build --release --bin starfane`; ask permission before installing Rust 1.82+ if missing)
    - [C] Homebrew Tap (`brew install starlitxiling/tap/starfane` — macOS & Linux)
    - [Custom] Custom install prefix or `release-fast` local build
@@ -122,8 +122,8 @@ Present these 6 choice groups cleanly (marking recommended defaults) and wait fo
 4. **Notification & Mobile Interaction Channels** (single, multi-select combination like `1+2` / `1+7`, skip, or custom)
    - [0] None (zero outbound connections, completely silent default)
    - [1] Feishu / Lark [Live Verified] (Flagship two-way console: private Topic-Per-Pane group with live `patch` anchor cards, `@bot` / card-form replies, and P2P fallback assistant)
-   - [2] Slack [Unverified Live — mock tested] (Incoming Webhook or Bot Web API Block Kit)
-   - [3] Discord [Unverified Live — mock tested] (Rich Embed Webhook, optional Forum `thread_id`)
+   - [2] Slack [Live Verified] (Two-way Socket Mode Interactive Bot + Block Kit cards, or Incoming Webhook / Bot Web API)
+   - [3] Discord [Live Verified] (Two-way Gateway v10 Forum/Channel threads + interactive approvals, or Rich Embed Webhook)
    - [4] Telegram [Unverified Live — mock tested] (Bot API, optional Forum Topic `thread_id` & custom API base)
    - [5] WeCom / Enterprise WeChat [Unverified Live — mock tested] (Group Robot Webhook)
    - [6] QQ [Unverified Live — mock tested] (OneBot v11: NapCat / Lagrange / LLOneBot group/private)
@@ -229,7 +229,7 @@ Most coding-agent orchestrators wrap providers in one-shot headless `exec` / `-p
 
 #### 1. Install
 
-**Prebuilt Binaries (GitHub Releases — `v0.3.1`, Recommended)**:
+**Prebuilt Binaries (GitHub Releases — `v0.3.2`, Recommended)**:
 
 Download `starfane-<tag>-<target>.tar.gz` from [GitHub Releases](https://github.com/starlitxiling/starfane/releases/latest) (`aarch64-apple-darwin`, `x86_64-apple-darwin`, `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`):
 

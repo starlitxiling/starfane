@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v0.3.1; defaults to git ref name)"
+        description: "Release tag (e.g. v0.3.2; defaults to git ref name)"
         required: false
         type: string
 
@@ -126,6 +126,8 @@ jobs:
           Lightweight, single-binary Rust control plane and embedded Web console for coordinating **Claude Code**, **Codex CLI**, **Antigravity (`agy`)**, **DeepSeek Harness (`dsh`)**, custom external CLIs, and optional shell panes across `tmux`, `zellij` (0.44+), and federated remote hosts.
 
           ## Highlights
+          - **Bidirectional Slack Socket Mode & Discord Forum/Channel Gateway**: Full two-way Slack Socket Mode and Discord Gateway v10 threads (Forum auto-tags, interactive permission/question approvals, slash/thread commands, `silent = true` test isolation), plus indefinite per-channel/global notification disable ("Mute until manually re-enabled") in Web UI and IM.
+          - **Cross-Agent Subagent Silence & AGY Orchestrator Accuracy**: End-to-end subagent notification suppression across Claude, Codex, AGY, DSH, custom adapters, and federated hosts (OS process-tree safe folding, `nesting_depth` root resolution, parallel subagent permission holds), plus AGY Orchestrator status-bar parsing and per-turn model/effort attribution.
           - **Native 4th Agent (`dsh` / DeepSeek Harness)**: Interactive tmux ACP bridge (`starfane dsh-session`), permission preset selector (`read-only`, `workspace-write` default, `danger-full-access`), DeepSeek Platform wallet / `DEEPSEEK_API_KEY` on-demand quota inspector, and `.zstd` 35-day historical usage backfill.
           - **Symmetrical Cross-Host Workspace Sync & Host Probing**: Bidirectional Mutagen workspace sync across local Hub and SSH/Peer nodes, workspace-first sidebar grouping, per-host `available_agents` probing, cloud port detection, `/rewind`, and crisp SVG QR pairing.
           - **Zero Headless, BYO `tmux` & `zellij` (0.44+)**: Keeps long-lived interactive `claude`, `codex`, `agy`, `dsh`, custom external CLIs, and optional shell panes running in your terminal multiplexer via unified `TerminalMux`, attaching unobtrusively with official hooks and 14-tool stdio/HTTP MCP (`starfane emit` sub-10ms hot path + spool fallback).

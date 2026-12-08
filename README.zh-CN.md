@@ -103,7 +103,7 @@ Agent 会先**只读体检本机环境**，再像安装向导一样逐项**给�
 把体检结果列给我之后，按下面 6 项逐一给出选项（推荐项标出），等我回复编号或补充「自定义」需求后再动手：
 
 1. **安装方式**
-   - [A] 下载 GitHub Releases 预编译包（`v0.3.1` 推荐：支持 macOS Apple Silicon/Intel 与 Linux x86_64/ARM64：https://github.com/starlitxiling/starfane/releases/latest）
+   - [A] 下载 GitHub Releases 预编译包（`v0.3.2` 推荐：支持 macOS Apple Silicon/Intel 与 Linux x86_64/ARM64：https://github.com/starlitxiling/starfane/releases/latest）
    - [B] 通过 Cargo 安装或从 `main` 源码编译（`cargo install starfane` 或克隆后 `cargo build --release --bin starfane`；若无 Rust 1.82+ 先请求授权再装）
    - [C] Homebrew Tap 一键安装（`brew install starlitxiling/tap/starfane`，macOS / Linux 推荐）
    - [自定义] 例如自定义安装目录或使用 release-fast 本地构建
@@ -123,8 +123,8 @@ Agent 会先**只读体检本机环境**，再像安装向导一样逐项**给�
 4. **移动通知与交互渠道**（支持单选、多选组合如 `1+2` / `1+7`、或跳过）
    - [0] 暂不开启（默认零外联请求，最隐私轻量）
    - [1] 飞书 / Lark [已实机跑通]（旗舰双向控制面：私有话题群「1 窗格 = 1 话题」锚点卡原地更新 + @机器人/卡片输入回传 + 单聊独立兜底助手）
-   - [2] Slack [仅单测，未实机验证]（Incoming Webhook 或 Bot API Block Kit）
-   - [3] Discord [仅单测，未实机验证]（Webhook 富文本 Embed，支持绑定 Forum/子线程 thread_id）
+   - [2] Slack [已实机跑通]（Socket Mode 双向机器人与 Block Kit 交互卡片，或 Incoming Webhook / Bot API）
+   - [3] Discord [已实机跑通]（Gateway v10 Forum/频道双向线程与交互审批，或 Webhook 富文本 Embed）
    - [4] Telegram [仅单测，未实机验证]（Bot API，支持绑定群组论坛话题 thread_id 与反代）
    - [5] 企业微信 WeCom [仅单测，未实机验证]（群机器人 Markdown Webhook）
    - [6] QQ [仅单测，未实机验证]（OneBot v11：NapCat / Lagrange / LLOneBot 群聊/私聊）
@@ -228,7 +228,7 @@ Agent 会先**只读体检本机环境**，再像安装向导一样逐项**给�
 
 #### 1. 安装
 
-**预编译二进制包（GitHub Releases — `v0.3.1`，推荐）**：
+**预编译二进制包（GitHub Releases — `v0.3.2`，推荐）**：
 
 从 [GitHub Releases](https://github.com/starlitxiling/starfane/releases/latest) 下载对应架构的 `starfane-<tag>-<target>.tar.gz`（含 `aarch64-apple-darwin`、`x86_64-apple-darwin`、`x86_64-unknown-linux-gnu`、`aarch64-unknown-linux-gnu`）：
 
