@@ -120,7 +120,8 @@ fn normalize_claude(
         kind,
         confidence: Confidence::Exact,
         session_id: SessionId::new(session_id),
-        subagent_id: opt_nonempty_str(payload, "agent_id"),
+        subagent_id: opt_nonempty_str(payload, "agent_id")
+            .or_else(|| opt_nonempty_str(payload, "subagent_id")),
         pane: env.pane_id(),
         cwd: opt_nonempty_str(payload, "cwd"),
         model: opt_nonempty_str(payload, "model"),
@@ -138,6 +139,7 @@ fn normalize_codex(
     recv_ts_ms: u64,
 ) -> Result<NormalizedEvent, AdapterError> {
     let session_id = required_str(payload, "session_id", AgentKind::Codex)?;
+    let error = opt_nonempty_str(payload, "error");
 
     let kind = match event_name {
         "SessionStart" => EventKind::SessionStart,
@@ -145,7 +147,14 @@ fn normalize_codex(
         "PermissionRequest" => EventKind::NeedsPermission,
         "PreToolUse" => EventKind::ToolStart,
         "PostToolUse" => EventKind::ToolEnd,
-        "Stop" => EventKind::TurnComplete,
+        "Stop" => {
+            if error.is_some() {
+                EventKind::Error
+            } else {
+                EventKind::TurnComplete
+            }
+        }
+        "StopFailure" | "Error" => EventKind::Error,
         "Interrupt" => EventKind::Interrupted,
         "SessionEnd" => EventKind::SessionEnd,
         "SubagentStart" => EventKind::SubagentStart,
@@ -162,7 +171,7 @@ fn normalize_codex(
         termination_reason: None,
         fully_idle: None,
         continuation_active: None,
-        error: opt_nonempty_str(payload, "error"),
+        error,
         agent_type: opt_nonempty_str(payload, "agent_type"),
     };
 
@@ -175,7 +184,8 @@ fn normalize_codex(
         kind,
         confidence: Confidence::Exact,
         session_id: SessionId::new(session_id),
-        subagent_id: opt_nonempty_str(payload, "agent_id"),
+        subagent_id: opt_nonempty_str(payload, "agent_id")
+            .or_else(|| opt_nonempty_str(payload, "subagent_id")),
         pane: env.pane_id(),
         cwd: opt_nonempty_str(payload, "cwd"),
         model: opt_nonempty_str(payload, "model"),
@@ -193,6 +203,7 @@ fn normalize_dsh(
     recv_ts_ms: u64,
 ) -> Result<NormalizedEvent, AdapterError> {
     let session_id = required_str(payload, "session_id", AgentKind::Dsh)?;
+    let error = opt_nonempty_str(payload, "error");
 
     let kind = match event_name {
         "SessionStart" => EventKind::SessionStart,
@@ -200,7 +211,14 @@ fn normalize_dsh(
         "PermissionRequest" => EventKind::NeedsPermission,
         "PreToolUse" => EventKind::ToolStart,
         "PostToolUse" => EventKind::ToolEnd,
-        "Stop" => EventKind::TurnComplete,
+        "Stop" => {
+            if error.is_some() {
+                EventKind::Error
+            } else {
+                EventKind::TurnComplete
+            }
+        }
+        "StopFailure" | "Error" => EventKind::Error,
         "Interrupt" => EventKind::Interrupted,
         "SessionEnd" => EventKind::SessionEnd,
         "SubagentStart" => EventKind::SubagentStart,
@@ -219,7 +237,7 @@ fn normalize_dsh(
         termination_reason: None,
         fully_idle: None,
         continuation_active: None,
-        error: opt_nonempty_str(payload, "error"),
+        error,
         agent_type: opt_nonempty_str(payload, "agent_type"),
     };
 
@@ -232,7 +250,8 @@ fn normalize_dsh(
         kind,
         confidence: Confidence::Exact,
         session_id: SessionId::new(session_id),
-        subagent_id: opt_nonempty_str(payload, "agent_id"),
+        subagent_id: opt_nonempty_str(payload, "agent_id")
+            .or_else(|| opt_nonempty_str(payload, "subagent_id")),
         pane: env.pane_id(),
         cwd: opt_nonempty_str(payload, "cwd"),
         model: opt_nonempty_str(payload, "model"),

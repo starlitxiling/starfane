@@ -704,29 +704,43 @@ pub(crate) fn build_agy_catalog(
             .unwrap_or_default()
     };
 
+    let has_live_cli = !models.is_empty();
     if models.is_empty() {
         models = builtin_agy_models();
     }
 
-    // Merge any recent models (normalizing out effort suffixes so no duplicates appear).
-    let mut seen: HashSet<String> = models.iter().map(|m| m.id.to_ascii_lowercase()).collect();
-    for raw in recent {
-        if raw.contains("-tiered-") {
-            continue;
-        }
-        let (base, eff) = split_agy_id_effort(raw);
-        let key = base.to_ascii_lowercase();
-        if seen.insert(key) {
-            let mut effs = Vec::new();
-            if let Some(e) = eff {
-                effs.push(e.to_string());
+    // Only merge historical `cc-switch.db` entries when live `agy models` CLI was unavailable,
+    // and always filter internal workers / tiered aliases / dot-separated duplicates.
+    if !has_live_cli {
+        let mut seen: HashSet<String> = models.iter().map(|m| m.id.to_ascii_lowercase()).collect();
+        for raw in recent {
+            let clean = raw.trim();
+            if clean.is_empty()
+                || clean == "<synthetic>"
+                || clean == "gemini-flash-worker-agy"
+                || clean.contains("-tiered-")
+            {
+                continue;
             }
-            models.push(ModelOption {
-                id: base.to_string(),
-                label: base.to_string(),
-                efforts: effs,
-                speed_tiers: Vec::new(),
-            });
+            let normalized = match clean.to_ascii_lowercase().as_str() {
+                "claude-opus-5.5" => "claude-opus-5-5",
+                "claude-sonnet-5.5" => "claude-sonnet-5-5",
+                _ => clean,
+            };
+            let (base, eff) = split_agy_id_effort(normalized);
+            let key = base.to_ascii_lowercase();
+            if seen.insert(key) {
+                let mut effs = Vec::new();
+                if let Some(e) = eff {
+                    effs.push(e.to_string());
+                }
+                models.push(ModelOption {
+                    id: base.to_string(),
+                    label: base.to_string(),
+                    efforts: effs,
+                    speed_tiers: Vec::new(),
+                });
+            }
         }
     }
 
@@ -915,10 +929,21 @@ gpt-oss-120b-medium\tGPT-OSS 120B (Medium)
         assert_eq!(luna.speed_tiers, vec!["fast"]);
         assert!(!cx_cached.models.iter().any(|m| m.id == "gpt-reserve"));
 
-        // Non-existent agy binary falls back cleanly to built-in aggregated catalog.
-        let ag = build_agy_catalog(Some(&dir), "/nonexistent/agy", &[]);
+        // Non-existent agy binary falls back cleanly to built-in aggregated catalog while
+        // filtering synthetic/worker IDs and deduplicating dot-versioned Claude aliases.
+        let ag = build_agy_catalog(
+            Some(&dir),
+            "/nonexistent/agy",
+            &[
+                "gemini-flash-worker-agy".into(),
+                "<synthetic>".into(),
+                "claude-opus-5.5".into(),
+            ],
+        );
         assert_eq!(ag.default, "gemini-4-neon");
         assert_eq!(ag.default_effort, "medium");
+        assert!(!ag.models.iter().any(|m| m.id == "gemini-flash-worker-agy"));
+        assert!(!ag.models.iter().any(|m| m.id == "claude-opus-5.5"));
         let orch = ag
             .models
             .iter()

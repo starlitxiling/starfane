@@ -1529,6 +1529,7 @@ fn agents_config_from_policy_map(
         codex: to_policy("codex"),
         agy: to_policy("agy"),
         dsh: to_policy("dsh"),
+        ..Default::default()
     }
 }
 

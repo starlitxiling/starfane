@@ -95,11 +95,13 @@
  .mute-ch-list{display:flex;flex-direction:column;gap:6px;max-height:218px;overflow-y:auto;padding-right:2px}
  .mute-ch-item{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:7px 10px;border-radius:var(--r-md);background:var(--bg-subtle);border:1px solid var(--border);transition:background var(--ease),border-color var(--ease)}
  .mute-ch-item.is-muted{background:rgba(186,120,20,0.065);border-color:rgba(186,120,20,0.24)}
+ .mute-ch-item.is-disabled{background:var(--bg-recessed);border-color:var(--border-strong);opacity:0.92}
  .mute-ch-main{display:flex;flex-direction:column;gap:2px;min-width:0;flex:1}
  .mute-ch-top{display:flex;align-items:center;gap:6px;min-width:0}
  .mute-ch-id{font:600 12.5px/1.25 var(--mono);color:var(--ink);min-width:0}
  .mute-ch-state{font-size:11.5px;line-height:1.3;color:var(--muted);padding-left:12px}
  .mute-ch-item.is-muted .mute-ch-state{color:var(--amber);font-weight:500}
+ .mute-ch-item.is-disabled .mute-ch-state{color:var(--ink-2);font-weight:500}
  .mute-ch-acts{display:inline-flex;align-items:center;gap:4px;flex-shrink:0}
  .tag.mute-kind{font-size:10.5px;line-height:16px;padding:1px 6px;font-weight:600;flex-shrink:0}
  .tag.mute-kind-feishu{background:rgba(47,95,208,0.11);color:#2652B8}
@@ -112,11 +114,15 @@
  .tag.mute-kind-macos{background:rgba(94,98,112,0.13);color:var(--shell)}
  .btn.mute-ch-unmute{padding:4px 7px;font-size:11.5px;color:#2B4D74}
  .btn.mute-ch-unmute:hover:not(:disabled){background:rgba(53,92,138,0.1);color:#17304D}
+ .btn.mute-ch-disable{padding:4px 7px;font-size:11.5px;color:var(--muted)}
+ .btn.mute-ch-disable:hover:not(:disabled){background:rgba(180,56,56,0.09);color:var(--red)}
  .btn.mute-ch-test{padding:4px 8px;font-size:11.5px}
  select.inp.mute-target{width:100%;min-width:0;height:32px;padding:4px 10px}
  .mute-presets{display:flex;flex-wrap:wrap;gap:6px}
  .mute-preset{border:1px solid var(--border);background:var(--bg-subtle);color:var(--ink-2);font:500 12px/1 var(--font);padding:6px 10px;border-radius:var(--r-pill);cursor:pointer;transition:background var(--ease),border-color var(--ease),color var(--ease)}
  .mute-preset:hover:not(:disabled){background:var(--bg-recessed);border-color:var(--border-strong);color:var(--ink)}
+ .mute-preset.mute-preset-indef{border-style:dashed;border-color:var(--border-strong);color:var(--ink)}
+ .mute-preset.mute-preset-indef:hover:not(:disabled){background:rgba(180,56,56,0.08);border-color:rgba(180,56,56,0.34);color:var(--red)}
  .mute-preset:disabled{opacity:0.45;cursor:not-allowed}
  .mute-row{display:flex;align-items:center;gap:6px}
  .mute-row .inp.sm{height:30px}
@@ -443,7 +449,7 @@
  .ws-chat-head{flex-shrink:0;min-height:56px;height:auto;padding:8px 16px;background:var(--surface);border-bottom:1px solid var(--border);display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap}
  .ws-head-left{display:flex;align-items:center;gap:7px;min-width:140px;flex:1 1 auto}
  .ws-head-title{font-size:16px;font-weight:650;letter-spacing:-0.015em;color:var(--ink);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:64px}
- .ws-model-pill{display:block;max-width:145px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--ink-2)}
+ .ws-model-pill{display:block;max-width:340px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--ink-2)}
  .ws-head-right{display:flex;align-items:center;gap:8px;flex-shrink:0;flex-wrap:wrap;max-width:100%}
  .ws-telemetry{display:inline-flex;align-items:center;gap:6px;font:500 12px/1 var(--mono);color:var(--ink-2);font-variant-numeric:tabular-nums;white-space:nowrap}
  .ws-tel-pill{display:inline-flex;align-items:center;gap:5px;padding:4px 8px;border-radius:var(--r-pill);background:var(--bg-subtle);border:1px solid var(--border)}
@@ -1230,7 +1236,7 @@
   .mute-row .inp.sm,select.inp.mute-target{height:auto;min-height:40px;padding:8px 10px}
   .mute-row .mute-num{width:84px;flex:0 0 84px}
   .mute-row .mute-unit{width:84px;min-width:84px;flex:0 0 84px}
-  .btn.mute-ch-unmute,.btn.mute-ch-test{min-height:36px;padding:6px 10px;font-size:12.5px}
+  .btn.mute-ch-unmute,.btn.mute-ch-disable,.btn.mute-ch-test{min-height:36px;padding:6px 10px;font-size:12.5px}
   .btn.feishu-diag-refresh{min-height:30px;padding:4px 10px;font-size:12px}
   .feishu-diag-summary{min-height:28px}
   .ws-new-desk{display:none}
@@ -1452,12 +1458,16 @@
  :root[data-theme="dark"] .btn.mute-pill-muted:hover:not(:disabled),:root[data-theme="dark"] .btn.mute-pill-partial:hover:not(:disabled),:root[data-theme="dark"] .btn.on.mute-pill-muted:hover:not(:disabled),:root[data-theme="dark"] .btn.on.mute-pill-partial:hover:not(:disabled){background:rgba(245,176,65,0.22);border-color:rgba(245,176,65,0.48)}
  :root[data-theme="dark"] .mute-status{border-color:rgba(245,176,65,0.28)}
  :root[data-theme="dark"] .mute-ch-item.is-muted{background:rgba(245,176,65,0.09);border-color:rgba(245,176,65,0.28)}
+ :root[data-theme="dark"] .mute-ch-item.is-disabled{background:rgba(255,252,245,0.04);border-color:rgba(255,252,245,0.16)}
  :root[data-theme="dark"] .tag.mute-kind-feishu{background:rgba(107,158,255,0.16);color:#8BB5FF}
  :root[data-theme="dark"] .tag.mute-kind-telegram{background:rgba(76,184,235,0.16);color:#7AD0F5}
  :root[data-theme="dark"] .tag.mute-kind-discord{background:rgba(138,148,255,0.18);color:#A8B0FF}
  :root[data-theme="dark"] .tag.mute-kind-qq{background:rgba(66,196,230,0.16);color:#6FD6F0}
  :root[data-theme="dark"] .btn.mute-ch-unmute{color:#8CB8EA}
  :root[data-theme="dark"] .btn.mute-ch-unmute:hover:not(:disabled){background:rgba(123,162,255,0.14);color:#B8D4F5}
+ :root[data-theme="dark"] .btn.mute-ch-disable{color:var(--muted)}
+ :root[data-theme="dark"] .btn.mute-ch-disable:hover:not(:disabled){background:rgba(248,113,113,0.14);color:#FCA5A5}
+ :root[data-theme="dark"] .mute-preset.mute-preset-indef:hover:not(:disabled){background:rgba(248,113,113,0.14);border-color:rgba(248,113,113,0.36);color:#FCA5A5}
  :root[data-theme="dark"] .feishu-diag-pill.is-ok{border-color:rgba(74,222,128,0.28);color:#6EE79E}
  :root[data-theme="dark"] .feishu-diag-pill.is-warn{border-color:rgba(245,176,65,0.28);color:#F7C266}
  :root[data-theme="dark"] .feishu-diag-pill.is-err{border-color:rgba(248,113,113,0.30);color:#FCA5A5}

@@ -296,6 +296,7 @@ pub fn router(core: Core) -> Router {
         .route("/api/notifiers", get(list_notifiers))
         .route("/api/notifiers/mute", post(notifiers_mute))
         .route("/api/notifiers/{id}/test", post(test_notifier))
+        .route("/api/notifiers/{id}/bind", post(bind_notifier_session))
         .route("/api/sync", get(list_syncs).post(create_sync))
         .route("/api/sync/{id}/pause", post(pause_sync))
         .route("/api/sync/{id}/resume", post(resume_sync))
@@ -2760,7 +2761,33 @@ async fn test_notifier(State(core): State<Core>, Path(id): Path<String>, body: B
                 .handle(DaemonCommand::FeishuTest { text: b.text })
                 .await;
         }
+        if core.notify_router().is_interactive(&id) {
+            let res = core.test_im_notifier(&id, &b.text).await?;
+            return Ok(serde_json::json!({
+                "id": id,
+                "interactive": true,
+                "result": res,
+            }));
+        }
         Err(ApiError::not_found(format!("unknown notifier {id}")))
+    };
+    respond(r.await)
+}
+
+#[derive(Deserialize)]
+struct BindNotifierBody {
+    session: String,
+}
+
+async fn bind_notifier_session(
+    State(core): State<Core>,
+    Path(id): Path<String>,
+    body: Bytes,
+) -> Response {
+    let r = async {
+        let b: BindNotifierBody = parse_body(&body)?;
+        let target = core.bind_session_to_im(&id, &b.session)?;
+        serde_json::to_value(target).map_err(|e| ApiError::internal(e.to_string()))
     };
     respond(r.await)
 }
@@ -2777,13 +2804,19 @@ struct MuteBody {
     minutes: Option<u64>,
     #[serde(default)]
     until_ms: Option<i64>,
+    #[serde(default)]
+    indefinite: bool,
 }
 
 fn resolve_mute_until(
     minutes: Option<u64>,
     until_ms: Option<i64>,
+    indefinite: bool,
     now_ms: u64,
 ) -> Result<Option<u64>, ApiError> {
+    if indefinite {
+        return Ok(Some(crate::notify::INDEFINITE_MUTE_UNTIL_MS));
+    }
     if let Some(raw_ts) = until_ms {
         if raw_ts == 0 {
             return Ok(None);
@@ -2818,7 +2851,7 @@ async fn notifiers_mute(State(core): State<Core>, body: Bytes) -> Response {
     let r = (|| {
         let b: MuteBody = parse_body(&body)?;
         let now_ms = id::now_ms();
-        let until = resolve_mute_until(b.minutes, b.until_ms, now_ms)?;
+        let until = resolve_mute_until(b.minutes, b.until_ms, b.indefinite, now_ms)?;
         let raw_target = b.target.as_deref().map(str::trim).unwrap_or("all");
         let target_label = if raw_target.is_empty() || raw_target.eq_ignore_ascii_case("all") {
             let _ = core.set_global_mute(until);
@@ -2834,6 +2867,7 @@ async fn notifiers_mute(State(core): State<Core>, body: Bytes) -> Response {
                 "target": target_label,
                 "minutes": b.minutes,
                 "until_ms": until,
+                "indefinite": b.indefinite,
             }),
         );
         let snap = core.mute_snapshot();
@@ -2859,11 +2893,11 @@ async fn feishu_mute(State(core): State<Core>, body: Bytes) -> Response {
     let r = (|| {
         let b: MuteBody = parse_body(&body)?;
         let now_ms = id::now_ms();
-        let until = resolve_mute_until(b.minutes, b.until_ms, now_ms)?;
+        let until = resolve_mute_until(b.minutes, b.until_ms, b.indefinite, now_ms)?;
         let snap = core.set_global_mute(until);
         core.audit(
             "web",
-            serde_json::json!({"mute_minutes": b.minutes, "until_ms": until}),
+            serde_json::json!({"mute_minutes": b.minutes, "until_ms": until, "indefinite": b.indefinite}),
         );
         Ok(serde_json::json!({
             "feishu_muted_until_ms": until,
@@ -3365,28 +3399,34 @@ mod tests {
     #[test]
     fn custom_feishu_mute_validation() {
         let now = 1_700_000_000_000u64;
-        assert_eq!(resolve_mute_until(Some(0), None, now).unwrap(), None);
+        assert_eq!(resolve_mute_until(Some(0), None, false, now).unwrap(), None);
         assert_eq!(
-            resolve_mute_until(Some(45), None, now).unwrap(),
+            resolve_mute_until(Some(45), None, false, now).unwrap(),
             Some(now + 45 * 60_000)
         );
         assert_eq!(
-            resolve_mute_until(Some(MAX_MUTE_MINUTES), None, now).unwrap(),
+            resolve_mute_until(Some(MAX_MUTE_MINUTES), None, false, now).unwrap(),
             Some(now + MAX_MUTE_MS)
         );
-        assert!(resolve_mute_until(Some(MAX_MUTE_MINUTES + 1), None, now).is_err());
+        assert!(resolve_mute_until(Some(MAX_MUTE_MINUTES + 1), None, false, now).is_err());
 
         let future = now + 3_600_000;
         assert_eq!(
-            resolve_mute_until(None, Some(future as i64), now).unwrap(),
+            resolve_mute_until(None, Some(future as i64), false, now).unwrap(),
             Some(future)
         );
-        assert_eq!(resolve_mute_until(None, Some(0), now).unwrap(), None);
-        assert!(resolve_mute_until(None, Some(-1), now).is_err());
-        assert!(resolve_mute_until(None, Some(now as i64), now).is_err());
-        assert!(resolve_mute_until(None, Some((now - 1) as i64), now).is_err());
-        assert!(resolve_mute_until(None, Some((now + MAX_MUTE_MS + 1) as i64), now).is_err());
-        assert!(resolve_mute_until(None, None, now).is_err());
+        assert_eq!(resolve_mute_until(None, Some(0), false, now).unwrap(), None);
+        assert!(resolve_mute_until(None, Some(-1), false, now).is_err());
+        assert!(resolve_mute_until(None, Some(now as i64), false, now).is_err());
+        assert!(resolve_mute_until(None, Some((now - 1) as i64), false, now).is_err());
+        assert!(
+            resolve_mute_until(None, Some((now + MAX_MUTE_MS + 1) as i64), false, now).is_err()
+        );
+        assert!(resolve_mute_until(None, None, false, now).is_err());
+        assert_eq!(
+            resolve_mute_until(None, None, true, now).unwrap(),
+            Some(crate::notify::INDEFINITE_MUTE_UNTIL_MS)
+        );
     }
 
     #[tokio::test]

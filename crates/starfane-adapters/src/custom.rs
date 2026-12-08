@@ -114,6 +114,9 @@ pub struct CustomAgentSpec {
     /// Dot-path JSON extractor for model name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_field: Option<String>,
+    /// Dot-path JSON extractor for subagent ID (defaults to `"agent_id|subagent_id"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subagent_id_field: Option<String>,
     /// Optional default model ID surfaced in Web UI `+ 新建交互会话`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_model: Option<String>,
@@ -152,6 +155,7 @@ impl Default for CustomAgentSpec {
             error_field: None,
             transcript_path_field: None,
             model_field: None,
+            subagent_id_field: None,
             default_model: None,
             models: Vec::new(),
             default_host: None,
@@ -195,6 +199,11 @@ pub fn default_custom_event_map() -> BTreeMap<String, EventKind> {
         ("SessionEnd".into(), EventKind::SessionEnd),
         ("session_end".into(), EventKind::SessionEnd),
         ("session.deleted".into(), EventKind::SessionEnd),
+        ("SubagentStart".into(), EventKind::SubagentStart),
+        ("subagent_start".into(), EventKind::SubagentStart),
+        ("SubagentStop".into(), EventKind::SubagentEnd),
+        ("subagent_stop".into(), EventKind::SubagentEnd),
+        ("TeammateIdle".into(), EventKind::SubagentEnd),
     ])
 }
 
@@ -229,6 +238,7 @@ pub fn preset_custom_agent(preset_name: &str) -> Result<CustomAgentSpec, String>
             error_field: Some("error|error_message".into()),
             transcript_path_field: Some("transcript_path|chat_history_file".into()),
             model_field: Some("model".into()),
+            subagent_id_field: Some("agent_id|subagent_id".into()),
             default_model: None,
             models: Vec::new(),
             default_host: None,
@@ -258,6 +268,7 @@ pub fn preset_custom_agent(preset_name: &str) -> Result<CustomAgentSpec, String>
             error_field: Some("error|properties.error.message|properties.error".into()),
             transcript_path_field: Some("transcript_path".into()),
             model_field: Some("model|properties.model".into()),
+            subagent_id_field: Some("agent_id|subagent_id".into()),
             default_model: None,
             models: Vec::new(),
             default_host: None,
@@ -290,6 +301,7 @@ pub fn preset_custom_agent(preset_name: &str) -> Result<CustomAgentSpec, String>
             error_field: Some("error".into()),
             transcript_path_field: Some("transcript_path|session_file".into()),
             model_field: Some("model|provider_model".into()),
+            subagent_id_field: Some("agent_id|subagent_id".into()),
             default_model: None,
             models: Vec::new(),
             default_host: None,
@@ -317,6 +329,7 @@ pub fn preset_custom_agent(preset_name: &str) -> Result<CustomAgentSpec, String>
             error_field: Some("error".into()),
             transcript_path_field: Some("transcript_path|transcriptPath".into()),
             model_field: Some("model|modelName".into()),
+            subagent_id_field: Some("agent_id|subagent_id".into()),
             default_model: None,
             models: Vec::new(),
             default_host: None,
@@ -422,6 +435,9 @@ impl CustomAgentSpec {
             if let Some(f) = clean_opt(&self.model_field) {
                 base.model_field = Some(f);
             }
+            if let Some(f) = clean_opt(&self.subagent_id_field) {
+                base.subagent_id_field = Some(f);
+            }
             base.default_model = clean_opt(&self.default_model);
             base.models = self
                 .models
@@ -485,6 +501,8 @@ impl CustomAgentSpec {
                 transcript_path_field: clean_opt(&self.transcript_path_field)
                     .or_else(|| Some("transcript_path".into())),
                 model_field: clean_opt(&self.model_field).or_else(|| Some("model".into())),
+                subagent_id_field: clean_opt(&self.subagent_id_field)
+                    .or_else(|| Some("agent_id|subagent_id".into())),
                 default_model: clean_opt(&self.default_model),
                 models: self
                     .models
@@ -1068,6 +1086,12 @@ pub fn normalize_custom_hook(
     let tool_name = extract_json_dot_path(payload, "tool_name|tool.name");
     let tool_summary = extract_json_dot_path(payload, "tool_input.command|tool_input.file_path")
         .map(|s| truncate_chars(&s, MAX_TOOL_SUMMARY_CHARS));
+    let subagent_id = spec
+        .subagent_id_field
+        .as_deref()
+        .or(Some("agent_id|subagent_id"))
+        .and_then(|f| extract_json_dot_path(payload, f));
+    let agent_type = extract_json_dot_path(payload, "agent_type|subagent_type");
 
     Ok(NormalizedEvent {
         v: PROTO_VERSION,
@@ -1078,7 +1102,7 @@ pub fn normalize_custom_hook(
         kind,
         confidence: Confidence::Exact,
         session_id: SessionId::new(session_id),
-        subagent_id: None,
+        subagent_id,
         pane: env.pane_id(),
         cwd,
         model,
@@ -1094,7 +1118,7 @@ pub fn normalize_custom_hook(
             fully_idle: None,
             continuation_active: None,
             error,
-            agent_type: None,
+            agent_type,
         },
     })
 }
@@ -1512,5 +1536,80 @@ preset = "goose"
             Some("deepseek/deepseek-chat")
         );
         assert_eq!(loaded[1].id, "goose");
+    }
+
+    #[test]
+    fn custom_adapter_extracts_subagent_id_agent_type_and_lifecycle_events() {
+        let bare = CustomAgentSpec {
+            id: "mycli".into(),
+            ..CustomAgentSpec::default()
+        }
+        .resolved()
+        .unwrap();
+        let req_start = EmitRequest {
+            v: PROTO_VERSION,
+            agent: AgentKind::Claude,
+            custom_agent: Some("mycli".into()),
+            hook_event: Some("SubagentStart".into()),
+            payload: json!({
+                "session_id": "root-1",
+                "agent_id": "worker-9",
+                "agent_type": "Explore"
+            }),
+            env: EnvCtx::default(),
+            recv_ts_ms: 1_700_000_000_000,
+        };
+        let ev_start =
+            normalize_request_with_custom(&req_start, std::slice::from_ref(&bare)).unwrap();
+        assert_eq!(ev_start.kind, EventKind::SubagentStart);
+        assert_eq!(ev_start.subagent_id.as_deref(), Some("worker-9"));
+        assert_eq!(ev_start.detail.agent_type.as_deref(), Some("Explore"));
+
+        let req_stop = EmitRequest {
+            hook_event: Some("SubagentStop".into()),
+            payload: json!({
+                "session_id": "root-1",
+                "subagent_id": "worker-9",
+                "subagent_type": "reviewer"
+            }),
+            ..req_start
+        };
+        let ev_stop =
+            normalize_request_with_custom(&req_stop, std::slice::from_ref(&bare)).unwrap();
+        assert_eq!(ev_stop.kind, EventKind::SubagentEnd);
+        assert_eq!(ev_stop.subagent_id.as_deref(), Some("worker-9"));
+        assert_eq!(ev_stop.detail.agent_type.as_deref(), Some("reviewer"));
+
+        let custom_field = CustomAgentSpec {
+            id: "opencode".into(),
+            preset: Some("opencode".into()),
+            subagent_id_field: Some("meta.child_id".into()),
+            ..CustomAgentSpec::default()
+        }
+        .resolved()
+        .unwrap();
+        assert_eq!(
+            custom_field.subagent_id_field.as_deref(),
+            Some("meta.child_id")
+        );
+        let ev_custom = normalize_request_with_custom(
+            &EmitRequest {
+                v: PROTO_VERSION,
+                agent: AgentKind::Claude,
+                custom_agent: Some("opencode".into()),
+                hook_event: Some("session.error".into()),
+                payload: json!({
+                    "session_id": "root-oc",
+                    "meta": { "child_id": "sub-oc-2" },
+                    "error": "boom"
+                }),
+                env: EnvCtx::default(),
+                recv_ts_ms: 1_700_000_000_001,
+            },
+            &[custom_field],
+        )
+        .unwrap();
+        assert_eq!(ev_custom.kind, EventKind::Error);
+        assert_eq!(ev_custom.subagent_id.as_deref(), Some("sub-oc-2"));
     }
 }

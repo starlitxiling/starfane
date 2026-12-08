@@ -519,3 +519,41 @@ fn missing_session_field_returns_missing_field_error() {
         }
     ));
 }
+
+#[test]
+fn dsh_and_codex_stop_failure_and_stop_with_error_normalize_to_error() {
+    let env = EnvCtx::default();
+    for agent in [AgentKind::Dsh, AgentKind::Codex] {
+        let stop_fail = normalize_hook(
+            agent,
+            "StopFailure",
+            &json!({ "session_id": "s-1", "error": "ACP disconnected" }),
+            &env,
+            10,
+        )
+        .unwrap();
+        assert_eq!(stop_fail.kind, EventKind::Error);
+        assert_eq!(stop_fail.detail.error.as_deref(), Some("ACP disconnected"));
+
+        let stop_with_err = normalize_hook(
+            agent,
+            "Stop",
+            &json!({ "session_id": "s-1", "error": "503 unavailable", "subagent_id": "sub-1" }),
+            &env,
+            11,
+        )
+        .unwrap();
+        assert_eq!(stop_with_err.kind, EventKind::Error);
+        assert_eq!(stop_with_err.subagent_id.as_deref(), Some("sub-1"));
+
+        let clean_stop = normalize_hook(
+            agent,
+            "Stop",
+            &json!({ "session_id": "s-1", "last_assistant_message": "done" }),
+            &env,
+            12,
+        )
+        .unwrap();
+        assert_eq!(clean_stop.kind, EventKind::TurnComplete);
+    }
+}

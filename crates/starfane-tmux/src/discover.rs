@@ -453,6 +453,177 @@ pub fn classify_panes_with_git_lookup(
     classify_panes_with_custom(panes, ps_output, opts, resolve_local_git, &[])
 }
 
+/// Process-tree ownership & hook ancestry snapshot inside one tmux pane.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct HookPaneProcessContext {
+    pub owner_agent: Option<AgentKind>,
+    pub owner_custom_agent: Option<String>,
+    pub owner_pid: Option<u32>,
+    pub hook_is_descendant_of_pane: bool,
+    pub hook_agent_pid: Option<u32>,
+    pub hook_is_non_interactive_subcli: bool,
+}
+
+fn is_non_interactive_subcli(args: &str) -> bool {
+    let words = unquote_shell_words(args);
+    let Some(agent) = classify_cmdline(args) else {
+        return false;
+    };
+    let first_base = words
+        .first()
+        .and_then(|s| s.rsplit('/').next())
+        .unwrap_or("");
+    let skip_first = if first_base.eq_ignore_ascii_case("node") {
+        2
+    } else {
+        1
+    };
+    let rest = words.get(skip_first..).unwrap_or(&[]);
+    match agent {
+        AgentKind::Codex => {
+            let mut expect_val = false;
+            for tok in rest {
+                if tok == "--" {
+                    break;
+                }
+                if expect_val {
+                    expect_val = false;
+                    continue;
+                }
+                if matches!(
+                    tok.as_str(),
+                    "-m" | "--model"
+                        | "-c"
+                        | "--config"
+                        | "-C"
+                        | "--cd"
+                        | "-p"
+                        | "--profile"
+                        | "-s"
+                        | "--sandbox"
+                        | "-a"
+                        | "--ask-for-approval"
+                        | "--add-dir"
+                        | "--image"
+                ) {
+                    expect_val = true;
+                    continue;
+                }
+                if tok.starts_with('-') {
+                    continue;
+                }
+                return tok == "exec";
+            }
+            false
+        }
+        AgentKind::Claude => {
+            for tok in rest {
+                if tok == "--" {
+                    break;
+                }
+                if tok == "-p" || tok == "--print" {
+                    return true;
+                }
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+/// Pure `ps` inspector correlating a pane's shallow owner CLI with `hook_ppid` ancestry.
+pub fn inspect_hook_pane_process_from_ps(
+    pane: &PaneInfo,
+    hook_ppid: u32,
+    ps_output: &str,
+    custom_agents: &[CustomProcessMatcher],
+) -> HookPaneProcessContext {
+    let mut by_pid: HashMap<u32, String> = HashMap::new();
+    let mut ppid_of: HashMap<u32, u32> = HashMap::new();
+    let mut children: HashMap<u32, Vec<u32>> = HashMap::new();
+
+    for line in ps_output.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let mut parts = trimmed.split_whitespace();
+        let Some(pid) = parts.next().and_then(|s| s.parse::<u32>().ok()) else {
+            continue;
+        };
+        let Some(ppid) = parts.next().and_then(|s| s.parse::<u32>().ok()) else {
+            continue;
+        };
+        let rest = after_two_tokens(trimmed);
+        by_pid.insert(pid, rest.to_string());
+        ppid_of.insert(pid, ppid);
+        children.entry(ppid).or_default().push(pid);
+    }
+
+    let mut ctx = HookPaneProcessContext::default();
+    if let Some(det) = detect_pane_agent(pane, &by_pid, &children, custom_agents) {
+        if !det.suspended_waiter && det.pid.is_some() {
+            ctx.owner_agent = Some(det.agent);
+            ctx.owner_custom_agent = det.custom_agent;
+            ctx.owner_pid = det.pid;
+        }
+    }
+
+    let mut cur = hook_ppid;
+    let mut visited = Vec::with_capacity(24);
+    for _ in 0..24 {
+        if cur <= 1 || visited.contains(&cur) {
+            break;
+        }
+        visited.push(cur);
+        if pane.pane_pid > 0 && cur == pane.pane_pid {
+            ctx.hook_is_descendant_of_pane = true;
+        }
+        if ctx.hook_agent_pid.is_none() {
+            if let Some(args) = by_pid.get(&cur) {
+                if !is_starfane_waiter_cmdline(args) {
+                    let is_builtin = classify_cmdline(args).is_some();
+                    let is_custom = !is_builtin
+                        && !custom_agents.is_empty()
+                        && classify_custom_words(&unquote_shell_words(args), custom_agents)
+                            .is_some();
+                    if is_builtin || is_custom {
+                        ctx.hook_agent_pid = Some(cur);
+                        ctx.hook_is_non_interactive_subcli = is_non_interactive_subcli(args);
+                    }
+                }
+            }
+        }
+        let Some(&next) = ppid_of.get(&cur) else {
+            break;
+        };
+        cur = next;
+    }
+
+    ctx
+}
+
+/// Inspect local OS process ownership and hook ancestry for one live tmux pane.
+pub fn inspect_hook_pane_process(
+    pane: &PaneInfo,
+    hook_ppid: u32,
+    custom_agents: &[CustomProcessMatcher],
+) -> HookPaneProcessContext {
+    let Ok(out) = std::process::Command::new("ps")
+        .args(["-eo", "pid=,ppid=,args="])
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+    else {
+        return HookPaneProcessContext::default();
+    };
+    if !out.status.success() {
+        return HookPaneProcessContext::default();
+    }
+    let ps_output = String::from_utf8_lossy(&out.stdout);
+    inspect_hook_pane_process_from_ps(pane, hook_ppid, &ps_output, custom_agents)
+}
+
 /// Pure classifier combining `list-panes` rows with `ps` output and declarative custom CLI matchers.
 pub fn classify_panes_with_custom(
     panes: &[PaneInfo],
@@ -1429,5 +1600,65 @@ mod tests {
         assert!(capped.len() <= MAX_CAPTURE_BYTES);
         assert!(capped.len() > MAX_CAPTURE_BYTES - 16);
         assert!(capped.ends_with('中'));
+    }
+
+    #[test]
+    fn inspects_hook_pane_process_ownership_nested_subcli_new_and_detached() {
+        let pane_agy = mk_pane("%12", "learning", 6, 0, 1000, "agy", "/tmp/work");
+        let pane_claude = mk_pane("%20", "work", 1, 0, 2000, "claude", "/tmp/work");
+        let pane_waiter = mk_pane("%30", "work", 2, 0, 3000, "sh", "/tmp/work");
+        let ps = "\
+1000    1 /bin/zsh
+1010 1000 /Users/wujie/.local/bin/agy --model gemini-4-neon-xhigh
+1020 1010 /bin/zsh -lc codex exec --skip-git-repo-check -m gpt-6.2-sol 'review'
+1021 1020 /Users/wujie/.nvm/bin/codex exec --skip-git-repo-check -m gpt-6.2-sol review
+1022 1021 /Users/wujie/.local/bin/starfane emit --agent codex --event Stop
+2000    1 /bin/zsh
+2010 2000 claude --dangerously-skip-permissions
+2020 2010 /bin/sh -c claude -p 'check bug'
+2021 2020 claude -p check bug
+2022 2021 /Users/wujie/.local/bin/starfane emit --agent claude --event Stop
+2011 2010 /Users/wujie/.local/bin/starfane emit --agent claude --event SessionStart
+3000    1 /bin/sh -lc printf '\\n[starfane] %s 会话已休眠 (ID: %s)\\n> ' 'AGY' 'abc12345'; while IFS= read -r _sf_key; do case \"$_sf_key\" in s|S) exec \"${SHELL:-/bin/sh}\" -l ;; *) exec 'agy' '--resume' 'abc12345' ;; esac; done
+9000    1 /Users/wujie/.nvm/bin/codex app-server
+9001 9000 /Users/wujie/.local/bin/starfane emit --agent codex --event SessionEnd
+";
+
+        // 1. Cross-agent `codex exec` under live `agy` owner on %12
+        let cross = inspect_hook_pane_process_from_ps(&pane_agy, 1021, ps, &[]);
+        assert_eq!(cross.owner_agent, Some(AgentKind::Agy));
+        assert_eq!(cross.owner_pid, Some(1010));
+        assert!(cross.hook_is_descendant_of_pane);
+        assert_eq!(cross.hook_agent_pid, Some(1021));
+        assert!(cross.hook_is_non_interactive_subcli);
+
+        // 2. Same-agent nested `claude -p` under live `claude` owner on %20
+        let nested = inspect_hook_pane_process_from_ps(&pane_claude, 2021, ps, &[]);
+        assert_eq!(nested.owner_agent, Some(AgentKind::Claude));
+        assert_eq!(nested.owner_pid, Some(2010));
+        assert!(nested.hook_is_descendant_of_pane);
+        assert_eq!(nested.hook_agent_pid, Some(2021));
+        assert_ne!(nested.hook_agent_pid, nested.owner_pid);
+        assert!(nested.hook_is_non_interactive_subcli);
+
+        // 3. Same-process `/new` or SessionStart directly from live `claude` owner on %20
+        let same_proc = inspect_hook_pane_process_from_ps(&pane_claude, 2010, ps, &[]);
+        assert_eq!(same_proc.owner_agent, Some(AgentKind::Claude));
+        assert_eq!(same_proc.owner_pid, Some(2010));
+        assert!(same_proc.hook_is_descendant_of_pane);
+        assert_eq!(same_proc.hook_agent_pid, Some(2010));
+        assert!(!same_proc.hook_is_non_interactive_subcli);
+
+        // 4. Detached `codex app-server` claiming stale $TMUX_PANE=%12
+        let detached = inspect_hook_pane_process_from_ps(&pane_agy, 9000, ps, &[]);
+        assert_eq!(detached.owner_agent, Some(AgentKind::Agy));
+        assert!(!detached.hook_is_descendant_of_pane);
+        assert!(detached.hook_agent_pid.is_none());
+
+        // 5. Suspended waiter does NOT count as a live running owner
+        let suspended = inspect_hook_pane_process_from_ps(&pane_waiter, 3000, ps, &[]);
+        assert_eq!(suspended.owner_agent, None);
+        assert_eq!(suspended.owner_pid, None);
+        assert!(suspended.hook_is_descendant_of_pane);
     }
 }

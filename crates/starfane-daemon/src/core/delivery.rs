@@ -504,7 +504,7 @@ impl Core {
         if !img_paths.is_empty() {
             let stage_files = collect_unique_stage_files(&img_paths)?;
             let staged_map = provider.stage_input_files(&stage_files).await?;
-            for (idx, local_path) in img_indices.into_iter().zip(img_paths.into_iter()) {
+            for (idx, local_path) in img_indices.into_iter().zip(img_paths) {
                 let remote_path = staged_map.get(&local_path).ok_or_else(|| {
                     ApiError::new(
                         ErrorCode::Unavailable,

@@ -66,7 +66,8 @@ impl Core {
         stage: Option<StageRef>,
         is_sub: bool,
     ) {
-        if !is_sub {
+        let is_sub = is_sub || session.is_subagent || ev.subagent_id.is_some();
+        if !session.is_subagent && (!is_sub || ev.kind == EventKind::NeedsPermission) {
             self.mirror_tmux_status(session);
         }
         // Pipeline bookkeeping (blocked / resumed / idle pokes).
@@ -102,10 +103,8 @@ impl Core {
             log::debug!("feishu: skipping stale event {} (age > 5m)", ev.id);
             return;
         }
-        let agy_folded_error =
-            is_sub && session.agent == AgentKind::Agy && ev.kind == EventKind::Error;
-        if is_sub && !(agy_folded_error || ev.kind == EventKind::NeedsPermission) {
-            return; // subagent noise stays in the Web timeline only
+        if session.is_subagent || (is_sub && ev.kind != EventKind::NeedsPermission) {
+            return; // subagent noise (including AGY folded subagent errors) stays in the Web timeline only
         }
         // Pipeline sessions report milestones through the engine instead.
         if notice_kind == NoticeKind::TurnComplete && stage.is_some() {
@@ -220,6 +219,9 @@ impl Core {
         detail_note: Option<&str>,
         bypass_cooldown: bool,
     ) {
+        if session.is_subagent {
+            return;
+        }
         if !bypass_cooldown && self.in_cooldown(&session.session_id, EventKind::Error) {
             return;
         }
@@ -455,7 +457,8 @@ impl Core {
             let Some(cur) = st.sessions.get(session_id) else {
                 return false;
             };
-            if !matches!(cur.state, SessionState::Idle | SessionState::Error)
+            if cur.is_subagent
+                || !matches!(cur.state, SessionState::Idle | SessionState::Error)
                 || cur.state_since_ms != state_since_ms
             {
                 return false;
@@ -489,7 +492,8 @@ impl Core {
             let Some(cur) = st.sessions.get(session_id) else {
                 return false;
             };
-            if !matches!(cur.state, SessionState::Idle | SessionState::Error)
+            if cur.is_subagent
+                || !matches!(cur.state, SessionState::Idle | SessionState::Error)
                 || cur.state_since_ms != state_since_ms
             {
                 return false;
@@ -608,6 +612,9 @@ impl Core {
         now_ms: u64,
         delay_secs: u64,
     ) -> Option<(u64, u64)> {
+        if session.is_subagent {
+            return None;
+        }
         let mut st = lock(&self.inner.state);
         if st.is_session_auto_spawned(&session) && !st.is_p2p_fallback_session(&session) {
             return None;
@@ -735,7 +742,7 @@ impl Core {
                 (cur, suppress)
             };
             let Some(cur) = current else { continue };
-            if suppress_auto {
+            if cur.is_subagent || suppress_auto {
                 continue;
             }
             if cur.state != SessionState::Idle || cur.state_since_ms != item.session.state_since_ms
@@ -796,7 +803,10 @@ impl Core {
                 .get(&session.session_id)
                 .cloned();
             let Some(cur) = current else { return };
-            if cur.state != session.state || cur.state_since_ms != session.state_since_ms {
+            if cur.is_subagent
+                || cur.state != session.state
+                || cur.state_since_ms != session.state_since_ms
+            {
                 return;
             }
             if matches!(notice.kind, NoticeKind::Error | NoticeKind::TurnComplete)
@@ -1129,7 +1139,7 @@ pub(crate) fn build_notice_with_output(
         body.push_str(&truncate_chars(&m, MAX_FEISHU_OUTPUT_CHARS));
         body.push('\n');
     }
-    if s.is_subagent {
+    if s.is_subagent || ev.subagent_id.is_some() {
         body.push_str("_来自子会话_\n");
     }
     Notice {
@@ -2936,6 +2946,211 @@ esac
         let user_notice = rx.try_recv().expect("normal user TurnComplete must notify");
         assert_eq!(user_notice.kind, NoticeKind::TurnComplete);
         assert!(user_notice.body_md.contains("user session done"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn subagent_never_emits_notifications_including_agy_errors_and_direct_notify() {
+        let dir = std::env::temp_dir().join(format!("starfane-router-sub-{}", id::new_id("T")));
+        let mut cfg = StarfaneConfig::default();
+        cfg.feishu.enabled = true;
+        cfg.notify.away_digest_after_secs = 0;
+        cfg.notify.cooldown_secs = 0;
+        let core = Core::new(&DaemonConfig {
+            socket: dir.join("starfane.sock"),
+            state_dir: dir.join("state"),
+            web_dir: None,
+            config: cfg,
+            foreground: true,
+        })
+        .unwrap();
+        let mut rx = core.take_notice_rx().unwrap();
+
+        let mk_ev = |sid: &SessionId,
+                     agent: AgentKind,
+                     pane: Option<&str>,
+                     kind: EventKind,
+                     native_event: &str,
+                     msg: &str| NormalizedEvent {
+            v: PROTO_VERSION,
+            id: EventId::new(id::new_id("E")),
+            ts_ms: id::now_ms(),
+            agent,
+            custom_agent: None,
+            kind,
+            confidence: Confidence::Exact,
+            session_id: sid.clone(),
+            subagent_id: None,
+            pane: pane.map(PaneId::new),
+            cwd: Some("/tmp/proj".into()),
+            model: Some("gemini-4-neon-xhigh".into()),
+            native_event: native_event.into(),
+            transcript_path: None,
+            bind_token: None,
+            detail: EventDetail {
+                last_message: Some(msg.to_string()),
+                error: (kind == EventKind::Error).then(|| msg.to_string()),
+                ..EventDetail::default()
+            },
+        };
+
+        let mut parent = mk_session("root-parent-1", Some("%12"), Some("learning"), "/tmp/proj");
+        parent.agent = AgentKind::Agy;
+
+        let mut s_sub = mk_session("sub-agy-1", Some("%12"), Some("research"), "/tmp/proj");
+        s_sub.agent = AgentKind::Agy;
+        s_sub.is_subagent = true;
+        s_sub.parent_session_id = Some(parent.session_id.clone());
+        s_sub.state = SessionState::Error;
+
+        {
+            let mut st = super::super::lock(&core.inner.state);
+            st.sessions
+                .insert(parent.session_id.clone(), parent.clone());
+            st.sessions.insert(s_sub.session_id.clone(), s_sub.clone());
+        }
+
+        // Subagent events (including AGY folded error) must emit 0 notices regardless of `is_sub` arg.
+        for &is_sub_flag in &[true, false] {
+            for (kind, native, msg) in [
+                (EventKind::Error, "error", "API error: EOF"),
+                (EventKind::TurnComplete, "stop", "subagent finished"),
+                (EventKind::NeedsPermission, "PermissionRequest", "Approve?"),
+                (EventKind::NeedsInput, "Notification", "Need input"),
+            ] {
+                core.on_session_event(
+                    &s_sub,
+                    &mk_ev(
+                        &s_sub.session_id,
+                        AgentKind::Agy,
+                        Some("%12"),
+                        kind,
+                        native,
+                        msg,
+                    ),
+                    None,
+                    is_sub_flag,
+                )
+                .await;
+            }
+        }
+        assert!(
+            rx.try_recv().is_err(),
+            "subagent events must not emit outbound notices"
+        );
+
+        // Recovery alerts for subagents must emit 0 notices.
+        let err_ev = mk_ev(
+            &s_sub.session_id,
+            AgentKind::Agy,
+            Some("%12"),
+            EventKind::Error,
+            "error",
+            "API error: EOF",
+        );
+        core.notify_recovery_alert(&s_sub, &err_ev, Some("retry skipped"), true)
+            .await;
+        assert!(
+            rx.try_recv().is_err(),
+            "subagent recovery alerts must not emit outbound notices"
+        );
+
+        // Away digest enqueue/flush must reject subagents, even if manually queued in state.
+        let sub_notice = build_notice_with_output(
+            NoticeKind::TurnComplete,
+            &s_sub,
+            &mk_ev(
+                &s_sub.session_id,
+                AgentKind::Agy,
+                Some("%12"),
+                EventKind::TurnComplete,
+                "stop",
+                "subagent idle",
+            ),
+            Some("subagent idle"),
+        );
+        assert!(core
+            .enqueue_away_turn_complete_at(s_sub.clone(), sub_notice.clone(), 1_000, 0)
+            .is_none());
+        {
+            let mut s_sub_idle = s_sub.clone();
+            s_sub_idle.state = SessionState::Idle;
+            let mut st = super::super::lock(&core.inner.state);
+            st.sessions
+                .insert(s_sub_idle.session_id.clone(), s_sub_idle.clone());
+            st.pending_away_notices.insert(
+                s_sub_idle.session_id.clone(),
+                super::super::state::PendingAwayItem {
+                    session: s_sub_idle,
+                    notice: sub_notice.clone(),
+                    due_ms: 0,
+                },
+            );
+        }
+        core.flush_away_digest().await;
+        assert!(
+            rx.try_recv().is_err(),
+            "subagent away-digest items must not emit outbound notices"
+        );
+
+        // Direct `Core::notify` must suppress any notice linked to a subagent session.
+        core.notify(sub_notice);
+        assert!(
+            rx.try_recv().is_err(),
+            "direct Core::notify must suppress notices for subagent sessions"
+        );
+
+        // Positive control 1: Claude/Codex parent session receiving `NeedsPermission` with `is_sub=true` STILL notifies.
+        let mut claude_parent = mk_session(
+            "claude-parent-1",
+            Some("%20"),
+            Some("claude-main"),
+            "/tmp/proj",
+        );
+        claude_parent.agent = AgentKind::Claude;
+        claude_parent.state = SessionState::NeedsPermission;
+        {
+            let mut st = super::super::lock(&core.inner.state);
+            st.sessions
+                .insert(claude_parent.session_id.clone(), claude_parent.clone());
+        }
+        core.on_session_event(
+            &claude_parent,
+            &mk_ev(
+                &claude_parent.session_id,
+                AgentKind::Claude,
+                Some("%20"),
+                EventKind::NeedsPermission,
+                "PermissionRequest",
+                "Approve bash?",
+            ),
+            None,
+            true,
+        )
+        .await;
+        let perm = rx
+            .try_recv()
+            .expect("parent NeedsPermission routed with is_sub=true must still notify");
+        assert_eq!(perm.kind, NoticeKind::Blocked);
+
+        // Positive control 2: Normal root AGY session emitting `Error` STILL notifies.
+        core.on_session_event(
+            &parent,
+            &mk_ev(
+                &parent.session_id,
+                AgentKind::Agy,
+                Some("%12"),
+                EventKind::Error,
+                "error",
+                "root API error",
+            ),
+            None,
+            false,
+        )
+        .await;
+        let root_err = rx.try_recv().expect("root session Error must still notify");
+        assert_eq!(root_err.kind, NoticeKind::Error);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

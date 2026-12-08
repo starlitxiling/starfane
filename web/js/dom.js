@@ -1,5 +1,5 @@
 // starfane web console — DOM builders, formatters, and shared UI primitives
-import { AGENTS, TOAST_MS, levelLabel } from './constants.js';
+import { AGENTS, TOAST_MS, isIndefiniteMute, levelLabel } from './constants.js';
 import { L, localeTag } from './i18n.js';
 import { UI, APP, customAgentSpec, sessionAgentId, stageName, stateText } from './store.js';
 
@@ -95,6 +95,7 @@ export function fmtBytes(n) {
 }
 
 export function muteRemain(until) {
+  if (isIndefiniteMute(until)) return L('手动开启', 'Off');
   const rem = Math.max(0, (until || 0) - Date.now());
   const mins = Math.ceil(rem / 60000);
   if (mins < 1) return '<1m';
@@ -109,6 +110,7 @@ export function muteRemain(until) {
 
 export function muteUntilLabel(ms) {
   if (!ms) return '';
+  if (isIndefiniteMute(ms)) return L('手动开启前', 'until re-enabled');
   const now = new Date();
   const dt = new Date(ms);
   const sameDay = now.getFullYear() === dt.getFullYear() && now.getMonth() === dt.getMonth() && now.getDate() === dt.getDate();

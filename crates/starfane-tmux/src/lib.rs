@@ -32,7 +32,8 @@ pub use conduit::{
 pub use discover::{
     cap_page_bytes, capture_pane_tail, classify_panes, classify_panes_with,
     classify_panes_with_custom, classify_panes_with_git_lookup, discover_agent_panes,
-    trim_and_cap_tail, CaptureRequest, CustomProcessMatcher, DiscoverOptions, DiscoveredPane,
+    inspect_hook_pane_process, inspect_hook_pane_process_from_ps, trim_and_cap_tail,
+    CaptureRequest, CustomProcessMatcher, DiscoverOptions, DiscoveredPane, HookPaneProcessContext,
     PanePreview, MAX_CAPTURE_BYTES, MAX_CAPTURE_LINES, MAX_FULL_CAPTURE_BYTES,
     MAX_FULL_CAPTURE_LINES,
 };

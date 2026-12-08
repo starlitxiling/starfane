@@ -699,10 +699,7 @@ fn is_specific_project_dir(dir: &str) -> bool {
     }
     // Reject bare `/Users/<name>` or `/home/<name>` so unrelated daemon services with cwd=$HOME never leak.
     let comps: Vec<&str> = norm.split('/').filter(|s| !s.is_empty()).collect();
-    if comps.len() <= 2 && matches!(comps.first().copied(), Some("Users" | "home")) {
-        return false;
-    }
-    true
+    !(comps.len() <= 2 && matches!(comps.first().copied(), Some("Users" | "home")))
 }
 
 fn is_cwd_within_project(proc_cwd: &str, project_roots: &[&str]) -> bool {

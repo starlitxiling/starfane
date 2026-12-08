@@ -818,6 +818,29 @@ pub struct NotifierConfig {
     pub overflow_mode: OverflowMode,
     /// Optional reachable Web console base URL for deep links on oversized notices.
     pub web_base_url: String,
+    /// Enable bidirectional IM control-plane (Slack Socket Mode / Discord Gateway v10).
+    pub interactive: bool,
+    /// Test isolation mode: never auto-broadcast existing/new sessions unless explicitly bound,
+    /// spawned from IM, or matching `test_tmux_sessions`.
+    pub silent: bool,
+    /// Slack Socket Mode app-level token (`xapp-...`; prefer `app_token_env`).
+    pub app_token: String,
+    /// Env var holding Slack Socket Mode app-level token (`xapp-...`).
+    pub app_token_env: String,
+    /// Discord Forum Channel ID for 1-pane-per-post session threads (`type = 15`).
+    #[serde(default, deserialize_with = "deserialize_opt_string_or_int")]
+    pub forum_channel_id: Option<String>,
+    /// Optional WebSocket gateway URL override (Discord Gateway URL or local test WSS mock).
+    pub gateway_url: Option<String>,
+    /// Optional IM user IDs mentioned on urgent approval/attention events.
+    pub mention_user_ids: Vec<String>,
+    /// Optional allowlist of IM user IDs permitted to send commands/inputs (empty = workspace/channel members).
+    pub allow_user_ids: Vec<String>,
+    /// Explicit tmux session names allowed through when `silent = true` (test isolation).
+    pub test_tmux_sessions: Vec<String>,
+    /// Optional dotenv file path (e.g. `~/.config/starfane/im-test.env`) checked when process env
+    /// does not set `bot_token_env` / `app_token_env` / `webhook_url_env` (e.g. inside launchd).
+    pub env_file: Option<String>,
 }
 
 impl Default for NotifierConfig {
@@ -851,8 +874,34 @@ impl Default for NotifierConfig {
             thread_scope: ThreadScope::Pane,
             overflow_mode: OverflowMode::Web,
             web_base_url: String::new(),
+            interactive: false,
+            silent: false,
+            app_token: String::new(),
+            app_token_env: String::new(),
+            forum_channel_id: None,
+            gateway_url: None,
+            mention_user_ids: Vec::new(),
+            allow_user_ids: Vec::new(),
+            test_tmux_sessions: Vec::new(),
+            env_file: None,
         }
     }
+}
+
+fn validate_ws_url(label: &str, raw: &str) -> Result<(), String> {
+    let url = raw.trim();
+    if url.is_empty() {
+        return Err(format!("{label} cannot be empty"));
+    }
+    if url.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(format!(
+            "{label} {url:?} contains whitespace or control characters"
+        ));
+    }
+    if !(url.starts_with("wss://") || url.starts_with("ws://")) {
+        return Err(format!("{label} {url:?} must start with wss:// or ws://"));
+    }
+    Ok(())
 }
 
 fn validate_http_url(label: &str, raw: &str) -> Result<(), String> {
@@ -990,6 +1039,62 @@ impl NotifierConfig {
             )?;
         }
 
+        let has_inline_app_token = !self.app_token.trim().is_empty();
+        let has_env_app_token = !self.app_token_env.trim().is_empty();
+        if has_inline_app_token
+            && self
+                .app_token
+                .chars()
+                .any(|c| c.is_whitespace() || c.is_control())
+        {
+            return Err(format!(
+                "notifier {id:?} app_token cannot contain whitespace or control characters"
+            ));
+        }
+        if has_env_app_token {
+            validate_env_var_name(
+                &format!("notifier {id:?} app_token_env"),
+                &self.app_token_env,
+            )?;
+        }
+        if let Some(ref raw_gw) = self.gateway_url {
+            validate_ws_url(&format!("notifier {id:?} gateway_url"), raw_gw)?;
+        }
+        if let Some(ref raw_env_file) = self.env_file {
+            let clean = raw_env_file.trim();
+            if clean.is_empty() {
+                return Err(format!("notifier {id:?} env_file cannot be empty"));
+            }
+            validate_no_control_chars(&format!("notifier {id:?} env_file"), clean)?;
+        }
+        if let Some(ref fid) = self.forum_channel_id {
+            let f = fid.trim();
+            if f.is_empty()
+                || !f
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+            {
+                return Err(format!(
+                    "notifier {id:?} forum_channel_id {fid:?} must be non-empty ASCII [A-Za-z0-9_-]"
+                ));
+            }
+        }
+        for (list_name, items) in [
+            ("mention_user_ids", &self.mention_user_ids),
+            ("allow_user_ids", &self.allow_user_ids),
+            ("test_tmux_sessions", &self.test_tmux_sessions),
+        ] {
+            for item in items {
+                let s = item.trim();
+                if s.is_empty() {
+                    return Err(format!(
+                        "notifier {id:?} {list_name} cannot contain empty entries"
+                    ));
+                }
+                validate_no_control_chars(&format!("notifier {id:?} {list_name}"), s)?;
+            }
+        }
+
         if let Some(ref raw_base) = self.api_base_url {
             validate_http_url(&format!("notifier {id:?} api_base_url"), raw_base)?;
         }
@@ -1046,7 +1151,35 @@ impl NotifierConfig {
                     .webhook_url_env
                     .as_deref()
                     .is_some_and(|s| !s.trim().is_empty());
-                if !has_hook && !has_hook_env {
+                let has_bot_token = has_inline_token || has_env_token;
+                if let Some(ref ch) = self.channel {
+                    let c = ch.trim();
+                    if c.is_empty() {
+                        return Err(format!("discord notifier {id:?} channel cannot be empty"));
+                    }
+                    validate_no_control_chars(&format!("discord notifier {id:?} channel"), c)?;
+                }
+                let has_target_channel = self
+                    .forum_channel_id
+                    .as_deref()
+                    .is_some_and(|s| !s.trim().is_empty())
+                    || self
+                        .channel
+                        .as_deref()
+                        .is_some_and(|s| !s.trim().is_empty());
+
+                if self.interactive {
+                    if !has_bot_token {
+                        return Err(format!(
+                            "discord interactive notifier {id:?} requires bot_token or bot_token_env"
+                        ));
+                    }
+                    if !has_target_channel {
+                        return Err(format!(
+                            "discord interactive notifier {id:?} requires forum_channel_id or channel"
+                        ));
+                    }
+                } else if !has_hook && !has_hook_env {
                     return Err(format!(
                         "discord notifier {id:?} requires webhook_url or webhook_url_env"
                     ));
@@ -1105,6 +1238,11 @@ impl NotifierConfig {
                     ));
                 }
                 if has_webhook_mode {
+                    if self.interactive {
+                        return Err(format!(
+                            "slack interactive notifier {id:?} cannot use webhook_url/webhook_url_env; configure bot_token/bot_token_env + channel + app_token/app_token_env"
+                        ));
+                    }
                     if self.api_base_url.is_some() {
                         return Err(format!(
                             "slack notifier {id:?} api_base_url is only valid in Bot Web API mode"
@@ -1116,6 +1254,15 @@ impl NotifierConfig {
                             "slack notifier {id:?} in Bot Web API mode requires non-empty channel"
                         ));
                     }
+                    if self.interactive && !has_inline_app_token && !has_env_app_token {
+                        return Err(format!(
+                            "slack interactive notifier {id:?} requires app_token or app_token_env for Socket Mode"
+                        ));
+                    }
+                } else if self.interactive {
+                    return Err(format!(
+                        "slack interactive notifier {id:?} requires bot_token/bot_token_env + channel + app_token/app_token_env"
+                    ));
                 } else if has_channel || self.api_base_url.is_some() {
                     return Err(format!(
                         "slack notifier {id:?} requires bot_token or bot_token_env when channel or api_base_url is set"
@@ -1694,10 +1841,14 @@ pub struct AgentHostPolicy {
     pub allowed_hosts: Vec<String>,
 }
 
-/// Per-agent host affinity & optional allowed-host restrictions (`[agents]`).
+/// Per-agent host affinity, optional allowed-host restrictions, and auto-group routing (`[agents]`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AgentsConfig {
+    /// When `true`, all MCP / automation-spawned sessions (`auto_spawned = true`) ignore
+    /// caller-supplied `tmux_session` overrides and are placed into `starfane-sessions`.
+    #[serde(default)]
+    pub force_auto_session_group: bool,
     pub claude: AgentHostPolicy,
     pub codex: AgentHostPolicy,
     pub agy: AgentHostPolicy,
@@ -2814,6 +2965,46 @@ thread_id = "77"
         tg_str.validate().unwrap();
         assert_eq!(tg_str.notifiers[0].telegram_thread_id().unwrap(), Some(77));
 
+        // Interactive Slack Socket Mode + Discord Forum Channel configs with silent test isolation.
+        let im_cfg: StarfaneConfig = toml::from_str(
+            r#"
+[[notifiers]]
+id = "slack-dev"
+kind = "slack"
+interactive = true
+silent = true
+env_file = "~/.config/starfane/im-test.env"
+app_token_env = "SLACK_APP_TOKEN"
+bot_token_env = "SLACK_BOT_TOKEN"
+channel = "C0CQDJ76RGW"
+test_tmux_sessions = ["sf-im-qa"]
+
+[[notifiers]]
+id = "discord-dev"
+kind = "discord"
+interactive = true
+silent = true
+env_file = "~/.config/starfane/im-test.env"
+bot_token_env = "DISCORD_BOT_TOKEN"
+forum_channel_id = 1579762434212630559
+mention_user_ids = ["12345"]
+test_tmux_sessions = ["sf-im-qa"]
+"#,
+        )
+        .unwrap();
+        im_cfg.validate().unwrap();
+        assert!(im_cfg.notifiers[0].interactive);
+        assert!(im_cfg.notifiers[0].silent);
+        assert_eq!(
+            im_cfg.notifiers[0].env_file.as_deref(),
+            Some("~/.config/starfane/im-test.env")
+        );
+        assert_eq!(
+            im_cfg.notifiers[1].forum_channel_id.as_deref(),
+            Some("1579762434212630559")
+        );
+        assert_eq!(im_cfg.notifiers[1].test_tmux_sessions, vec!["sf-im-qa"]);
+
         // Invalid cases must fail loudly (never silently accepted).
         let bad_cases = [
             // Telegram missing token
@@ -2908,6 +3099,21 @@ id = "wc-bad"
 kind = "wecom"
 webhook_url = "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=test"
 mentioned_list = ["   "]
+"#,
+            // Slack interactive missing app_token/app_token_env
+            r#"[[notifiers]]
+id = "sl-int-bad"
+kind = "slack"
+interactive = true
+bot_token_env = "SLACK_BOT_TOKEN"
+channel = "C01234567"
+"#,
+            // Discord interactive missing forum_channel_id / channel
+            r#"[[notifiers]]
+id = "dc-int-bad"
+kind = "discord"
+interactive = true
+bot_token_env = "DISCORD_BOT_TOKEN"
 "#,
             // QQ missing both OneBot api_base_url and webhook_url
             r#"[[notifiers]]

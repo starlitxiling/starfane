@@ -15,6 +15,7 @@ import {
   THEME_KEY,
   TRANSCRIPT_LIMIT,
   fallbackSlash,
+  isIndefiniteMute,
   stageLabel,
   starfaneSlash,
   stateLabel,
@@ -1200,7 +1201,7 @@ export const muted = () => anyMuted();
 
 export function notifyTopSig() {
   const now = Date.now();
-  const minBucket = (ts) => (ts > now ? Math.ceil((ts - now) / 60000) : 0);
+  const minBucket = (ts) => (isIndefiniteMute(ts) ? 'inf' : (ts > now ? Math.ceil((ts - now) / 60000) : 0));
   const gBucket = minBucket(S.muteUntil);
   const chBuckets = activeChannelMuteIds(now)
     .map((id) => `${id}:${minBucket(channelMuteUntil(id, now))}`)

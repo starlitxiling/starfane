@@ -17,12 +17,20 @@ use crate::notice::{BoxFuture, Notice, NoticeKind};
 use serde::Serialize;
 use starfane_proto::{AgentKind, ApiError};
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 
 pub const DEFAULT_FEISHU_NOTIFIER_ID: &str = "feishu-default";
+/// Safe JavaScript `Number.MAX_SAFE_INTEGER` sentinel (`(1 << 53) - 1`) for indefinite mute
+/// ("disable until manually re-enabled"). Fits cleanly in JS integer precision and existing `u64` fields.
+pub const INDEFINITE_MUTE_UNTIL_MS: u64 = 9_007_199_254_740_991;
+pub const INDEFINITE_MUTE_THRESHOLD_MS: u64 = 8_000_000_000_000_000;
+
+pub fn is_indefinite_mute(ts: u64) -> bool {
+    ts >= INDEFINITE_MUTE_THRESHOLD_MS
+}
 pub const DEFAULT_TELEGRAM_API_BASE: &str = "https://api.telegram.org";
 pub const DEFAULT_SLACK_API_BASE: &str = "https://slack.com/api";
 pub const DEFAULT_DISCORD_USERNAME: &str = "starfane";
@@ -101,6 +109,8 @@ pub struct NotifierSummary {
     pub id: String,
     pub kind: NotifierKind,
     pub ownership: NotifyOwnership,
+    pub interactive: bool,
+    pub silent: bool,
 }
 
 /// Public secret-free runtime status of a configured notifier (including active mute deadlines).
@@ -109,6 +119,8 @@ pub struct NotifierStatus {
     pub id: String,
     pub kind: NotifierKind,
     pub ownership: NotifyOwnership,
+    pub interactive: bool,
+    pub silent: bool,
     pub muted_until_ms: Option<u64>,
     pub channel_muted_until_ms: Option<u64>,
 }
@@ -169,6 +181,8 @@ pub struct NotifyRouter {
     notifiers: HashMap<String, Arc<dyn Notifier>>,
     kind_by_id: HashMap<String, NotifierKind>,
     ownership_by_id: HashMap<String, NotifyOwnership>,
+    interactive_ids: HashSet<String>,
+    silent_ids: HashSet<String>,
     routes: Vec<NotifyRouteConfig>,
     has_legacy_feishu: bool,
 }
@@ -178,6 +192,8 @@ impl NotifyRouter {
         let mut notifiers: HashMap<String, Arc<dyn Notifier>> = HashMap::new();
         let mut kind_by_id: HashMap<String, NotifierKind> = HashMap::new();
         let mut ownership_by_id: HashMap<String, NotifyOwnership> = HashMap::new();
+        let mut interactive_ids: HashSet<String> = HashSet::new();
+        let mut silent_ids: HashSet<String> = HashSet::new();
         let mut routes = cfg.notify_routes.clone();
 
         let has_legacy_feishu = cfg.feishu.enabled;
@@ -198,7 +214,43 @@ impl NotifyRouter {
                 && has_legacy_feishu
             {
                 kind_by_id.insert(id.clone(), NotifierKind::Feishu);
-                ownership_by_id.insert(id, nc.ownership);
+                ownership_by_id.insert(id.clone(), nc.ownership);
+                interactive_ids.insert(id);
+                continue;
+            }
+            if nc.interactive && matches!(nc.kind, NotifierKind::Slack | NotifierKind::Discord) {
+                if let Err(reason) = nc.validate() {
+                    log::warn!(
+                        "skipping interactive notifier {id:?} ({}): {reason}",
+                        nc.kind.as_str()
+                    );
+                    continue;
+                }
+                let env_file = nc.env_file.as_deref();
+                if resolve_secret_with_file(&nc.bot_token, &nc.bot_token_env, env_file).is_none() {
+                    log::warn!(
+                        "skipping interactive notifier {id:?} ({}): missing bot_token / env {:?}",
+                        nc.kind.as_str(),
+                        nc.bot_token_env
+                    );
+                    continue;
+                }
+                if nc.kind == NotifierKind::Slack
+                    && resolve_secret_with_file(&nc.app_token, &nc.app_token_env, env_file)
+                        .is_none()
+                {
+                    log::warn!(
+                        "skipping Slack interactive notifier {id:?}: missing app_token / env {:?}",
+                        nc.app_token_env
+                    );
+                    continue;
+                }
+                kind_by_id.insert(id.clone(), nc.kind);
+                ownership_by_id.insert(id.clone(), nc.ownership);
+                interactive_ids.insert(id.clone());
+                if nc.silent {
+                    silent_ids.insert(id);
+                }
                 continue;
             }
             match build_notifier(nc) {
@@ -220,12 +272,6 @@ impl NotifyRouter {
                 DEFAULT_FEISHU_NOTIFIER_ID.to_string(),
                 NotifyOwnership::NodeLocal,
             );
-            if routes.is_empty() {
-                routes.push(NotifyRouteConfig {
-                    notifiers: vec![DEFAULT_FEISHU_NOTIFIER_ID.to_string()],
-                    ..NotifyRouteConfig::default()
-                });
-            }
         }
 
         // If the user configured `[[notifiers]]` without explicit `[[notify_routes]]`,
@@ -243,9 +289,35 @@ impl NotifyRouter {
             notifiers,
             kind_by_id,
             ownership_by_id,
+            interactive_ids,
+            silent_ids,
             routes,
             has_legacy_feishu,
         }
+    }
+
+    pub fn is_interactive(&self, id: &str) -> bool {
+        self.interactive_ids.contains(id)
+    }
+
+    pub fn is_silent(&self, id: &str) -> bool {
+        self.silent_ids.contains(id)
+    }
+
+    pub fn interactive_im_ids(&self) -> Vec<String> {
+        let mut ids: Vec<String> = self
+            .interactive_ids
+            .iter()
+            .filter(|id| {
+                matches!(
+                    self.kind_by_id.get(id.as_str()),
+                    Some(NotifierKind::Slack | NotifierKind::Discord)
+                )
+            })
+            .cloned()
+            .collect();
+        ids.sort();
+        ids
     }
 
     /// True if any pluggable non-legacy notifiers are registered.
@@ -275,6 +347,8 @@ impl NotifyRouter {
                 let kind = *self.kind_by_id.get(&id)?;
                 let ownership = *self.ownership_by_id.get(&id)?;
                 Some(NotifierSummary {
+                    interactive: self.interactive_ids.contains(&id),
+                    silent: self.silent_ids.contains(&id),
                     id,
                     kind,
                     ownership,
@@ -293,6 +367,8 @@ impl NotifyRouter {
                 id: s.id,
                 kind: s.kind,
                 ownership: s.ownership,
+                interactive: s.interactive,
+                silent: s.silent,
             })
             .collect()
     }
@@ -563,13 +639,15 @@ fn build_notifier(cfg: &NotifierConfig) -> Result<Arc<dyn Notifier>, String> {
             chat_id: cfg.chat_id.trim().to_string(),
         })),
         NotifierKind::Telegram => {
-            let token = resolve_secret(&cfg.bot_token, &cfg.bot_token_env).ok_or_else(|| {
-                if !cfg.bot_token_env.trim().is_empty() {
-                    format!("env var {:?} is unset or empty", cfg.bot_token_env.trim())
-                } else {
-                    "missing bot_token / bot_token_env".to_string()
-                }
-            })?;
+            let env_file = cfg.env_file.as_deref();
+            let token = resolve_secret_with_file(&cfg.bot_token, &cfg.bot_token_env, env_file)
+                .ok_or_else(|| {
+                    if !cfg.bot_token_env.trim().is_empty() {
+                        format!("env var {:?} is unset or empty", cfg.bot_token_env.trim())
+                    } else {
+                        "missing bot_token / bot_token_env".to_string()
+                    }
+                })?;
             let chat_id = cfg.chat_id.trim();
             if chat_id.is_empty() {
                 return Err("missing chat_id".to_string());
@@ -594,20 +672,24 @@ fn build_notifier(cfg: &NotifierConfig) -> Result<Arc<dyn Notifier>, String> {
             }))
         }
         NotifierKind::Discord => {
-            let webhook_url =
-                resolve_opt_secret(cfg.webhook_url.as_deref(), cfg.webhook_url_env.as_deref())
-                    .ok_or_else(|| {
-                        if let Some(env_k) = cfg
-                            .webhook_url_env
-                            .as_deref()
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                        {
-                            format!("env var {env_k:?} is unset or empty")
-                        } else {
-                            "missing webhook_url / webhook_url_env".to_string()
-                        }
-                    })?;
+            let env_file = cfg.env_file.as_deref();
+            let webhook_url = resolve_opt_secret_with_file(
+                cfg.webhook_url.as_deref(),
+                cfg.webhook_url_env.as_deref(),
+                env_file,
+            )
+            .ok_or_else(|| {
+                if let Some(env_k) = cfg
+                    .webhook_url_env
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    format!("env var {env_k:?} is unset or empty")
+                } else {
+                    "missing webhook_url / webhook_url_env".to_string()
+                }
+            })?;
             ensure_http_url("webhook_url", &webhook_url)?;
             let username = cfg
                 .username
@@ -648,20 +730,23 @@ fn build_notifier(cfg: &NotifierConfig) -> Result<Arc<dyn Notifier>, String> {
                 );
             }
             if has_webhook_cfg {
-                let webhook_url =
-                    resolve_opt_secret(cfg.webhook_url.as_deref(), cfg.webhook_url_env.as_deref())
-                        .ok_or_else(|| {
-                            if let Some(env_k) = cfg
-                                .webhook_url_env
-                                .as_deref()
-                                .map(str::trim)
-                                .filter(|s| !s.is_empty())
-                            {
-                                format!("env var {env_k:?} is unset or empty")
-                            } else {
-                                "missing webhook_url / webhook_url_env".to_string()
-                            }
-                        })?;
+                let webhook_url = resolve_opt_secret_with_file(
+                    cfg.webhook_url.as_deref(),
+                    cfg.webhook_url_env.as_deref(),
+                    cfg.env_file.as_deref(),
+                )
+                .ok_or_else(|| {
+                    if let Some(env_k) = cfg
+                        .webhook_url_env
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        format!("env var {env_k:?} is unset or empty")
+                    } else {
+                        "missing webhook_url / webhook_url_env".to_string()
+                    }
+                })?;
                 ensure_http_url("webhook_url", &webhook_url)?;
                 return Ok(Arc::new(SlackNotifier {
                     id,
@@ -670,14 +755,18 @@ fn build_notifier(cfg: &NotifierConfig) -> Result<Arc<dyn Notifier>, String> {
                 }));
             }
             if has_bot_cfg {
-                let bot_token =
-                    resolve_secret(&cfg.bot_token, &cfg.bot_token_env).ok_or_else(|| {
-                        if !cfg.bot_token_env.trim().is_empty() {
-                            format!("env var {:?} is unset or empty", cfg.bot_token_env.trim())
-                        } else {
-                            "missing bot_token / bot_token_env".to_string()
-                        }
-                    })?;
+                let bot_token = resolve_secret_with_file(
+                    &cfg.bot_token,
+                    &cfg.bot_token_env,
+                    cfg.env_file.as_deref(),
+                )
+                .ok_or_else(|| {
+                    if !cfg.bot_token_env.trim().is_empty() {
+                        format!("env var {:?} is unset or empty", cfg.bot_token_env.trim())
+                    } else {
+                        "missing bot_token / bot_token_env".to_string()
+                    }
+                })?;
                 let channel = cfg
                     .channel
                     .as_deref()
@@ -710,20 +799,23 @@ fn build_notifier(cfg: &NotifierConfig) -> Result<Arc<dyn Notifier>, String> {
             )
         }
         NotifierKind::Wecom => {
-            let webhook_url =
-                resolve_opt_secret(cfg.webhook_url.as_deref(), cfg.webhook_url_env.as_deref())
-                    .ok_or_else(|| {
-                        if let Some(env_k) = cfg
-                            .webhook_url_env
-                            .as_deref()
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                        {
-                            format!("env var {env_k:?} is unset or empty")
-                        } else {
-                            "missing webhook_url / webhook_url_env".to_string()
-                        }
-                    })?;
+            let webhook_url = resolve_opt_secret_with_file(
+                cfg.webhook_url.as_deref(),
+                cfg.webhook_url_env.as_deref(),
+                cfg.env_file.as_deref(),
+            )
+            .ok_or_else(|| {
+                if let Some(env_k) = cfg
+                    .webhook_url_env
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    format!("env var {env_k:?} is unset or empty")
+                } else {
+                    "missing webhook_url / webhook_url_env".to_string()
+                }
+            })?;
             ensure_http_url("webhook_url", &webhook_url)?;
             let mentioned_list = cfg
                 .mentioned_list
@@ -778,7 +870,11 @@ fn build_notifier(cfg: &NotifierConfig) -> Result<Arc<dyn Notifier>, String> {
                 if group_id.is_none() && user_id.is_none() {
                     return Err("QQ OneBot v11 mode requires group_id and/or user_id".to_string());
                 }
-                let access_token = resolve_secret(&cfg.bot_token, &cfg.bot_token_env);
+                let access_token = resolve_secret_with_file(
+                    &cfg.bot_token,
+                    &cfg.bot_token_env,
+                    cfg.env_file.as_deref(),
+                );
                 if access_token.is_none() && !cfg.bot_token_env.trim().is_empty() {
                     return Err(format!(
                         "env var {:?} is unset or empty",
@@ -797,23 +893,27 @@ fn build_notifier(cfg: &NotifierConfig) -> Result<Arc<dyn Notifier>, String> {
                 }));
             }
             if has_webhook_cfg {
-                let webhook_url =
-                    resolve_opt_secret(cfg.webhook_url.as_deref(), cfg.webhook_url_env.as_deref())
-                        .ok_or_else(|| {
-                            if let Some(env_k) = cfg
-                                .webhook_url_env
-                                .as_deref()
-                                .map(str::trim)
-                                .filter(|s| !s.is_empty())
-                            {
-                                format!("env var {env_k:?} is unset or empty")
-                            } else {
-                                "missing webhook_url / webhook_url_env".to_string()
-                            }
-                        })?;
+                let webhook_url = resolve_opt_secret_with_file(
+                    cfg.webhook_url.as_deref(),
+                    cfg.webhook_url_env.as_deref(),
+                    cfg.env_file.as_deref(),
+                )
+                .ok_or_else(|| {
+                    if let Some(env_k) = cfg
+                        .webhook_url_env
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        format!("env var {env_k:?} is unset or empty")
+                    } else {
+                        "missing webhook_url / webhook_url_env".to_string()
+                    }
+                })?;
                 ensure_http_url("webhook_url", &webhook_url)?;
-                let secret = resolve_secret(&cfg.bot_token, &cfg.bot_token_env)
-                    .or_else(|| resolve_secret("", &cfg.secret_env));
+                let env_file = cfg.env_file.as_deref();
+                let secret = resolve_secret_with_file(&cfg.bot_token, &cfg.bot_token_env, env_file)
+                    .or_else(|| resolve_secret_with_file("", &cfg.secret_env, env_file));
                 return Ok(Arc::new(QqNotifier {
                     id,
                     ownership: cfg.ownership,
@@ -832,16 +932,20 @@ fn build_notifier(cfg: &NotifierConfig) -> Result<Arc<dyn Notifier>, String> {
             let url = if !cfg.url.trim().is_empty() {
                 cfg.url.trim().to_string()
             } else {
-                resolve_opt_secret(cfg.webhook_url.as_deref(), cfg.webhook_url_env.as_deref())
-                    .ok_or_else(|| "missing url / webhook_url / webhook_url_env".to_string())?
+                resolve_opt_secret_with_file(
+                    cfg.webhook_url.as_deref(),
+                    cfg.webhook_url_env.as_deref(),
+                    cfg.env_file.as_deref(),
+                )
+                .ok_or_else(|| "missing url / webhook_url / webhook_url_env".to_string())?
             };
             ensure_http_url("url", &url)?;
             let secret = if cfg.secret_env.trim().is_empty() {
                 None
             } else {
-                match std::env::var(cfg.secret_env.trim()) {
-                    Ok(v) if !v.trim().is_empty() => Some(v.trim().to_string()),
-                    _ => {
+                match resolve_secret_with_file("", &cfg.secret_env, cfg.env_file.as_deref()) {
+                    Some(v) => Some(v),
+                    None => {
                         log::warn!(
                             "webhook notifier {:?}: secret_env {:?} is unset or empty; sending without Bearer header",
                             id,
@@ -882,21 +986,98 @@ fn ensure_http_url(label: &str, url: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn resolve_secret(inline: &str, env_key: &str) -> Option<String> {
-    if !inline.trim().is_empty() {
-        return Some(inline.trim().to_string());
+fn expand_home_path(raw: &str) -> Option<PathBuf> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
     }
-    if !env_key.trim().is_empty() {
-        return std::env::var(env_key.trim())
-            .ok()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
+    if let Some(rest) = trimmed.strip_prefix("~/") {
+        let home = std::env::var("HOME").ok()?;
+        let home_trim = home.trim();
+        if home_trim.is_empty() {
+            return None;
+        }
+        return Some(PathBuf::from(home_trim).join(rest));
+    }
+    if trimmed == "~" {
+        let home = std::env::var("HOME").ok()?;
+        let home_trim = home.trim();
+        return (!home_trim.is_empty()).then(|| PathBuf::from(home_trim));
+    }
+    Some(PathBuf::from(trimmed))
+}
+
+fn lookup_env_file_key(path: &Path, key: &str) -> Option<String> {
+    let content = std::fs::read_to_string(path).ok()?;
+    for raw_line in content.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let line = line
+            .strip_prefix("export ")
+            .map(str::trim_start)
+            .unwrap_or(line);
+        let Some((k, v_raw)) = line.split_once('=') else {
+            continue;
+        };
+        if k.trim() != key {
+            continue;
+        }
+        let mut val = v_raw.trim();
+        if val.len() >= 2
+            && ((val.starts_with('"') && val.ends_with('"'))
+                || (val.starts_with('\'') && val.ends_with('\'')))
+        {
+            val = &val[1..val.len() - 1];
+        }
+        let clean = val.trim();
+        if !clean.is_empty() {
+            return Some(clean.to_string());
+        }
     }
     None
 }
 
-fn resolve_opt_secret(inline: Option<&str>, env_key: Option<&str>) -> Option<String> {
-    resolve_secret(inline.unwrap_or(""), env_key.unwrap_or(""))
+pub(crate) fn resolve_secret_with_file(
+    inline: &str,
+    env_key: &str,
+    env_file: Option<&str>,
+) -> Option<String> {
+    if !inline.trim().is_empty() {
+        return Some(inline.trim().to_string());
+    }
+    let key = env_key.trim();
+    if key.is_empty() {
+        return None;
+    }
+    if let Ok(val) = std::env::var(key) {
+        let clean = val.trim();
+        if !clean.is_empty() {
+            return Some(clean.to_string());
+        }
+    }
+    if let Some(raw_path) = env_file {
+        if let Some(path) = expand_home_path(raw_path) {
+            if let Some(val) = lookup_env_file_key(&path, key) {
+                return Some(val);
+            }
+        }
+    }
+    if let Some(default_env) = expand_home_path("~/.config/starfane/.env") {
+        if let Some(val) = lookup_env_file_key(&default_env, key) {
+            return Some(val);
+        }
+    }
+    None
+}
+
+pub(crate) fn resolve_opt_secret_with_file(
+    inline: Option<&str>,
+    env_key: Option<&str>,
+    env_file: Option<&str>,
+) -> Option<String> {
+    resolve_secret_with_file(inline.unwrap_or(""), env_key.unwrap_or(""), env_file)
 }
 
 // ---------------------------------------------------------------------------
@@ -2155,9 +2336,9 @@ impl MacosNotifier {
 // Zero-dependency async HTTP POST via `curl -K -` stdin (keeps tokens out of `ps`)
 // ---------------------------------------------------------------------------
 
-struct HttpResponse {
-    status: u16,
-    body: String,
+pub(crate) struct HttpResponse {
+    pub(crate) status: u16,
+    pub(crate) body: String,
 }
 
 fn curl_escape_config_val(s: &str) -> String {
@@ -2168,24 +2349,51 @@ fn curl_escape_config_val(s: &str) -> String {
         .replace('\t', "\\t")
 }
 
-async fn curl_http_post(
+pub(crate) async fn curl_http_post(
     url: &str,
     payload: &serde_json::Value,
     bearer_secret: Option<&str>,
     extra_headers: &BTreeMap<String, String>,
 ) -> Result<HttpResponse, ApiError> {
+    curl_http_request(
+        "POST",
+        url,
+        Some(payload),
+        bearer_secret,
+        Some("Bearer"),
+        extra_headers,
+    )
+    .await
+}
+
+pub(crate) async fn curl_http_request(
+    method: &str,
+    url: &str,
+    payload: Option<&serde_json::Value>,
+    auth_secret: Option<&str>,
+    auth_scheme: Option<&str>,
+    extra_headers: &BTreeMap<String, String>,
+) -> Result<HttpResponse, ApiError> {
+    let clean_method = method.trim();
+    if clean_method.is_empty()
+        || !clean_method
+            .chars()
+            .all(|c| c.is_ascii_uppercase() && !c.is_whitespace())
+    {
+        return Err(ApiError::bad_request(format!(
+            "invalid HTTP method {method:?}"
+        )));
+    }
     if url.contains(['\r', '\n', '\0']) {
         return Err(ApiError::bad_request(
             "invalid control char in notifier URL",
         ));
     }
-    if bearer_secret.is_some_and(|s| s.contains(['\r', '\n', '\0'])) {
+    if auth_secret.is_some_and(|s| s.contains(['\r', '\n', '\0'])) {
         return Err(ApiError::bad_request(
             "invalid control char in notifier secret",
         ));
     }
-    let body = serde_json::to_string(payload)
-        .map_err(|e| ApiError::internal(format!("serialize payload: {e}")))?;
 
     let mut cfg_stdin = format!("url = \"{}\"\n", curl_escape_config_val(url));
     let mut has_content_type = false;
@@ -2205,27 +2413,35 @@ async fn curl_http_post(
             curl_escape_config_val(v)
         ));
     }
-    if !has_content_type {
+    if payload.is_some() && !has_content_type {
         cfg_stdin.push_str("header = \"Content-Type: application/json; charset=utf-8\"\n");
     }
-    if let Some(sec) = bearer_secret {
+    if let Some(sec) = auth_secret {
+        let scheme = auth_scheme.unwrap_or("Bearer").trim();
+        if scheme.contains([':', '\r', '\n', '\0']) {
+            return Err(ApiError::bad_request("invalid auth scheme"));
+        }
         cfg_stdin.push_str(&format!(
-            "header = \"Authorization: Bearer {}\"\n",
+            "header = \"Authorization: {scheme} {}\"\n",
             curl_escape_config_val(sec)
         ));
     }
-    cfg_stdin.push_str(&format!(
-        "data-raw = \"{}\"\n",
-        curl_escape_config_val(&body)
-    ));
+    if let Some(body_val) = payload {
+        let body = serde_json::to_string(body_val)
+            .map_err(|e| ApiError::internal(format!("serialize payload: {e}")))?;
+        cfg_stdin.push_str(&format!(
+            "data-raw = \"{}\"\n",
+            curl_escape_config_val(&body)
+        ));
+    }
 
     let mut child = Command::new("curl")
         .args([
             "-sS",
             "--max-time",
-            "10",
+            "12",
             "-X",
-            "POST",
+            clean_method,
             "-w",
             "\n%{http_code}",
             "-K",
@@ -2513,5 +2729,163 @@ url = "https://hooks.example.com/secret"
             Some(now + 120_000)
         );
         assert_eq!(m.channel_mute_until("discord-ops", now), None);
+    }
+
+    #[test]
+    fn resolve_secret_with_file_reads_dotenv_and_honors_precedence() {
+        let root = std::env::temp_dir().join(format!(
+            "starfane-envfile-test-{}",
+            starfane_proto::id::new_id("E")
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let env_path = root.join("im.env");
+        std::fs::write(
+            &env_path,
+            "# comment line\nPLAIN_TOK=tok-plain-123\nexport QUOTED_TOK=\"tok-quoted-456\"\nSINGLE_TOK='tok-single-789'\nEMPTY_TOK=\n",
+        )
+        .unwrap();
+        let env_str = env_path.to_string_lossy().to_string();
+
+        // Reads plain, `export` + double-quoted, and single-quoted values; skips empty/comments.
+        assert_eq!(
+            resolve_secret_with_file("", "PLAIN_TOK", Some(&env_str)).as_deref(),
+            Some("tok-plain-123")
+        );
+        assert_eq!(
+            resolve_secret_with_file("", "QUOTED_TOK", Some(&env_str)).as_deref(),
+            Some("tok-quoted-456")
+        );
+        assert_eq!(
+            resolve_secret_with_file("", "SINGLE_TOK", Some(&env_str)).as_deref(),
+            Some("tok-single-789")
+        );
+        assert_eq!(
+            resolve_secret_with_file("", "EMPTY_TOK", Some(&env_str)),
+            None
+        );
+
+        // Inline token takes precedence over env_file.
+        assert_eq!(
+            resolve_secret_with_file("inline-wins", "PLAIN_TOK", Some(&env_str)).as_deref(),
+            Some("inline-wins")
+        );
+
+        // Process environment takes precedence over env_file (`PATH` is always set).
+        std::fs::write(&env_path, "PATH=from-file-ignored\n").unwrap();
+        assert_ne!(
+            resolve_secret_with_file("", "PATH", Some(&env_str)).as_deref(),
+            Some("from-file-ignored")
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn feishu_and_interactive_notifiers_share_default_route() {
+        let mut cfg = StarfaneConfig::default();
+        cfg.feishu.enabled = true;
+        cfg.notifiers = vec![
+            NotifierConfig {
+                id: "slack-dev".into(),
+                kind: NotifierKind::Slack,
+                interactive: true,
+                silent: true,
+                app_token: "xapp-test".into(),
+                bot_token: "xoxb-test".into(),
+                channel: Some("C0TEST".into()),
+                ..NotifierConfig::default()
+            },
+            NotifierConfig {
+                id: "discord-dev".into(),
+                kind: NotifierKind::Discord,
+                interactive: true,
+                silent: true,
+                bot_token: "disc-test".into(),
+                forum_channel_id: Some("123456".into()),
+                ..NotifierConfig::default()
+            },
+        ];
+        let router = NotifyRouter::from_config(&cfg);
+        let ctx = NotifyRouteContext {
+            node: "local".into(),
+            is_local_host: true,
+            node_ownership: NotifyOwnership::NodeLocal,
+            project: Some("workflow".into()),
+            cwd: Some("/repo/workflow".into()),
+            agent: Some(AgentKind::Claude),
+            event_kind: NoticeKind::TurnComplete,
+        };
+        assert_eq!(
+            router.resolve_targets(&ctx, &[]),
+            vec![
+                "discord-dev".to_string(),
+                DEFAULT_FEISHU_NOTIFIER_ID.to_string(),
+                "slack-dev".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn mute_snapshot_indefinite_never_expires_and_dominates_timed_mute() {
+        let now = 1_796_716_000_000u64;
+        let mut m = MuteSnapshot {
+            global_mute_until_ms: None,
+            channel_mutes: BTreeMap::from([
+                ("discord-dev".to_string(), INDEFINITE_MUTE_UNTIL_MS),
+                ("slack-dev".to_string(), now + 60_000),
+            ]),
+        };
+        assert!(m.prune_expired(now + 10_000_000_000));
+        assert!(!m.prune_expired(now + 20_000_000_000));
+        assert!(m.is_channel_muted("discord-dev", now + 20_000_000_000));
+        assert!(!m.is_channel_muted("slack-dev", now + 20_000_000_000));
+        assert!(is_indefinite_mute(
+            m.effective_mute_until("discord-dev", now).unwrap()
+        ));
+        assert_eq!(
+            m.effective_mute_until("discord-dev", now),
+            Some(INDEFINITE_MUTE_UNTIL_MS)
+        );
+        assert!(!is_indefinite_mute(now + 60_000));
+
+        // Indefinite global mute dominates shorter timed channel mutes.
+        m.channel_mutes
+            .insert("slack-dev".to_string(), now + 60_000);
+        m.global_mute_until_ms = Some(INDEFINITE_MUTE_UNTIL_MS);
+        assert_eq!(
+            m.effective_mute_until("slack-dev", now),
+            Some(INDEFINITE_MUTE_UNTIL_MS)
+        );
+    }
+
+    #[test]
+    fn interactive_notifier_with_missing_env_tokens_is_skipped_from_router() {
+        let cfg = StarfaneConfig {
+            notifiers: vec![
+                NotifierConfig {
+                    id: "slack-missing".into(),
+                    kind: NotifierKind::Slack,
+                    interactive: true,
+                    app_token_env: "STARFANE_NONEXISTENT_APP_TOK".into(),
+                    bot_token_env: "STARFANE_NONEXISTENT_BOT_TOK".into(),
+                    channel: Some("C0TEST".into()),
+                    ..NotifierConfig::default()
+                },
+                NotifierConfig {
+                    id: "discord-missing".into(),
+                    kind: NotifierKind::Discord,
+                    interactive: true,
+                    bot_token_env: "STARFANE_NONEXISTENT_DISC_TOK".into(),
+                    forum_channel_id: Some("123456".into()),
+                    ..NotifierConfig::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let router = NotifyRouter::from_config(&cfg);
+        assert!(
+            router.list_ids().is_empty(),
+            "missing tokens must not register interactive channels"
+        );
     }
 }

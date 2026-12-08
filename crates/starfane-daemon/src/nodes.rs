@@ -3257,12 +3257,34 @@ pub(crate) fn reconcile_ssh_discovery_inner(
                         && r.status.contains("IDLE")
                         && !r.status.contains("RUNNING")
                 });
-                for child in &state.agy_children {
-                    if child.parent_conversation_id != ext_id {
-                        continue;
+                let mut parent_by_cid: HashMap<&str, &str> =
+                    HashMap::with_capacity(state.agy_children.len());
+                for c in &state.agy_children {
+                    let cid = c.conversation_id.trim();
+                    let pid = c.parent_conversation_id.trim();
+                    if !cid.is_empty() && !pid.is_empty() {
+                        parent_by_cid.insert(cid, pid);
                     }
+                }
+                for child in &state.agy_children {
                     let cid = child.conversation_id.trim();
                     if cid.is_empty() || cid.contains('/') || cid.contains("..") {
+                        continue;
+                    }
+                    let mut root = parent_by_cid.get(cid).copied().unwrap_or("");
+                    let mut hops = 0usize;
+                    while !root.is_empty() && hops < 8 {
+                        if let Some(&next) = parent_by_cid.get(root) {
+                            if next == root || next == cid {
+                                break;
+                            }
+                            root = next;
+                            hops += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    if root != ext_id {
                         continue;
                     }
                     let child_tr = format!(
@@ -4547,7 +4569,7 @@ if [ -f "$_agy_db" ] && [ ! -L "$_agy_db" ]; then
     _agy_sql="SELECT conversation_id, REPLACE(REPLACE(COALESCE(workspace_uris,''),char(10),' '),char(13),' '), COALESCE(status,''), COALESCE(last_modified_time,''), COALESCE(last_user_input_time,''), COALESCE(step_count,0) FROM conversation_summaries WHERE nesting_depth = 0 AND COALESCE(killed,0) = 0 ORDER BY last_modified_time DESC LIMIT 120;"
     _agy_roots=$(sqlite3 -readonly -separator "$SF_US" "$_agy_db" "$_agy_sql" 2>/dev/null || sqlite3 -separator "$SF_US" "file:${{_agy_db}}?immutable=1" "$_agy_sql" 2>/dev/null || true)
     printf 'AGY_DB_ROOTS_BEGIN\n%s\nAGY_DB_ROOTS_END\n' "$_agy_roots"
-    _agy_csql="SELECT conversation_id, COALESCE(parent_conversation_id,''), REPLACE(REPLACE(COALESCE(agent_name,''),char(10),' '),char(13),' '), COALESCE(status,''), COALESCE(killed,0) FROM conversation_summaries WHERE nesting_depth = 1 AND parent_conversation_id != '' ORDER BY last_modified_time DESC LIMIT 120;"
+    _agy_csql="SELECT conversation_id, COALESCE(parent_conversation_id,''), REPLACE(REPLACE(COALESCE(agent_name,''),char(10),' '),char(13),' '), COALESCE(status,''), COALESCE(killed,0) FROM conversation_summaries WHERE nesting_depth >= 1 AND parent_conversation_id != '' ORDER BY last_modified_time DESC LIMIT 500;"
     _agy_kids=$(sqlite3 -readonly -separator "$SF_US" "$_agy_db" "$_agy_csql" 2>/dev/null || sqlite3 -separator "$SF_US" "file:${{_agy_db}}?immutable=1" "$_agy_csql" 2>/dev/null || true)
     printf 'AGY_DB_CHILDREN_BEGIN\n%s\nAGY_DB_CHILDREN_END\n' "$_agy_kids"
     _rcnt=0

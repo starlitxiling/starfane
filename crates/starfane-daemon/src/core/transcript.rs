@@ -116,6 +116,10 @@ pub struct TranscriptMessage {
     pub kind: Option<TranscriptMessageKind>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delegation: Option<DelegationKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
 }
 
 /// Content-aware watermark for a transcript index, detecting in-place mutations
@@ -181,6 +185,16 @@ pub fn hash_transcript_message(msg: &TranscriptMessage) -> u64 {
 
     fnv_bytes(&mut h, &(msg.text.len() as u64).to_le_bytes());
     fnv_bytes(&mut h, msg.text.as_bytes());
+    for opt in [&msg.model, &msg.effort] {
+        match opt {
+            None => fnv_bytes(&mut h, &[0u8]),
+            Some(s) => {
+                fnv_bytes(&mut h, &[1u8]);
+                fnv_bytes(&mut h, &(s.len() as u64).to_le_bytes());
+                fnv_bytes(&mut h, s.as_bytes());
+            }
+        }
+    }
     h
 }
 
@@ -357,6 +371,8 @@ pub(crate) struct TranscriptIndex {
     last_claude_msg_id: Option<String>,
     pending_tools: Vec<String>,
     pending_delegation: Option<DelegationKind>,
+    current_model: Option<String>,
+    current_effort: Option<String>,
     telemetry: TelemetryFold,
     agy_full: Option<AgyFullIndex>,
     cached_watermark: Option<((u64, u64, u128), TranscriptWatermark)>,
@@ -496,6 +512,8 @@ impl TranscriptIndex {
             last_claude_msg_id: None,
             pending_tools: Vec::new(),
             pending_delegation: None,
+            current_model: None,
+            current_effort: None,
             telemetry: TelemetryFold::new(agent),
             agy_full: None,
             cached_watermark: None,
@@ -687,6 +705,8 @@ impl TranscriptIndex {
                         tools: Vec::new(),
                         kind: None,
                         delegation: None,
+                        model: None,
+                        effort: None,
                     });
                 }
             }
@@ -694,6 +714,15 @@ impl TranscriptIndex {
                 let Some(msg) = obj.get("message") else {
                     return;
                 };
+                if let Some(m) = msg
+                    .get("model")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && *s != "<synthetic>")
+                {
+                    self.current_model = Some(m.to_string());
+                    self.current_effort = None;
+                }
                 let msg_id = msg.get("id").and_then(Value::as_str).map(str::to_string);
                 let stop_reason = msg.get("stop_reason").and_then(Value::as_str);
                 let (body, tools, turn_delegation) =
@@ -733,6 +762,9 @@ impl TranscriptIndex {
                             if last.msg.ts_ms.is_none() {
                                 last.msg.ts_ms = ts_ms;
                             }
+                            if last.msg.model.is_none() {
+                                last.msg.model = self.current_model.clone();
+                            }
                             if is_tool_turn {
                                 last.msg.kind = Some(TranscriptMessageKind::Intermediate);
                             } else if is_final_turn
@@ -763,6 +795,8 @@ impl TranscriptIndex {
                     tools: attached,
                     kind: chunk_kind,
                     delegation,
+                    model: self.current_model.clone(),
+                    effort: None,
                 });
                 self.last_claude_msg_id = msg_id;
             }
@@ -782,6 +816,29 @@ impl TranscriptIndex {
             .and_then(parse_iso8601_ms);
 
         match (kind, ptype) {
+            ("turn_context", _) => {
+                if let Some(m) = payload
+                    .get("model")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    self.current_model = Some(m.to_string());
+                }
+                if let Some(eff) = payload
+                    .get("effort")
+                    .and_then(Value::as_str)
+                    .or_else(|| {
+                        payload
+                            .pointer("/collaboration_mode/settings/reasoning_effort")
+                            .and_then(Value::as_str)
+                    })
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    self.current_effort = Some(eff.to_string());
+                }
+            }
             ("response_item", "message") => {
                 let role = match payload.get("role").and_then(Value::as_str) {
                     Some("user") => TranscriptRole::User,
@@ -800,6 +857,8 @@ impl TranscriptIndex {
                             tools: Vec::new(),
                             kind: None,
                             delegation: None,
+                            model: None,
+                            effort: None,
                         });
                     }
                 } else {
@@ -816,6 +875,8 @@ impl TranscriptIndex {
                         tools: attached,
                         kind: codex_phase_kind(payload),
                         delegation,
+                        model: self.current_model.clone(),
+                        effort: self.current_effort.clone(),
                     });
                 }
             }
@@ -846,6 +907,8 @@ impl TranscriptIndex {
                         tools: Vec::new(),
                         kind: None,
                         delegation: None,
+                        model: None,
+                        effort: None,
                     });
                 }
             }
@@ -862,6 +925,8 @@ impl TranscriptIndex {
                             tools: attached,
                             kind: codex_phase_kind(payload),
                             delegation,
+                            model: self.current_model.clone(),
+                            effort: self.current_effort.clone(),
                         });
                     }
                 }
@@ -879,6 +944,8 @@ impl TranscriptIndex {
                             tools: attached,
                             kind: Some(TranscriptMessageKind::Final),
                             delegation,
+                            model: self.current_model.clone(),
+                            effort: self.current_effort.clone(),
                         });
                     }
                 }
@@ -911,6 +978,12 @@ impl TranscriptIndex {
                     last.msg.kind = item.msg.kind;
                 }
                 last.msg.delegation = merge_delegation(last.msg.delegation, item.msg.delegation);
+                if last.msg.model.is_none() {
+                    last.msg.model = item.msg.model;
+                }
+                if last.msg.effort.is_none() {
+                    last.msg.effort = item.msg.effort;
+                }
                 return;
             }
         }
@@ -952,6 +1025,8 @@ impl TranscriptIndex {
                             tools: Vec::new(),
                             kind: None,
                             delegation: None,
+                            model: None,
+                            effort: None,
                         },
                         step_index,
                         needs_content_hydration,
@@ -961,6 +1036,17 @@ impl TranscriptIndex {
                 }
             }
             "PLANNER_RESPONSE" => {
+                if let Some(m) = obj
+                    .get("model")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| {
+                        !s.is_empty() && *s != "<synthetic>" && *s != "gemini-flash-worker-agy"
+                    })
+                {
+                    self.current_model = Some(m.to_string());
+                    self.current_effort = super::metrics::extract_agy_effort_from_model(m);
+                }
                 let calls = obj.get("tool_calls").and_then(Value::as_array);
                 let has_own_calls = calls.is_some_and(|c| !c.is_empty());
                 let mut step_delegation = None;
@@ -1012,6 +1098,8 @@ impl TranscriptIndex {
                             tools: attached,
                             kind: Some(turn_kind),
                             delegation,
+                            model: self.current_model.clone(),
+                            effort: self.current_effort.clone(),
                         },
                         step_index,
                         needs_content_hydration,
@@ -1038,6 +1126,8 @@ impl TranscriptIndex {
                                 tools: attached,
                                 kind: Some(tc_kind),
                                 delegation,
+                                model: self.current_model.clone(),
+                                effort: self.current_effort.clone(),
                             },
                             step_index,
                             needs_content_hydration: false,
@@ -1065,6 +1155,8 @@ impl TranscriptIndex {
                                 tools: Vec::new(),
                                 kind: None,
                                 delegation: None,
+                                model: None,
+                                effort: None,
                             },
                             step_index,
                             needs_content_hydration,
@@ -1084,6 +1176,13 @@ impl TranscriptIndex {
                 if let Some(err_text) = err {
                     let attached = std::mem::take(&mut self.pending_tools);
                     self.pending_delegation = None;
+                    let (err_model, err_effort) = match extract_error_model_id(err_text) {
+                        Some(m) => {
+                            let eff = super::metrics::extract_agy_effort_from_model(&m);
+                            (Some(m), eff)
+                        }
+                        None => (self.current_model.clone(), self.current_effort.clone()),
+                    };
                     self.turns.push(IndexedTurn {
                         msg: TranscriptMessage {
                             role: TranscriptRole::Assistant,
@@ -1092,6 +1191,8 @@ impl TranscriptIndex {
                             tools: attached,
                             kind: None,
                             delegation: None,
+                            model: err_model,
+                            effort: err_effort,
                         },
                         step_index,
                         needs_content_hydration: false,
@@ -1111,6 +1212,25 @@ impl TranscriptIndex {
             .or_else(|| obj.get("timestamp"))
             .or_else(|| obj.get("createdAt"))
             .and_then(Value::as_u64);
+        if let Some(m) = obj
+            .pointer("/data/selection/model")
+            .or_else(|| obj.pointer("/data/model"))
+            .or_else(|| obj.pointer("/data/message/model"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            self.current_model = Some(m.to_string());
+        }
+        if let Some(e) = obj
+            .pointer("/data/selection/effort")
+            .or_else(|| obj.pointer("/data/effort"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            self.current_effort = Some(e.to_string());
+        }
         match kind {
             "user/message" => {
                 self.pending_tools.clear();
@@ -1127,6 +1247,8 @@ impl TranscriptIndex {
                             tools: Vec::new(),
                             kind: None,
                             delegation: None,
+                            model: None,
+                            effort: None,
                         });
                     }
                 }
@@ -1173,6 +1295,8 @@ impl TranscriptIndex {
                         tools: attached,
                         kind: has_text.then_some(TranscriptMessageKind::Final),
                         delegation: None,
+                        model: self.current_model.clone(),
+                        effort: self.current_effort.clone(),
                     });
                 }
             }
@@ -1258,6 +1382,8 @@ impl TranscriptIndex {
             tools: self.pending_tools.clone(),
             kind: None,
             delegation: self.pending_delegation,
+            model: self.current_model.clone(),
+            effort: self.current_effort.clone(),
         }
     }
 
@@ -3059,6 +3185,16 @@ fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
     let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + (day as i64) - 1;
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
     era * 146_097 + doe - 719_468
+}
+
+fn extract_error_model_id(err_text: &str) -> Option<String> {
+    let idx = err_text.find("for model ")?;
+    let after = err_text[idx + "for model ".len()..].trim_start();
+    let tok: String = after
+        .chars()
+        .take_while(|c| !c.is_whitespace() && !matches!(c, ':' | ',' | '"' | '\'' | ')'))
+        .collect();
+    (!tok.is_empty()).then_some(tok)
 }
 
 #[cfg(test)]
@@ -4901,6 +5037,51 @@ not valid json at all
         // Custom adapter with `agent == Claude` + `custom_agent == Some("aider")` must NOT fall back to `~/.claude/projects`.
         sess.custom_agent = Some("aider".into());
         assert_eq!(resolve_transcript_path_in(&dir, &sess), None);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn agy_orchestrator_turns_and_error_preserve_per_turn_model() {
+        let dir = std::env::temp_dir().join(format!(
+            "starfane-tr-agy-model-{}",
+            starfane_proto::id::new_id("T")
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let tr = dir.join("transcript.jsonl");
+        let lines = [
+            r#"{"step_index":1,"type":"USER_INPUT","created_at":"2026-12-08T08:00:00Z","content":"hi"}"#,
+            r#"{"step_index":2,"type":"PLANNER_RESPONSE","created_at":"2026-12-08T08:00:02Z","model":"gemini-4-neon-xhigh","content":"Plan ready"}"#,
+            r#"{"step_index":3,"type":"PLANNER_RESPONSE","created_at":"2026-12-08T08:00:05Z","model":"gemini-4-hydrogen-high","content":"Executing step 1"}"#,
+            r#"{"step_index":4,"type":"ERROR_MESSAGE","created_at":"2026-12-08T08:00:08Z","error":"API error (attempt 1): No capacity available for model gemini-4-hydrogen-high on the server"}"#,
+            r#"{"step_index":5,"type":"PLANNER_RESPONSE","created_at":"2026-12-08T08:00:12Z","model":"gemini-4-neon-xhigh","content":"Replanned"}"#,
+        ];
+        std::fs::write(&tr, format!("{}\n", lines.join("\n"))).unwrap();
+
+        let mut idx = TranscriptIndex::new(AgentKind::Agy, 0, 0);
+        idx.sync_file(&tr);
+        assert_eq!(idx.turns.len(), 5);
+        assert_eq!(idx.turns[0].msg.model, None);
+        assert_eq!(
+            idx.turns[1].msg.model.as_deref(),
+            Some("gemini-4-neon-xhigh")
+        );
+        assert_eq!(idx.turns[1].msg.effort.as_deref(), Some("xhigh"));
+        assert_eq!(
+            idx.turns[2].msg.model.as_deref(),
+            Some("gemini-4-hydrogen-high")
+        );
+        assert_eq!(idx.turns[2].msg.effort.as_deref(), Some("high"));
+        assert_eq!(
+            idx.turns[3].msg.model.as_deref(),
+            Some("gemini-4-hydrogen-high")
+        );
+        assert_eq!(idx.turns[3].msg.effort.as_deref(), Some("high"));
+        assert_eq!(
+            idx.turns[4].msg.model.as_deref(),
+            Some("gemini-4-neon-xhigh")
+        );
+        assert_eq!(idx.turns[4].msg.effort.as_deref(), Some("xhigh"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

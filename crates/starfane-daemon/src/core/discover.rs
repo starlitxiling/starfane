@@ -6,10 +6,10 @@ use super::metrics::{
     extract_agy_effort_from_model, extract_codex_status_title,
     extract_session_id_from_transcript_path, file_identity, infer_session_effort,
     is_post_birth_timestamp, merge_metrics, metrics_meaningfully_equal,
-    parse_codex_status_line_model_effort, parse_status_line_metrics, query_lsof_agy_presence_all,
-    query_pids_birth_ms, resolve_agy_transcript_by_id_opt_home,
-    resolve_claude_transcript_by_pids_in, resolve_codex_transcript_by_id_opt_home,
-    transcript_birth_ms, AgyDiscoveredChild,
+    parse_agy_status_line_model_effort, parse_codex_status_line_model_effort,
+    parse_status_line_metrics, query_lsof_agy_presence_all, query_pids_birth_ms,
+    resolve_agy_transcript_by_id_opt_home, resolve_claude_transcript_by_pids_in,
+    resolve_codex_transcript_by_id_opt_home, transcript_birth_ms, AgyDiscoveredChild,
 };
 use super::state::{is_subagent_active, unqualified_session_id, PaneWatch, State};
 use super::transcript::{resolve_transcript_path_with_home, TranscriptWatermark};
@@ -1446,22 +1446,44 @@ fn apply_computed_root_metrics(
                     && !(item.agent == AgentKind::Agy && *s == "gemini-flash-worker-agy")
             })
             .map(str::to_string);
-        if let Some(m) = valid_tr {
-            if rec.model.as_deref() != Some(m.as_str()) {
-                rec.model = Some(m);
-                changed_rec = true;
-            }
-        } else if rec.model.is_none()
-            || (!rec.is_subagent
-                && rec.agent == AgentKind::Agy
-                && rec.model.as_deref() == Some("gemini-flash-worker-agy"))
-        {
-            if let Some(m) = item.st_model {
-                rec.model = Some(m);
-                changed_rec = true;
+        let valid_st = item
+            .st_model
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let next_model = if matches!(item.agent, AgentKind::Agy | AgentKind::Codex) {
+            valid_st.clone().or(valid_tr.clone())
+        } else {
+            valid_tr.clone().or(valid_st.clone())
+        };
+        let preserve_orchestrator = matches!(item.agent, AgentKind::Agy)
+            && !rec.is_subagent
+            && valid_st.is_none()
+            && rec
+                .model
+                .as_deref()
+                .is_some_and(|m| m.to_ascii_lowercase().starts_with("orchestrator"));
+        if !preserve_orchestrator {
+            if let Some(m) = next_model {
+                if !(matches!(item.agent, AgentKind::Agy)
+                    && !rec.is_subagent
+                    && m == "gemini-flash-worker-agy")
+                    && rec.model.as_deref() != Some(m.as_str())
+                {
+                    rec.model = Some(m);
+                    changed_rec = true;
+                }
             }
         }
-        let next_effort = if item.agent == AgentKind::Codex && item.tr_effort.is_some() {
+        let next_effort = if preserve_orchestrator {
+            rec.effort.clone()
+        } else if matches!(item.agent, AgentKind::Agy | AgentKind::Codex)
+            && valid_st.is_some()
+            && item.st_effort.is_some()
+        {
+            item.st_effort
+        } else if item.agent == AgentKind::Codex && item.tr_effort.is_some() {
             item.tr_effort
         } else if item.agent == AgentKind::Agy {
             rec.model
@@ -2726,13 +2748,16 @@ impl Core {
                 }
 
                 if scrubbed {
-                    let (st_model, st_effort) = if rec.agent == AgentKind::Codex {
-                        tails
+                    let (st_model, st_effort) = match rec.agent {
+                        AgentKind::Codex => tails
                             .get(&pane)
                             .map(|t| parse_codex_status_line_model_effort(t))
-                            .unwrap_or((None, None))
-                    } else {
-                        (None, None)
+                            .unwrap_or((None, None)),
+                        AgentKind::Agy => tails
+                            .get(&pane)
+                            .map(|t| parse_agy_status_line_model_effort(t))
+                            .unwrap_or((None, None)),
+                        _ => (None, None),
                     };
                     let fallback_model = spawned_meta_by_pane
                         .get(&pane)
@@ -3025,12 +3050,14 @@ impl Core {
                     }
                 }
                 let pane_tail = item.pane.as_ref().and_then(|p| tails.get(p));
-                let (st_model, st_effort) = if item.agent == AgentKind::Codex {
-                    pane_tail
+                let (st_model, st_effort) = match item.agent {
+                    AgentKind::Codex => pane_tail
                         .map(|t| parse_codex_status_line_model_effort(t))
-                        .unwrap_or((None, None))
-                } else {
-                    (None, None)
+                        .unwrap_or((None, None)),
+                    AgentKind::Agy => pane_tail
+                        .map(|t| parse_agy_status_line_model_effort(t))
+                        .unwrap_or((None, None)),
+                    _ => (None, None),
                 };
                 let st_metrics =
                     pane_tail.and_then(|t| parse_status_line_metrics(item.agent, t, poll_now));
@@ -3148,6 +3175,7 @@ impl Core {
 
         // Short State mutation #2: apply precomputed AGY subagent & metrics updates in microseconds.
         let mut output_pushes: Vec<PendingOutputPush> = shell_output_pushes;
+        let mut became_subagent_ids: Vec<SessionId> = Vec::new();
         let pruned_unread = {
             let mut st = lock(&self.inner.state);
 
@@ -3169,6 +3197,7 @@ impl Core {
                         }
                         let ksid = SessionId::new(kid.conversation_id);
                         let tr_str = kid.transcript_path.to_string_lossy().into_owned();
+                        let mut became_subagent = false;
                         match st.sessions.get_mut(&ksid) {
                             Some(existing) => {
                                 let mut c = false;
@@ -3178,6 +3207,7 @@ impl Core {
                                 }
                                 if !existing.is_subagent {
                                     existing.is_subagent = true;
+                                    became_subagent = true;
                                     c = true;
                                 }
                                 if existing.transcript_path.as_deref() != Some(tr_str.as_str()) {
@@ -3235,9 +3265,16 @@ impl Core {
                                     suspended_at_ms: None,
                                     recovery: None,
                                 };
-                                st.sessions.insert(ksid, rec.clone());
+                                st.sessions.insert(ksid.clone(), rec.clone());
                                 metrics_updated.push(rec);
                             }
+                        }
+                        if became_subagent {
+                            st.pending_away_notices.remove(&ksid);
+                            super::remove_feishu_unread_for_session(&mut st, &ksid);
+                            st.unconfirmed
+                                .retain(|a| a.session_id.as_ref() != Some(&ksid));
+                            became_subagent_ids.push(ksid);
                         }
                     }
                     if let Some(parent) = st.sessions.get_mut(&root_sid) {
@@ -3319,6 +3356,9 @@ impl Core {
             self.refresh_attention();
         }
 
+        for sid in became_subagent_ids {
+            self.on_session_ended_recovery(&sid);
+        }
         if !metrics_updated.is_empty() {
             self.mark_dirty();
             let mut latest_by_sid: Vec<SessionRecord> = Vec::with_capacity(metrics_updated.len());
@@ -3924,6 +3964,31 @@ impl Core {
         .await
     }
 
+    fn resolve_spawn_tmux_session(
+        &self,
+        explicit: Option<&str>,
+        auto_spawned: bool,
+    ) -> Result<String, ApiError> {
+        Self::resolve_default_tmux_session_with_policy(
+            explicit,
+            auto_spawned,
+            self.inner.cfg.agents.force_auto_session_group,
+        )
+    }
+
+    fn resolve_default_tmux_session_with_policy(
+        explicit: Option<&str>,
+        auto_spawned: bool,
+        force_auto_session_group: bool,
+    ) -> Result<String, ApiError> {
+        let effective = if auto_spawned && force_auto_session_group {
+            None
+        } else {
+            explicit
+        };
+        Self::resolve_default_tmux_session(effective, auto_spawned)
+    }
+
     fn resolve_default_tmux_session(
         explicit: Option<&str>,
         auto_spawned: bool,
@@ -4013,7 +4078,7 @@ impl Core {
                 (display, projs)
             };
             let target_session =
-                Self::resolve_default_tmux_session(tmux_session.as_deref(), auto_spawned)?;
+                self.resolve_spawn_tmux_session(tmux_session.as_deref(), auto_spawned)?;
             let req = crate::nodes::RemoteSpawnReq {
                 agent,
                 project_root,
@@ -4054,7 +4119,7 @@ impl Core {
             self.resolve_spawn_cwd_in(home_env.as_deref(), project_root.as_deref(), create_dir)?;
 
         let target_session =
-            Self::resolve_default_tmux_session(tmux_session.as_deref(), auto_spawned)?;
+            self.resolve_spawn_tmux_session(tmux_session.as_deref(), auto_spawned)?;
 
         let explicit_name = name
             .as_deref()
@@ -7733,6 +7798,45 @@ esc to cancel                 auto · Gemini 4 Neon · xhigh
         );
         assert!(output_pushes[0].appended_messages.is_empty());
         assert!(output_pushes[0].dirty);
+
+        // Authoritative AGY Orchestrator status-bar model/effort must NOT be overwritten
+        // by transient executor transcript turns (`gemini-4-hydrogen-high`).
+        let mut agy_rec: SessionRecord = serde_json::from_value(serde_json::json!({
+            "session_id": "agy-orch-1",
+            "agent": "agy",
+            "state": "working",
+            "pane": "%12",
+        }))
+        .unwrap();
+        let mut agy_auth = HashSet::new();
+        agy_auth.insert(PaneId::new("%12"));
+        metrics_updated.clear();
+        output_pushes.clear();
+        apply_computed_root_metrics(
+            &mut agy_rec,
+            ComputedRootMetrics {
+                sid: SessionId::new("agy-orch-1"),
+                agent: AgentKind::Agy,
+                tr_model: Some("gemini-4-hydrogen-high".into()),
+                tr_effort: Some("high".into()),
+                st_model: Some("Orchestrator · gemini-4-neon".into()),
+                st_effort: Some("xhigh".into()),
+                combined: None,
+                output_delta: None,
+                live_tail: None,
+                has_transcript: true,
+            },
+            &agy_auth,
+            &HashMap::new(),
+            None,
+            &mut metrics_updated,
+            &mut output_pushes,
+        );
+        assert_eq!(
+            agy_rec.model.as_deref(),
+            Some("Orchestrator · gemini-4-neon")
+        );
+        assert_eq!(agy_rec.effort.as_deref(), Some("xhigh"));
     }
 
     #[test]
@@ -9230,6 +9334,29 @@ esc to cancel                         auto · Gemini 4 Neon · high
         assert_eq!(
             Core::resolve_default_tmux_session(Some("custom"), true).unwrap(),
             "custom"
+        );
+        assert_eq!(
+            Core::resolve_default_tmux_session_with_policy(
+                Some("geometry-annotation"),
+                true,
+                false
+            )
+            .unwrap(),
+            "geometry-annotation"
+        );
+        assert_eq!(
+            Core::resolve_default_tmux_session_with_policy(Some("geometry-annotation"), true, true)
+                .unwrap(),
+            "starfane-sessions"
+        );
+        assert_eq!(
+            Core::resolve_default_tmux_session_with_policy(
+                Some("geometry-annotation"),
+                false,
+                true
+            )
+            .unwrap(),
+            "geometry-annotation"
         );
     }
 }

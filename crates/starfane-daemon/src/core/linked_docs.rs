@@ -1385,6 +1385,8 @@ mod tests {
             tools: Vec::new(),
             kind,
             delegation: None,
+            model: None,
+            effort: None,
         }
     }
 
@@ -1430,6 +1432,8 @@ mod tests {
                 tools: vec!["run_command https://acme.feishu.cn/docx/ToolOnly123456".into()],
                 kind: Some(TranscriptMessageKind::Final),
                 delegation: None,
+                model: None,
+                effort: None,
             },
         ];
 

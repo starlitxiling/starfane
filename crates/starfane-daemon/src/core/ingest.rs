@@ -86,11 +86,40 @@ impl Core {
             Some(cwd) => self.git_root_cached(cwd).await,
             None => None,
         };
-        let (pane, resolution) = self.resolve_event_pane(&ev, &req.env).await;
+        let (pane, resolution, pane_proc_ctx) = self.resolve_event_pane(&ev, &req.env).await;
+        let agy_db_root_parent = if ev.agent == AgentKind::Agy
+            && ev.subagent_id.is_none()
+            && !lock(&self.inner.state)
+                .sessions
+                .contains_key(&ev.session_id)
+        {
+            let sid = ev.session_id.clone();
+            let core = self.clone();
+            tokio::task::spawn_blocking(move || {
+                let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+                let mut tc = lock(&core.inner.telemetry);
+                tc.agy_convs_cache.refresh_if_needed_in(home.as_deref());
+                tc.agy_convs_cache
+                    .root_parent_of(sid.as_str())
+                    .map(SessionId::new)
+            })
+            .await
+            .unwrap_or(None)
+        } else {
+            None
+        };
 
         let applied = {
             let mut st = lock(&self.inner.state);
-            apply_event(&mut st, &ev, git_root, pane, resolution)
+            apply_event_with_ctx(
+                &mut st,
+                &ev,
+                git_root,
+                pane,
+                resolution,
+                pane_proc_ctx.as_ref(),
+                agy_db_root_parent,
+            )
         };
         if matches!(
             ev.kind,
@@ -111,13 +140,13 @@ impl Core {
         }
         self.mark_dirty();
 
+        for s in &applied.updated {
+            self.publish_session(s.clone());
+        }
         self.publish(|seq| DaemonEvent::Event {
             seq,
             event: ev.clone(),
         });
-        for s in &applied.updated {
-            self.publish_session(s.clone());
-        }
         if matches!(
             ev.kind,
             EventKind::Working | EventKind::Interrupted | EventKind::SessionEnd
@@ -193,35 +222,58 @@ impl Core {
         root
     }
 
-    /// Bind token → env pane → tmux pid-tree / cwd resolution (first sight only).
-    /// Blocks non-tmux Claude/AGY processes and already-claimed panes from unsafe `CwdMatch` hijacking.
+    /// Bind token -> env pane -> tmux pid-tree / cwd resolution plus lightweight OS process
+    /// ownership inspection when a live occupied pane might hold a child CLI or stale `$TMUX_PANE`.
     async fn resolve_event_pane(
         &self,
         ev: &NormalizedEvent,
         env: &EnvCtx,
-    ) -> (Option<PaneId>, PaneResolution) {
-        let (existing_cwd_pane, claimed_panes): (Option<PaneId>, HashSet<PaneId>) = {
+    ) -> (
+        Option<PaneId>,
+        PaneResolution,
+        Option<starfane_tmux::HookPaneProcessContext>,
+    ) {
+        struct PrePaneCtx {
+            env_pane: Option<PaneId>,
+            existing_exact_pane: Option<(PaneId, PaneResolution)>,
+            existing_cwd_pane: Option<PaneId>,
+            is_known_session: bool,
+            bind_matched: bool,
+            occupied_panes: HashSet<PaneId>,
+            claimed_panes: HashSet<PaneId>,
+        }
+        let pre: PrePaneCtx = {
             let st = lock(&self.inner.state);
             if let Some(tok) = &ev.bind_token {
                 if let Some(b) = st.binds.get(tok) {
                     if b.pane.is_some() {
-                        return (b.pane.clone(), PaneResolution::BindToken);
+                        return (b.pane.clone(), PaneResolution::BindToken, None);
                     }
                 }
             }
-            if let Some(p) = &ev.pane {
-                return (Some(p.clone()), PaneResolution::Env);
-            }
-            let mut existing_cwd_pane = None;
-            if let Some(s) = st.sessions.get(&ev.session_id) {
-                if s.pane.is_some() && is_exact_pane_resolution(s.pane_resolution) {
-                    return (s.pane.clone(), s.pane_resolution);
-                }
-                if s.pane.is_some() {
-                    existing_cwd_pane = s.pane.clone();
-                }
-            }
-            let claimed = st
+            let existing_exact_pane = st.sessions.get(&ev.session_id).and_then(|s| {
+                s.pane
+                    .as_ref()
+                    .filter(|_| is_exact_pane_resolution(s.pane_resolution))
+                    .map(|p| (p.clone(), s.pane_resolution))
+            });
+            let existing_cwd_pane = st
+                .sessions
+                .get(&ev.session_id)
+                .filter(|s| !is_exact_pane_resolution(s.pane_resolution))
+                .and_then(|s| s.pane.clone());
+            let occupied_panes: HashSet<PaneId> = st
+                .sessions
+                .values()
+                .filter(|s| {
+                    s.session_id != ev.session_id
+                        && !s.is_subagent
+                        && !s.discovered_only
+                        && s.state != SessionState::Ended
+                })
+                .filter_map(|s| s.pane.clone())
+                .collect();
+            let claimed_panes: HashSet<PaneId> = st
                 .sessions
                 .values()
                 .filter(|s| {
@@ -248,8 +300,42 @@ impl Core {
                 })
                 .filter_map(|s| s.pane.clone())
                 .collect();
-            (existing_cwd_pane, claimed)
+            PrePaneCtx {
+                env_pane: ev.pane.clone(),
+                existing_exact_pane,
+                existing_cwd_pane,
+                is_known_session: st.sessions.contains_key(&ev.session_id),
+                bind_matched: ev
+                    .bind_token
+                    .as_ref()
+                    .is_some_and(|tok| st.binds.contains_key(tok)),
+                occupied_panes,
+                claimed_panes,
+            }
         };
+
+        // Guard existing exact-bound sessions from late SessionEnd/Ignored events carrying another
+        // live session's stale `$TMUX_PANE` (e.g. shared `codex app-server` closing old rollouts).
+        if let Some(ref p) = pre.env_pane {
+            if let Some((ref old_p, old_res)) = pre.existing_exact_pane {
+                if old_p != p && pre.occupied_panes.contains(p) {
+                    if matches!(ev.kind, EventKind::SessionEnd | EventKind::Ignored) {
+                        return (Some(old_p.clone()), old_res, None);
+                    }
+                } else {
+                    return (Some(p.clone()), PaneResolution::Env, None);
+                }
+            } else if pre.is_known_session
+                || pre.bind_matched
+                || ev.subagent_id.is_some()
+                || !pre.occupied_panes.contains(p)
+            {
+                return (Some(p.clone()), PaneResolution::Env, None);
+            }
+        } else if let Some((old_p, old_res)) = pre.existing_exact_pane {
+            return (Some(old_p), old_res, None);
+        }
+
         let has_mux_env = env.has_mux_env();
         let core = self.clone();
         let hint = starfane_tmux::PaneHint {
@@ -260,19 +346,41 @@ impl Core {
         };
         let ppid = env.ppid;
         let agent = ev.agent;
+        let subagent_none = ev.subagent_id.is_none();
+        let custom_matchers = core.inner.cfg.custom_process_matchers();
         tokio::task::spawn_blocking(move || {
             let panes = match core.inner.mux.list_all_panes() {
                 Ok(p) => p,
                 Err(e) => {
                     log::debug!("pane resolution skipped: {e}");
-                    return match existing_cwd_pane {
-                        Some(p) if !claimed_panes.contains(&p) => {
-                            (Some(p), PaneResolution::CwdMatch)
+                    if let Some(p) = pre.env_pane {
+                        return (Some(p), PaneResolution::Env, None);
+                    }
+                    return match pre.existing_cwd_pane {
+                        Some(p) if !pre.claimed_panes.contains(&p) => {
+                            (Some(p), PaneResolution::CwdMatch, None)
                         }
-                        _ => (None, PaneResolution::Unknown),
+                        _ => (None, PaneResolution::Unknown, None),
                     };
                 }
             };
+            if let Some(p) = pre.env_pane {
+                let proc_ctx = panes
+                    .iter()
+                    .find(|pi| pi.pane_id == p)
+                    .map(|pi| starfane_tmux::inspect_hook_pane_process(pi, ppid, &custom_matchers));
+                if let Some((old_p, old_res)) = pre.existing_exact_pane {
+                    if old_p != p
+                        && pre.occupied_panes.contains(&p)
+                        && !proc_ctx
+                            .as_ref()
+                            .is_some_and(|c| c.hook_is_descendant_of_pane)
+                    {
+                        return (Some(old_p), old_res, None);
+                    }
+                }
+                return (Some(p), PaneResolution::Env, proc_ctx);
+            }
             let mut hint = hint;
             if ppid > 0 {
                 hint.pid_chain = starfane_tmux::pid_ancestors(ppid, 16);
@@ -280,25 +388,36 @@ impl Core {
             let (pane, res) = starfane_tmux::resolve_pane(&panes, &hint);
             if res == PaneResolution::CwdMatch {
                 if matches!(agent, AgentKind::Claude | AgentKind::Agy) && !has_mux_env {
-                    return (None, PaneResolution::Unknown);
+                    return (None, PaneResolution::Unknown, None);
                 }
-                if pane.as_ref().is_some_and(|p| claimed_panes.contains(p)) {
-                    return (None, PaneResolution::Unknown);
+                if pane.as_ref().is_some_and(|p| pre.claimed_panes.contains(p)) {
+                    return (None, PaneResolution::Unknown, None);
                 }
             }
             if pane.is_none() {
-                if let Some(prev) = existing_cwd_pane {
-                    if !claimed_panes.contains(&prev)
+                if let Some(prev) = pre.existing_cwd_pane {
+                    if !pre.claimed_panes.contains(&prev)
                         && panes.iter().any(|p| !p.dead && p.pane_id == prev)
                     {
-                        return (Some(prev), PaneResolution::CwdMatch);
+                        return (Some(prev), PaneResolution::CwdMatch, None);
                     }
                 }
             }
-            (pane, res)
+            let proc_ctx = pane
+                .as_ref()
+                .filter(|p| {
+                    !pre.is_known_session
+                        && !pre.bind_matched
+                        && subagent_none
+                        && res != PaneResolution::CwdMatch
+                        && pre.occupied_panes.contains(p)
+                })
+                .and_then(|p| panes.iter().find(|pi| &pi.pane_id == p))
+                .map(|pi| starfane_tmux::inspect_hook_pane_process(pi, ppid, &custom_matchers));
+            (pane, res, proc_ctx)
         })
         .await
-        .unwrap_or((None, PaneResolution::Unknown))
+        .unwrap_or((None, PaneResolution::Unknown, None))
     }
 
     fn clear_unconfirmed(&self, session: &SessionId) {
@@ -397,6 +516,49 @@ fn new_record(
     }
 }
 
+fn touch_parent_from_subagent(
+    parent: &mut SessionRecord,
+    ev: &NormalizedEvent,
+    next: SessionState,
+) {
+    let prev = parent.state;
+    if prev != next {
+        parent.state = next;
+        parent.state_since_ms = ev.ts_ms;
+        if next != SessionState::Suspended {
+            parent.suspended_at_ms = None;
+        }
+    }
+    if ev.kind == EventKind::NeedsPermission {
+        if let Some(err) = ev
+            .detail
+            .error
+            .as_deref()
+            .map(|s| util::sanitize_line(s, 500))
+            .filter(|s| !s.is_empty())
+        {
+            parent.last_error = Some(err);
+        }
+    } else if prev == SessionState::NeedsPermission && next == SessionState::Working {
+        parent.last_error = None;
+    }
+    parent.last_event_id = Some(ev.id.clone());
+    parent.last_event_ms = ev.ts_ms;
+}
+
+fn has_active_agy_child_on_pane(st: &State, parent_sid: &SessionId, pane: &PaneId) -> bool {
+    st.sessions.values().any(|c| {
+        c.agent == AgentKind::Agy
+            && c.is_subagent
+            && c.parent_session_id.as_ref() == Some(parent_sid)
+            && matches!(
+                c.state,
+                SessionState::Working | SessionState::Starting | SessionState::NeedsPermission
+            )
+            && c.pane.as_ref() == Some(pane)
+    })
+}
+
 fn touch(rec: &mut SessionRecord, ev: &NormalizedEvent, next: SessionState) {
     if rec.state != next {
         rec.state = next;
@@ -440,14 +602,22 @@ fn touch(rec: &mut SessionRecord, ev: &NormalizedEvent, next: SessionState) {
     if let Some(m) = ev.model.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         let is_worker_model =
             !rec.is_subagent && rec.agent == AgentKind::Agy && m == "gemini-flash-worker-agy";
+        let cur_is_orchestrator = !rec.is_subagent
+            && rec.agent == AgentKind::Agy
+            && rec
+                .model
+                .as_deref()
+                .is_some_and(|cur| cur.to_ascii_lowercase().starts_with("orchestrator"));
+        let incoming_is_orchestrator = m.to_ascii_lowercase().contains("orchestrator");
+        let preserve_orchestrator = cur_is_orchestrator && !incoming_is_orchestrator;
         let has_existing_model = rec
             .model
             .as_deref()
             .is_some_and(|cur| !cur.trim().is_empty());
-        if !(is_worker_model && has_existing_model) {
+        if !(preserve_orchestrator || (is_worker_model && has_existing_model)) {
             rec.model = Some(m.to_string());
         }
-        if rec.agent == AgentKind::Agy {
+        if rec.agent == AgentKind::Agy && !preserve_orchestrator {
             if let Some(eff) = rec
                 .model
                 .as_deref()
@@ -503,12 +673,25 @@ fn prune_feishu_unread(
     });
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn apply_event(
     st: &mut State,
     ev: &NormalizedEvent,
     git_root: Option<String>,
     pane: Option<PaneId>,
     resolution: PaneResolution,
+) -> Applied {
+    apply_event_with_ctx(st, ev, git_root, pane, resolution, None, None)
+}
+
+fn apply_event_with_ctx(
+    st: &mut State,
+    ev: &NormalizedEvent,
+    git_root: Option<String>,
+    pane: Option<PaneId>,
+    resolution: PaneResolution,
+    pane_proc_ctx: Option<&starfane_tmux::HookPaneProcessContext>,
+    agy_db_root_parent: Option<SessionId>,
 ) -> Applied {
     let root_id = ev.session_id.clone();
     let mut applied = Applied {
@@ -532,51 +715,147 @@ fn apply_event(
         }
     }
 
-    // --- agy heuristic folding: new conversation in a busy agy pane ----
-    // Never fold under a synthetic `discovered_only` (`tmux-%N`) record: the first real
-    // AGY hook on that pane IS the root conversation upgrading `tmux-%N`, not a subagent!
-    let agy_parent = if ev.agent == AgentKind::Agy && !st.sessions.contains_key(&root_id) {
-        pane.as_ref().and_then(|p| {
-            st.sessions
-                .values()
-                .filter(|s| {
-                    s.agent == AgentKind::Agy
-                        && !s.is_subagent
-                        && !s.discovered_only
-                        && s.pane.as_ref() == Some(p)
-                        && matches!(s.state, SessionState::Working | SessionState::Starting)
-                })
-                .max_by_key(|s| s.last_event_ms)
-                .map(|s| s.session_id.clone())
+    // --- subagent / nested child CLI folding (AGY internal + OS-verified sub-CLIs) ---
+    // Never fold under a synthetic `discovered_only` (`tmux-%N`) record, and never fold
+    // if an OS process inspection proves the previous root process exited.
+    let existing_folded_parent = st
+        .sessions
+        .get(&root_id)
+        .filter(|s| s.is_subagent)
+        .and_then(|s| s.parent_session_id.clone());
+    let db_folded_parent = if existing_folded_parent.is_none()
+        && !st.sessions.contains_key(&root_id)
+        && ev.agent == AgentKind::Agy
+        && ev.subagent_id.is_none()
+    {
+        agy_db_root_parent.filter(|pid| {
+            pid != &root_id
+                && st
+                    .sessions
+                    .get(pid)
+                    .is_some_and(|s| !s.is_subagent && !s.discovered_only)
         })
     } else {
         None
     };
-    let folded_parent = agy_parent.or_else(|| {
-        st.sessions
-            .get(&root_id)
-            .filter(|s| s.is_subagent && s.agent == AgentKind::Agy)
-            .and_then(|s| s.parent_session_id.clone())
-    });
+    let pane_folded_parent = if existing_folded_parent.is_none()
+        && db_folded_parent.is_none()
+        && applied.bound_now.is_none()
+        && ev.subagent_id.is_none()
+        && !st.sessions.contains_key(&root_id)
+    {
+        pane.as_ref().and_then(|p| {
+            let candidate = st
+                .sessions
+                .values()
+                .filter(|s| {
+                    !s.is_subagent
+                        && !s.discovered_only
+                        && s.state != SessionState::Ended
+                        && s.pane.as_ref() == Some(p)
+                })
+                .max_by_key(|s| s.last_event_ms)?;
+            let pid = &candidate.session_id;
+            if let Some(ctx) = pane_proc_ctx {
+                if ctx.owner_pid.is_some() {
+                    let live_owner_matches = ctx.owner_agent == Some(candidate.agent)
+                        && ctx.owner_custom_agent == candidate.custom_agent;
+                    if !live_owner_matches {
+                        return None;
+                    }
+                    let cross_agent_child =
+                        ev.agent != candidate.agent || ev.custom_agent != candidate.custom_agent;
+                    let same_agent_nested_child = (ctx.hook_agent_pid.is_some()
+                        && ctx.hook_agent_pid != ctx.owner_pid)
+                        || ctx.hook_is_non_interactive_subcli;
+                    let agy_in_process_child = ev.agent == AgentKind::Agy
+                        && (matches!(
+                            candidate.state,
+                            SessionState::Working | SessionState::Starting
+                        ) || has_active_agy_child_on_pane(st, pid, p));
+                    (cross_agent_child || same_agent_nested_child || agy_in_process_child)
+                        .then(|| pid.clone())
+                } else if !ctx.hook_is_descendant_of_pane
+                    && ev.agent == AgentKind::Agy
+                    && candidate.agent == AgentKind::Agy
+                {
+                    (matches!(
+                        candidate.state,
+                        SessionState::Working | SessionState::Starting
+                    ) || has_active_agy_child_on_pane(st, pid, p))
+                    .then(|| pid.clone())
+                } else {
+                    None
+                }
+            } else if ev.agent == AgentKind::Agy && candidate.agent == AgentKind::Agy {
+                (matches!(
+                    candidate.state,
+                    SessionState::Working | SessionState::Starting
+                ) || has_active_agy_child_on_pane(st, pid, p))
+                .then(|| pid.clone())
+            } else {
+                None
+            }
+        })
+    } else {
+        None
+    };
+    let folded_parent = existing_folded_parent
+        .or(db_folded_parent)
+        .or(pane_folded_parent);
 
-    // --- claude/codex subagent -----------------------------------------
+    // --- claude/codex/dsh/custom native subagent ------------------------
     if let Some(agent_id) = &ev.subagent_id {
         let sub_id = session::subagent_session_id(&root_id, agent_id);
         let sub_exists = st.sessions.contains_key(&sub_id);
-        let parent = st.sessions.entry(root_id.clone()).or_insert_with(|| {
-            new_record(
+        if !st.sessions.contains_key(&root_id) {
+            st.sessions.insert(
                 root_id.clone(),
-                ev,
-                pane.clone(),
-                resolution,
-                git_root.clone(),
-            )
-        });
-        if ev.kind == EventKind::SubagentStart && !sub_exists {
-            parent.subagent_count += 1;
-            parent.active_subagents += 1;
+                new_record(
+                    root_id.clone(),
+                    ev,
+                    pane.clone(),
+                    resolution,
+                    git_root.clone(),
+                ),
+            );
         }
-        if ev.kind == EventKind::SubagentEnd {
+        let (sub_prev_active, sub_next, sub_snapshot) = {
+            let sub = st.sessions.entry(sub_id.clone()).or_insert_with(|| {
+                let mut r = new_record(
+                    sub_id.clone(),
+                    ev,
+                    pane.clone(),
+                    resolution,
+                    git_root.clone(),
+                );
+                r.parent_session_id = Some(root_id.clone());
+                r.is_subagent = true;
+                r
+            });
+            let prev_active = super::state::is_subagent_active(sub.state);
+            let next = match ev.kind {
+                EventKind::SubagentEnd => SessionState::Ended,
+                EventKind::SubagentStart => SessionState::Working,
+                k => sub.state.next(k),
+            };
+            touch(sub, ev, next);
+            (prev_active, next, sub.clone())
+        };
+        let sub_now_active = super::state::is_subagent_active(sub_next);
+        let any_sub_needs_perm = st.sessions.values().any(|s| {
+            s.is_subagent
+                && s.parent_session_id.as_ref() == Some(&root_id)
+                && s.state == SessionState::NeedsPermission
+        });
+
+        let parent = st.sessions.get_mut(&root_id).expect("parent ensured");
+        if !sub_exists && (ev.kind == EventKind::SubagentStart || sub_now_active) {
+            parent.subagent_count += 1;
+        }
+        if !sub_prev_active && sub_now_active {
+            parent.active_subagents += 1;
+        } else if sub_prev_active && !sub_now_active {
             parent.active_subagents = parent.active_subagents.saturating_sub(1);
         }
         let hold_heuristic_prompt =
@@ -590,6 +869,8 @@ fn apply_event(
         let parent_next =
             if parent.state == SessionState::Suspended && ev.kind != EventKind::SubagentStart {
                 SessionState::Suspended
+            } else if any_sub_needs_perm {
+                SessionState::NeedsPermission
             } else if hold_heuristic_prompt {
                 parent.state
             } else {
@@ -598,31 +879,12 @@ fn apply_event(
         let saved_err = hold_heuristic_prompt
             .then(|| parent.last_error.clone())
             .flatten();
-        touch(parent, ev, parent_next);
+        touch_parent_from_subagent(parent, ev, parent_next);
         if hold_heuristic_prompt && saved_err.is_some() {
             parent.last_error = saved_err;
         }
         let parent_snapshot = parent.clone();
 
-        let sub = st.sessions.entry(sub_id.clone()).or_insert_with(|| {
-            let mut r = new_record(
-                sub_id.clone(),
-                ev,
-                pane.clone(),
-                resolution,
-                git_root.clone(),
-            );
-            r.parent_session_id = Some(root_id.clone());
-            r.is_subagent = true;
-            r
-        });
-        let sub_next = match ev.kind {
-            EventKind::SubagentEnd => SessionState::Ended,
-            EventKind::SubagentStart => SessionState::Working,
-            k => sub.state.next(k),
-        };
-        touch(sub, ev, sub_next);
-        let sub_snapshot = sub.clone();
         applied.updated.push(sub_snapshot.clone());
         applied.updated.push(parent_snapshot.clone());
         applied.stage = parent_snapshot.stage.clone();
@@ -634,72 +896,50 @@ fn apply_event(
         return applied;
     }
 
-    // --- agy folded sub-conversation ------------------------------------
+    // --- agy & nested-CLI folded sub-conversation -----------------------
     if let Some(parent_id) = folded_parent {
         let is_new = !st.sessions.contains_key(&root_id);
-        if is_new {
-            if let Some(parent) = st.sessions.get_mut(&parent_id) {
-                parent.subagent_count += 1;
-                parent.active_subagents += 1;
-            }
-        }
-        let rec = st.sessions.entry(root_id.clone()).or_insert_with(|| {
-            let mut r = new_record(
-                root_id.clone(),
-                ev,
-                pane.clone(),
-                resolution,
-                git_root.clone(),
-            );
-            r.parent_session_id = Some(parent_id.clone());
-            r.is_subagent = true;
-            r.confidence = Confidence::Heuristic;
-            r
-        });
-        let next = rec.state.next(ev.kind);
-        touch(rec, ev, next);
-        let ended = matches!(
-            next,
-            SessionState::Idle | SessionState::Ended | SessionState::Error
-        );
-        let snapshot = rec.clone();
+        let prev_active = st
+            .sessions
+            .get(&root_id)
+            .is_some_and(|s| super::state::is_subagent_active(s.state));
+        let next = {
+            let rec = st.sessions.entry(root_id.clone()).or_insert_with(|| {
+                let mut r = new_record(
+                    root_id.clone(),
+                    ev,
+                    pane.clone(),
+                    resolution,
+                    git_root.clone(),
+                );
+                r.parent_session_id = Some(parent_id.clone());
+                r.is_subagent = true;
+                r.confidence = Confidence::Heuristic;
+                r
+            });
+            let next = rec.state.next(ev.kind);
+            touch(rec, ev, next);
+            next
+        };
+        let now_active = super::state::is_subagent_active(next);
+        let snapshot = st.sessions.get(&root_id).cloned().expect("sub inserted");
         applied.updated.insert(0, snapshot.clone());
-        let mut parent_unblocked: Option<SessionRecord> = None;
         if let Some(parent) = st.sessions.get_mut(&parent_id) {
             let mut parent_changed = false;
-            if ended && !is_new {
-                parent.active_subagents = parent.active_subagents.saturating_sub(1);
+            if is_new {
+                parent.subagent_count += 1;
                 parent_changed = true;
             }
-            if ev.detail.fully_idle == Some(true)
-                && parent.state == SessionState::Working
-                && parent.active_subagents == 0
-            {
-                parent.state = SessionState::Idle;
-                parent.state_since_ms = ev.ts_ms;
-                parent.last_error = None;
+            if !prev_active && now_active {
+                parent.active_subagents += 1;
                 parent_changed = true;
-                parent_unblocked = Some(parent.clone());
+            } else if prev_active && !now_active {
+                parent.active_subagents = parent.active_subagents.saturating_sub(1);
+                parent_changed = true;
             }
             if parent_changed {
                 applied.updated.push(parent.clone());
             }
-        }
-        if let Some(parent_snap) = parent_unblocked {
-            prune_feishu_unread(
-                st,
-                &parent_snap.session_id,
-                parent_snap.pane.as_ref(),
-                EventKind::TurnComplete,
-            );
-            let mut synth = ev.clone();
-            synth.kind = EventKind::TurnComplete;
-            synth.session_id = parent_snap.session_id.clone();
-            synth.subagent_id = None;
-            applied.stage = parent_snap.stage.clone();
-            applied.route = Some((parent_snap, false));
-            applied.route_event = Some(synth);
-            return applied;
         }
         applied.route = Some((snapshot, true));
         return applied;
@@ -718,37 +958,39 @@ fn apply_event(
     let mut inherited_transcript: Option<String> = None;
     let mut inherited_metrics: Option<SessionMetrics> = None;
 
-    if let Some(p) = pane
-        .as_ref()
-        .filter(|_| is_exact_pane_resolution(resolution))
-    {
-        let active_pipelines: HashSet<PipelineId> = st
-            .pipelines
-            .iter()
-            .filter(|(_, pipe)| {
-                !matches!(
-                    pipe.status,
-                    PipelineStatus::Done | PipelineStatus::Cancelled | PipelineStatus::Failed
-                )
-            })
-            .map(|(pid, _)| pid.clone())
-            .collect();
-        for rival in st.sessions.values_mut() {
-            if rival.session_id != root_id
-                && !rival.is_subagent
-                && !rival.discovered_only
-                && rival.state != SessionState::Ended
-                && rival.pane.as_ref() == Some(p)
-            {
-                let has_active_stage = rival
-                    .stage
-                    .as_ref()
-                    .is_some_and(|sr| active_pipelines.contains(&sr.pipeline_id));
-                if !has_active_stage {
-                    rival.state = SessionState::Ended;
-                    super::state::clear_tmux_binding(rival);
-                    rival.state_since_ms = ev.ts_ms;
-                    applied.updated.push(rival.clone());
+    if !matches!(ev.kind, EventKind::SessionEnd | EventKind::Ignored) {
+        if let Some(p) = pane
+            .as_ref()
+            .filter(|_| is_exact_pane_resolution(resolution))
+        {
+            let active_pipelines: HashSet<PipelineId> = st
+                .pipelines
+                .iter()
+                .filter(|(_, pipe)| {
+                    !matches!(
+                        pipe.status,
+                        PipelineStatus::Done | PipelineStatus::Cancelled | PipelineStatus::Failed
+                    )
+                })
+                .map(|(pid, _)| pid.clone())
+                .collect();
+            for rival in st.sessions.values_mut() {
+                if rival.session_id != root_id
+                    && !rival.is_subagent
+                    && !rival.discovered_only
+                    && rival.state != SessionState::Ended
+                    && rival.pane.as_ref() == Some(p)
+                {
+                    let has_active_stage = rival
+                        .stage
+                        .as_ref()
+                        .is_some_and(|sr| active_pipelines.contains(&sr.pipeline_id));
+                    if !has_active_stage {
+                        rival.state = SessionState::Ended;
+                        super::state::clear_tmux_binding(rival);
+                        rival.state_since_ms = ev.ts_ms;
+                        applied.updated.push(rival.clone());
+                    }
                 }
             }
         }
@@ -832,6 +1074,7 @@ fn apply_event(
         st.reparent_children(&leg_id, &root_id);
         st.migrate_session_feishu_thread(&leg_id, &root_id);
         st.migrate_session_checkpoints(&leg_id, &root_id);
+        st.migrate_session_handoffs(&leg_id, &root_id);
         for sync_rec in st.syncs.values_mut() {
             if sync_rec.session_id == leg_id {
                 sync_rec.session_id = root_id.clone();
@@ -883,7 +1126,11 @@ fn apply_event(
     rec.discovered_only = false;
     if rec.pane.is_none() && pane.is_none() {
         super::state::clear_tmux_binding(rec);
-    } else if rec.pane.is_some() && pane.is_some() && is_exact_pane_resolution(resolution) {
+    } else if rec.pane.is_some()
+        && pane.is_some()
+        && is_exact_pane_resolution(resolution)
+        && !matches!(ev.kind, EventKind::SessionEnd | EventKind::Ignored)
+    {
         let pane_changed = rec.pane != pane;
         rec.pane = pane;
         rec.pane_resolution = resolution;
@@ -1354,5 +1601,501 @@ mod tests {
             PaneResolution::Env,
         );
         assert!(st4.feishu_unread_inbox.is_empty());
+    }
+
+    #[test]
+    fn agy_subagent_fully_idle_never_unblocks_parent_or_leaks_active_count() {
+        let mut st = State::default();
+        let pane = PaneId::new("%12");
+        let parent_sid = SessionId::new("agy-root-1");
+        let mut start_ev = mk_agy_idle_event(parent_sid.as_str(), 1_000);
+        start_ev.kind = EventKind::Working;
+        start_ev.native_event = "PreInvocation".into();
+        apply_event(
+            &mut st,
+            &start_ev,
+            Some("/Users/demo".into()),
+            Some(pane.clone()),
+            PaneResolution::Env,
+        );
+        assert_eq!(st.sessions[&parent_sid].state, SessionState::Working);
+
+        // First subagent turn + TurnComplete with fully_idle=true must NOT flip parent Idle or synthesize TurnComplete.
+        let sub_sid = SessionId::new("sub-worker-1");
+        let mut sub_work = mk_agy_idle_event(sub_sid.as_str(), 2_000);
+        sub_work.kind = EventKind::Working;
+        sub_work.native_event = "PreInvocation".into();
+        apply_event(
+            &mut st,
+            &sub_work,
+            Some("/Users/demo".into()),
+            Some(pane.clone()),
+            PaneResolution::Env,
+        );
+        assert_eq!(st.sessions[&parent_sid].active_subagents, 1);
+
+        let mut sub_done = mk_agy_idle_event(sub_sid.as_str(), 3_000);
+        sub_done.detail.fully_idle = Some(true);
+        let applied = apply_event(
+            &mut st,
+            &sub_done,
+            Some("/Users/demo".into()),
+            Some(pane.clone()),
+            PaneResolution::Env,
+        );
+        assert_eq!(st.sessions[&parent_sid].state, SessionState::Working);
+        assert_eq!(st.sessions[&parent_sid].active_subagents, 0);
+        assert!(applied.route_event.is_none());
+        assert_eq!(applied.route.as_ref().map(|(_, sub)| *sub), Some(true));
+
+        // Cron subagent waking again (Working -> Error with fully_idle=true -> Working -> TurnComplete) keeps counts balanced.
+        sub_work.ts_ms = 4_000;
+        apply_event(
+            &mut st,
+            &sub_work,
+            Some("/Users/demo".into()),
+            Some(pane.clone()),
+            PaneResolution::Env,
+        );
+        assert_eq!(st.sessions[&parent_sid].active_subagents, 1);
+
+        let mut sub_err = mk_agy_idle_event(sub_sid.as_str(), 5_000);
+        sub_err.kind = EventKind::Error;
+        sub_err.detail.fully_idle = Some(true);
+        sub_err.detail.error = Some("EOF".into());
+        let err_applied = apply_event(
+            &mut st,
+            &sub_err,
+            Some("/Users/demo".into()),
+            Some(pane.clone()),
+            PaneResolution::Env,
+        );
+        assert_eq!(st.sessions[&parent_sid].state, SessionState::Working);
+        assert_eq!(st.sessions[&parent_sid].active_subagents, 0);
+        assert!(err_applied.route_event.is_none());
+        assert_eq!(st.sessions[&parent_sid].subagent_count, 1);
+    }
+
+    #[test]
+    fn agy_depth2_and_idle_coordinator_fold_without_evicting_root() {
+        let mut st = State::default();
+        let pane = PaneId::new("%12");
+        let root_sid = SessionId::new("coord-root");
+        let worker_sid = SessionId::new("worker-1");
+        let grandchild_sid = SessionId::new("helper-2");
+        let db_child_sid = SessionId::new("helper-db-3");
+
+        // Coordinator is Idle (swarm waiting), but worker-1 is still Working on %12.
+        st.sessions.insert(
+            root_sid.clone(),
+            SessionRecord {
+                session_id: root_sid.clone(),
+                agent: AgentKind::Agy,
+                custom_agent: None,
+                pane: Some(pane.clone()),
+                pane_resolution: PaneResolution::Env,
+                cwd: Some("/Users/demo".into()),
+                git_root: None,
+                model: Some("Orchestrator · gemini-4-neon".into()),
+                effort: Some("xhigh".into()),
+                state: SessionState::Idle,
+                state_since_ms: 1_000,
+                last_event_id: None,
+                last_event_ms: 1_000,
+                last_message: None,
+                last_error: None,
+                parent_session_id: None,
+                is_subagent: false,
+                subagent_count: 1,
+                active_subagents: 1,
+                stage: None,
+                unread_inbox: 0,
+                confidence: Confidence::Exact,
+                tmux_target: Some("learning:6.0".into()),
+                tmux_label: Some("learning".into()),
+                discovered_only: false,
+                transcript_path: None,
+                metrics: None,
+                host_id: None,
+                host_display_name: None,
+                mux_kind: None,
+                resume_id: None,
+                suspended_at_ms: None,
+                recovery: None,
+            },
+        );
+        st.sessions.insert(
+            worker_sid.clone(),
+            SessionRecord {
+                session_id: worker_sid.clone(),
+                agent: AgentKind::Agy,
+                custom_agent: None,
+                pane: Some(pane.clone()),
+                pane_resolution: PaneResolution::Env,
+                cwd: Some("/Users/demo".into()),
+                git_root: None,
+                model: Some("gemini-4-neon-high".into()),
+                effort: Some("high".into()),
+                state: SessionState::Working,
+                state_since_ms: 2_000,
+                last_event_id: None,
+                last_event_ms: 2_000,
+                last_message: None,
+                last_error: None,
+                parent_session_id: Some(root_sid.clone()),
+                is_subagent: true,
+                subagent_count: 0,
+                active_subagents: 0,
+                stage: None,
+                unread_inbox: 0,
+                confidence: Confidence::Heuristic,
+                tmux_target: None,
+                tmux_label: None,
+                discovered_only: false,
+                transcript_path: None,
+                metrics: None,
+                host_id: None,
+                host_display_name: None,
+                mux_kind: None,
+                resume_id: None,
+                suspended_at_ms: None,
+                recovery: None,
+            },
+        );
+
+        let mut g_ev = mk_agy_idle_event(grandchild_sid.as_str(), 3_000);
+        g_ev.kind = EventKind::Working;
+        apply_event(
+            &mut st,
+            &g_ev,
+            Some("/Users/demo".into()),
+            Some(pane.clone()),
+            PaneResolution::Env,
+        );
+        assert!(st.sessions[&grandchild_sid].is_subagent);
+        assert_eq!(
+            st.sessions[&grandchild_sid].parent_session_id.as_ref(),
+            Some(&root_sid)
+        );
+        assert_eq!(st.sessions[&root_sid].state, SessionState::Idle);
+
+        // Even when worker is idle, SQLite root_parent folds grandchild safely under coordinator root.
+        if let Some(w) = st.sessions.get_mut(&worker_sid) {
+            w.state = SessionState::Idle;
+        }
+        let mut db_ev = mk_agy_idle_event(db_child_sid.as_str(), 4_000);
+        db_ev.kind = EventKind::Working;
+        apply_event_with_ctx(
+            &mut st,
+            &db_ev,
+            Some("/Users/demo".into()),
+            Some(pane),
+            PaneResolution::Env,
+            None,
+            Some(root_sid.clone()),
+        );
+        assert!(st.sessions[&db_child_sid].is_subagent);
+        assert_eq!(
+            st.sessions[&db_child_sid].parent_session_id.as_ref(),
+            Some(&root_sid)
+        );
+        assert_eq!(st.sessions[&root_sid].state, SessionState::Idle);
+    }
+
+    #[test]
+    fn cross_pane_session_end_never_evicts_and_os_owner_pid_controls_child_folding() {
+        let mut st = State::default();
+        let pane12 = PaneId::new("%12");
+        let pane47 = PaneId::new("%47");
+        let agy_root = SessionId::new("agy-12");
+        let codex_47 = SessionId::new("codex-47");
+
+        st.sessions.insert(
+            agy_root.clone(),
+            SessionRecord {
+                session_id: agy_root.clone(),
+                agent: AgentKind::Agy,
+                custom_agent: None,
+                pane: Some(pane12.clone()),
+                pane_resolution: PaneResolution::Env,
+                cwd: Some("/Users/demo".into()),
+                git_root: None,
+                model: None,
+                effort: None,
+                state: SessionState::Working,
+                state_since_ms: 1_000,
+                last_event_id: None,
+                last_event_ms: 1_000,
+                last_message: None,
+                last_error: None,
+                parent_session_id: None,
+                is_subagent: false,
+                subagent_count: 0,
+                active_subagents: 0,
+                stage: None,
+                unread_inbox: 0,
+                confidence: Confidence::Exact,
+                tmux_target: Some("learning:6.0".into()),
+                tmux_label: Some("learning".into()),
+                discovered_only: false,
+                transcript_path: None,
+                metrics: None,
+                host_id: None,
+                host_display_name: None,
+                mux_kind: None,
+                resume_id: None,
+                suspended_at_ms: None,
+                recovery: None,
+            },
+        );
+        st.sessions.insert(
+            codex_47.clone(),
+            SessionRecord {
+                session_id: codex_47.clone(),
+                agent: AgentKind::Codex,
+                custom_agent: None,
+                pane: Some(pane47.clone()),
+                pane_resolution: PaneResolution::Env,
+                cwd: Some("/Users/demo".into()),
+                git_root: None,
+                model: None,
+                effort: None,
+                state: SessionState::Idle,
+                state_since_ms: 1_000,
+                last_event_id: None,
+                last_event_ms: 1_000,
+                last_message: None,
+                last_error: None,
+                parent_session_id: None,
+                is_subagent: false,
+                subagent_count: 0,
+                active_subagents: 0,
+                stage: None,
+                unread_inbox: 0,
+                confidence: Confidence::Exact,
+                tmux_target: Some("work:1.0".into()),
+                tmux_label: Some("work".into()),
+                discovered_only: false,
+                transcript_path: None,
+                metrics: None,
+                host_id: None,
+                host_display_name: None,
+                mux_kind: None,
+                resume_id: None,
+                suspended_at_ms: None,
+                recovery: None,
+            },
+        );
+
+        // SessionEnd for codex-47 arriving with polluted %12 preserves both sessions' panes and states.
+        let mut end_ev = mk_agy_idle_event(codex_47.as_str(), 2_000);
+        end_ev.agent = AgentKind::Codex;
+        end_ev.kind = EventKind::SessionEnd;
+        end_ev.native_event = "SessionEnd".into();
+        apply_event(
+            &mut st,
+            &end_ev,
+            None,
+            Some(pane12.clone()),
+            PaneResolution::Env,
+        );
+        assert_eq!(st.sessions[&agy_root].state, SessionState::Working);
+        assert_eq!(st.sessions[&agy_root].pane.as_ref(), Some(&pane12));
+        assert_eq!(st.sessions[&codex_47].state, SessionState::Ended);
+        assert_eq!(st.sessions[&codex_47].pane.as_ref(), Some(&pane47));
+
+        // With live AGY owner PID on %12, a nested `codex exec` child folds cleanly under agy-12.
+        let mut exec_ev = mk_agy_idle_event("codex-exec-sub", 3_000);
+        exec_ev.agent = AgentKind::Codex;
+        exec_ev.kind = EventKind::Working;
+        let child_ctx = starfane_tmux::HookPaneProcessContext {
+            owner_agent: Some(AgentKind::Agy),
+            owner_custom_agent: None,
+            owner_pid: Some(1010),
+            hook_is_descendant_of_pane: true,
+            hook_agent_pid: Some(1021),
+            hook_is_non_interactive_subcli: true,
+        };
+        apply_event_with_ctx(
+            &mut st,
+            &exec_ev,
+            None,
+            Some(pane12.clone()),
+            PaneResolution::Env,
+            Some(&child_ctx),
+            None,
+        );
+        let sub_key = SessionId::new("codex-exec-sub");
+        assert!(st.sessions[&sub_key].is_subagent);
+        assert_eq!(
+            st.sessions[&sub_key].parent_session_id.as_ref(),
+            Some(&agy_root)
+        );
+        assert_eq!(st.sessions[&agy_root].state, SessionState::Working);
+
+        // When old AGY crashed and user started interactive Codex (owner_agent=Codex), Codex becomes root and replaces agy-12!
+        let mut real_codex = mk_agy_idle_event("codex-new-root", 4_000);
+        real_codex.agent = AgentKind::Codex;
+        real_codex.kind = EventKind::SessionStart;
+        let takeover_ctx = starfane_tmux::HookPaneProcessContext {
+            owner_agent: Some(AgentKind::Codex),
+            owner_custom_agent: None,
+            owner_pid: Some(2050),
+            hook_is_descendant_of_pane: true,
+            hook_agent_pid: Some(2050),
+            hook_is_non_interactive_subcli: false,
+        };
+        apply_event_with_ctx(
+            &mut st,
+            &real_codex,
+            None,
+            Some(pane12),
+            PaneResolution::Env,
+            Some(&takeover_ctx),
+            None,
+        );
+        let new_root = SessionId::new("codex-new-root");
+        assert!(!st.sessions[&new_root].is_subagent);
+        assert_eq!(st.sessions[&agy_root].state, SessionState::Ended);
+    }
+
+    #[test]
+    fn parallel_subagents_hold_parent_permission_and_handoffs_migrate_on_upgrade() {
+        let mut st = State::default();
+        let pane = PaneId::new("%22");
+        let leg = SessionId::new("tmux-%22");
+        let real = SessionId::new("claude-real-1");
+        let h_id = HandoffId::new("H-LEGACY-1");
+
+        st.sessions.insert(
+            leg.clone(),
+            SessionRecord {
+                session_id: leg.clone(),
+                agent: AgentKind::Claude,
+                custom_agent: None,
+                pane: Some(pane.clone()),
+                pane_resolution: PaneResolution::Env,
+                cwd: Some("/Users/demo".into()),
+                git_root: None,
+                model: Some("opus".into()),
+                effort: Some("high".into()),
+                state: SessionState::Idle,
+                state_since_ms: 500,
+                last_event_id: None,
+                last_event_ms: 500,
+                last_message: Some("parent answer".into()),
+                last_error: None,
+                parent_session_id: None,
+                is_subagent: false,
+                subagent_count: 0,
+                active_subagents: 0,
+                stage: None,
+                unread_inbox: 0,
+                confidence: Confidence::Heuristic,
+                tmux_target: Some("dev:0.0".into()),
+                tmux_label: Some("dev-claude".into()),
+                discovered_only: true,
+                transcript_path: None,
+                metrics: None,
+                host_id: None,
+                host_display_name: None,
+                mux_kind: None,
+                resume_id: None,
+                suspended_at_ms: None,
+                recovery: None,
+            },
+        );
+        st.handoffs.insert(
+            h_id.clone(),
+            HandoffPacket {
+                v: PROTO_VERSION,
+                id: h_id.clone(),
+                pipeline_id: None,
+                from: AuthorRef {
+                    session_id: SessionId::new("caller-1"),
+                    agent: AgentKind::Agy,
+                    model: None,
+                },
+                to: HandoffTarget {
+                    session_id: Some(leg.clone()),
+                    agent: Some(AgentKind::Claude),
+                    pane: Some(pane.clone()),
+                    stage: None,
+                },
+                intent: HandoffIntent::Review,
+                mode: AccessMode::ReadOnly,
+                repo: None,
+                summary: "review".into(),
+                body_md: "body".into(),
+                self_test: None,
+                refs: Vec::new(),
+                todo: Vec::new(),
+                diff: None,
+                status: HandoffStatus::Pending,
+                created_ms: 600,
+                updated_ms: None,
+            },
+        );
+
+        let mut start_ev = mk_agy_idle_event(real.as_str(), 1_000);
+        start_ev.agent = AgentKind::Claude;
+        start_ev.kind = EventKind::Working;
+        start_ev.model = Some("opus".into());
+        start_ev.detail.last_message = Some("root working".into());
+        apply_event(
+            &mut st,
+            &start_ev,
+            None,
+            Some(pane.clone()),
+            PaneResolution::Env,
+        );
+        assert_eq!(st.handoffs[&h_id].to.session_id.as_ref(), Some(&real));
+
+        // Subagent 1 requests permission -> parent NeedsPermission.
+        let mut perm_ev = start_ev.clone();
+        perm_ev.id = EventId::new("E-perm");
+        perm_ev.ts_ms = 2_000;
+        perm_ev.subagent_id = Some("w1".into());
+        perm_ev.kind = EventKind::NeedsPermission;
+        perm_ev.model = Some("haiku".into());
+        apply_event(
+            &mut st,
+            &perm_ev,
+            None,
+            Some(pane.clone()),
+            PaneResolution::Env,
+        );
+        assert_eq!(st.sessions[&real].state, SessionState::NeedsPermission);
+
+        // Parallel subagent 2 sends ToolEnd + Error + TurnComplete with model=haiku and error/last_message.
+        let mut w2_ev = perm_ev.clone();
+        w2_ev.id = EventId::new("E-w2");
+        w2_ev.ts_ms = 3_000;
+        w2_ev.subagent_id = Some("w2".into());
+        w2_ev.kind = EventKind::Error;
+        w2_ev.detail.error = Some("subagent rate limit".into());
+        w2_ev.detail.last_message = Some("subagent text".into());
+        apply_event(
+            &mut st,
+            &w2_ev,
+            None,
+            Some(pane.clone()),
+            PaneResolution::Env,
+        );
+        assert_eq!(st.sessions[&real].state, SessionState::NeedsPermission);
+        assert_eq!(st.sessions[&real].model.as_deref(), Some("opus"));
+        assert_eq!(st.sessions[&real].last_error, None);
+        assert_eq!(
+            st.sessions[&real].last_message.as_deref(),
+            Some("root working")
+        );
+
+        let mut w2_end = w2_ev;
+        w2_end.id = EventId::new("E-w2-end");
+        w2_end.ts_ms = 4_000;
+        w2_end.kind = EventKind::TurnComplete;
+        apply_event(&mut st, &w2_end, None, Some(pane), PaneResolution::Env);
+        // Must STILL be NeedsPermission because w1 has not resumed yet!
+        assert_eq!(st.sessions[&real].state, SessionState::NeedsPermission);
     }
 }

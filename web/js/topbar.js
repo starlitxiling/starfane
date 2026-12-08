@@ -1,5 +1,5 @@
 // starfane web console — top navigation bar & multi-channel notification mute popover
-import { VIEWS, notifierKindLabel, viewLabel } from './constants.js';
+import { INDEFINITE_MUTE_MS, VIEWS, isIndefiniteMute, notifierKindLabel, viewLabel } from './constants.js';
 import { L, getLang } from './i18n.js';
 import {
   $,
@@ -196,6 +196,11 @@ function muteToastText(target, until) {
       ? L('已恢复全部渠道通知', 'All notification channels resumed')
       : L(`已恢复渠道 ${target} 通知`, `Notifications resumed for ${target}`);
   }
+  if (isIndefiniteMute(until)) {
+    return isAll
+      ? L('已禁用全部通知渠道（直到手动开启，Web 不受影响）', 'All notification channels disabled until manually re-enabled (Web unaffected)')
+      : L(`已禁用渠道 ${target}（直到手动开启，Web 不受影响）`, `Channel ${target} disabled until manually re-enabled (Web unaffected)`);
+  }
   const untilStr = muteUntilLabel(until);
   return isAll
     ? L(`全部通知已静音（至 ${untilStr}，Web 不受影响）`, `All notifications muted (until ${untilStr}; Web unaffected)`)
@@ -208,6 +213,7 @@ export function applyMuteRemote(payload, fallbackUntil = 0, opts = {}) {
   return act(busyKey, async () => {
     const r = await muteNotifiersApi({
       target,
+      ...(payload?.indefinite ? { indefinite: true } : {}),
       ...(payload?.minutes !== undefined ? { minutes: payload.minutes } : {}),
       ...(payload?.until_ms !== undefined ? { until_ms: payload.until_ms } : {}),
     });
@@ -251,28 +257,46 @@ function buildChannelRow(ch, { isGlobal, now }) {
   const ownUntil = channelMuteUntil(ch.id, now);
   const effUntil = effectiveMuteUntil(ch.id, now);
   const isMuted = effUntil > 0;
+  const ownIndef = isIndefiniteMute(ownUntil);
+  const globalIndef = isGlobal && isIndefiniteMute(S.muteUntil);
+  const effIndef = isIndefiniteMute(effUntil);
   const kindLbl = notifierKindLabel(ch.kind);
   const kindCls = safeKindClass(ch.kind);
 
   let statusLine;
-  if (isGlobal && ownUntil > S.muteUntil) {
+  if (globalIndef) {
+    statusLine = L('已全局禁用（直到手动开启）', 'Globally disabled (until re-enabled)');
+  } else if (isGlobal && ownIndef) {
+    statusLine = L('全局静音 · 单渠道已禁用', 'Global mute · Channel disabled');
+  } else if (isGlobal && ownUntil > S.muteUntil) {
     statusLine = L(`全局静音 · 单渠道至 ${muteUntilLabel(ownUntil)}`, `Global mute · Channel until ${muteUntilLabel(ownUntil)}`);
   } else if (isGlobal) {
     statusLine = L(`已全局静音至 ${muteUntilLabel(S.muteUntil)}`, `Globally muted until ${muteUntilLabel(S.muteUntil)}`);
+  } else if (ownIndef) {
+    statusLine = L('已禁用（直到手动开启）', 'Disabled (until re-enabled)');
   } else if (ownUntil > 0) {
     statusLine = L(`静音至 ${muteUntilLabel(ownUntil)}（${muteRemain(ownUntil)}）`, `Muted until ${muteUntilLabel(ownUntil)} (${muteRemain(ownUntil)})`);
   } else {
     statusLine = L('开启', 'Active');
   }
 
-  const unmuteBtn = (!isGlobal && ownUntil > 0)
-    ? btn(L('取消静音', 'Unmute'), {
-      cls: 'xs ghost mute-ch-unmute',
-      busyKey: `mute:${ch.id}`,
-      title: L(`恢复 ${ch.id} 通知`, `Unmute ${ch.id}`),
-      onclick: () => applyMuteRemote({ target: ch.id, minutes: 0 }, 0, { busyKey: `mute:${ch.id}` }),
-    })
-    : null;
+  const toggleBtn = ownUntil > 0
+    ? (!isGlobal || ownIndef)
+      ? btn(ownIndef ? L('开启', 'Enable') : L('取消静音', 'Unmute'), {
+        cls: 'xs ghost mute-ch-unmute',
+        busyKey: `mute:${ch.id}`,
+        title: ownIndef ? L(`重新开启 ${ch.id} 通知`, `Re-enable ${ch.id}`) : L(`恢复 ${ch.id} 通知`, `Unmute ${ch.id}`),
+        onclick: () => applyMuteRemote({ target: ch.id, minutes: 0 }, 0, { busyKey: `mute:${ch.id}` }),
+      })
+      : null
+    : (!isGlobal
+      ? btn(L('禁用', 'Disable'), {
+        cls: 'xs ghost mute-ch-disable',
+        busyKey: `mute:${ch.id}`,
+        title: L(`禁用 ${ch.id} 直到手动开启`, `Disable ${ch.id} until manually re-enabled`),
+        onclick: () => applyMuteRemote({ target: ch.id, indefinite: true }, INDEFINITE_MUTE_MS, { busyKey: `mute:${ch.id}` }),
+      })
+      : null);
 
   const testBtn = btn(L('测试', 'Test'), {
     cls: 'xs mute-ch-test',
@@ -281,14 +305,17 @@ function buildChannelRow(ch, { isGlobal, now }) {
     onclick: () => sendChannelTest(ch),
   });
 
-  return h('div', { class: `mute-ch-item${isMuted ? ' is-muted' : ''}` },
+  const itemCls = effIndef ? 'mute-ch-item is-disabled' : (isMuted ? 'mute-ch-item is-muted' : 'mute-ch-item');
+  const dotCls = effIndef ? 'dot dot-idle' : (isMuted ? 'dot dot-needs_permission' : 'dot dot-live');
+
+  return h('div', { class: itemCls },
     h('div', { class: 'mute-ch-main' },
       h('div', { class: 'mute-ch-top' },
-        h('i', { class: `dot ${isMuted ? 'dot-needs_permission' : 'dot-live'}` }),
+        h('i', { class: dotCls }),
         h('span', { class: 'mute-ch-id trunc', title: ch.id }, ch.id),
         span(`tag mute-kind mute-kind-${kindCls}`, kindLbl)),
       h('div', { class: 'mute-ch-state tabular' }, statusLine)),
-    h('div', { class: 'mute-ch-acts' }, unmuteBtn, testBtn));
+    h('div', { class: 'mute-ch-acts' }, toggleBtn, testBtn));
 }
 
 const FEISHU_CONSUMER_ORDER = new Map([
@@ -481,17 +508,34 @@ export function buildMutePopover() {
 
   let statusBanner = null;
   if (isGlobal || activeChIds.length > 0) {
-    const bannerMain = isGlobal
-      ? L(`全部渠道已静音至 ${muteUntilLabel(S.muteUntil)}`, `All channels muted until ${muteUntilLabel(S.muteUntil)}`)
-      : L(`${activeChIds.length} 个渠道已静音`, `${activeChIds.length} channel${activeChIds.length === 1 ? '' : 's'} muted`);
-    const bannerSub = isGlobal && activeChIds.length > 0
-      ? L(`另含 ${activeChIds.length} 个单渠道静音设置`, `Plus ${activeChIds.length} per-channel mute${activeChIds.length === 1 ? '' : 's'}`)
-      : (isGlobal
-        ? L(`剩余 ${muteRemain(S.muteUntil)} · Web 控制台不受影响`, `${muteRemain(S.muteUntil)} left · Web console unaffected`)
-        : L('点击下方渠道可单独恢复，或一键恢复全部', 'Unmute individually below or resume all channels'));
-    const unmuteLabel = (!isGlobal || activeChIds.length > 0)
-      ? L('取消全部静音', 'Unmute all')
-      : L('立即取消静音', 'Unmute now');
+    const globalIndef = isGlobal && isIndefiniteMute(S.muteUntil);
+    const chIndefCount = activeChIds.filter((id) => isIndefiniteMute(channelMuteUntil(id, now))).length;
+    const allChIndef = activeChIds.length > 0 && chIndefCount === activeChIds.length;
+    const anyIndef = globalIndef || chIndefCount > 0;
+
+    let bannerMain;
+    if (globalIndef) {
+      bannerMain = L('全部渠道已禁用（直到手动开启）', 'All channels disabled (until re-enabled)');
+    } else if (isGlobal) {
+      bannerMain = L(`全部渠道已静音至 ${muteUntilLabel(S.muteUntil)}`, `All channels muted until ${muteUntilLabel(S.muteUntil)}`);
+    } else if (allChIndef) {
+      bannerMain = L(`${activeChIds.length} 个渠道已禁用`, `${activeChIds.length} channel${activeChIds.length === 1 ? '' : 's'} disabled`);
+    } else if (chIndefCount > 0) {
+      bannerMain = L(`${activeChIds.length} 个渠道已静音/禁用`, `${activeChIds.length} channels muted/disabled`);
+    } else {
+      bannerMain = L(`${activeChIds.length} 个渠道已静音`, `${activeChIds.length} channel${activeChIds.length === 1 ? '' : 's'} muted`);
+    }
+
+    const bannerSub = globalIndef
+      ? L('不会自动恢复 · Web 控制台不受影响', 'Stays off until re-enabled · Web console unaffected')
+      : (isGlobal && activeChIds.length > 0
+        ? L(`另含 ${activeChIds.length} 个单渠道静音设置`, `Plus ${activeChIds.length} per-channel mute${activeChIds.length === 1 ? '' : 's'}`)
+        : (isGlobal
+          ? L(`剩余 ${muteRemain(S.muteUntil)} · Web 控制台不受影响`, `${muteRemain(S.muteUntil)} left · Web console unaffected`)
+          : L('点击下方渠道可单独开启/恢复，或一键恢复全部', 'Re-enable individually below or resume all channels')));
+    const unmuteLabel = anyIndef
+      ? ((!isGlobal || activeChIds.length > 0) ? L('恢复全部通知', 'Re-enable all') : L('立即恢复通知', 'Re-enable now'))
+      : ((!isGlobal || activeChIds.length > 0) ? L('取消全部静音', 'Unmute all') : L('立即取消静音', 'Unmute now'));
     statusBanner = h('div', { class: 'mute-status' },
       h('div', { class: 'mute-status-text' },
         h('span', { class: 'tabular' }, bannerMain),
@@ -600,14 +644,15 @@ export function buildMutePopover() {
 
   const muteBusy = UI.busy.has('mute');
   const presets = [
-    [L('15 分钟', '15 min'), () => applyMuteRemote({ target: getTarget(), minutes: 15 }, Date.now() + 900000)],
-    [L('30 分钟', '30 min'), () => applyMuteRemote({ target: getTarget(), minutes: 30 }, Date.now() + 1800000)],
-    [L('1 小时', '1 hour'), () => applyMuteRemote({ target: getTarget(), minutes: 60 }, Date.now() + 3600000)],
-    [L('2 小时', '2 hours'), () => applyMuteRemote({ target: getTarget(), minutes: 120 }, Date.now() + 7200000)],
+    [L('15 分钟', '15 min'), () => applyMuteRemote({ target: getTarget(), minutes: 15 }, Date.now() + 900000), 'mute-preset'],
+    [L('30 分钟', '30 min'), () => applyMuteRemote({ target: getTarget(), minutes: 30 }, Date.now() + 1800000), 'mute-preset'],
+    [L('1 小时', '1 hour'), () => applyMuteRemote({ target: getTarget(), minutes: 60 }, Date.now() + 3600000), 'mute-preset'],
+    [L('2 小时', '2 hours'), () => applyMuteRemote({ target: getTarget(), minutes: 120 }, Date.now() + 7200000), 'mute-preset'],
     [L('至明早 09:00', 'Until tomorrow 09:00'), () => {
       const ts = tomorrowAt9Ms();
       applyMuteRemote({ target: getTarget(), until_ms: ts }, ts);
-    }],
+    }, 'mute-preset'],
+    [L('直到手动开启', 'Until re-enabled'), () => applyMuteRemote({ target: getTarget(), indefinite: true }, INDEFINITE_MUTE_MS), 'mute-preset mute-preset-indef'],
   ];
 
   return h('div', {
@@ -623,10 +668,10 @@ export function buildMutePopover() {
   h('div', { class: 'mute-sep' }),
   targetSec,
   h('div', { class: 'mute-sec' },
-    span('mute-lbl', L('快捷静音', 'Quick mute')),
-    h('div', { class: 'mute-presets' }, presets.map(([l, fn]) => h('button', {
+    span('mute-lbl', L('快捷静音 / 禁用', 'Quick mute / disable')),
+    h('div', { class: 'mute-presets' }, presets.map(([l, fn, cls]) => h('button', {
       type: 'button',
-      class: 'mute-preset',
+      class: cls,
       disabled: muteBusy,
       onclick: fn,
     }, l)))),
@@ -646,6 +691,18 @@ function buildTopbarPillState(now) {
   const partialCount = mutedChannelCount(now);
 
   if (isGlobal) {
+    if (isIndefiniteMute(S.muteUntil)) {
+      return {
+        cls: 'btn sm pill on mute-pill-muted',
+        title: L('全部通知已禁用（直到手动开启）', 'All notifications disabled until manually re-enabled'),
+        kids: [
+          h('i', { class: 'dot dot-idle mute-dot-desk' }),
+          span('mute-ico-mob', bellIcon(true)),
+          span('mute-lbl-desk', L('通知已禁用 · 手动开启', 'Notify off')),
+          span('mute-lbl-mob', L('禁用', 'Off')),
+        ],
+      };
+    }
     const remain = muteRemain(S.muteUntil);
     return {
       cls: 'btn sm pill on mute-pill-muted',
@@ -662,16 +719,28 @@ function buildTopbarPillState(now) {
     };
   }
   if (partialCount > 0) {
+    const indefCount = partialIds.filter((id) => isIndefiniteMute(channelMuteUntil(id, now))).length;
+    const allIndef = indefCount === partialIds.length;
     const tipList = partialIds
-      .map((id) => `${id} (${muteUntilLabel(channelMuteUntil(id, now))})`)
+      .map((id) => {
+        const ts = channelMuteUntil(id, now);
+        return isIndefiniteMute(ts)
+          ? `${id} (${L('已禁用', 'Disabled')})`
+          : `${id} (${muteUntilLabel(ts)})`;
+      })
       .join(', ');
+    const deskLabel = allIndef
+      ? L(`通知 · ${partialCount} 渠道已禁用`, `Notify · ${partialCount} off`)
+      : L(`通知 · ${partialCount} 渠道静音`, `Notify · ${partialCount} muted`);
     return {
       cls: 'btn sm pill on mute-pill-partial',
-      title: L(`部分通知渠道已静音：${tipList}`, `Channels muted: ${tipList}`),
+      title: allIndef
+        ? L(`部分通知渠道已禁用：${tipList}`, `Channels disabled: ${tipList}`)
+        : L(`部分通知渠道已静音：${tipList}`, `Channels muted: ${tipList}`),
       kids: [
-        h('i', { class: 'dot dot-needs_permission mute-dot-desk' }),
+        h('i', { class: `dot ${allIndef ? 'dot-idle' : 'dot-needs_permission'} mute-dot-desk` }),
         span('mute-ico-mob', bellIcon(true)),
-        span('mute-lbl-desk', L(`通知 · ${partialCount} 渠道静音`, `Notify · ${partialCount} muted`)),
+        span('mute-lbl-desk', deskLabel),
         span('mute-lbl-mob', String(partialCount)),
       ],
     };

@@ -1526,6 +1526,139 @@ pub fn parse_codex_status_line_model_effort(tail: &str) -> (Option<String>, Opti
     (model, effort)
 }
 
+fn is_agy_mode_token(tok: &str) -> bool {
+    matches!(
+        tok.trim().to_ascii_lowercase().as_str(),
+        "auto" | "plan" | "accept-edits" | "accept edits" | "sandbox" | "default" | "ask"
+    )
+}
+
+fn normalize_agy_effort_token(tok: &str) -> Option<&'static str> {
+    match tok.trim().to_ascii_lowercase().as_str() {
+        "low" => Some("low"),
+        "medium" | "med" => Some("medium"),
+        "high" => Some("high"),
+        "xhigh" | "extra high" | "extra-high" => Some("xhigh"),
+        "max" => Some("max"),
+        "minimal" => Some("minimal"),
+        "off" => Some("off"),
+        _ => None,
+    }
+}
+
+fn normalize_agy_status_model_name(raw: &str) -> Option<String> {
+    let t = raw.trim();
+    if t.is_empty() {
+        return None;
+    }
+    let lower = t.to_ascii_lowercase();
+    let mapped = match lower.as_str() {
+        "gemini 4 neon" => "gemini-4-neon",
+        "gemini 4 hydrogen" => "gemini-4-hydrogen",
+        "gemini 4 carbon" => "gemini-4-carbon",
+        "gemini 4 argon" => "gemini-4-argon",
+        "gemini 3.8 flash" => "gemini-3.8-flash",
+        "claude opus 5.5" => "claude-opus-5-5",
+        "claude sonnet 5.5" => "claude-sonnet-5-5",
+        "orchestrator (neon)" => "gemini-pro-orchestrator-neon",
+        "orchestrator (carbon)" => "gemini-pro-orchestrator",
+        "orchestrator (argon)" => "gemini-pro-orchestrator-argon",
+        _ => {
+            if lower.starts_with("gemini-")
+                || lower.starts_with("claude-")
+                || lower.starts_with("gpt-")
+            {
+                return Some(lower);
+            }
+            return None;
+        }
+    };
+    Some(mapped.to_string())
+}
+
+/// Parse AGY's active bottom status bar (e.g.
+/// `Press up to edit queued messages   auto · Orchestrator · Gemini 4 Neon · xhigh`,
+/// `esc to cancel   auto · Gemini 4 Hydrogen · high`, or `auto · Orchestrator (Neon)`)
+/// into normalized `(model, effort)`.
+pub fn parse_agy_status_line_model_effort(tail: &str) -> (Option<String>, Option<String>) {
+    let lines: Vec<&str> = tail
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    let bottom = if lines.len() > 6 {
+        &lines[lines.len() - 6..]
+    } else {
+        &lines[..]
+    };
+
+    for line in bottom.iter().rev() {
+        if !line.contains(" · ") {
+            continue;
+        }
+        // Right-aligned status footer is separated from left-hand hints by 2+ spaces.
+        let right = line.rsplit("  ").next().unwrap_or(line).trim();
+        if !right.contains(" · ") {
+            continue;
+        }
+        let lower_right = right.to_ascii_lowercase();
+        if lower_right.contains("posts")
+            || lower_right.contains("alt+")
+            || lower_right.contains("ctrl+")
+        {
+            continue;
+        }
+        let mut segs: Vec<&str> = right
+            .split(" · ")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect();
+        if !segs.is_empty() && is_agy_mode_token(segs[0]) {
+            segs.remove(0);
+        }
+        if segs.is_empty() {
+            continue;
+        }
+        if segs[0].eq_ignore_ascii_case("Orchestrator") {
+            let eff = segs.last().and_then(|s| normalize_agy_effort_token(s));
+            let model_seg = if segs.len() >= 2 {
+                let candidate = segs[1];
+                if eff.is_some() && segs.len() == 2 {
+                    None
+                } else {
+                    Some(
+                        normalize_agy_status_model_name(candidate)
+                            .unwrap_or_else(|| candidate.to_string()),
+                    )
+                }
+            } else {
+                None
+            };
+            let display = match model_seg {
+                Some(m) => format!("Orchestrator · {m}"),
+                None => "Orchestrator".to_string(),
+            };
+            return (Some(display), Some(eff.unwrap_or("fixed").to_string()));
+        }
+        if segs[0].to_ascii_lowercase().starts_with("orchestrator (") && segs[0].ends_with(')') {
+            let eff = segs
+                .get(1)
+                .and_then(|s| normalize_agy_effort_token(s))
+                .unwrap_or("fixed");
+            return (Some(segs[0].to_string()), Some(eff.to_string()));
+        }
+        if let Some(base) = normalize_agy_status_model_name(segs[0]) {
+            let eff = segs.get(1).and_then(|s| normalize_agy_effort_token(s));
+            let model = match eff {
+                Some(e) if !base.ends_with(&format!("-{e}")) => format!("{base}-{e}"),
+                _ => base,
+            };
+            return (Some(model), eff.map(str::to_string));
+        }
+    }
+    (None, None)
+}
+
 /// Strictly match a Codex pane against `state_5.sqlite` threads using its status-line title + `cwd`,
 /// skipping any thread id in `claimed_ids` and enforcing `min_birth_ms` + uniqueness in `cwd`.
 /// Never guesses on blank/new panes (no title hint → `None`), never matches across unrelated `cwd`s,
@@ -1734,7 +1867,7 @@ impl AgyConvCache {
         let Ok(rows) = serde_json::from_str::<Vec<AgyConvRow>>(&json_out) else {
             return;
         };
-        let child_sql = "SELECT conversation_id, COALESCE(parent_conversation_id, '') AS parent_conversation_id, COALESCE(agent_name, '') AS agent_name, COALESCE(status, '') AS status, COALESCE(killed, 0) AS killed FROM conversation_summaries WHERE nesting_depth = 1 AND parent_conversation_id != '' ORDER BY last_modified_time DESC LIMIT 120;";
+        let child_sql = "SELECT conversation_id, COALESCE(parent_conversation_id, '') AS parent_conversation_id, COALESCE(agent_name, '') AS agent_name, COALESCE(status, '') AS status, COALESCE(killed, 0) AS killed FROM conversation_summaries WHERE nesting_depth >= 1 AND parent_conversation_id != '' ORDER BY last_modified_time DESC LIMIT 500;";
         let children = run_sqlite_json(&db_path, child_sql)
             .and_then(|s| serde_json::from_str::<Vec<AgyChildRow>>(&s).ok())
             .unwrap_or_default();
@@ -1742,6 +1875,18 @@ impl AgyConvCache {
         self.children = children;
         self.sig = Some(sig);
         self.db_path = Some(db_path);
+    }
+
+    pub(crate) fn root_parent_of(&self, cid: &str) -> Option<String> {
+        let mut parent_by_cid: HashMap<&str, &str> = HashMap::with_capacity(self.children.len());
+        for c in &self.children {
+            let child = c.conversation_id.trim();
+            let parent = c.parent_conversation_id.trim();
+            if !child.is_empty() && !parent.is_empty() {
+                parent_by_cid.insert(child, parent);
+            }
+        }
+        resolve_root_ancestor(&parent_by_cid, cid.trim()).map(str::to_string)
     }
 
     pub(crate) fn is_known_root(&self, id: &str) -> bool {
@@ -1774,8 +1919,8 @@ impl AgyConvCache {
         match_agy_conversation_with_birth_in(home?, &self.rows, cwd, claimed_ids, min_birth_ms)
     }
 
-    /// Return Swarm / subagent child conversations whose `parent_conversation_id == parent_id`
-    /// and whose `transcript.jsonl` exists on disk.
+    /// Return Swarm / subagent child conversations whose ancestor chain reaches `parent_id`
+    /// (`nesting_depth >= 1`) and whose `transcript.jsonl` exists on disk.
     pub(crate) fn children_of_in(
         &self,
         home: Option<&Path>,
@@ -1784,12 +1929,20 @@ impl AgyConvCache {
         let Some(home) = home else {
             return Vec::new();
         };
+        let mut parent_by_cid: HashMap<&str, &str> = HashMap::with_capacity(self.children.len());
+        for c in &self.children {
+            let child = c.conversation_id.trim();
+            let parent = c.parent_conversation_id.trim();
+            if !child.is_empty() && !parent.is_empty() {
+                parent_by_cid.insert(child, parent);
+            }
+        }
         let mut out = Vec::new();
         for c in &self.children {
-            if c.parent_conversation_id != parent_id {
+            let sid = c.conversation_id.trim();
+            if resolve_root_ancestor(&parent_by_cid, sid) != Some(parent_id) {
                 continue;
             }
-            let sid = c.conversation_id.trim();
             if sid.is_empty() || sid.contains('/') || sid.contains("..") {
                 continue;
             }
@@ -1820,6 +1973,26 @@ impl AgyConvCache {
         }
         out
     }
+}
+
+fn resolve_root_ancestor<'a>(
+    parent_by_cid: &HashMap<&'a str, &'a str>,
+    cid: &'a str,
+) -> Option<&'a str> {
+    let mut cur = parent_by_cid.get(cid).copied()?;
+    let mut visited = Vec::with_capacity(8);
+    visited.push(cid);
+    for _ in 0..8 {
+        if cur.is_empty() || visited.contains(&cur) {
+            return None;
+        }
+        visited.push(cur);
+        match parent_by_cid.get(cur).copied() {
+            Some(next) if !next.is_empty() => cur = next,
+            _ => return Some(cur),
+        }
+    }
+    Some(cur)
 }
 
 /// Resolve an AGY `conversation_id` to its `transcript.jsonl` (or `transcript_full.jsonl`) under `home`.
@@ -2570,14 +2743,10 @@ impl TelemetryFold {
             if cache_r > 0 {
                 f.total_cache_read = f.total_cache_read.saturating_add(cache_r);
             }
-            if (inp > 0 || out > 0 || cache_r > 0) && f.latest_event_ts.is_some() {
-                add_quarter_hour_tokens(
-                    &mut f.buckets,
-                    f.latest_event_ts.unwrap(),
-                    inp,
-                    out,
-                    cache_r,
-                );
+            if inp > 0 || out > 0 || cache_r > 0 {
+                if let Some(latest_ts) = f.latest_event_ts {
+                    add_quarter_hour_tokens(&mut f.buckets, latest_ts, inp, out, cache_r);
+                }
             }
         }
     }
@@ -5150,6 +5319,32 @@ mod tests {
         );
         assert_eq!(extract_agy_effort_from_model("unknown-model"), None);
 
+        assert_eq!(
+            parse_agy_status_line_model_effort(
+                "● Swarm(Foo)  Done · 482 posts · alt+s board\n  Press up to edit queued messages   auto · Orchestrator · Gemini 4 Neon · xhigh"
+            ),
+            (
+                Some("Orchestrator · gemini-4-neon".into()),
+                Some("xhigh".into())
+            )
+        );
+        assert_eq!(
+            parse_agy_status_line_model_effort("esc to cancel   auto · Gemini 4 Hydrogen · high"),
+            (Some("gemini-4-hydrogen-high".into()), Some("high".into()))
+        );
+        assert_eq!(
+            parse_agy_status_line_model_effort("plan · Claude Opus 5.5 · medium"),
+            (Some("claude-opus-5-5-medium".into()), Some("medium".into()))
+        );
+        assert_eq!(
+            parse_agy_status_line_model_effort("auto · Orchestrator (Neon)"),
+            (Some("Orchestrator (Neon)".into()), Some("fixed".into()))
+        );
+        assert_eq!(
+            parse_agy_status_line_model_effort("● Swarm(Foo)  Done · 482 posts · alt+s board"),
+            (None, None)
+        );
+
         let codex_jsonl = r#"
 {"type":"turn_context","payload":{"model":"gpt-6.2-sol","collaboration_mode":{"settings":{"reasoning_effort":"medium"}}}}
 {"type":"turn_context","payload":{"model":"gpt-6.2-sol","effort":"xhigh"}}
@@ -5866,5 +6061,46 @@ n/Users/demo/.gemini/antigravity-cli/presence/11111111-2222-3333-4444-5555555555
         assert_eq!(cl5.tps, Some(30.0));
         assert_eq!(cl5.last_output_tokens, Some(60));
         assert_eq!(cl5.last_duration_ms, Some(2_000));
+    }
+
+    #[test]
+    fn agy_conv_cache_resolves_nesting_depth_2_grandchildren_to_root() {
+        let home = std::env::temp_dir().join(format!(
+            "starfane-agy-depth2-{}",
+            starfane_proto::id::new_id("T")
+        ));
+        for cid in ["worker-1", "helper-2"] {
+            let dir = home
+                .join(".gemini/antigravity-cli/brain")
+                .join(cid)
+                .join(".system_generated/logs");
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("transcript.jsonl"), "{}\n").unwrap();
+        }
+        let cache = AgyConvCache {
+            children: vec![
+                AgyChildRow {
+                    conversation_id: "worker-1".into(),
+                    parent_conversation_id: "root-0".into(),
+                    agent_name: "research".into(),
+                    status: "RUNNING".into(),
+                    killed: 0,
+                },
+                AgyChildRow {
+                    conversation_id: "helper-2".into(),
+                    parent_conversation_id: "worker-1".into(),
+                    agent_name: "deep-helper".into(),
+                    status: "RUNNING".into(),
+                    killed: 0,
+                },
+            ],
+            ..Default::default()
+        };
+        assert_eq!(cache.root_parent_of("worker-1").as_deref(), Some("root-0"));
+        assert_eq!(cache.root_parent_of("helper-2").as_deref(), Some("root-0"));
+        let kids = cache.children_of_in(Some(&home), "root-0");
+        let ids: Vec<&str> = kids.iter().map(|k| k.conversation_id.as_str()).collect();
+        assert_eq!(ids, vec!["worker-1", "helper-2"]);
+        let _ = std::fs::remove_dir_all(&home);
     }
 }

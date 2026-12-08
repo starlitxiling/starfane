@@ -143,6 +143,7 @@ pub(crate) struct Inner {
     pub seq: AtomicU64,
     pub notice_tx: mpsc::UnboundedSender<Notice>,
     pub notice_rx: Mutex<Option<mpsc::UnboundedReceiver<Notice>>>,
+    pub im_notice_tx: broadcast::Sender<crate::im::ImOutboundNotice>,
     pub feishu: RwLock<Option<Arc<dyn FeishuSender>>>,
     pub(crate) feishu_diag: Arc<crate::feishu_diag::FeishuDiagnosticsTracker>,
     pub tmux: starfane_tmux::Tmux,
@@ -316,6 +317,20 @@ fn session_reply_target_from_state(
 
 /// Lock helper: a poisoned mutex means a panic happened while mutating state;
 /// keep serving with the inner data rather than taking the daemon down.
+pub(crate) fn session_tmux_session_name(s: &SessionRecord) -> Option<String> {
+    s.tmux_target
+        .as_deref()
+        .and_then(|t| t.split(':').next())
+        .or_else(|| {
+            s.tmux_label
+                .as_deref()
+                .and_then(|l| l.split_once(':').map(|(head, _)| head))
+        })
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(str::to_string)
+}
+
 pub(crate) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|p| p.into_inner())
 }
@@ -428,6 +443,7 @@ impl Core {
         }
         let (events, _) = broadcast::channel(EVENT_CHANNEL);
         let (notice_tx, notice_rx) = mpsc::unbounded_channel();
+        let (im_notice_tx, _) = broadcast::channel(128);
         let tmux = starfane_tmux::Tmux::new(
             PathBuf::from(cfg.config.tmux_bin()),
             cfg.config.tmux_socket(),
@@ -585,6 +601,7 @@ impl Core {
                 seq: AtomicU64::new(0),
                 notice_tx,
                 notice_rx: Mutex::new(Some(notice_rx)),
+                im_notice_tx,
                 feishu: RwLock::new(None),
                 feishu_diag,
                 tmux,
@@ -637,6 +654,10 @@ impl Core {
     pub fn pairing(&self) -> &pairing::PairingService {
         &self.inner.pairing
     }
+    pub(crate) fn subscribe_im_notices(&self) -> broadcast::Receiver<crate::im::ImOutboundNotice> {
+        self.inner.im_notice_tx.subscribe()
+    }
+
     pub fn notify_router(&self) -> &NotifyRouter {
         &self.inner.notify_router
     }
@@ -922,8 +943,140 @@ impl Core {
         notifier_id: &str,
         thread_key: &str,
     ) -> Option<state::NotifierThreadEntry> {
+        self.lookup_notifier_thread(notifier_id, thread_key)
+    }
+
+    pub(crate) fn lookup_notifier_thread(
+        &self,
+        notifier_id: &str,
+        thread_key: &str,
+    ) -> Option<state::NotifierThreadEntry> {
         let key = format!("{notifier_id}|{thread_key}");
         lock(&self.inner.state).notifier_threads.get(&key).cloned()
+    }
+
+    pub(crate) fn find_notifier_thread_by_external_id(
+        &self,
+        notifier_id: &str,
+        external_thread_id: &str,
+    ) -> Option<state::NotifierThreadEntry> {
+        let st = lock(&self.inner.state);
+        st.notifier_threads
+            .values()
+            .filter(|e| {
+                e.notifier_id == notifier_id
+                    && (e.external_thread_id.as_deref() == Some(external_thread_id)
+                        || e.root_message_id == external_thread_id)
+            })
+            .max_by_key(|e| e.updated_ms)
+            .cloned()
+    }
+
+    pub(crate) fn resolve_session_reply_target_by_id(
+        &self,
+        sid: &SessionId,
+    ) -> Option<crate::notice::SessionReplyTarget> {
+        let st = lock(&self.inner.state);
+        st.sessions
+            .get(sid)
+            .map(|s| session_reply_target_from_state(&st, s))
+    }
+
+    pub(crate) fn find_session_reply_target(
+        &self,
+        query: &str,
+    ) -> Option<(crate::notice::SessionReplyTarget, Option<String>)> {
+        let q = query.trim();
+        if q.is_empty() {
+            return None;
+        }
+        let st = lock(&self.inner.state);
+        let found = st
+            .sessions
+            .get(&SessionId::new(q))
+            .filter(|s| !s.is_subagent)
+            .or_else(|| {
+                let stripped = q.strip_prefix("s:").unwrap_or(q);
+                st.sessions
+                    .get(&SessionId::new(stripped))
+                    .filter(|s| !s.is_subagent)
+            })
+            .or_else(|| {
+                st.sessions
+                    .values()
+                    .filter(|s| {
+                        !s.is_subagent
+                            && s.state != SessionState::Ended
+                            && (s.pane.as_ref().is_some_and(|p| p.as_str() == q)
+                                || s.tmux_target.as_deref() == Some(q)
+                                || s.tmux_label.as_deref() == Some(q)
+                                || s.session_id.as_str().contains(q))
+                    })
+                    .max_by_key(|s| (!s.discovered_only, s.last_event_ms))
+            })?;
+        let tmux_sess = session_tmux_session_name(found);
+        Some((session_reply_target_from_state(&st, found), tmux_sess))
+    }
+
+    pub(crate) async fn test_im_notifier(
+        &self,
+        notifier_id: &str,
+        text: &str,
+    ) -> Result<String, ApiError> {
+        let nc = self
+            .inner
+            .cfg
+            .notifiers
+            .iter()
+            .find(|n| n.enabled && n.interactive && n.id.trim() == notifier_id.trim())
+            .cloned()
+            .ok_or_else(|| {
+                ApiError::not_found(format!("unknown interactive notifier {notifier_id}"))
+            })?;
+        crate::im::send_test_for_config(&nc, text).await
+    }
+
+    pub(crate) fn bind_session_to_im(
+        &self,
+        notifier_id: &str,
+        query: &str,
+    ) -> Result<crate::notice::SessionReplyTarget, ApiError> {
+        let nid = notifier_id.trim();
+        if !self
+            .inner
+            .cfg
+            .notifiers
+            .iter()
+            .any(|n| n.enabled && n.interactive && n.id.trim() == nid)
+        {
+            return Err(ApiError::not_found(format!(
+                "unknown interactive notifier {notifier_id}"
+            )));
+        }
+        let (target, tmux_session) = self
+            .find_session_reply_target(query)
+            .ok_or_else(|| ApiError::not_found(format!("session or pane {query:?} not found")))?;
+        let notice = Notice {
+            key: format!("im-bind-{}-{}", nid, target.session_id),
+            kind: NoticeKind::Progress,
+            title: format!("Bound {} ({})", target.agent, target.session_id),
+            body_md: "Session attached for bidirectional IM control.".into(),
+            pipeline_id: None,
+            session_id: Some(target.session_id.clone()),
+            review_id: None,
+            actions: Vec::new(),
+            binding_form: Vec::new(),
+            reply_session: Some(target.clone()),
+            target_chat_override: None,
+            interactive_prompt: None,
+        };
+        let _ = self.inner.im_notice_tx.send(crate::im::ImOutboundNotice {
+            targets: vec![nid.to_string()],
+            notice,
+            tmux_session,
+            force_deliver: true,
+        });
+        Ok(target)
     }
 
     pub(crate) fn upsert_notifier_thread(&self, entry: state::NotifierThreadEntry) {
@@ -2734,8 +2887,8 @@ impl Core {
                     .get(&event.session_id)
                     .cloned();
                 if let Some(sess) = sess_opt {
-                    self.on_session_event(&sess, &event, None, sess.is_subagent)
-                        .await;
+                    let is_sub = sess.is_subagent || event.subagent_id.is_some();
+                    self.on_session_event(&sess, &event, None, is_sub).await;
                 }
                 self.refresh_attention();
             }
@@ -2897,6 +3050,7 @@ impl Core {
                                             st.mark_auto_spawned(&s.session_id, s.pane.as_ref());
                                         }
                                         st.migrate_session_checkpoints(&susp_sid, &s.session_id);
+                                        st.migrate_session_handoffs(&susp_sid, &s.session_id);
                                         if let Some(mut old) = st.sessions.remove(&susp_sid) {
                                             old.state = SessionState::Ended;
                                             old.state_since_ms = now_ms;
@@ -3153,8 +3307,9 @@ impl Core {
                     .get(&ev.session_id)
                     .cloned();
                 if let Some(sess) = sess_opt {
+                    let is_sub = sess.is_subagent || ev.subagent_id.is_some();
                     let mut handled_transient = false;
-                    if !sess.is_subagent && ev.kind == EventKind::Error {
+                    if !is_sub && ev.kind == EventKind::Error {
                         if let Some(detected) = ev
                             .detail
                             .error
@@ -3172,10 +3327,9 @@ impl Core {
                         }
                     }
                     if !handled_transient {
-                        self.on_session_event(&sess, &ev, None, sess.is_subagent)
-                            .await;
+                        self.on_session_event(&sess, &ev, None, is_sub).await;
                     }
-                    if !sess.is_subagent && ev.kind == EventKind::TurnComplete {
+                    if !is_sub && ev.kind == EventKind::TurnComplete {
                         self.on_session_turn_complete_recovery(&sess.session_id);
                     }
                 }
@@ -4654,21 +4808,30 @@ printf '__SF_DIR_OK__:%s\n' "$CANON"
         if mutes.is_global_muted(now_ms) {
             return;
         }
-        let (node, is_local_host, cwd, git_root, agent) = {
+        let (node, is_local_host, cwd, git_root, agent, tmux_session) = {
             let st = lock(&self.inner.state);
             match notice
                 .session_id
                 .as_ref()
                 .and_then(|sid| st.sessions.get(sid))
             {
+                Some(s) if s.is_subagent => {
+                    log::debug!(
+                        "notify: suppressing outbound notice {:?} for subagent session {}",
+                        notice.kind,
+                        s.session_id
+                    );
+                    return;
+                }
                 Some(s) => (
                     s.effective_host_id().to_string(),
                     s.is_local_host(),
                     s.cwd.clone(),
                     s.git_root.clone(),
                     Some(s.agent),
+                    session_tmux_session_name(s),
                 ),
-                None => (LOCAL_HOST_ID.to_string(), true, None, None, None),
+                None => (LOCAL_HOST_ID.to_string(), true, None, None, None, None),
             }
         };
         let node_ownership = if is_local_host {
@@ -4720,6 +4883,26 @@ printf '__SF_DIR_OK__:%s\n' "$CANON"
                             now_ms,
                         )
                         .await;
+                });
+            }
+        }
+
+        // 1b. Fan out to bidirectional IM adapters (Slack Socket Mode / Discord Gateway v10).
+        let interactive_im_ids = self.inner.notify_router.interactive_im_ids();
+        if !interactive_im_ids.is_empty() {
+            let im_targets: Vec<String> = self
+                .inner
+                .notify_router
+                .resolve_targets(&ctx, &team_routes)
+                .into_iter()
+                .filter(|id| interactive_im_ids.contains(id) && !mutes.is_channel_muted(id, now_ms))
+                .collect();
+            if !im_targets.is_empty() {
+                let _ = self.inner.im_notice_tx.send(crate::im::ImOutboundNotice {
+                    targets: im_targets,
+                    notice: notice.clone(),
+                    tmux_session,
+                    force_deliver: false,
                 });
             }
         }
@@ -5682,6 +5865,7 @@ pub(crate) async fn run(cfg: DaemonConfig) -> Result<(), DaemonError> {
     });
     core.spawn_usage_backfill();
     tokio::spawn(crate::lark::run(core.clone()));
+    tokio::spawn(crate::im::run(core.clone()));
     {
         // Startup auto-restore MUST run before initial scan or periodic backup so an empty tmux
         // server after reboot never overwrites `latest.json`.
@@ -5988,6 +6172,7 @@ pub(crate) fn build_core_with_mock_provider<P: NodeProvider + 'static>(
     );
     let (events, _) = broadcast::channel(EVENT_CHANNEL);
     let (notice_tx, notice_rx) = mpsc::unbounded_channel();
+    let (im_notice_tx, _) = broadcast::channel(128);
     Core {
         inner: Arc::new(Inner {
             cfg: base.inner.cfg.clone(),
@@ -6001,6 +6186,7 @@ pub(crate) fn build_core_with_mock_provider<P: NodeProvider + 'static>(
             seq: AtomicU64::new(0),
             notice_tx,
             notice_rx: Mutex::new(Some(notice_rx)),
+            im_notice_tx,
             feishu: RwLock::new(None),
             feishu_diag: Arc::new(crate::feishu_diag::FeishuDiagnosticsTracker::new()),
             tmux: base.inner.tmux.clone(),
@@ -6359,6 +6545,7 @@ mod push_tests {
         );
         let (events, _) = broadcast::channel(EVENT_CHANNEL);
         let (notice_tx, notice_rx) = mpsc::unbounded_channel();
+        let (im_notice_tx, _) = broadcast::channel(128);
         let core = Core {
             inner: Arc::new(Inner {
                 cfg: base.inner.cfg.clone(),
@@ -6372,6 +6559,7 @@ mod push_tests {
                 seq: AtomicU64::new(0),
                 notice_tx,
                 notice_rx: Mutex::new(Some(notice_rx)),
+                im_notice_tx,
                 feishu: RwLock::new(None),
                 feishu_diag: Arc::new(crate::feishu_diag::FeishuDiagnosticsTracker::new()),
                 tmux: base.inner.tmux.clone(),
@@ -6857,6 +7045,7 @@ mod push_tests {
         remote_wake.insert(hid.clone(), wake.clone());
         let (events, _) = broadcast::channel(EVENT_CHANNEL);
         let (notice_tx, notice_rx) = mpsc::unbounded_channel();
+        let (im_notice_tx, _) = broadcast::channel(128);
         let core = Core {
             inner: Arc::new(Inner {
                 cfg: base.inner.cfg.clone(),
@@ -6870,6 +7059,7 @@ mod push_tests {
                 seq: AtomicU64::new(0),
                 notice_tx,
                 notice_rx: Mutex::new(Some(notice_rx)),
+                im_notice_tx,
                 feishu: RwLock::new(None),
                 feishu_diag: Arc::new(crate::feishu_diag::FeishuDiagnosticsTracker::new()),
                 tmux: base.inner.tmux.clone(),
@@ -7198,6 +7388,7 @@ mod push_tests {
         );
         let (events, _) = broadcast::channel(EVENT_CHANNEL);
         let (notice_tx, notice_rx) = mpsc::unbounded_channel();
+        let (im_notice_tx, _) = broadcast::channel(128);
         let core = Core {
             inner: Arc::new(Inner {
                 cfg: base.inner.cfg.clone(),
@@ -7211,6 +7402,7 @@ mod push_tests {
                 seq: AtomicU64::new(0),
                 notice_tx,
                 notice_rx: Mutex::new(Some(notice_rx)),
+                im_notice_tx,
                 feishu: RwLock::new(None),
                 feishu_diag: Arc::new(crate::feishu_diag::FeishuDiagnosticsTracker::new()),
                 tmux: base.inner.tmux.clone(),
@@ -7883,5 +8075,165 @@ mod push_tests {
         assert_eq!(snap.workspace_group.as_deref(), Some("learning"));
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn find_session_reply_target_skips_subagents_and_federated_subagent_suppresses_errors() {
+        let dir = std::env::temp_dir().join(format!("starfane-core-sub-{}", id::new_id("T")));
+        let mut cfg = StarfaneConfig::default();
+        cfg.feishu.enabled = true;
+        cfg.notify.cooldown_secs = 0;
+        let core = Core::new(&DaemonConfig {
+            socket: dir.join("starfane.sock"),
+            state_dir: dir.join("state"),
+            web_dir: None,
+            config: cfg,
+            foreground: true,
+        })
+        .unwrap();
+        let mut rx = core.take_notice_rx().unwrap();
+
+        let mk_rec = |sid: &str,
+                      pane: Option<&str>,
+                      is_sub: bool,
+                      target: Option<&str>,
+                      label: Option<&str>| SessionRecord {
+            session_id: SessionId::new(sid),
+            agent: AgentKind::Claude,
+            custom_agent: None,
+            pane: pane.map(PaneId::new),
+            pane_resolution: PaneResolution::Env,
+            cwd: Some("/tmp/repo".into()),
+            git_root: Some("/tmp/repo".into()),
+            model: Some("opus".into()),
+            effort: Some("high".into()),
+            state: SessionState::Idle,
+            state_since_ms: 1_000,
+            last_event_id: None,
+            last_event_ms: if is_sub { 5_000 } else { 2_000 },
+            last_message: None,
+            last_error: None,
+            parent_session_id: is_sub.then(|| SessionId::new("root-12")),
+            is_subagent: is_sub,
+            subagent_count: 0,
+            active_subagents: 0,
+            stage: None,
+            unread_inbox: 0,
+            confidence: Confidence::Exact,
+            tmux_target: target.map(str::to_string),
+            tmux_label: label.map(str::to_string),
+            discovered_only: false,
+            transcript_path: None,
+            metrics: None,
+            host_id: None,
+            host_display_name: None,
+            mux_kind: None,
+            resume_id: None,
+            suspended_at_ms: None,
+            recovery: None,
+        };
+
+        {
+            let mut st = lock(&core.inner.state);
+            st.sessions.insert(
+                SessionId::new("sub-idle-12"),
+                mk_rec("sub-idle-12", Some("%12"), true, None, None),
+            );
+            st.sessions.insert(
+                SessionId::new("root-12"),
+                mk_rec(
+                    "root-12",
+                    Some("%12"),
+                    false,
+                    Some("sf-im-qa:0.0"),
+                    Some("sf-im-qa-claude"),
+                ),
+            );
+            let mut fed_parent = mk_rec(
+                "ssh-1:fed-root",
+                Some("ssh-1:%5"),
+                false,
+                Some("work:0.0"),
+                Some("work-claude"),
+            );
+            fed_parent.host_id = Some(HostId::new("ssh-1"));
+            fed_parent.state = SessionState::Working;
+            st.sessions
+                .insert(fed_parent.session_id.clone(), fed_parent);
+        }
+
+        // `/bind %12` must always select root-12 (never subagent) and extract `sf-im-qa` from `tmux_target`.
+        let (target, tmux_sess) = core
+            .find_session_reply_target("%12")
+            .expect("root session found");
+        assert_eq!(target.session_id.as_str(), "root-12");
+        assert_eq!(tmux_sess.as_deref(), Some("sf-im-qa"));
+
+        // Direct ID lookup of a subagent must NOT be bindable via `find_session_reply_target`.
+        assert!(core.find_session_reply_target("sub-idle-12").is_none());
+
+        // Federated remote snapshot event with `subagent_id` + Error must NOT poison parent into Error or notify.
+        let hid = HostId::new("ssh-1");
+        let provider = MockPushProvider::new(hid.as_str(), HostKind::Ssh);
+        let fed_err = NormalizedEvent {
+            v: PROTO_VERSION,
+            id: EventId::new("E-fed-sub-err"),
+            ts_ms: id::now_ms(),
+            agent: AgentKind::Claude,
+            custom_agent: None,
+            kind: EventKind::Error,
+            confidence: Confidence::Exact,
+            session_id: SessionId::new("ssh-1:fed-root"),
+            subagent_id: Some("worker-9".into()),
+            pane: Some(PaneId::new("ssh-1:%5")),
+            cwd: Some("/tmp/repo".into()),
+            model: Some("haiku".into()),
+            native_event: "StopFailure".into(),
+            transcript_path: None,
+            bind_token: None,
+            detail: EventDetail {
+                error: Some("429 Too Many Requests".into()),
+                ..EventDetail::default()
+            },
+        };
+        let fed_snap = NodeSnapshot {
+            host: HostRecord {
+                id: hid.clone(),
+                display_name: "ssh-1".into(),
+                kind: HostKind::Ssh,
+                status: HostStatus::Online,
+                active_endpoint: Some("ssh://mock".into()),
+                last_seen_ms: Some(id::now_ms()),
+                error: None,
+                session_count: 1,
+                rtt_ms: Some(5),
+                sync_ms: Some(10),
+                next_retry_ms: None,
+                retry_paused: false,
+                has_ssh_target: true,
+                auto_suspend_idle_mins: None,
+                available_agents: Vec::new(),
+            },
+            sessions: vec![
+                lock(&core.inner.state).sessions[&SessionId::new("ssh-1:fed-root")].clone(),
+            ],
+            live_pane_ids: [PaneId::new("ssh-1:%5")].into_iter().collect(),
+            events: vec![fed_err],
+            output_deltas: Vec::new(),
+            handoff_statuses: BTreeMap::new(),
+        };
+        core.apply_remote_snapshot(&hid, &provider, fed_snap, false, false)
+            .await;
+
+        assert_eq!(
+            lock(&core.inner.state).sessions[&SessionId::new("ssh-1:fed-root")].state,
+            SessionState::Working
+        );
+        assert!(
+            rx.try_recv().is_err(),
+            "federated subagent error must not emit Hub notification"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

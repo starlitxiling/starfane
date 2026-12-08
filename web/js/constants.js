@@ -18,6 +18,9 @@ export const DEPTHS = ['D0', 'D1', 'D2', 'D3'];
 export const SEVERITIES = ['blocker', 'major', 'minor', 'nit'];
 export const SSE_TYPES = ['event', 'session', 'host', 'output', 'pipeline', 'artifact', 'review', 'delivery', 'attention', 'notifiers', 'migration', 'memories', 'resync', 'ping', 'restarting'];
 export const NOTIFIER_KINDS = ['feishu', 'telegram', 'discord', 'slack', 'wecom', 'qq', 'webhook', 'macos'];
+export const INDEFINITE_MUTE_MS = Number.MAX_SAFE_INTEGER;
+export const INDEFINITE_MUTE_THRESHOLD_MS = 8_000_000_000_000_000;
+export const isIndefiniteMute = (ms) => typeof ms === 'number' && Number.isFinite(ms) && ms >= INDEFINITE_MUTE_THRESHOLD_MS;
 export function notifierKindLabel(kind) {
   return {
     feishu: L('飞书', 'Feishu'),
@@ -248,8 +251,8 @@ export const FALLBACK_MODELS = {
       { id: 'gemini-4-argon', label: 'Gemini 4 Argon', efforts: ['low', 'medium', 'high'] },
       { id: 'gemini-4-hydrogen', label: 'Gemini 4 Hydrogen', efforts: ['low', 'medium', 'high', 'xhigh'] },
       { id: 'claude-opus-5-5', label: 'Claude Opus 5.5', efforts: ['low', 'medium', 'high'] },
-      { id: 'Orchestrator (Neon)', label: 'Orchestrator (Neon)', efforts: [] },
-      { id: 'Orchestrator (Carbon)', label: 'Orchestrator (Carbon)', efforts: [] },
+      { id: 'gemini-pro-orchestrator-neon', label: 'Orchestrator (Neon)', efforts: [] },
+      { id: 'gemini-pro-orchestrator', label: 'Orchestrator (Carbon)', efforts: [] },
     ],
   },
   dsh: {

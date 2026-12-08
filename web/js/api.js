@@ -2627,19 +2627,27 @@ export async function loadNotifiers({ silent = false } = {}) {
   }
 }
 
-export async function muteNotifiersApi({ target = 'all', minutes, until_ms } = {}) {
+export async function muteNotifiersApi({ target = 'all', minutes, until_ms, indefinite } = {}) {
   const cleanTarget = String(target || 'all').trim() || 'all';
   const body = { target: cleanTarget };
-  if (minutes !== undefined) body.minutes = minutes;
-  if (until_ms !== undefined) body.until_ms = until_ms;
+  if (indefinite === true) {
+    body.indefinite = true;
+  } else {
+    if (minutes !== undefined) body.minutes = minutes;
+    if (until_ms !== undefined) body.until_ms = until_ms;
+  }
   try {
     return await api('POST', '/api/notifiers/mute', body);
   } catch (e) {
     if (isMissingRouteError(e)) {
       if (cleanTarget === 'all' || cleanTarget === 'feishu-default') {
         const legacyBody = {};
-        if (minutes !== undefined) legacyBody.minutes = minutes;
-        if (until_ms !== undefined) legacyBody.until_ms = until_ms;
+        if (indefinite === true) {
+          legacyBody.indefinite = true;
+        } else {
+          if (minutes !== undefined) legacyBody.minutes = minutes;
+          if (until_ms !== undefined) legacyBody.until_ms = until_ms;
+        }
         try {
           return await api('POST', '/api/feishu/mute', legacyBody);
         } catch (legacyErr) {

@@ -20,9 +20,12 @@ starfane-proto.workspace = true
 starfane-tmux.workspace = true
 # Already in the tree via axum → futures-util; needed to name the Stream trait for SSE.
 futures-core = { version = "0.3", default-features = false, features = ["std"] }
+futures-util.workspace = true
 log.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
+tokio-tungstenite.workspace = true
+rustls.workspace = true
 toml.workspace = true
 rusqlite.workspace = true

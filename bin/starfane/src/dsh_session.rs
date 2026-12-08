@@ -1105,9 +1105,14 @@ async fn run_dsh_session_async(args: DshSessionArgs) -> i32 {
             println!();
         }
         if !was_cancelled {
+            let stop_event = if turn_error.is_some() {
+                "StopFailure"
+            } else {
+                "Stop"
+            };
             emit_dsh_event(
                 &emit_ctx,
-                "Stop",
+                stop_event,
                 None,
                 None,
                 (!assistant_acc.trim().is_empty()).then_some(assistant_acc.as_str()),

@@ -1352,6 +1352,7 @@ function renderMessageCard(s, msg, absSeq, userIdx = null, hasLaterAssistantInTu
   const agentName = ctx?.agentName || agentDisplayName(s);
   const agCls = s.custom_agent ? 'custom' : (s.agent || 'x');
   const meLabel = ctx ? ctx.meLabel : modelEffortLabel(s.model, s.effort);
+  const cardMeLabel = msg.model ? modelEffortLabel(msg.model, msg.effort) : meLabel;
   const canQuote = !isUser && Boolean(msg.text && msg.text.trim()) && (ctx ? ctx.canQuoteBase : (!s.is_subagent && s.state !== 'ended'));
   let cardEl;
   const makeQuoteBtn = () => (canQuote ? h('button', {
@@ -1404,7 +1405,7 @@ function renderMessageCard(s, msg, absSeq, userIdx = null, hasLaterAssistantInTu
         h('div', { class: 'msg-mid-body-head' },
           h('span', { class: 'row' },
             span(`tag a-${agCls}`, agentName),
-            meLabel ? span('mono muted', meLabel) : null,
+            cardMeLabel ? span('mono muted', cardMeLabel) : null,
             buildDelegationPill(delegation)),
           h('span', { class: 'row' }, makeQuoteBtn())),
         renderMarkdown(msg.text),
@@ -1442,7 +1443,7 @@ function renderMessageCard(s, msg, absSeq, userIdx = null, hasLaterAssistantInTu
       : h('span', { class: 'row' },
         h('i', { class: `dot agent-dot-${s.agent || 'x'}` }),
         span(`tag a-${agCls}`, agentName),
-        meLabel ? span('mono muted msg-model-lbl', meLabel) : null,
+        cardMeLabel ? span('mono muted msg-model-lbl', cardMeLabel) : null,
         buildDelegationPill(delegation)),
     h('span', { class: 'row' }, makeQuoteBtn(), msg.ts_ms ? span('tabular dim', clock(msg.ts_ms)) : null)),
   msg.text
@@ -4130,7 +4131,7 @@ export function patchWorkspace(W) {
     const deskAgent = agentTag(s.agent);
     deskAgent.classList.add('ws-head-desk-item');
     const deskMux = muxKindOf(s) === 'zellij' ? span('tag mux-zj ws-head-desk-item', 'zellij') : null;
-    const deskModel = meLabel ? span('tag mono ws-model-pill ws-head-desk-item', meLabel) : null;
+    const deskModel = meLabel ? h('span', { class: 'tag mono ws-model-pill ws-head-desk-item', title: meLabel }, meLabel) : null;
     const deskStatus = statusInd(s.state, stateText(s.state));
     deskStatus.classList.add('ws-head-desk-item');
     const deskComputePill = isWorkspaceBoundRemote

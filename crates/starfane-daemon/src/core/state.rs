@@ -610,18 +610,11 @@ impl State {
         }
         self.migrate_session_feishu_thread(leg_id, real_id);
         self.migrate_session_checkpoints(leg_id, real_id);
+        self.migrate_session_handoffs(leg_id, real_id);
         self.reparent_children(leg_id, real_id);
         for sync_rec in self.syncs.values_mut() {
             if sync_rec.session_id == *leg_id {
                 sync_rec.session_id = real_id.clone();
-            }
-        }
-        for handoff in self.handoffs.values_mut() {
-            if handoff.from.session_id == *leg_id {
-                handoff.from.session_id = real_id.clone();
-            }
-            if handoff.to.session_id.as_ref() == Some(leg_id) {
-                handoff.to.session_id = Some(real_id.clone());
             }
         }
         let was_auto = self.auto_spawned_sessions.remove(leg_id)
@@ -666,6 +659,21 @@ impl State {
             }
         }
         true
+    }
+
+    /// Migrate `from`/`to` session references in persisted handoffs when upgrading `old_id -> new_id`.
+    pub(crate) fn migrate_session_handoffs(&mut self, old_id: &SessionId, new_id: &SessionId) {
+        if old_id == new_id {
+            return;
+        }
+        for handoff in self.handoffs.values_mut() {
+            if handoff.from.session_id == *old_id {
+                handoff.from.session_id = new_id.clone();
+            }
+            if handoff.to.session_id.as_ref() == Some(old_id) {
+                handoff.to.session_id = Some(new_id.clone());
+            }
+        }
     }
 
     /// Reparent any child subagent records pointing at `from_parent` onto `to_parent`,
