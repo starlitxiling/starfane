@@ -1329,13 +1329,10 @@ fn parse_http_scheme_host(url: &str) -> Option<(bool, String)> {
     if trimmed.is_empty() || trimmed.chars().any(char::is_whitespace) {
         return None;
     }
-    let (is_https, rest) = if let Some(r) = trimmed.strip_prefix("https://") {
-        (true, r)
-    } else if let Some(r) = trimmed.strip_prefix("http://") {
-        (false, r)
-    } else {
-        return None;
-    };
+    let (is_https, rest) = trimmed
+        .strip_prefix("https://")
+        .map(|r| (true, r))
+        .or_else(|| trimmed.strip_prefix("http://").map(|r| (false, r)))?;
     let authority = rest.split(['/', '?', '#']).next()?;
     if authority.is_empty() || authority.contains('@') {
         return None;
