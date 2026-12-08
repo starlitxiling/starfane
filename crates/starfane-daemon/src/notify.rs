@@ -2487,6 +2487,145 @@ pub(crate) async fn curl_http_request(
     })
 }
 
+/// Download raw binary bytes via `curl -K -` (keeping bearer secrets out of argv)
+/// into a unique temporary file capped at `max_bytes`.
+pub(crate) async fn curl_download_bytes(
+    url: &str,
+    auth_bearer: Option<&str>,
+    max_bytes: usize,
+) -> Result<Vec<u8>, ApiError> {
+    if url.contains(['\r', '\n', '\0'])
+        || (!url.starts_with("https://") && !url.starts_with("http://"))
+    {
+        return Err(ApiError::bad_request(
+            "invalid attachment download URL scheme or control char",
+        ));
+    }
+    if auth_bearer.is_some_and(|s| s.contains(['\r', '\n', '\0'])) {
+        return Err(ApiError::bad_request(
+            "invalid control char in attachment auth token",
+        ));
+    }
+    if max_bytes == 0 {
+        return Err(ApiError::bad_request("max_bytes must be positive"));
+    }
+
+    struct TempDirCleanup(PathBuf);
+    impl Drop for TempDirCleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    let tmp_dir =
+        std::env::temp_dir().join(format!("starfane-dl-{}", starfane_proto::id::new_id("DL")));
+    tokio::fs::create_dir_all(&tmp_dir)
+        .await
+        .map_err(|e| ApiError::internal(format!("create temp download dir: {e}")))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        tokio::fs::set_permissions(&tmp_dir, std::fs::Permissions::from_mode(0o700))
+            .await
+            .map_err(|e| ApiError::internal(format!("chmod temp download dir: {e}")))?;
+    }
+    let _cleanup = TempDirCleanup(tmp_dir.clone());
+    let tmp_path = tmp_dir.join("payload.bin");
+
+    let mut cfg_stdin = format!(
+        "url = \"{}\"\noutput = \"{}\"\n",
+        curl_escape_config_val(url),
+        curl_escape_config_val(&tmp_path.to_string_lossy()),
+    );
+    if let Some(sec) = auth_bearer {
+        let trimmed = sec.trim();
+        if !trimmed.is_empty() {
+            cfg_stdin.push_str(&format!(
+                "header = \"Authorization: Bearer {}\"\n",
+                curl_escape_config_val(trimmed)
+            ));
+        }
+    }
+
+    let max_size_str = max_bytes.to_string();
+    let mut child = Command::new("curl")
+        .args([
+            "-sS",
+            "-L",
+            "--max-redirs",
+            "5",
+            "--max-time",
+            "30",
+            "--max-filesize",
+            &max_size_str,
+            "-w",
+            "%{http_code}",
+            "-K",
+            "-",
+        ])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|e| ApiError::internal(format!("spawn curl: {e}")))?;
+
+    let write_res = if let Some(mut stdin) = child.stdin.take() {
+        let res = stdin.write_all(cfg_stdin.as_bytes()).await;
+        let _ = stdin.shutdown().await;
+        res
+    } else {
+        Ok(())
+    };
+
+    let out = child
+        .wait_with_output()
+        .await
+        .map_err(|e| ApiError::internal(format!("wait curl: {e}")))?;
+    if !out.status.success() {
+        return Err(ApiError::internal(format!(
+            "download failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        )));
+    }
+    write_res.map_err(|e| ApiError::internal(format!("write curl stdin: {e}")))?;
+
+    let code_raw = String::from_utf8_lossy(&out.stdout);
+    let status = code_raw.trim().parse::<u16>().map_err(|_| {
+        ApiError::internal(format!(
+            "curl returned unparseable HTTP status: {:?}",
+            code_raw.trim()
+        ))
+    })?;
+    if !(200..300).contains(&status) {
+        return Err(ApiError::internal(format!(
+            "attachment download returned HTTP {status}"
+        )));
+    }
+
+    let meta = tokio::fs::metadata(&tmp_path)
+        .await
+        .map_err(|e| ApiError::internal(format!("stat downloaded attachment: {e}")))?;
+    if meta.len() == 0 {
+        return Err(ApiError::internal("downloaded attachment is empty"));
+    }
+    if meta.len() > max_bytes as u64 {
+        return Err(ApiError::bad_request(format!(
+            "downloaded attachment too large ({} bytes, max {max_bytes})",
+            meta.len()
+        )));
+    }
+    let bytes = tokio::fs::read(&tmp_path)
+        .await
+        .map_err(|e| ApiError::internal(format!("read downloaded attachment: {e}")))?;
+    if bytes.is_empty() || bytes.len() > max_bytes {
+        return Err(ApiError::bad_request(format!(
+            "invalid downloaded attachment size: {} bytes (max {max_bytes})",
+            bytes.len()
+        )));
+    }
+    Ok(bytes)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

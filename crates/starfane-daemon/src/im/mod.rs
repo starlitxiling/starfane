@@ -23,6 +23,7 @@ use starfane_proto::{
 };
 use starfane_tmux::{InteractivePromptKind, ParsedInteractivePrompt};
 use std::collections::{HashMap, VecDeque};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::broadcast;
@@ -31,6 +32,25 @@ const SNAP_DEFAULT_LINES: usize = 60;
 const SNAP_MAX_LINES: usize = 200;
 const POST_SEND_RECAPTURE_DELAY: Duration = Duration::from_millis(650);
 const ACTION_REGISTRY_CAPACITY: usize = 512;
+pub(crate) const MAX_INBOUND_ATTACHMENTS: usize = 5;
+pub(crate) const MAX_INBOUND_ATTACHMENT_BYTES: usize = 20 * 1024 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum InboundImAttachmentKind {
+    Image,
+    File,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct InboundImAttachment {
+    pub kind: InboundImAttachmentKind,
+    pub url: String,
+    pub filename: Option<String>,
+    pub content_type: Option<String>,
+    pub size_bytes: Option<u64>,
+    pub auth_bearer: Option<String>,
+    pub source: &'static str,
+}
 
 /// Outbound notification routed by `Core::notify` / explicit IM bind to interactive IM adapters.
 #[derive(Debug, Clone)]
@@ -51,6 +71,7 @@ pub(crate) struct InboundImMessage {
     /// True when triggered via `/starfane` slash command or explicit `@bot` mention in the main channel.
     pub explicit_invocation: bool,
     pub text: String,
+    pub attachments: Vec<InboundImAttachment>,
 }
 
 /// Platform-normalized button / interactive component callback.
@@ -424,7 +445,7 @@ impl ImDispatcher {
             return None;
         }
         let clean = sanitize_im_text(&msg.text);
-        if clean.is_empty() {
+        if clean.is_empty() && msg.attachments.is_empty() {
             return None;
         }
         let bound_target = msg
@@ -432,20 +453,97 @@ impl ImDispatcher {
             .as_deref()
             .and_then(|tid| self.thread_session(tid));
 
-        if let Some(cmd_res) = try_parse_im_command(&clean) {
-            match cmd_res {
-                Ok(cmd) => return Some(self.exec_command(cmd, msg, bound_target.as_ref()).await),
-                Err(usage) => {
-                    return Some(InboundReply {
-                        text: usage,
-                        opened_session: None,
-                    });
+        if !clean.is_empty() {
+            if let Some(cmd_res) = try_parse_im_command(&clean) {
+                match cmd_res {
+                    Ok(cmd) => {
+                        return Some(self.exec_command(cmd, msg, bound_target.as_ref()).await)
+                    }
+                    Err(usage) => {
+                        return Some(InboundReply {
+                            text: usage,
+                            opened_session: None,
+                        });
+                    }
                 }
             }
         }
 
-        // Plain non-command text inside a bound session thread -> forward via 7-point safety gate.
+        // Plain non-command text or attachments inside a bound session thread -> forward via 7-point safety gate.
         if let Some(target) = bound_target {
+            if !msg.attachments.is_empty() {
+                let inputs_dir = self.core.inputs_dir();
+                let api_base = self.cfg.api_base_url.as_deref();
+                let total = msg.attachments.len();
+                let mut local_files: Vec<(String, PathBuf)> =
+                    Vec::with_capacity(total.min(MAX_INBOUND_ATTACHMENTS));
+                let mut kinds: Vec<InboundImAttachmentKind> =
+                    Vec::with_capacity(total.min(MAX_INBOUND_ATTACHMENTS));
+                for att in msg.attachments.iter().take(MAX_INBOUND_ATTACHMENTS) {
+                    let local_path = match download_im_attachment(att, &inputs_dir, api_base).await
+                    {
+                        Ok(p) => p,
+                        Err(err) => {
+                            return Some(InboundReply {
+                                text: format!("❌ Failed to download attachment: {err}"),
+                                opened_session: None,
+                            });
+                        }
+                    };
+                    let stage_name = local_path
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("attachment.bin")
+                        .to_string();
+                    local_files.push((stage_name, local_path));
+                    kinds.push(att.kind);
+                }
+
+                let staged_map = match self
+                    .core
+                    .stage_input_files_for_session(&target.session_id, &local_files)
+                    .await
+                {
+                    Ok(m) => m,
+                    Err(err) => {
+                        return Some(InboundReply {
+                            text: format!("❌ Failed to stage attachment(s): {}", err.message),
+                            opened_session: None,
+                        });
+                    }
+                };
+
+                let mut lines: Vec<String> = Vec::with_capacity(local_files.len() + 1);
+                for (kind, (_, local_path)) in kinds.iter().zip(local_files.iter()) {
+                    let path_str = staged_map
+                        .get(local_path)
+                        .cloned()
+                        .unwrap_or_else(|| local_path.display().to_string());
+                    match kind {
+                        InboundImAttachmentKind::Image => lines.push(format!("[图片: {path_str}]")),
+                        InboundImAttachmentKind::File => lines.push(format!("[文件: {path_str}]")),
+                    }
+                }
+                if !clean.is_empty() {
+                    lines.push(clean);
+                }
+                let mut reply = self
+                    .forward_prompt_to_session(&target, lines.join("\n"))
+                    .await;
+                if total > MAX_INBOUND_ATTACHMENTS {
+                    reply.push_str(&format!(
+                        " ({}/{total} attachments; max {MAX_INBOUND_ATTACHMENTS})",
+                        local_files.len()
+                    ));
+                } else {
+                    reply.push_str(&format!(" ({} attachment(s))", local_files.len()));
+                }
+                return Some(InboundReply {
+                    text: reply,
+                    opened_session: None,
+                });
+            }
+
             let reply = self.forward_prompt_to_session(&target, clean).await;
             return Some(InboundReply {
                 text: reply,
@@ -455,8 +553,13 @@ impl ImDispatcher {
 
         // In the main channel (not inside a bound thread), ignore normal human chatter unless explicitly invoked.
         if msg.explicit_invocation {
+            let text = if !msg.attachments.is_empty() {
+                "ℹ️ Send images or files inside a bound session thread (or run `/bind <pane>` first).".to_string()
+            } else {
+                help_text()
+            };
             return Some(InboundReply {
-                text: help_text(),
+                text,
                 opened_session: None,
             });
         }
@@ -1219,6 +1322,204 @@ pub async fn send_test_for_config(nc: &NotifierConfig, text: &str) -> Result<Str
             nc.id
         ))),
     }
+}
+
+fn parse_http_scheme_host(url: &str) -> Option<(bool, String)> {
+    let trimmed = url.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_whitespace) {
+        return None;
+    }
+    let (is_https, rest) = if let Some(r) = trimmed.strip_prefix("https://") {
+        (true, r)
+    } else if let Some(r) = trimmed.strip_prefix("http://") {
+        (false, r)
+    } else {
+        return None;
+    };
+    let authority = rest.split(['/', '?', '#']).next()?;
+    if authority.is_empty() || authority.contains('@') {
+        return None;
+    }
+    let host = if authority.starts_with('[') {
+        let end = authority.find(']')?;
+        &authority[1..end]
+    } else if let Some((h, port_str)) = authority.rsplit_once(':') {
+        if port_str.is_empty() || !port_str.chars().all(|c| c.is_ascii_digit()) {
+            return None;
+        }
+        h
+    } else {
+        authority
+    };
+    let clean_host = host.trim_end_matches('.').to_ascii_lowercase();
+    (!clean_host.is_empty()).then_some((is_https, clean_host))
+}
+
+pub(crate) fn validate_im_attachment_url(
+    att: &InboundImAttachment,
+    api_base_url: Option<&str>,
+) -> Result<(), String> {
+    if att.url.contains(['\r', '\n', '\0']) {
+        return Err("attachment URL contains control characters".into());
+    }
+    let (is_https, host) = parse_http_scheme_host(&att.url)
+        .ok_or_else(|| "invalid attachment URL scheme or host".to_string())?;
+    let api_base_host = api_base_url
+        .and_then(parse_http_scheme_host)
+        .map(|(_, h)| h);
+    if api_base_host.as_deref() == Some(host.as_str()) {
+        return Ok(());
+    }
+    if !is_https {
+        return Err(format!(
+            "refusing insecure non-HTTPS attachment URL host {host:?}"
+        ));
+    }
+    let trusted = match att.source {
+        "slack" => {
+            host == "slack.com"
+                || host == "files.slack.com"
+                || host.ends_with(".slack.com")
+                || host.ends_with(".slack-edge.com")
+        }
+        "discord" => {
+            host == "cdn.discordapp.com"
+                || host == "media.discordapp.net"
+                || host.ends_with(".discordapp.com")
+                || host.ends_with(".discordapp.net")
+        }
+        _ => false,
+    };
+    if !trusted {
+        return Err(format!("untrusted {} attachment host {host:?}", att.source));
+    }
+    Ok(())
+}
+
+pub(crate) fn is_im_image_extension(name: &str) -> bool {
+    name.rsplit('.').next().is_some_and(|ext| {
+        matches!(
+            ext.to_ascii_lowercase().as_str(),
+            "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp"
+        )
+    })
+}
+
+pub(crate) fn sanitize_im_filename(raw: Option<&str>) -> String {
+    let base = raw
+        .unwrap_or("")
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or("")
+        .trim()
+        .trim_start_matches('.');
+    let mut clean: String = base
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    while clean.contains("..") {
+        clean = clean.replace("..", ".");
+    }
+    let clean = clean.trim_matches('.').to_string();
+    truncate_chars(&clean, 80)
+}
+
+pub(crate) async fn download_im_attachment(
+    att: &InboundImAttachment,
+    dest_dir: &Path,
+    api_base_url: Option<&str>,
+) -> Result<PathBuf, String> {
+    validate_im_attachment_url(att, api_base_url)?;
+    if let Some(sz) = att.size_bytes {
+        if sz > MAX_INBOUND_ATTACHMENT_BYTES as u64 {
+            return Err(format!(
+                "attachment exceeds max size ({sz} bytes > {MAX_INBOUND_ATTACHMENT_BYTES})"
+            ));
+        }
+    }
+
+    let bytes = crate::notify::curl_download_bytes(
+        &att.url,
+        att.auth_bearer.as_deref(),
+        MAX_INBOUND_ATTACHMENT_BYTES,
+    )
+    .await
+    .map_err(|e| e.message)?;
+
+    let sanitized = sanitize_im_filename(att.filename.as_deref());
+    let lower_name = sanitized.to_ascii_lowercase();
+    let expected_html = lower_name.ends_with(".html")
+        || lower_name.ends_with(".htm")
+        || att
+            .content_type
+            .as_deref()
+            .is_some_and(|ct| ct.to_ascii_lowercase().contains("text/html"));
+    if att.source == "slack" && !expected_html {
+        let prefix = String::from_utf8_lossy(&bytes[..bytes.len().min(64)])
+            .trim_start()
+            .to_ascii_lowercase();
+        if prefix.starts_with("<!doctype html") || prefix.starts_with("<html") {
+            return Err(
+                "Slack returned an HTML login page instead of file bytes (verify Bot Token has the 'files:read' OAuth scope)"
+                    .into(),
+            );
+        }
+    }
+
+    let nonce = starfane_proto::id::new_id("IM");
+    let final_name = match att.kind {
+        InboundImAttachmentKind::Image => {
+            let has_img_ext = Path::new(&sanitized)
+                .extension()
+                .and_then(|s| s.to_str())
+                .is_some_and(|ext| {
+                    matches!(
+                        ext.to_ascii_lowercase().as_str(),
+                        "png" | "jpg" | "jpeg" | "gif" | "webp"
+                    )
+                });
+            if !sanitized.is_empty() && has_img_ext {
+                format!("{}-{nonce}-{sanitized}", att.source)
+            } else {
+                let ext = crate::core::uploads::detect_image_magic(&bytes)
+                    .map(|(_, e)| e)
+                    .unwrap_or("bin");
+                if sanitized.is_empty() {
+                    format!("{}-img-{nonce}.{ext}", att.source)
+                } else {
+                    format!("{}-{nonce}-{sanitized}.{ext}", att.source)
+                }
+            }
+        }
+        InboundImAttachmentKind::File => {
+            if sanitized.is_empty() {
+                format!("{}-file-{nonce}.bin", att.source)
+            } else {
+                format!("{}-{nonce}-{sanitized}", att.source)
+            }
+        }
+    };
+
+    tokio::fs::create_dir_all(dest_dir)
+        .await
+        .map_err(|e| format!("create inputs dir {}: {e}", dest_dir.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        tokio::fs::set_permissions(dest_dir, std::fs::Permissions::from_mode(0o700))
+            .await
+            .map_err(|e| format!("chmod inputs dir {}: {e}", dest_dir.display()))?;
+    }
+    let final_path = dest_dir.join(&final_name);
+    crate::store::write_private(&final_path, &bytes)
+        .map_err(|e| format!("save attachment {}: {e}", final_path.display()))?;
+    Ok(final_path)
 }
 
 #[allow(deprecated)]

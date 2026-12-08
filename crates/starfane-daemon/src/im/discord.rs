@@ -5,8 +5,9 @@
 //! channel is configured.
 
 use super::{
-    format_session_meta_line, prompt_buttons_spec, session_thread_title, status_badge,
-    ActionOutcome, ImDispatcher, ImOutboundNotice, InboundImAction, InboundImMessage,
+    format_session_meta_line, is_im_image_extension, prompt_buttons_spec, session_thread_title,
+    status_badge, ActionOutcome, ImDispatcher, ImOutboundNotice, InboundImAction,
+    InboundImAttachment, InboundImAttachmentKind, InboundImMessage,
 };
 use crate::config::NotifierConfig;
 use crate::notice::{Notice, NoticeKind};
@@ -558,6 +559,57 @@ async fn deliver_outbound_notice(
     }
 }
 
+pub(crate) fn extract_discord_attachments(d: &Value) -> Vec<InboundImAttachment> {
+    let Some(atts) = d.get("attachments").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(atts.len());
+    for a in atts {
+        let Some(url) = a
+            .get("url")
+            .or_else(|| a.get("proxy_url"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let filename = a
+            .get("filename")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let content_type = a
+            .get("content_type")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let has_dims = a.get("width").and_then(Value::as_u64).is_some()
+            && a.get("height").and_then(Value::as_u64).is_some();
+        let is_img = content_type
+            .as_deref()
+            .is_some_and(|ct| ct.to_ascii_lowercase().starts_with("image/"))
+            || has_dims
+            || filename.as_deref().is_some_and(is_im_image_extension);
+        out.push(InboundImAttachment {
+            kind: if is_img {
+                InboundImAttachmentKind::Image
+            } else {
+                InboundImAttachmentKind::File
+            },
+            url: url.to_string(),
+            filename,
+            content_type,
+            size_bytes: a.get("size").and_then(Value::as_u64),
+            auth_bearer: None,
+            source: "discord",
+        });
+    }
+    out
+}
+
 #[derive(Default)]
 struct GatewayResumeState {
     session_id: Option<String>,
@@ -853,7 +905,8 @@ async fn handle_discord_dispatch(
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .trim();
-            if content.is_empty() {
+            let attachments = extract_discord_attachments(d);
+            if content.is_empty() && attachments.is_empty() {
                 return;
             }
             let is_bound_thread = dispatcher
@@ -886,6 +939,7 @@ async fn handle_discord_dispatch(
                 thread_id: is_bound_thread.then(|| channel_id.to_string()),
                 explicit_invocation: explicit,
                 text: content.to_string(),
+                attachments,
             };
             if let Some(reply) = dispatcher.handle_message(&im_msg).await {
                 if let Some((ref target, _)) = reply.opened_session {

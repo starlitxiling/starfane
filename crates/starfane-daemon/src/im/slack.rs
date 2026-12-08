@@ -4,8 +4,9 @@
 //! turn completions, approvals, and user replies live inside that message's Slack Thread.
 
 use super::{
-    format_session_meta_line, prompt_buttons_spec, status_badge, ActionOutcome, ImDispatcher,
-    ImOutboundNotice, InboundImAction, InboundImMessage,
+    format_session_meta_line, is_im_image_extension, prompt_buttons_spec, status_badge,
+    ActionOutcome, ImDispatcher, ImOutboundNotice, InboundImAction, InboundImAttachment,
+    InboundImAttachmentKind, InboundImMessage,
 };
 use crate::config::NotifierConfig;
 use crate::notice::{Notice, NoticeKind, SessionReplyTarget};
@@ -587,6 +588,64 @@ pub(crate) async fn run_adapter(
     }
 }
 
+pub(crate) fn extract_slack_attachments(ev: &Value, bot_token: &str) -> Vec<InboundImAttachment> {
+    let Some(files) = ev.get("files").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(files.len());
+    for f in files {
+        let Some(url) = f
+            .get("url_private_download")
+            .or_else(|| f.get("url_private"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let filename = f
+            .get("name")
+            .or_else(|| f.get("title"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let content_type = f
+            .get("mimetype")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let filetype = f
+            .get("filetype")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        let is_img = content_type
+            .as_deref()
+            .is_some_and(|ct| ct.to_ascii_lowercase().starts_with("image/"))
+            || matches!(
+                filetype.to_ascii_lowercase().as_str(),
+                "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp"
+            )
+            || filename.as_deref().is_some_and(is_im_image_extension);
+        out.push(InboundImAttachment {
+            kind: if is_img {
+                InboundImAttachmentKind::Image
+            } else {
+                InboundImAttachmentKind::File
+            },
+            url: url.to_string(),
+            filename,
+            content_type,
+            size_bytes: f.get("size").and_then(Value::as_u64),
+            auth_bearer: Some(bot_token.to_string()),
+            source: "slack",
+        });
+    }
+    out
+}
+
 async fn handle_slack_envelope(
     dispatcher: &ImDispatcher,
     api_base: &str,
@@ -619,7 +678,8 @@ async fn handle_slack_envelope(
                 return;
             }
             let text = ev.get("text").and_then(Value::as_str).unwrap_or("").trim();
-            if text.is_empty() {
+            let attachments = extract_slack_attachments(ev, bot_token);
+            if text.is_empty() && attachments.is_empty() {
                 return;
             }
             let ev_type = ev.get("type").and_then(Value::as_str).unwrap_or("");
@@ -636,6 +696,7 @@ async fn handle_slack_envelope(
                 thread_id: thread_ts.clone(),
                 explicit_invocation: explicit,
                 text: text.to_string(),
+                attachments,
             };
             if let Some(reply) = dispatcher.handle_message(&im_msg).await {
                 let reply_thread = thread_ts.as_deref().or(msg_ts.as_deref());
@@ -679,6 +740,7 @@ async fn handle_slack_envelope(
                 thread_id: None,
                 explicit_invocation: true,
                 text: cmd_text,
+                attachments: Vec::new(),
             };
             if let Some(reply) = dispatcher.handle_message(&im_msg).await {
                 finish_slack_reply(
