@@ -3,6 +3,7 @@
 import { GLYPH_MODE_KEY, TERM_CHUNK_LINES } from './constants.js';
 import { h } from './dom.js';
 import { L } from './i18n.js';
+import { parseUnicodeQrMatrix, renderQrCodeBlock } from './markdown.js';
 import { APP, S, UI } from './store.js';
 
 let cachedNerdSupport = null;
@@ -270,17 +271,55 @@ export function formatTerminalText(raw) {
  * Render terminal text into 200-line `<pre class="term-pre term-chunk">` blocks styled with
  * `content-visibility: auto`, allowing 50,000+ scrollback lines to render smoothly without DOM jank.
  */
-export function renderChunkedTerminal(text) {
-  const lines = String(text || '').split('\n');
-  if (lines.length <= TERM_CHUNK_LINES + 50) {
-    return h('pre', { class: 'term-pre' }, text);
-  }
-  const chunks = [];
+function appendTextChunks(out, lines, chunkClass) {
+  if (!lines.length) return;
   for (let i = 0; i < lines.length; i += TERM_CHUNK_LINES) {
     const slice = lines.slice(i, i + TERM_CHUNK_LINES).join('\n');
-    chunks.push(h('pre', { class: 'term-pre term-chunk' }, slice));
+    out.push(h('pre', { class: chunkClass }, slice));
   }
-  return h('div', { class: 'term-chunks' }, chunks);
+}
+
+export function renderChunkedTerminal(text) {
+  const str = String(text || '');
+  const lines = str.split('\n');
+  const hasBlockQr = /[▄▀]/.test(str) || /█{16}/.test(str);
+  if (!hasBlockQr) {
+    if (lines.length <= TERM_CHUNK_LINES + 50) {
+      return h('pre', { class: 'term-pre' }, str);
+    }
+    const chunks = [];
+    appendTextChunks(chunks, lines, 'term-pre term-chunk');
+    return h('div', { class: 'term-chunks' }, chunks);
+  }
+
+  const out = [];
+  const textBuf = [];
+  const chunkClass = lines.length > TERM_CHUNK_LINES + 50 ? 'term-pre term-chunk' : 'term-pre';
+  let i = 0;
+  while (i < lines.length) {
+    if (/^[█▀▄ \u00a0]+$/.test(lines[i]) && /[█▀▄]/.test(lines[i])) {
+      let j = i;
+      while (j < lines.length && /^[█▀▄ \u00a0]+$/.test(lines[j])) {
+        if (!lines[j].trim() && j > i) break;
+        j++;
+      }
+      const blockText = lines.slice(i, j).join('\n');
+      const qr = j - i >= 10 && parseUnicodeQrMatrix(blockText) ? renderQrCodeBlock(blockText, 'qr') : null;
+      if (qr) {
+        appendTextChunks(out, textBuf.splice(0), chunkClass);
+        qr.classList.add('term-qr-wrap');
+        out.push(qr);
+        i = j;
+        continue;
+      }
+    }
+    textBuf.push(lines[i]);
+    i++;
+  }
+  appendTextChunks(out, textBuf, chunkClass);
+  return out.length === 1 && out[0].tagName === 'PRE'
+    ? out[0]
+    : h('div', { class: 'term-chunks' }, out);
 }
 
 const PURE_BOX_RE = /^\s*[─━═_╭╮╰╯┌┐└┘├┤┬┴┼│\s]{4,}\s*$/;

@@ -5,6 +5,7 @@ import {
   PASTE_CHAR_LIMIT,
   PASTE_LINE_LIMIT,
   PLAYBOOK_STAGES,
+  parseLeadingSlashToken,
 } from './constants.js';
 import {
   agentTag,
@@ -43,6 +44,7 @@ export function autoGrow(ta) {
   const maxH = isMob ? 132 : 220;
   if (ta.offsetHeight >= maxH - 1 && ta.scrollHeight > maxH + 2) {
     ta.style.height = `${maxH}px`;
+    ta._syncSlashHighlight?.();
     return;
   }
   const prevTop = ta.scrollTop;
@@ -50,6 +52,7 @@ export function autoGrow(ta) {
   const nextH = Math.min(maxH, Math.max(minH, ta.scrollHeight));
   ta.style.height = `${nextH}px`;
   if (prevTop > 0) ta.scrollTop = prevTop;
+  ta._syncSlashHighlight?.();
 }
 
 function makeAttachToken(kind, num) {
@@ -339,8 +342,7 @@ export async function uploadImageFiles(sid, files, opts = {}) {
   for (const { file, item, name } of queued) {
     try {
       const data_base64 = await readFileAsBase64(file);
-      const body = { filename: name, mime: item.mime, data_base64 };
-      if (targetHostId !== 'local') body.host_id = targetHostId;
+      const body = { filename: name, mime: item.mime, data_base64, host_id: targetHostId };
       const r = await api('POST', '/api/uploads/image', body);
       item.status = 'ready';
       item.path = r.path || '';
@@ -483,7 +485,7 @@ export function renderSlashMenu(agent) {
   );
 }
 
-export function updateSlashFromInput(ta, agent) {
+export function updateSlashFromInput(ta, agent, hostId) {
   if (!ta || UI.composerMode !== 'direct') { closeSlashMenu(); return; }
   const pos = ta.selectionStart;
   if (pos == null || pos !== ta.selectionEnd) { closeSlashMenu(); return; }
@@ -494,8 +496,9 @@ export function updateSlashFromInput(ta, agent) {
   const start = before.indexOf(token);
   const q = token.slice(1).toLowerCase();
   const ag = agent || UI.wsShell?.comp?.agent || 'claude';
-  loadSlashCommands(ag);
-  const all = slashCommandsFor(ag);
+  const hid = hostId || UI.wsShell?.comp?.hostId || 'local';
+  loadSlashCommands(ag, hid);
+  const all = slashCommandsFor(ag, hid);
   const filtered = q ? all.filter((c) => c.cmd.toLowerCase().includes(q) || (c.desc || '').toLowerCase().includes(q)) : all;
   if (!filtered.length) { closeSlashMenu(); return; }
   const prevCmd = UI.slash.open && UI.slash.items[UI.slash.idx]?.cmd;
@@ -516,6 +519,9 @@ function runStarfaneSlashAction(action) {
       if (cur?.pane) loadPreview(cur.pane, { mode: pvModeOf(cur.pane), silent: true });
     }
     APP.rerender();
+  } else if (action === 'open_rewind') {
+    const cur = currentSession();
+    if (cur) APP.openRewindModal(cur.session_id);
   } else if (action === 'open_drawer') {
     const cur = currentSession();
     if (cur) APP.openDrawer('session', { sessionId: cur.session_id });
@@ -547,6 +553,97 @@ export function applySlashItem(item) {
   autoGrow(ta);
   ta.focus({ preventScroll: true });
   ta.setSelectionRange(caret, caret);
+}
+
+export function syncComposerBackdropScroll(comp) {
+  if (!comp?.ta || !comp?.backdrop) return;
+  if (comp.backdrop.scrollTop !== comp.ta.scrollTop) comp.backdrop.scrollTop = comp.ta.scrollTop;
+  if (comp.backdrop.scrollLeft !== comp.ta.scrollLeft) comp.backdrop.scrollLeft = comp.ta.scrollLeft;
+}
+
+export function renderComposerModeHint(comp) {
+  const hint = comp?.modeHint;
+  if (!hint) return;
+  const hs = comp.hintState;
+  if (!hs) return;
+  if (hs.isCritical || hs.isShell || hs.mode !== 'direct') {
+    const sig = `text:${hs.text || ''}`;
+    if (hint.dataset.sig !== sig) {
+      hint.dataset.sig = sig;
+      hint.textContent = hs.text || '';
+    }
+    return;
+  }
+  const active = comp.activeSlashMatch;
+  if (active) {
+    const grp = active.item?.group || (active.item ? 'native' : 'generic');
+    const desc = active.item?.desc || L('斜杠命令', 'Slash command');
+    const sig = `slash:${active.cmd}|${grp}|${desc}|${L('zh', 'en')}`;
+    if (hint.dataset.sig !== sig) {
+      hint.dataset.sig = sig;
+      const chipCls = grp === 'starfane'
+        ? 'comp-slash-badge is-starfane'
+        : (grp === 'generic' ? 'comp-slash-badge is-generic' : 'comp-slash-badge is-known');
+      hint.replaceChildren(
+        h('span', { class: chipCls, title: desc },
+          span('comp-slash-badge-cmd', active.cmd),
+          span('comp-slash-badge-desc', desc)),
+        span('comp-slash-badge-kbd', L(' · Cmd+Enter 发送', ' · Cmd+Enter to send')),
+      );
+    }
+    return;
+  }
+  const sig = `text:${hs.text || ''}`;
+  if (hint.dataset.sig !== sig) {
+    hint.dataset.sig = sig;
+    hint.textContent = hs.text || '';
+  }
+}
+
+export function syncComposerSlashHighlight(comp) {
+  if (!comp?.ta || !comp?.backdrop || !comp?.taWrap) return;
+  const ta = comp.ta;
+  const backdrop = comp.backdrop;
+  const taWrap = comp.taWrap;
+  const active = UI.composerMode === 'direct' && comp.agent !== 'shell';
+  const val = ta.value || '';
+  const parsed = active ? parseLeadingSlashToken(val) : null;
+  if (!parsed) {
+    taWrap.classList.remove('has-slash-hl');
+    comp.card?.classList.remove('has-slash-cmd');
+    if (backdrop.dataset.sig) {
+      backdrop.dataset.sig = '';
+      backdrop.replaceChildren();
+    }
+    comp.activeSlashMatch = null;
+    renderComposerModeHint(comp);
+    return;
+  }
+  const ag = comp.agent || 'claude';
+  const hid = comp.hostId || 'local';
+  const all = slashCommandsFor(ag, hid);
+  const cmdLower = parsed.cmd.toLowerCase();
+  const item = all.find((c) => c.cmd.toLowerCase() === cmdLower) || null;
+  const hlCls = item
+    ? (item.group === 'starfane'
+      ? 'composer-slash-hl is-known is-starfane'
+      : (item.group === 'skill' ? 'composer-slash-hl is-known is-skill' : 'composer-slash-hl is-known'))
+    : 'composer-slash-hl is-generic';
+  const sig = `${hlCls}|${val}`;
+  if (backdrop.dataset.sig !== sig) {
+    backdrop.dataset.sig = sig;
+    const frag = document.createDocumentFragment();
+    if (parsed.lead) frag.appendChild(document.createTextNode(parsed.lead));
+    frag.appendChild(h('span', { class: hlCls }, parsed.cmd));
+    const rest = parsed.rest.endsWith('\n') ? `${parsed.rest}\u200b` : parsed.rest;
+    if (rest) frag.appendChild(document.createTextNode(rest));
+    backdrop.replaceChildren(frag);
+  }
+  taWrap.classList.add('has-slash-hl');
+  comp.card?.classList.toggle('has-slash-cmd', Boolean(item));
+  syncComposerBackdropScroll(comp);
+  comp.activeSlashMatch = { cmd: parsed.cmd, item };
+  renderComposerModeHint(comp);
 }
 
 const parseTimers = {};

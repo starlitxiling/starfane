@@ -24,7 +24,11 @@ import {
   UI,
   addOptimisticTurn,
   agentPoliciesDiffSig,
+  applyDiscoveryState,
   applyNotifiersSnapshot,
+  autoSpawnedSig,
+  discoveryPolicySig,
+  normalizeDiscoveryPolicy,
   currentSession,
   enc,
   fmtRtt,
@@ -37,6 +41,7 @@ import {
   hostOf,
   hostStatusLabel,
   isRemoteWebClient,
+  markPendingRewindHandoff,
   migrateSessionSelection,
   pickDefaultSession,
   pvKeyOf,
@@ -224,6 +229,8 @@ export async function syncStateSilent({ refreshActive = false } = {}) {
     const prevHostsSig = hostsDiffSig([...S.hosts.values()]);
     const prevBackupTrigSig = hostBackupTriggerSig(S.hosts, S.sessions);
     const prevPolSig = agentPoliciesDiffSig(S.agentPolicies);
+    const prevAutoSig = autoSpawnedSig(S.autoSpawnedIds);
+    const prevDiscPolSig = discoveryPolicySig(S.discoveryPolicy);
     const prevAttnSig = attentionDiffSig(S.attention);
     const prevPipe = [...S.pipelines.values()].map((p) => `${p.id}:${p.status}:${p.updated_ms || 0}`).sort().join(',');
     const nextSessions = new Map();
@@ -248,6 +255,13 @@ export async function syncStateSilent({ refreshActive = false } = {}) {
     const nextHostsSig = hostsDiffSig(st.hosts || []);
     const nextPolicies = st.agent_policies && typeof st.agent_policies === 'object' ? st.agent_policies : {};
     const nextPolSig = agentPoliciesDiffSig(nextPolicies);
+    const nextAutoIds = Array.isArray(st.auto_spawned_ids) ? st.auto_spawned_ids : [];
+    const nextAutoSet = new Set(nextAutoIds.map((x) => String(x || '').trim()).filter(Boolean));
+    const nextAutoSig = autoSpawnedSig(nextAutoSet);
+    const nextDiscPol = st.discovery_policy && typeof st.discovery_policy === 'object'
+      ? normalizeDiscoveryPolicy(st.discovery_policy)
+      : S.discoveryPolicy;
+    const nextDiscPolSig = discoveryPolicySig(nextDiscPol);
     const nextCustomAgents = Array.isArray(st.custom_agents) ? st.custom_agents : [];
     const prevCustomSig = (S.customAgents || []).map((c) => `${c.id}:${c.display_name || ''}:${c.default_model || ''}`).join('|');
     const nextCustomSig = nextCustomAgents.map((c) => `${c.id}:${c.display_name || ''}:${c.default_model || ''}`).join('|');
@@ -266,7 +280,7 @@ export async function syncStateSilent({ refreshActive = false } = {}) {
     if (st.memory_sync && typeof st.memory_sync === 'object') S.memorySync = st.memory_sync;
     const memChanged = prevMemCount !== S.memoryActiveCount || prevMemChangeMs !== (S.memorySync?.last_change_ms || 0);
     const quotaChanged = applyQuotaSnapshots(st.quota_snapshots);
-    const changed = prevSig !== nextSig || prevHostsSig !== nextHostsSig || prevPolSig !== nextPolSig || prevCustomSig !== nextCustomSig || prevPipe !== nextPipe || prevAttnSig !== nextAttnSig || notifyChanged || prevTodayTok !== nextTodayTok || memChanged || quotaChanged;
+    const changed = prevSig !== nextSig || prevHostsSig !== nextHostsSig || prevPolSig !== nextPolSig || prevAutoSig !== nextAutoSig || prevDiscPolSig !== nextDiscPolSig || prevCustomSig !== nextCustomSig || prevPipe !== nextPipe || prevAttnSig !== nextAttnSig || notifyChanged || prevTodayTok !== nextTodayTok || memChanged || quotaChanged;
     S.lastSeq = Math.max(S.lastSeq, st.event_seq || 0);
     if (st.terminal_font || st.has_user_term_font) applyTerminalFontConfig(st.terminal_font || '', !!st.has_user_term_font);
     if (changed) {
@@ -279,6 +293,8 @@ export async function syncStateSilent({ refreshActive = false } = {}) {
       S.pipelines = nextPipelines;
       S.attention = nextAttn;
       S.agentPolicies = nextPolicies;
+      S.autoSpawnedIds = nextAutoSet;
+      S.discoveryPolicy = nextDiscPol;
       S.customAgents = nextCustomAgents;
       if (Array.isArray(st.hosts)) upsertHosts(st.hosts);
       pickDefaultSession();
@@ -332,6 +348,7 @@ export async function loadAll() {
     if (Array.isArray(st.hosts)) upsertHosts(st.hosts);
     S.agentPolicies = st.agent_policies && typeof st.agent_policies === 'object' ? st.agent_policies : {};
     S.customAgents = Array.isArray(st.custom_agents) ? st.custom_agents : [];
+    applyDiscoveryState(st);
     applyTerminalFontConfig(st.terminal_font || '', !!st.has_user_term_font);
     (st.sessions || []).forEach(upsertSession);
     (st.pipelines || []).forEach(upsertPipeline);
@@ -1771,6 +1788,40 @@ export async function refreshQuota(hostId = S.quotaHost, agent = null) {
   }
 }
 
+/** Explicitly redeem a Codex rate-limit reset voucher (`POST /api/quota/reset-credit`). Never called automatically. */
+export async function consumeCodexResetCredit(hostId = S.quotaHost, creditId = null) {
+  const hid = String(hostId || 'local').trim() || 'local';
+  const cleanCid = creditId ? String(creditId).trim() : '';
+  const busyKey = `${hid}:${cleanCid || '__next__'}`;
+  if (UI.quotaResetBusyKey) return undefined;
+  UI.quotaResetBusyKey = busyKey;
+  S.quotaErrByHost.delete(hid);
+  APP.schedule();
+  try {
+    const body = { host_id: hid, agent: 'codex' };
+    if (cleanCid) body.credit_id = cleanCid;
+    const res = await api('POST', '/api/quota/reset-credit', body);
+    UI.quotaResetConfirm = null;
+    if (res?.report) {
+      const merged = mergeQuotaSnapshot(S.quotaByHost.get(hid), {
+        host_id: hid,
+        agents: [res.report],
+        updated_ms: res.report.fetched_at_ms || Date.now(),
+      }, hid);
+      S.quotaByHost.set(hid, merged);
+    }
+    const tone = res?.consumed ? 'ok' : (res?.outcome === 'nothingToReset' ? 'info' : 'warn');
+    if (res?.message) toast(res.message, tone);
+    return res;
+  } catch (e) {
+    toast(L(`使用重置券失败：${errText(e)}`, `Reset voucher failed: ${errText(e)}`), 'err');
+    return undefined;
+  } finally {
+    UI.quotaResetBusyKey = '';
+    APP.schedule();
+  }
+}
+
 export async function suspendSessionApi(sessionId, { allowFresh = false } = {}) {
   const sid = String(sessionId || '').trim();
   if (!sid) return undefined;
@@ -1853,6 +1904,46 @@ export async function renameHostApi(hostId, displayName) {
     APP.schedule();
     return rec;
   }, (r) => L(`主机名称已更新为「${r?.display_name || displayName}」`, `Host renamed to "${r?.display_name || displayName}"`));
+}
+
+export async function batchSessionsApi(action, sessionIds) {
+  const ids = [...new Set((Array.isArray(sessionIds) ? sessionIds : []).map((x) => String(x || '').trim()).filter(Boolean))];
+  if (!ids.length) return { action, ok_ids: [], skipped_ids: [], failed: [] };
+  return act(`batch:${action}`, async () => {
+    const res = await api('POST', '/api/sessions/batch', { action, session_ids: ids });
+    if (action === 'close_suspended') UI.cleanupConfirmClose = false;
+    await syncStateSilent({ refreshActive: true });
+    pickDefaultSession();
+    APP.schedule();
+    return res;
+  }, (r) => {
+    const okCount = Array.isArray(r?.ok_ids) ? r.ok_ids.length : 0;
+    const failCount = Array.isArray(r?.failed) ? r.failed.length : 0;
+    if (okCount === 0 && failCount === 0) {
+      return L('没有符合条件的会话需要处理', 'No eligible sessions needed action');
+    }
+    const verb = action === 'suspend_idle'
+      ? L('休眠', 'Suspended')
+      : L('关闭已休眠占位', 'Closed suspended');
+    if (failCount > 0) {
+      return L(`已${verb} ${okCount} 个会话（${failCount} 个未完成）`, `${verb} ${okCount} session(s) (${failCount} failed)`);
+    }
+    return L(`已${verb} ${okCount} 个会话`, `${verb} ${okCount} session(s)`);
+  });
+}
+
+export async function updateDiscoveryPolicyApi(patch = {}) {
+  return act('discovery:policy', async () => {
+    const res = await api('POST', '/api/discovery/policy', patch);
+    if (res && typeof res === 'object') {
+      S.discoveryPolicy = normalizeDiscoveryPolicy(res);
+      UI.cleanupPolicyIdleMins = null;
+      UI.cleanupPolicyCap = null;
+    }
+    await syncStateSilent();
+    APP.schedule();
+    return res;
+  }, () => L('已更新自动休眠与并发上限策略', 'Updated auto-suspend & idle cap policy'));
 }
 
 function keySentToastLabel(key, keys = [], text = null) {
@@ -2468,11 +2559,25 @@ export function connectSSE({ force = false } = {}) {
   }, SSE_RECONNECT_ACK_MS);
 }
 
-export async function loadModels() {
+const modelsInFlight = new Set();
+
+export async function loadModels(hostId = 'local') {
+  const hid = (hostId && String(hostId).trim()) || 'local';
+  if (modelsInFlight.has(hid)) return S.modelsByHost.get(hid) || null;
+  modelsInFlight.add(hid);
   try {
-    const data = await api('GET', '/api/models');
-    if (data && typeof data === 'object') { S.models = data; APP.schedule(); }
-  } catch (e) { console.warn('GET /api/models fallback', e); }
+    const path = hid === 'local' ? '/api/models' : `/api/models${qs({ host: hid })}`;
+    const data = await api('GET', path);
+    if (data && typeof data === 'object') {
+      S.modelsByHost.set(hid, data);
+      if (hid === 'local') S.models = data;
+      APP.schedule();
+      return data;
+    }
+  } catch (e) { console.warn('GET /api/models fallback', hid, e); } finally {
+    modelsInFlight.delete(hid);
+  }
+  return null;
 }
 
 export async function loadTmuxSessions(hostId = 'local') {
@@ -2672,23 +2777,28 @@ export async function deleteSyncApi(syncId) {
   }, L('已解绑双向同步', 'Detached Mutagen sync'));
 }
 
-export async function loadSlashCommands(agent) {
+export async function loadSlashCommands(agent, hostId = 'local') {
   if (!agent || agent === 'shell' || !AGENTS.includes(agent)) return;
   const ag = agent;
-  if (S.slashCmds.has(ag) || S.slashFetching.has(ag)) return;
-  S.slashFetching.add(ag);
+  const hid = (hostId && String(hostId).trim()) || 'local';
+  const key = `${hid}:${ag}`;
+  if (S.slashCmds.has(key) || S.slashFetching.has(key)) return;
+  S.slashFetching.add(key);
   try {
-    const data = await api('GET', `/api/slash-commands${qs({ agent: ag })}`);
+    const data = await api('GET', `/api/slash-commands${qs({ agent: ag, host: hid === 'local' ? undefined : hid })}`);
     const list = Array.isArray(data?.commands) ? data.commands : [];
     if (list.length) {
       const hasStarfane = list.some((c) => c.group === 'starfane');
-      S.slashCmds.set(ag, hasStarfane ? list : [...list, ...starfaneSlash()]);
-      if (UI.slash.open && UI.wsShell?.comp?.ta && UI.wsShell.comp.agent === ag) {
-        APP.updateSlashFromInput(UI.wsShell.comp.ta, ag);
+      S.slashCmds.set(key, hasStarfane ? list : [...list, ...starfaneSlash()]);
+      if (UI.slash.open && UI.wsShell?.comp?.ta && UI.wsShell.comp.agent === ag && (UI.wsShell.comp.hostId || 'local') === hid) {
+        APP.updateSlashFromInput(UI.wsShell.comp.ta, ag, hid);
+      }
+      if (UI.wsShell?.comp?.agent === ag && (UI.wsShell.comp.hostId || 'local') === hid) {
+        UI.wsShell.comp.syncSlashHighlight?.();
       }
     }
   } catch { /* fallback to built-in slash list */ } finally {
-    S.slashFetching.delete(ag);
+    S.slashFetching.delete(key);
   }
 }
 
@@ -3235,6 +3345,105 @@ export async function loadSessionGitDiffApi(sessionId, { file = '', context = 3 
     context: Number.isFinite(context) ? context : 3,
   });
   return api('GET', `/api/sessions/${enc(sid)}/git-diff${query}`);
+}
+
+export async function loadCheckpoints(sessionId) {
+  const sid = String(sessionId || '').trim();
+  if (!sid) return null;
+  const prev = S.checkpoints.get(sid)?.data || null;
+  S.checkpoints.set(sid, { state: 'loading', data: prev });
+  APP.schedule();
+  try {
+    const data = await api('GET', `/api/sessions/${enc(sid)}/checkpoints`);
+    S.checkpoints.set(sid, { state: 'ok', data });
+    APP.schedule();
+    return data;
+  } catch (e) {
+    S.checkpoints.set(sid, { state: 'err', err: errText(e), data: prev });
+    APP.schedule();
+    return null;
+  }
+}
+
+export async function rewindSessionApi(sessionId, payload = {}) {
+  const sid = String(sessionId || '').trim();
+  if (!sid) return null;
+  UI.rewindErr = '';
+  try {
+    return await act(`rewind:${sid}`, async () => {
+      const res = await api('POST', `/api/sessions/${enc(sid)}/rewind`, payload);
+      if (res?.switch_to_raw) {
+        UI.outputMode = 'raw';
+        const cur = S.sessions.get(sid);
+        if (cur?.pane) {
+          loadPreview(cur.pane, { mode: pvModeOf(cur.pane), silent: false, force: true });
+          setTimeout(() => loadPreview(cur.pane, { mode: pvModeOf(cur.pane), silent: true, force: true }), 350);
+        }
+        APP.closeModal();
+        APP.schedule();
+        return res;
+      }
+      if (res?.new_session_id) {
+        if (typeof res.draft_prompt === 'string' && res.draft_prompt) {
+          UI.drafts.set(`ws:msg:${res.new_session_id}`, res.draft_prompt);
+        }
+        if (res.context_handoff_pending) {
+          markPendingRewindHandoff(res.new_session_id, res.new_pane_id);
+        }
+        UI.outputMode = 'reading';
+        await syncStateSilent({ refreshActive: true });
+        APP.closeModal();
+        APP.openSession(res.new_session_id);
+        return res;
+      }
+      if (res?.strategy === 'inplace') {
+        UI.outputMode = 'reading';
+        if (typeof res.draft_prompt === 'string' && res.draft_prompt) {
+          UI.drafts.set(`ws:msg:${sid}`, res.draft_prompt);
+          if (UI.wsShell?.comp?.sid === sid && UI.wsShell?.comp?.ta) {
+            UI.wsShell.comp.ta.value = res.draft_prompt;
+            UI.wsShell.comp.ta.dispatchEvent(new Event('input', { bubbles: true }));
+          }
+        }
+        S.transcripts.delete(sid);
+        loadTranscript(sid, { silent: false, force: true });
+      }
+      await syncStateSilent({ refreshActive: true });
+      APP.closeModal();
+      loadCheckpoints(sid);
+      APP.schedule();
+      return res;
+    }, (r) => {
+      if (r?.switch_to_raw) {
+        if (r.navigated_to_turn) {
+          return r.mode === 'both'
+            ? L('已回滚代码并定位到原生 /rewind 目标轮次，核对后点上方「↵ 确认」即可', 'Code restored & /rewind positioned at target turn; click Enter to confirm')
+            : L('已打开原生 /rewind 并定位到目标轮次，核对后点上方「↵ 确认」即可', 'Opened native /rewind at target turn; click Enter to confirm');
+        }
+        return r.mode === 'both'
+          ? L('已回滚代码并打开原生 /rewind 菜单，可用上方方向/确认键选择', 'Restored code and opened native /rewind menu')
+          : L('已在终端打开原生 /rewind 菜单，可用上方方向/确认键选择', 'Opened native TUI /rewind menu');
+      }
+      if (r?.strategy === 'inplace') {
+        return r.mode === 'both'
+          ? L('已回滚代码并原地回溯对话至该轮之前（原 Prompt 已填回输入框）', 'Restored code and reverted Codex history in-place (prompt restored)')
+          : L('已原地回溯对话至该轮之前（原 Prompt 已填回输入框）', 'Reverted Codex thread history in-place (prompt restored)');
+      }
+      if (r?.new_session_id) {
+        return r.mode === 'both'
+          ? L('已回滚工作区代码并在新会话中回溯上下文（原 Prompt 已填回输入框）', 'Restored code and rewound conversation into new session')
+          : L('已在新会话中回溯对话上下文（原 Prompt 已填回输入框）', 'Rewound conversation into clean continuation session');
+      }
+      return L(
+        `已恢复 ${r?.restored_files ?? 0} 个文件、清理 ${r?.removed_files ?? 0} 个新增文件（已保留自动备份）`,
+        `Restored ${r?.restored_files ?? 0} file(s) and removed ${r?.removed_files ?? 0} added file(s) (backup saved)`,
+      );
+    });
+  } catch (e) {
+    UI.rewindErr = errText(e);
+    APP.schedule();
+    throw e;
+  }
 }
 
 export async function loadSessionPortsApi(sessionId, { refresh = false } = {}) {

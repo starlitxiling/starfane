@@ -78,10 +78,11 @@ export function resolveClientPreviewUrl(portItem, portsResp) {
 
   const winHost = typeof window !== 'undefined' ? window.location.hostname : '127.0.0.1';
   const browserIsRemoteToHub = !isBrowserLoopbackHost(winHost);
+  const isWildcardBind = ['*', '0.0.0.0', '::'].includes(String(portItem?.bind_addr || '').trim());
 
   let candidate;
   if (!portsResp?.is_remote) {
-    if (browserIsRemoteToHub && !portItem.local_only) {
+    if (browserIsRemoteToHub && !portItem.local_only && isWildcardBind) {
       candidate = `${proto}://${formatHostForUrl(winHost)}:${portNum}${pathPart}`;
     } else {
       candidate = portItem.preview_url || `${proto}://localhost:${portNum}${pathPart}`;
@@ -168,7 +169,9 @@ function sourceLabel(src) {
     case 'process_tree+url':
       return L('进程树 + 终端链接', 'Process + URL');
     case 'terminal_url':
-      return L('终端 URL 探测', 'Terminal URL');
+      return L('终端 / 对话 URL', 'Terminal / Chat URL');
+    case 'remote_url':
+      return L('云端 / 远端可达服务', 'Cloud / Remote URL');
     default:
       return L('子进程监听', 'Process tree');
   }
@@ -210,7 +213,9 @@ function renderPortRow(portItem, data) {
     h('div', { class: 'ports-item-top' },
       h('div', { class: 'ports-item-left' },
         span('ports-num mono tabular', `:${portItem.port}`),
-        portItem.process ? span('ports-proc mono', portItem.process) : null,
+        portItem.process
+          ? span('ports-proc mono', portItem.process)
+          : (portItem.source === 'remote_url' ? span('ports-proc mono', L('云端', 'Cloud')) : null),
         portItem.pid ? span('muted mono ports-pid tabular', `PID ${portItem.pid}`) : null),
       bindPill),
     h('div', { class: 'ports-item-meta' },

@@ -13,7 +13,7 @@ export function viewLabel(v) {
 }
 export const AGENTS = ['claude', 'codex', 'agy'];
 export const AGENT_DISPLAY = { claude: 'Claude', codex: 'Codex', agy: 'AGY', shell: 'Shell' };
-export const EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'];
+export const EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'];
 export const DEPTHS = ['D0', 'D1', 'D2', 'D3'];
 export const SEVERITIES = ['blocker', 'major', 'minor', 'nit'];
 export const SSE_TYPES = ['event', 'session', 'host', 'output', 'pipeline', 'artifact', 'review', 'delivery', 'attention', 'notifiers', 'migration', 'memories', 'resync', 'ping', 'restarting'];
@@ -121,6 +121,8 @@ export const SPAWN_PREFS_KEY = 'starfane_spawn_prefs';
 export const OUTLINE_COLLAPSED_KEY = 'starfane_outline_collapsed';
 export const GLYPH_MODE_KEY = 'starfane_term_glyph_mode';
 export const NON_TMUX_GROUP = '非 tmux / 后台';
+export const DEFAULT_TMUX_SESSION = 'agent-session';
+export const AGENT_AUTO_TMUX_SESSION = 'starfane-sessions';
 export const NON_TMUX_OPEN_KEY = 'starfane_nontmux_open';
 export const PASTE_CHAR_LIMIT = 1500;
 export const PASTE_LINE_LIMIT = 24;
@@ -132,6 +134,7 @@ export function effortLabel(e) {
     high: L('high · 高', 'high'),
     xhigh: L('xhigh · 超高', 'xhigh'),
     max: L('max · 最大', 'max'),
+    ultra: L('ultra · 极限', 'ultra'),
   }[e] || String(e ?? '');
 }
 export function starfaneSlash() {
@@ -140,6 +143,7 @@ export function starfaneSlash() {
     { cmd: '/debug', args_hint: '', desc: L('切换为两速查错模式', 'Switch to two-speed debug mode'), group: 'starfane', action: 'mode_debug' },
     { cmd: '/mute', args_hint: '', desc: L('打开通知静音与渠道设置', 'Open notification mute & channel settings'), group: 'starfane', action: 'open_mute' },
     { cmd: '/terminal', args_hint: '', desc: L('切换阅读视图 / 原始终端', 'Toggle reading / raw terminal view'), group: 'starfane', action: 'toggle_terminal' },
+    { cmd: '/rewind', args_hint: '', desc: L('打开时空回溯（回滚代码或对话上下文）', 'Open timeline to restore code or rewind conversation'), group: 'starfane', action: 'open_rewind' },
     { cmd: '/drawer', args_hint: '', desc: L('展开当前会话详情抽屉', 'Open current session inspector drawer'), group: 'starfane', action: 'open_drawer' },
   ];
 }
@@ -172,9 +176,13 @@ export function fallbackSlash(agent) {
     codex: [
       { cmd: '/compact', args_hint: '', desc: L('压缩上下文释放窗口', 'Compact context to free window space'), group: 'native' },
       { cmd: '/new', args_hint: '', desc: L('开启全新对话线程', 'Start a fresh conversation thread'), group: 'native' },
+      { cmd: '/fork', args_hint: L('[提示]', '[prompt]'), desc: L('从当前上下文分叉新线程', 'Fork current conversation into a new thread'), group: 'native' },
+      { cmd: '/plan', args_hint: L('<目标>', '<goal>'), desc: L('进入协作规划模式', 'Enter collaboration planning mode'), group: 'native' },
       { cmd: '/review', args_hint: L('<范围>', '<scope>'), desc: L('评审当前分支改动', 'Review current branch changes'), group: 'native', needs_args: true },
       { cmd: '/diff', args_hint: '', desc: L('查看工作区 Git Diff', 'View working tree Git diff'), group: 'native' },
       { cmd: '/model', args_hint: L('<模型>', '<model>'), desc: L('切换 Codex 模型', 'Switch Codex model'), group: 'native', needs_args: true },
+      { cmd: '/fast', args_hint: '[on|off]', desc: L('切换高速优先服务档位', 'Toggle priority speed tier'), group: 'native' },
+      { cmd: '/ultrafast', args_hint: '[on|off]', desc: L('切换极速响应服务档位（gpt-6.2-sol 等）', 'Toggle ultrafast speed tier'), group: 'native' },
       { cmd: '/status', args_hint: '', desc: L('查看会话与上下文状态', 'View session and context status'), group: 'native' },
       { cmd: '/permissions', args_hint: '', desc: L('查看或调整审批权限', 'Inspect or change approval permissions'), group: 'native' },
       { cmd: '/mcp', args_hint: '', desc: L('查看 MCP 工具连接', 'Inspect MCP tool connections'), group: 'native' },
@@ -182,6 +190,17 @@ export function fallbackSlash(agent) {
     ],
   };
   return catalogs[agent] || catalogs.claude;
+}
+const LEADING_SLASH_RE = /^([ \t]*)(\/[a-zA-Z][a-zA-Z0-9_:-]*)(?=\s|$)/;
+export function parseLeadingSlashToken(text) {
+  const s = String(text ?? '');
+  const m = s.match(LEADING_SLASH_RE);
+  if (!m) return null;
+  const lead = m[1];
+  const cmd = m[2];
+  const start = lead.length;
+  const end = start + cmd.length;
+  return { lead, cmd, start, end, rest: s.slice(end) };
 }
 export const FALLBACK_MODELS = {
   claude: {
@@ -199,11 +218,14 @@ export const FALLBACK_MODELS = {
   codex: {
     default: 'gpt-6.2-sol',
     default_effort: 'high',
-    efforts: ['low', 'medium', 'high', 'xhigh'],
+    default_speed_tier: 'default',
+    efforts: ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'],
     models: [
-      { id: 'gpt-6.2-sol', label: 'gpt-6.2-sol', efforts: ['low', 'medium', 'high', 'xhigh'] },
-      { id: 'gpt-5-codex', label: 'gpt-5-codex', efforts: ['low', 'medium', 'high', 'xhigh'] },
-      { id: 'gpt-5', label: 'gpt-5', efforts: ['low', 'medium', 'high', 'xhigh'] },
+      { id: 'gpt-6.2-sol', label: 'GPT-6.2-Sol', efforts: ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'], speed_tiers: ['fast', 'ultrafast'] },
+      { id: 'gpt-6.2-astra', label: 'GPT-6.2-Astra', efforts: ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'], speed_tiers: ['fast'] },
+      { id: 'gpt-6.1-sol', label: 'GPT-6.1-Sol', efforts: ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'], speed_tiers: ['fast'] },
+      { id: 'gpt-6-astra', label: 'GPT-6-Astra', efforts: ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'], speed_tiers: ['fast'] },
+      { id: 'gpt-5-codex', label: 'gpt-5-codex', efforts: ['low', 'medium', 'high', 'xhigh'], speed_tiers: [] },
     ],
   },
   agy: {

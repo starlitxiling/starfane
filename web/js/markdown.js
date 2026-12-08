@@ -1,5 +1,5 @@
 // starfane web console — zero-dependency safe Markdown renderer
-import { CODE_COLLAPSE_LINES } from './constants.js';
+import { CODE_COLLAPSE_LINES, parseLeadingSlashToken } from './constants.js';
 import { copyText, h, span } from './dom.js';
 import { L } from './i18n.js';
 
@@ -173,7 +173,248 @@ function tableAligns(line) {
   return splitTableRow(line).map((c) => (c.startsWith(':') && c.endsWith(':') ? 'center' : c.endsWith(':') ? 'right' : 'left'));
 }
 
+function stripCommonIndent(lines) {
+  let minInd = Infinity;
+  for (const ln of lines) {
+    if (!/[█▀▄]/.test(ln)) continue;
+    let ind = 0;
+    while (ind < ln.length && (ln[ind] === ' ' || ln[ind] === '\u00a0')) ind++;
+    if (ind < minInd) minInd = ind;
+  }
+  if (!Number.isFinite(minInd) || minInd <= 0) return lines;
+  return lines.map((ln) => ln.slice(minInd));
+}
+
+function matchesQrFinder(rows, top, left, rOff, cOff, darkBit) {
+  const lightBit = darkBit ^ 1;
+  for (let dr = 0; dr < 7; dr++) {
+    const row = rows[top + rOff + dr];
+    if (!row) return false;
+    for (let dc = 0; dc < 7; dc++) {
+      const expected =
+        (dr === 0 || dr === 6 || dc === 0 || dc === 6) ? darkBit :
+        (dr === 1 || dr === 5 || dc === 1 || dc === 5) ? lightBit :
+        darkBit;
+      if (row[left + cOff + dc] !== expected) return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * Detect and decode Unicode block QR codes (both half-block `█▀▄ ` and double-width `██  `,
+ * normal and dark-terminal inverted polarity) into a compact `{ size, darkRows }` bitmatrix.
+ * Returns null if the block does not match all three QR Finder Patterns.
+ */
+export function parseUnicodeQrMatrix(rawText) {
+  const rawLines = String(rawText || '').replace(/\r\n?/g, '\n').split('\n');
+  let start = 0;
+  let end = rawLines.length - 1;
+  while (start <= end && !rawLines[start].trim()) start++;
+  while (end >= start && !rawLines[end].trim()) end--;
+  if (end - start + 1 < 10) return null;
+
+  const trimmed = stripCommonIndent(rawLines.slice(start, end + 1));
+  if (trimmed.length > 200) return null;
+  let hasHalf = false;
+  let hasBlock = false;
+  let maxW = 0;
+  for (const ln of trimmed) {
+    if (!/^[█▀▄ \u00a0]*$/.test(ln)) return null;
+    if (/[▀▄]/.test(ln)) hasHalf = true;
+    if (ln.includes('█')) hasBlock = true;
+    if (ln.length > maxW) maxW = ln.length;
+  }
+  if (!hasHalf && !hasBlock) return null;
+
+  let grid = [];
+  if (hasHalf) {
+    if (maxW < 21 || maxW > 200) return null;
+    for (let i = 0; i < trimmed.length; i++) {
+      const ln = trimmed[i];
+      const topRow = new Uint8Array(maxW);
+      const botRow = new Uint8Array(maxW);
+      let anyBotOne = false;
+      for (let c = 0; c < maxW; c++) {
+        const ch = c < ln.length ? ln[c] : ' ';
+        if (ch === '█') {
+          topRow[c] = 1;
+          botRow[c] = 1;
+          anyBotOne = true;
+        } else if (ch === '▀') {
+          topRow[c] = 1;
+        } else if (ch === '▄') {
+          botRow[c] = 1;
+          anyBotOne = true;
+        }
+      }
+      grid.push(topRow);
+      // Drop unused padding half-row when odd-height QR ends with `▀▀▀ ` line.
+      if (!(i === trimmed.length - 1 && !anyBotOne && Math.abs(maxW - grid.length) <= 2)) {
+        grid.push(botRow);
+      }
+    }
+  } else {
+    if (trimmed.length < 21 || maxW < 42 || maxW > 380) return null;
+    const modW = Math.ceil(maxW / 2);
+    let pairTotal = 0;
+    let pairMatch = 0;
+    for (const ln of trimmed) {
+      const row = new Uint8Array(modW);
+      for (let c = 0; c < modW; c++) {
+        const a = ln[c * 2] === '█' ? 1 : 0;
+        const b = c * 2 + 1 < ln.length && ln[c * 2 + 1] === '█' ? 1 : 0;
+        pairTotal++;
+        if (a === b) pairMatch++;
+        row[c] = a;
+      }
+      grid.push(row);
+    }
+    if (!pairTotal || pairMatch / pairTotal < 0.95) return null;
+  }
+
+  let top = 0;
+  let bottom = grid.length - 1;
+  let left = 0;
+  let right = grid[0].length - 1;
+  const rowAll = (r, bit) => {
+    const row = grid[r];
+    for (let c = left; c <= right; c++) if (row[c] !== bit) return false;
+    return true;
+  };
+  const colAll = (c, bit) => {
+    for (let r = top; r <= bottom; r++) if (grid[r][c] !== bit) return false;
+    return true;
+  };
+
+  // Detect uniform quiet border polarity and strip outer quiet rows/cols when Finder patterns match.
+  let matchedBounds = null;
+  for (const qBit of [0, 1]) {
+    const edges = (rowAll(top, qBit) ? 1 : 0)
+      + (rowAll(bottom, qBit) ? 1 : 0)
+      + (colAll(left, qBit) ? 1 : 0)
+      + (colAll(right, qBit) ? 1 : 0);
+    if (edges < 1) continue;
+    let t = top;
+    let b = bottom;
+    let l = left;
+    let r = right;
+    while (b - t + 1 > 21 && rowAll(t, qBit)) t++;
+    while (b - t + 1 > 21 && rowAll(b, qBit)) b--;
+    while (r - l + 1 > 21 && colAll(l, qBit)) l++;
+    while (r - l + 1 > 21 && colAll(r, qBit)) r--;
+    const hh = b - t + 1;
+    const ww = r - l + 1;
+    if (hh >= 21 && ww >= 21 && hh <= 181 && ww <= 181 && hh === ww) {
+      const dBit = grid[t][l];
+      if (
+        matchesQrFinder(grid, t, l, 0, 0, dBit)
+        && matchesQrFinder(grid, t, l, 0, ww - 7, dBit)
+        && matchesQrFinder(grid, t, l, hh - 7, 0, dBit)
+      ) {
+        matchedBounds = { t, b, l, r, dBit };
+        break;
+      }
+    }
+  }
+  if (!matchedBounds) {
+    const hh = bottom - top + 1;
+    const ww = right - left + 1;
+    if (hh >= 21 && ww >= 21 && hh <= 181 && ww <= 181 && hh === ww) {
+      const dBit = grid[top][left];
+      if (
+        matchesQrFinder(grid, top, left, 0, 0, dBit)
+        && matchesQrFinder(grid, top, left, 0, ww - 7, dBit)
+        && matchesQrFinder(grid, top, left, hh - 7, 0, dBit)
+      ) {
+        matchedBounds = { t: top, b: bottom, l: left, r: right, dBit };
+      }
+    }
+  }
+  if (!matchedBounds) return null;
+
+  const { t: qTop, b: qBottom, l: qLeft, dBit: darkBit } = matchedBounds;
+  const hMod = qBottom - qTop + 1;
+  const wMod = matchedBounds.r - qLeft + 1;
+
+  const modules = [];
+  for (let r = 0; r < hMod; r++) {
+    const row = new Uint8Array(wMod);
+    for (let c = 0; c < wMod; c++) {
+      row[c] = grid[qTop + r][qLeft + c] === darkBit ? 1 : 0;
+    }
+    modules.push(row);
+  }
+  return { size: hMod, modules };
+}
+
+export function buildQrSvgElement(qr, { quiet = 4, sizePx = 220 } = {}) {
+  const ns = 'http://www.w3.org/2000/svg';
+  const total = qr.size + quiet * 2;
+  const svg = document.createElementNS(ns, 'svg');
+  svg.setAttribute('viewBox', `0 0 ${total} ${total}`);
+  svg.setAttribute('width', String(sizePx));
+  svg.setAttribute('height', String(sizePx));
+  svg.setAttribute('shape-rendering', 'crispEdges');
+  svg.setAttribute('class', 'md-qr-svg');
+  svg.setAttribute('role', 'img');
+  svg.setAttribute('aria-label', L('二维码', 'QR Code'));
+
+  const bg = document.createElementNS(ns, 'rect');
+  bg.setAttribute('width', String(total));
+  bg.setAttribute('height', String(total));
+  bg.setAttribute('fill', '#FFFFFF');
+
+  const dParts = [];
+  for (let r = 0; r < qr.size; r++) {
+    const row = qr.modules[r];
+    let c = 0;
+    while (c < qr.size) {
+      if (!row[c]) {
+        c++;
+        continue;
+      }
+      const startC = c;
+      while (c < qr.size && row[c]) c++;
+      const runLen = c - startC;
+      dParts.push(`M${startC + quiet},${r + quiet}h${runLen}v1h-${runLen}z`);
+    }
+  }
+  const path = document.createElementNS(ns, 'path');
+  path.setAttribute('fill', '#000000');
+  path.setAttribute('d', dParts.join(''));
+  svg.append(bg, path);
+  return svg;
+}
+
+export function renderQrCodeBlock(codeText, lang = 'qr') {
+  const qr = parseUnicodeQrMatrix(codeText);
+  if (!qr) return null;
+  const copyBtn = h('button', { type: 'button', class: 'md-copy-btn', onclick: (e) => copyText(codeText, e.currentTarget) }, L('复制代码', 'Copy'));
+  const stageEl = h('div', { class: 'md-qr-stage' },
+    h('div', { class: 'md-qr-card' }, buildQrSvgElement(qr)));
+  const rawEl = h('pre', { class: 'md-code-pre md-qr-raw ws-hidden' }, codeText);
+  let showingRaw = false;
+  const toggleBtn = h('button', {
+    type: 'button',
+    class: 'md-copy-btn',
+    onclick: () => {
+      showingRaw = !showingRaw;
+      stageEl.classList.toggle('ws-hidden', showingRaw);
+      rawEl.classList.toggle('ws-hidden', !showingRaw);
+      toggleBtn.textContent = showingRaw ? L('查看二维码', 'QR View') : L('查看文本', 'Raw Text');
+    },
+  }, L('查看文本', 'Raw Text'));
+  return h('div', { class: 'md-code-wrap md-qr-wrap' },
+    h('div', { class: 'md-code-head' },
+      span('md-code-lang', lang && lang !== 'text' && lang !== 'code' ? lang : 'qr'),
+      h('div', { class: 'row-nowrap', style: 'gap:6px' }, toggleBtn, copyBtn)),
+    h('div', { class: 'md-code-body' }, stageEl, rawEl));
+}
+
 export function renderCodeBlock(lang, codeText) {
+  const qrBlock = renderQrCodeBlock(codeText, lang);
+  if (qrBlock) return qrBlock;
   const lineCount = codeText ? codeText.split('\n').length : 0;
   const collapsible = lineCount > CODE_COLLAPSE_LINES;
   const copyBtn = h('button', { type: 'button', class: 'md-copy-btn', onclick: (e) => copyText(codeText, e.currentTarget) }, L('复制代码', 'Copy'));
@@ -194,18 +435,30 @@ export function renderCodeBlock(lang, codeText) {
   return wrap;
 }
 
-export function renderMarkdown(src) {
+export function renderMarkdown(src, opts = null) {
   const root = h('div', { class: 'md-body' });
   const lines = String(src || '').replace(/\r\n?/g, '\n').split('\n');
   let i = 0;
   let para = [];
+  let canHighlightSlash = Boolean(opts?.slashCommand);
   const flushPara = () => {
     if (!para.length) return;
     const kids = [];
     para.forEach((ln, idx) => {
       if (idx > 0) kids.push(h('br'));
+      if (idx === 0 && canHighlightSlash && root.childNodes.length === 0) {
+        canHighlightSlash = false;
+        const slash = parseLeadingSlashToken(ln);
+        if (slash) {
+          if (slash.lead) kids.push(slash.lead);
+          kids.push(h('span', { class: 'msg-slash-cmd', 'data-cmd': slash.cmd }, slash.cmd));
+          if (slash.rest) kids.push(...renderInlineMd(slash.rest));
+          return;
+        }
+      }
       kids.push(...renderInlineMd(ln));
     });
+    canHighlightSlash = false;
     root.appendChild(h('p', null, kids));
     para = [];
   };
@@ -225,6 +478,21 @@ export function renderMarkdown(src) {
       if (i < lines.length) i++;
       root.appendChild(renderCodeBlock(lang, buf.join('\n')));
       continue;
+    }
+    if (/^[█▀▄ \u00a0]+$/.test(line) && /[█▀▄]/.test(line)) {
+      let qEnd = i;
+      while (qEnd < lines.length && (/^[█▀▄ \u00a0]+$/.test(lines[qEnd]) || !lines[qEnd].trim())) {
+        if (!lines[qEnd].trim() && qEnd > i) break;
+        qEnd++;
+      }
+      const qrCandidate = lines.slice(i, qEnd).join('\n');
+      const qrBlock = qEnd - i >= 10 ? renderQrCodeBlock(qrCandidate, 'qr') : null;
+      if (qrBlock) {
+        flushPara();
+        root.appendChild(qrBlock);
+        i = qEnd;
+        continue;
+      }
     }
     if (!line.trim()) {
       flushPara();

@@ -257,6 +257,7 @@ export function pairModalBody(onClose) {
     (Array.isArray(t?.candidate_details) ? t.candidate_details : []).map((d) => [d.url, d]),
   );
   const curBase = draft('pair:baseUrl').trim() || t?.base_url || candidates[0] || location.origin;
+  const curDetail = detailsByUrl.get(curBase);
 
   const applyCustomBase = () => {
     const nextUrl = draft('pair:baseUrl').trim();
@@ -329,9 +330,21 @@ export function pairModalBody(onClose) {
       !authEnabled
         ? h('div', { class: 'callout pair-tokenless-note' },
           L(
-            '当前控制台未启用访问令牌（auth_enabled = false，由 AccessGate IP/组网白名单保护）。手机扫描下方二维码即可直接打开控制台，无需输入令牌。',
-            'Token authentication is disabled (auth_enabled = false; gated by AccessGate IP/CIDR allowlist). Scanning the QR code opens the console directly without a token.',
+            '当前控制台未启用访问令牌（auth_enabled = false，由 AccessGate IP/组网白名单保护）。其他机器在同一白名单（如 EasyTier / allow_tailscale）内可直接打开控制台；若跨网段/多人共享，建议开启 [web].auth_enabled = true 并保持持久化配对令牌。',
+            'Token authentication is disabled (auth_enabled = false; gated by AccessGate IP/CIDR allowlist). Devices in the allowlist (e.g. EasyTier / allow_tailscale) can open the console directly; for shared or cross-network setups, enable [web].auth_enabled = true.',
           ))
+        : null,
+      curDetail && curDetail.access_allowed === false
+        ? h('div', { class: 'callout warn pair-accessgate-note' },
+          curDetail.kind === 'tailscale'
+            ? L(
+              '提示：当前 Tailscale 地址（100.64.0.0/10）尚未被 AccessGate 放行。请在 config.toml 的 [web] 下设置 allow_tailscale = true（或将对应 IP 加入 allowed_cidrs），重启生效。',
+              'Note: This Tailscale address (100.64.0.0/10) is currently blocked by AccessGate. Set allow_tailscale = true (or add it to allowed_cidrs) under [web] in config.toml.',
+            )
+            : L(
+              `提示：所选地址「${curDetail.label || curBase}」不在当前 AccessGate 白名单（[web].allow_easytier / allow_tailscale / allowed_cidrs）内，其他设备访问将返回 403。`,
+              `Note: "${curDetail.label || curBase}" is not allowed by AccessGate ([web].allow_easytier / allow_tailscale / allowed_cidrs); remote clients will receive HTTP 403.`,
+            ))
         : null,
       isLoopbackBaseUrl(curBase)
         ? h('div', { class: 'callout warn pair-loopback-note' },

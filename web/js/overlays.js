@@ -1,5 +1,5 @@
 // starfane web console — Right Inspection Drawer & Modals (Spawn, Pipeline, Auth, Rename Host, Close Window)
-import { AGENTS, AGENT_DISPLAY, NON_TMUX_GROUP, PLAYBOOK_STAGES, SEVERITIES, effortLabel } from './constants.js';
+import { AGENTS, AGENT_DISPLAY, DEFAULT_TMUX_SESSION, NON_TMUX_GROUP, PLAYBOOK_STAGES, SEVERITIES, effortLabel } from './constants.js';
 import { L, getLang, localeTag } from './i18n.js';
 import { linkedDocsSig, renderLinkedDocRow } from './linked_docs.js';
 import { computeMemoryModalSig, memoryModalBody } from './memory.js';
@@ -58,8 +58,10 @@ import {
   api,
   artifact,
   backupHostTmuxApi,
+  batchSessionsApi,
   closeSessionApi,
   connectSSE,
+  consumeCodexResetCredit,
   createSyncApi,
   deleteSyncApi,
   flushSyncApi,
@@ -67,6 +69,7 @@ import {
   isTmuxSessionsLoading,
   listHostBackupsApi,
   loadAll,
+  loadCheckpoints,
   loadHandoffs,
   loadHostBackupsStatus,
   loadModels,
@@ -86,8 +89,10 @@ import {
   restoreHostTmuxApi,
   resumeSessionApi,
   resumeSyncApi,
+  rewindSessionApi,
   startMigrateSessionApi,
   suspendSessionApi,
+  updateDiscoveryPolicyApi,
 } from './api.js';
 import { expandAttachmentToInput, queueParse, removeAttachment } from './composer.js';
 import { mdProse, renderMarkdown } from './markdown.js';
@@ -97,14 +102,17 @@ import {
   UI,
   agentPoliciesDiffSig,
   allSpawnableAgents,
+  base,
   canMigrateSession,
   currentSession,
   customAgentSpec,
+  discoveryPolicySig,
   draft,
   effortsForModel,
   enc,
   fmtRtt,
   formatRetryCountdown,
+  groupDisplayName,
   hostBackupsDiffSig,
   hostDisplayName,
   hostLatencyInfo,
@@ -112,6 +120,7 @@ import {
   hostRecord,
   hostStatusLabel,
   hydrateSpawnAgent,
+  isAutoSpawnedSession,
   isRemoteHost,
   isTmuxSession,
   knownProjects,
@@ -119,13 +128,17 @@ import {
   modelBaseOf,
   modelsForAgent,
   muxKindOf,
+  normalizeDiscoveryPolicy,
   paneDisplayId,
   pvKeyOf,
+  rootSessions,
   rttTone,
   saveSpawnPrefs,
+  sessionDisplayGrouping,
   sessionLabel,
   short,
   sortedHosts,
+  speedTiersForModel,
   stageName,
   stateText,
   subagentDisplayName,
@@ -236,13 +249,22 @@ export function openSpawnModal() {
   UI.drafts.delete('sp:hostManual');
   UI.drafts.delete('sp:dir');
   UI.drafts.delete('sp:createDir');
+  UI.drafts.delete('sp:syncMode');
   UI.drafts.delete('sp:syncLocalDir');
+  UI.drafts.delete('sp:wsGroup');
+  UI.drafts.delete('sp:wsGroupCustom');
+  UI.drafts.delete('sp:wsGroupManual');
+  UI.drafts.delete('sp:session');
+  UI.drafts.delete('sp:sessionSel');
+  UI.drafts.delete('sp:sessionCustom');
   UI.spawnMissingDir = null;
   UI.spawnErr = '';
-  hydrateSpawnAgent(ag, prefs);
+  const { defaultGroup } = rankedLocalWorkspaces();
+  if (defaultGroup) UI.drafts.set('sp:wsGroup', defaultGroup);
   const defaultHost = resolveSpawnTargetHost(ag);
+  hydrateSpawnAgent(ag, prefs, defaultHost);
   UI.drafts.set('sp:host', defaultHost);
-  loadModels();
+  loadModels(defaultHost);
   loadTmuxSessions(defaultHost);
   UI.modal = 'spawn';
   APP.schedule();
@@ -395,6 +417,29 @@ export async function runMigratePreflight(sessionId, targetHost, { forceDirOverw
   APP.schedule();
 }
 
+export function openCleanupModal(scope = null) {
+  UI.cleanupScope = scope && scope.hostId
+    ? { hostId: String(scope.hostId), group: scope.group != null ? String(scope.group) : null }
+    : null;
+  UI.cleanupConfirmClose = false;
+  UI.cleanupPolicyIdleMins = null;
+  UI.cleanupPolicyCap = null;
+  UI.modal = 'cleanup';
+  APP.schedule();
+}
+
+export function openRewindModal(sessionId, focusTurn = null) {
+  const sid = String(sessionId || '').trim();
+  if (!sid) return;
+  UI.rewindSessionId = sid;
+  UI.rewindTurnIndex = Number.isFinite(Number(focusTurn)) && Number(focusTurn) > 0 ? Number(focusTurn) : null;
+  UI.rewindCheckpointId = null;
+  UI.rewindErr = '';
+  UI.modal = 'rewind';
+  APP.schedule();
+  loadCheckpoints(sid);
+}
+
 export function openMigrateSessionModal(sessionId) {
   const s = sessionId ? S.sessions.get(sessionId) : null;
   if (!canMigrateSession(s)) return;
@@ -440,6 +485,15 @@ export function closeModal() {
   UI.backupSnapshots = [];
   UI.closeSessionId = null;
   UI.suspendFreshSessionId = null;
+  UI.cleanupScope = null;
+  UI.cleanupConfirmClose = false;
+  UI.cleanupPolicyIdleMins = null;
+  UI.cleanupPolicyCap = null;
+  UI.rewindSessionId = null;
+  UI.rewindTurnIndex = null;
+  UI.rewindCheckpointId = null;
+  UI.rewindErr = '';
+  UI.quotaResetConfirm = null;
   UI.spawnMissingDir = null;
   UI.spawnErr = '';
   UI.migrateSessionId = null;
@@ -450,6 +504,7 @@ export function closeModal() {
   lastModalKey = null;
   lastModalCoreSig = '';
   lastModalListSig = '';
+  spawnCtrl = null;
   APP.schedule();
 }
 
@@ -1195,22 +1250,14 @@ export function renderModal() {
     d.replaceChildren(pairModalBody(closeModal));
   } else if (want === 'spawn') {
     const ctx = buildSpawnModalContext();
-    const { coreSig, listSig, projects, sessionCandidates } = computeSpawnModalSigs(ctx);
-    if (wasOpen && lastModalKey === 'spawn' && lastModalCoreSig === coreSig) {
-      if (lastModalListSig !== listSig) {
-        lastModalListSig = listSig;
-        const projDl = d.querySelector('#sp-projects');
-        if (projDl) projDl.replaceChildren(...projects.map((p) => h('option', { value: p })));
-        const sessDl = d.querySelector('#sp-sessions');
-        if (sessDl) sessDl.replaceChildren(...sessionCandidates.map((s) => h('option', { value: s })));
-      }
-      patchSpawnHostChips(d, ctx);
-      return;
+    if (!wasOpen || lastModalKey !== 'spawn' || !spawnCtrl?.root?.isConnected) {
+      lastModalKey = 'spawn';
+      lastModalCoreSig = '';
+      lastModalListSig = '';
+      spawnCtrl = createSpawnModalView();
+      d.replaceChildren(spawnCtrl.root);
     }
-    lastModalKey = 'spawn';
-    lastModalCoreSig = coreSig;
-    lastModalListSig = listSig;
-    d.replaceChildren(spawnModalBody(ctx));
+    spawnCtrl.patch(ctx);
   } else if (want === 'rename-host') {
     const hid = UI.renameHostId || 'local';
     const sig = `rename-host|${getLang()}|${hid}|${hostDisplayName(hid)}|${UI.busy.has(`rename-host:${hid}`) ? 1 : 0}`;
@@ -1251,10 +1298,13 @@ export function renderModal() {
     const hid = S.quotaHost || 'local';
     const qSnap = S.quotaByHost.get(hid);
     const qAgentsSig = qSnap
-      ? `loaded:${(qSnap.agents || []).map((a) => `${a?.agent || ''}:${a?.status || ''}:${a?.cached ? 1 : 0}:${a?.fetched_at_ms || 0}`).join(',')}`
+      ? `loaded:${(qSnap.agents || []).map((a) => `${a?.agent || ''}:${a?.status || ''}:${a?.cached ? 1 : 0}:${a?.fetched_at_ms || 0}:${a?.details?.reset_credits?.available_count ?? ''}`).join(',')}`
       : 'empty';
+    const resetConfirmSig = UI.quotaResetConfirm
+      ? `${UI.quotaResetConfirm.hostId}:${UI.quotaResetConfirm.creditId || '__next__'}`
+      : '';
     const sig = tab === 'quota'
-      ? `usage|quota|${getLang()}|${hid}|${qSnap?.updated_ms || 0}|${qAgentsSig}|${S.quotaErrByHost.get(hid) || ''}|${[...S.quotaLoading].sort().join(',')}|${S.hosts.size}`
+      ? `usage|quota|${getLang()}|${hid}|${qSnap?.updated_ms || 0}|${qAgentsSig}|${S.quotaErrByHost.get(hid) || ''}|${[...S.quotaLoading].sort().join(',')}|${S.hosts.size}|${resetConfirmSig}|${UI.quotaResetBusyKey || ''}`
       : `usage|tokens|${getLang()}|${S.usageDays || 14}|${S.usageState}|${S.usageErr || ''}|${S.usageSelDate || ''}|${S.usage?.daily?.length || 0}|${S.usage?.today?.total_tokens ?? ''}|${S.usage?.range_totals?.total_tokens ?? ''}`;
     if (wasOpen && lastModalKey === 'usage' && lastModalCoreSig === sig) return;
     lastModalKey = 'usage';
@@ -1284,6 +1334,20 @@ export function renderModal() {
     lastModalCoreSig = sig;
     lastModalListSig = '';
     d.replaceChildren(memoryModalBody(want));
+  } else if (want === 'cleanup') {
+    const sig = computeCleanupModalSig();
+    if (wasOpen && lastModalKey === 'cleanup' && lastModalCoreSig === sig) return;
+    lastModalKey = 'cleanup';
+    lastModalCoreSig = sig;
+    lastModalListSig = '';
+    d.replaceChildren(cleanupModalBody());
+  } else if (want === 'rewind') {
+    const sig = computeRewindModalSig();
+    if (wasOpen && lastModalKey === 'rewind' && lastModalCoreSig === sig) return;
+    lastModalKey = 'rewind';
+    lastModalCoreSig = sig;
+    lastModalListSig = '';
+    d.replaceChildren(rewindModalBody());
   } else {
     const pv = UI.parsePreviews[`modal:${want}`];
     const sig = `${want}|${getLang()}|${UI.autoConfirm ? 1 : 0}|${UI.busy.has(`mcreate:${want}`) ? 1 : 0}|${JSON.stringify(pv?.data?.resolved || null)}`;
@@ -1343,10 +1407,174 @@ function fmtCreditsVal(v) {
   return Math.abs(v - Math.round(v)) < 0.05 ? String(Math.round(v)) : v.toFixed(1);
 }
 
+function fmtCodexDurationSec(rawSec) {
+  const s = Number(rawSec);
+  if (!Number.isFinite(s) || s <= 0) return '0s';
+  if (s < 60) return `${Math.round(s)}s`;
+  const mins = Math.floor(s / 60);
+  if (mins < 60) return L(`${mins} 分钟`, `${mins}m`);
+  const hours = Math.floor(mins / 60);
+  const remMins = mins % 60;
+  return remMins > 0 ? L(`${hours}h ${remMins}m`, `${hours}h ${remMins}m`) : `${hours}h`;
+}
+
+function fmtCodexResetCreditExpiry(expMs) {
+  if (!isFin(expMs) || expMs <= 0) return L('长期有效', 'No expiration');
+  const stamp = muteUntilLabel(expMs);
+  const diff = expMs - Date.now();
+  if (diff <= 0) return L(`已过期 (${stamp})`, `Expired (${stamp})`);
+  const days = Math.floor(diff / 86_400_000);
+  const hours = Math.floor((diff % 86_400_000) / 3_600_000);
+  const rel = days > 0
+    ? L(`剩余 ${days}天${hours > 0 ? `${hours}小时` : ''}`, `${days}d${hours > 0 ? ` ${hours}h` : ''} left`)
+    : L(`剩余 ${Math.max(1, hours)}小时`, `${Math.max(1, hours)}h left`);
+  return `${stamp} · ${rel}`;
+}
+
+function resetCreditTypeLabel(rt) {
+  if (rt === 'codexRateLimits') return L('Codex 全量限额重置', 'Codex Rate-Limit Reset');
+  return rt || L('限额重置', 'Limit Reset');
+}
+
+function resetCreditStatusMeta(status) {
+  return {
+    available: { cls: 'is-ok', label: L('可用', 'Available') },
+    redeeming: { cls: 'is-warn', label: L('兑换中', 'Redeeming') },
+    redeemed: { cls: 'is-idle', label: L('已使用', 'Redeemed') },
+  }[status] || { cls: 'is-idle', label: String(status || 'unknown') };
+}
+
+function renderCodexQuotaDetails(rep, hid) {
+  const det = rep?.details;
+  if (!det || typeof det !== 'object') return null;
+
+  const usage = det.account_usage;
+  const usageEl = usage
+    ? h('div', { class: 'quota-codex-usage' },
+      isFin(usage.lifetime_tokens) ? h('div', { class: 'quota-usage-stat' },
+        h('span', { class: 'quota-usage-lbl' }, L('累计用量', 'Lifetime Tokens')),
+        h('strong', { class: 'quota-usage-val mono tabular' }, fmtTokens(usage.lifetime_tokens))) : null,
+      isFin(usage.peak_daily_tokens) ? h('div', { class: 'quota-usage-stat' },
+        h('span', { class: 'quota-usage-lbl' }, L('峰值单日', 'Peak Daily')),
+        h('strong', { class: 'quota-usage-val mono tabular' }, fmtTokens(usage.peak_daily_tokens))) : null,
+      isFin(usage.longest_streak_days) ? h('div', { class: 'quota-usage-stat' },
+        h('span', { class: 'quota-usage-lbl' }, L('最长连续活跃', 'Longest Streak')),
+        h('strong', { class: 'quota-usage-val mono tabular' }, L(`${usage.longest_streak_days} 天`, `${usage.longest_streak_days}d`))) : null,
+      isFin(usage.longest_running_turn_sec) ? h('div', { class: 'quota-usage-stat' },
+        h('span', { class: 'quota-usage-lbl' }, L('最长单轮运行', 'Longest Turn')),
+        h('strong', { class: 'quota-usage-val mono tabular' }, fmtCodexDurationSec(usage.longest_running_turn_sec))) : null)
+    : null;
+
+  const rc = det.reset_credits;
+  const rows = Array.isArray(rc?.credits) ? rc.credits : [];
+  const availCount = isFin(rc?.available_count) ? rc.available_count : 0;
+  const busyKey = UI.quotaResetBusyKey;
+  const confirmTarget = UI.quotaResetConfirm && UI.quotaResetConfirm.hostId === hid ? UI.quotaResetConfirm : null;
+
+  const resetPanel = rc
+    ? h('div', { class: 'quota-reset-panel' },
+      h('div', { class: 'quota-reset-head' },
+        h('div', { class: 'row', style: 'gap:7px;flex-wrap:wrap;min-width:0' },
+          h('strong', { class: 'quota-reset-title' }, L('额度重置券', 'Quota Reset Vouchers')),
+          span(`quota-status-pill ${availCount > 0 ? 'is-ok' : 'is-idle'}`, L(`可用 ${availCount} 张`, `${availCount} available`)),
+          det.ordinary_usage_allowed === false
+            ? span('quota-status-pill is-err', L('普通包含额度已耗尽/受限', 'Included usage blocked'))
+            : null,
+          det.rate_limit_reached_type
+            ? span('quota-status-pill is-warn', String(det.rate_limit_reached_type))
+            : null),
+        availCount > 0
+          ? btn(L('使用下一张重置', 'Redeem Next Reset'), {
+            cls: 'sm',
+            disabled: Boolean(busyKey),
+            title: L('调用 Codex 官方 account/rateLimitResetCredit/consume 重置限额', 'Call official Codex account/rateLimitResetCredit/consume'),
+            onclick: () => {
+              UI.quotaResetConfirm = {
+                hostId: hid,
+                creditId: null,
+                title: L('自动选用下一张可用重置券', 'Next available reset voucher'),
+              };
+              APP.rerender();
+            },
+          })
+          : null),
+      confirmTarget
+        ? h('div', { class: 'quota-reset-confirm' },
+          h('div', { class: 'stack-xs', style: 'min-width:0;flex:1' },
+            h('strong', { style: 'font-size:12.5px' }, L(
+              `确认使用重置券：${confirmTarget.title}？`,
+              `Redeem reset voucher: ${confirmTarget.title}?`,
+            )),
+            h('span', { class: 'muted', style: 'font-size:11.5px;line-height:1.45' }, L(
+              '仅当当前配额触发限流或部分消耗需要提前回满时才建议兑换；若当前尚未使用限额，官方接口将返回 nothingToReset 且不会误扣。',
+              'Redeem to immediately reset Codex rate limits. If limits are currently unused, Codex returns nothingToReset without consuming a card.',
+            ))),
+          h('div', { class: 'row', style: 'gap:6px;flex-shrink:0' },
+            btn(busyKey ? L('提交中…', 'Redeeming…') : L('确认使用', 'Confirm Redeem'), {
+              cls: 'sm primary',
+              disabled: Boolean(busyKey),
+              onclick: () => consumeCodexResetCredit(hid, confirmTarget.creditId),
+            }),
+            btn(L('取消', 'Cancel'), {
+              cls: 'sm ghost',
+              disabled: Boolean(busyKey),
+              onclick: () => {
+                UI.quotaResetConfirm = null;
+                APP.rerender();
+              },
+            })))
+        : null,
+      rows.length
+        ? h('div', { class: 'quota-reset-list' }, rows.map((c, idx) => {
+          const stMeta = resetCreditStatusMeta(c.status);
+          const granted = isFin(c.granted_at_ms) && c.granted_at_ms > 0 ? muteUntilLabel(c.granted_at_ms) : '—';
+          const expiry = fmtCodexResetCreditExpiry(c.expires_at_ms);
+          const shortId = c.id.length > 14 ? `…${c.id.slice(-8)}` : c.id;
+          const canRedeem = c.status === 'available';
+          const labelTitle = c.title || L(`重置券 #${idx + 1}`, `Reset Card #${idx + 1}`);
+          return h('div', { class: 'quota-reset-row', 'data-credit-id': c.id },
+            h('div', { class: 'quota-reset-row-main' },
+              h('div', { class: 'quota-reset-row-top' },
+                h('strong', { class: 'quota-reset-card-name' }, labelTitle),
+                span(`quota-status-pill ${stMeta.cls}`, stMeta.label),
+                c.reset_type ? span('tag soft-slate', resetCreditTypeLabel(c.reset_type)) : null,
+                h('code', { class: 'quota-reset-id mono', title: c.id }, shortId)),
+              c.description ? h('div', { class: 'quota-reset-desc' }, c.description) : null,
+              h('div', { class: 'quota-reset-meta tabular' },
+                L(`发放：${granted} · 有效期至：${expiry}`, `Granted: ${granted} · Expires: ${expiry}`))),
+            canRedeem
+              ? btn(L('使用此券', 'Use Card'), {
+                cls: 'sm',
+                disabled: Boolean(busyKey),
+                onclick: () => {
+                  UI.quotaResetConfirm = {
+                    hostId: hid,
+                    creditId: c.id,
+                    title: `${labelTitle} (${shortId})`,
+                  };
+                  APP.rerender();
+                },
+              })
+              : null);
+        }))
+        : (availCount > 0
+          ? h('div', { class: 'muted', style: 'font-size:12px' }, L(
+            `当前共有 ${availCount} 张可用重置券（后端未返回单卡明细），可点击上方「使用下一张重置」。`,
+            `${availCount} reset voucher(s) available; click "Redeem Next Reset" above when needed.`,
+          ))
+          : null))
+    : null;
+
+  if (!usageEl && !resetPanel) return null;
+  return h('div', { class: 'stack-sm' }, usageEl, resetPanel);
+}
+
 function quotaSourceLabel(src) {
   return {
     agy_cli: L('本地 agy CLI', 'Local agy CLI'),
     ssh_agy_cli: L('远程 SSH · agy CLI', 'Remote SSH · agy CLI'),
+    codex_app_server: L('本地 codex CLI', 'Local codex CLI'),
+    ssh_codex_app_server: L('远程 SSH · codex CLI', 'Remote SSH · codex CLI'),
     peer_daemon: L('Peer Daemon 转发', 'Peer Daemon'),
     stub: L('预留接口', 'Stub'),
   }[src] || String(src || '');
@@ -1462,36 +1690,52 @@ function renderQuotaAgentCard(rep, hid) {
       busy
         ? h('div', { class: 'quota-refreshing-bar', role: 'status', 'aria-live': 'polite' },
           h('span', { class: 'quota-refresh-dot', 'aria-hidden': 'true' }),
-          span(null, L(
-            '正在通过 AGY CLI 同步最新实时配额（约需 4–5 秒），下方先展示上次缓存快照…',
-            'Syncing live quota via AGY CLI (~4–5s) — showing cached snapshot meanwhile…',
-          )))
+          span(null, ag === 'codex'
+            ? L(
+              '正在通过 Codex app-server 同步最新实时配额（约需 1–2 秒），下方先展示上次缓存快照…',
+              'Syncing live quota via Codex app-server (~1–2s) — showing cached snapshot meanwhile…',
+            )
+            : L(
+              `正在通过 ${title} CLI 同步最新实时配额（约需 4–5 秒），下方先展示上次缓存快照…`,
+              `Syncing live quota via ${title} CLI (~4–5s) — showing cached snapshot meanwhile…`,
+            )))
         : null,
       rep.plan_note
         ? h('div', { class: 'quota-plan-note' }, rep.plan_note)
         : null,
       groups.length
         ? h('div', { class: 'quota-groups' }, groups.map(renderQuotaGroup))
-        : emptyState(L('暂无分组配额数据', 'No quota groups returned'), L('CLI 未返回模型池明细。', 'No model pools were present in the CLI output.')));
+        : emptyState(L('暂无分组配额数据', 'No quota groups returned'), L('CLI 未返回模型池明细。', 'No model pools were present in the CLI output.')),
+      renderCodexQuotaDetails(rep, hid));
   } else if (busy && rep?.supported) {
     bodyEl = h('div', { class: 'quota-querying-box', role: 'status', 'aria-live': 'polite' },
       h('div', { class: 'quota-idle-title' }, L(
         `正在实时查询「${hostName}」的 ${title} 账户配额…`,
         `Querying live ${title} quota on "${hostName}"…`,
       )),
-      h('div', { class: 'quota-idle-sub' }, L(
-        '正在启动 AGY CLI 只读查询 5 小时 / 周限额窗口与 AI Credits（冷启动约需 4–6 秒，查询结果仅缓存在当前进程内存）。',
-        'Running read-only AGY CLI query for 5h/weekly windows and AI Credits (~4–6s cold start; cached in process memory only).',
-      )),
+      h('div', { class: 'quota-idle-sub' }, ag === 'codex'
+        ? L(
+          '正在启动只读 Codex app-server 查询账号套餐、限额窗口与 Credits（约需 1–2 秒，查询结果仅缓存在当前进程内存）。',
+          'Running read-only Codex app-server query for plan, rate-limit windows, and Credits (~1–2s; cached in process memory only).',
+        )
+        : L(
+          `正在启动 ${title} CLI 只读查询 5 小时 / 周限额窗口与 Credits（冷启动约需 4–6 秒，查询结果仅缓存在当前进程内存）。`,
+          `Running read-only ${title} CLI query for 5h/weekly windows and Credits (~4–6s cold start; cached in process memory only).`,
+        )),
       h('div', { class: 'quota-query-progress', 'aria-hidden': 'true' },
         h('div', { class: 'quota-query-progress-bar' })));
   } else if (rep?.status === 'idle') {
     bodyEl = h('div', { class: 'quota-idle-box' },
       h('div', { class: 'quota-idle-title' }, L(`尚未在「${hostName}」查询 ${title} 额度`, `${title} quota has not been queried on "${hostName}" yet`)),
-      h('div', { class: 'quota-idle-sub' }, L(
-        '严格按需触发（打开弹窗不发外部请求）。点击「查询额度」将调用只读 CLI 采集 5 小时 / 周额度窗口与 AI Credits，消耗 0 模型额度。',
-        'Strictly on-demand (opening this view runs zero CLI queries). Click "Query Quota" to fetch 5h/weekly windows and AI Credits read-only with 0 token spend.',
-      )));
+      h('div', { class: 'quota-idle-sub' }, ag === 'codex'
+        ? L(
+          '严格按需触发（打开弹窗不发外部请求）。点击「查询额度」将调用只读 `codex app-server` 采集额度窗口、Credits 与重置券，消耗 0 模型额度。',
+          'Strictly on-demand (opening this view runs zero external requests). Click "Query Quota" to inspect rate-limit windows, Credits, and reset credits via read-only `codex app-server` with 0 token spend.',
+        )
+        : L(
+          '严格按需触发（打开弹窗不发外部请求）。点击「查询额度」将调用只读 CLI 采集 5 小时 / 周额度窗口与 Credits，消耗 0 模型额度。',
+          'Strictly on-demand (opening this view runs zero CLI queries). Click "Query Quota" to fetch 5h/weekly windows and Credits read-only with 0 token spend.',
+        )));
   } else if (rep?.status === 'not_implemented') {
     bodyEl = h('div', { class: 'quota-stub-box' },
       h('p', { class: 'quota-stub-msg' }, rep.message || L(
@@ -1561,6 +1805,7 @@ function quotaTabBody() {
         title: hostRec.id === 'local' ? hostDisplayName(hostRec.id) : `${hostDisplayName(hostRec.id)} (${hostRec.id})`,
         onclick: () => {
           S.quotaHost = hostRec.id;
+          UI.quotaResetConfirm = null;
           if (!S.quotaByHost.has(hostRec.id) && !S.quotaErrByHost.has(hostRec.id)) {
             loadQuotaCache(hostRec.id);
           }
@@ -2416,6 +2661,94 @@ function backupModalBody() {
       btn(L('关闭', 'Close'), { cls: 'primary', onclick: closeModal })));
 }
 
+let spawnCtrl = null;
+
+function refreshSpawnModalInPlace() {
+  const d = $('#modal');
+  if (UI.modal === 'spawn' && d?.open && lastModalKey === 'spawn' && spawnCtrl?.root?.isConnected) {
+    spawnCtrl.patch(buildSpawnModalContext());
+  } else {
+    APP.rerender();
+  }
+}
+
+function rankedLocalWorkspaces() {
+  const cur = currentSession();
+  const curLocalDir = cur && hostOf(cur) === 'local' ? String(cur.git_root || cur.cwd || '').trim() : '';
+  const curLocalGroup = cur && hostOf(cur) === 'local' ? tmuxGroupOf(cur) : '';
+  const cleanGrp = (g) => (g && g !== NON_TMUX_GROUP && g !== 'tmux' ? g : '');
+
+  const projBest = new Map();
+  const groupBest = new Map();
+  const scoreState = (s) => {
+    if (s.state === 'ended') return 0;
+    if (s.state === 'suspended') return 1;
+    return 2;
+  };
+  for (const s of S.sessions.values()) {
+    if (s.is_subagent || hostOf(s) !== 'local') continue;
+    const dir = String(s.git_root || s.cwd || '').trim();
+    const grp = cleanGrp(tmuxGroupOf(s));
+    const stTier = scoreState(s);
+    const ts = Number(s.last_event_ms || s.state_since_ms || 0);
+    const isCur = Boolean(cur && s.session_id === cur.session_id);
+    const rank = (isCur ? 3 : stTier) * 1e14 + ts;
+    if (dir) {
+      const prev = projBest.get(dir);
+      if (!prev || rank > prev.rank || (grp && !prev.group && stTier >= prev.stTier)) {
+        projBest.set(dir, {
+          dir,
+          group: grp || prev?.group || '',
+          rank: prev ? Math.max(prev.rank, rank) : rank,
+          stTier: prev ? Math.max(prev.stTier, stTier) : stTier,
+        });
+      }
+    }
+    if (grp) {
+      const prevG = groupBest.get(grp);
+      if (!prevG || rank > prevG) groupBest.set(grp, rank);
+    }
+  }
+  for (const p of S.pipelines.values()) {
+    const dir = String(p.project?.root || '').trim();
+    if (dir && !projBest.has(dir)) {
+      projBest.set(dir, { dir, group: '', rank: 0, stTier: 0 });
+    }
+  }
+
+  const orderedProjs = [...projBest.values()]
+    .sort((a, b) => b.rank - a.rank)
+    .map((x) => x.dir);
+  const projectGroupMap = new Map();
+  for (const x of projBest.values()) {
+    if (x.group) projectGroupMap.set(x.dir, x.group);
+  }
+  const orderedGroups = [...new Set([
+    ...(cleanGrp(curLocalGroup) ? [cleanGrp(curLocalGroup)] : []),
+    ...[...groupBest.entries()].sort((a, b) => b[1] - a[1]).map(([g]) => g),
+    DEFAULT_TMUX_SESSION,
+  ])];
+  const curGrp = cleanGrp(curLocalGroup) || orderedGroups[0] || DEFAULT_TMUX_SESSION;
+  return {
+    projects: orderedProjs,
+    projectGroupMap,
+    groups: orderedGroups,
+    defaultProject: curLocalDir || orderedProjs[0] || '',
+    defaultGroup: curGrp,
+  };
+}
+
+function syncSelectOptionsInPlace(selEl, opts, value) {
+  if (!selEl) return;
+  const sig = opts.map(([v, l]) => `${v}\u0000${l}`).join('\u0001');
+  if (selEl.dataset.optsSig !== sig) {
+    selEl.dataset.optsSig = sig;
+    selEl.replaceChildren(...opts.map(([v, l]) => h('option', { value: v }, l)));
+  }
+  const want = String(value ?? '');
+  if (selEl.value !== want) selEl.value = want;
+}
+
 function buildSpawnModalContext() {
   const hasMultiHosts = S.hosts.size > 1;
   const prefs = loadSpawnPrefs();
@@ -2436,10 +2769,20 @@ function buildSpawnModalContext() {
   const targetOffline = isRemote && targetHostStatus === 'offline';
   const targetDegraded = isRemote && targetHostStatus === 'degraded';
   const projects = knownProjects(targetHost);
-  const mInfo = modelsForAgent(agent);
+  const localWs = rankedLocalWorkspaces();
+  const localProjects = localWs.projects;
+  const localGroups = [...new Set([
+    ...localWs.groups,
+    ...(draft('sp:wsGroup') && draft('sp:wsGroup') !== '__custom__' ? [draft('sp:wsGroup').trim()] : []),
+  ])].filter(Boolean);
+  const syncCapable = isRemote && targetHostRec?.has_ssh_target === true;
+  const rawSyncMode = UI.drafts.get('sp:syncMode');
+  const syncMode = syncCapable ? (rawSyncMode === 'sync' ? 'sync' : 'native') : 'native';
+  const mInfo = modelsForAgent(agent, targetHost);
   const selKey = `sp:modelSel:${agent}`;
   const effKey = `sp:effort:${agent}`;
-  if (!UI.drafts.has(selKey)) hydrateSpawnAgent(agent, prefs);
+  const speedKey = `sp:speed:${agent}`;
+  if (!UI.drafts.has(selKey)) hydrateSpawnAgent(agent, prefs, targetHost);
   const curSel = UI.drafts.get(selKey) || mInfo.default;
   const effs = effortsForModel(mInfo, curSel);
   const fixedEffort = effs.length === 0;
@@ -2447,6 +2790,14 @@ function buildSpawnModalContext() {
   if (!fixedEffort && !effs.includes(curEff)) {
     curEff = effs.includes(mInfo.default_effort) ? mInfo.default_effort : effs[0];
     UI.drafts.set(effKey, curEff);
+  }
+  const speedTiers = agent === 'codex' ? speedTiersForModel(mInfo, curSel) : [];
+  let curSpeed = agent === 'codex'
+    ? (UI.drafts.get(speedKey) || mInfo.default_speed_tier || 'default')
+    : '';
+  if (agent === 'codex' && !speedTiers.includes(curSpeed)) {
+    curSpeed = speedTiers.includes('fast') && curSpeed === 'ultrafast' ? 'fast' : 'default';
+    UI.drafts.set(speedKey, curSpeed);
   }
   const cachedHostSessions = S.tmuxSessionsByHost.get(targetHost)
     || (!isRemote ? S.tmuxSessions : null);
@@ -2456,7 +2807,7 @@ function buildSpawnModalContext() {
       .filter((s) => s.state !== 'ended' && isTmuxSession(s) && hostOf(s) === targetHost)
       .map((s) => tmuxGroupOf(s))
       .filter((g) => g && g !== NON_TMUX_GROUP && g !== 'tmux');
-  const sessionCandidates = [...new Set(['agent-session', ...activeSessionGroups])];
+  const sessionCandidates = [...new Set([DEFAULT_TMUX_SESSION, ...activeSessionGroups])];
   const loadingSessions = isTmuxSessionsLoading(targetHost);
   return {
     hasMultiHosts,
@@ -2467,133 +2818,129 @@ function buildSpawnModalContext() {
     targetOffline,
     targetDegraded,
     projects,
+    localProjects,
+    localProjectGroupMap: localWs.projectGroupMap,
+    localDefaultProject: localWs.defaultProject,
+    localDefaultGroup: localWs.defaultGroup,
+    localGroups,
+    syncCapable,
+    syncMode,
     agent,
     policy,
     allowedHosts,
     mInfo,
     selKey,
     effKey,
+    speedKey,
     curSel,
     effs,
     fixedEffort,
     curEff,
+    speedTiers,
+    curSpeed,
     sessionCandidates,
     loadingSessions,
   };
 }
 
-function computeSpawnModalSigs(ctx) {
-  // IMPORTANT: Never include volatile telemetry (`S.hubRttMs`, `hr.rtt_ms`, `hr.sync_ms`, `S.conn`)
-  // in `coreSig` — replacing `<dialog>` children while a native `<select>` dropdown is open
-  // forcefully closes the dropdown menu in browsers! Host chip RTT labels are patched in-place.
-  const hostMetaSig = ctx.hasMultiHosts
-    ? sortedHosts().map((hr) => `${hr.id}:${hostDisplayName(hr.id)}:${hr.status || 'online'}:${hr.has_ssh_target ? 1 : 0}:${hr.auto_suspend_idle_mins ?? ''}:${hr.error || ''}`).join('|')
-    : 'single';
-  const missingSig = UI.spawnMissingDir ? `${UI.spawnMissingDir.hostId}:${UI.spawnMissingDir.path}` : '';
-  const coreSig = [
-    getLang(),
-    ctx.targetHost,
-    ctx.agent,
-    ctx.curSel,
-    ctx.fixedEffort ? 'fixed' : ctx.curEff,
-    UI.drafts.get('sp:createDir') === '1' ? 1 : 0,
-    UI.drafts.get('sp:hostManual') === '1' ? 1 : 0,
-    ctx.loadingSessions ? 1 : 0,
-    UI.busy.has('spawn-sess') ? 1 : 0,
-    UI.busy.has(`probe-host:${ctx.targetHost}`) ? 1 : 0,
-    S.models ? 1 : 0,
-    agentPoliciesDiffSig(S.agentPolicies),
-    (S.customAgents || []).map((c) => `${c.id}:${c.display_name || ''}`).join(','),
-    S.sync?.available ? 1 : 0,
-    ctx.targetHostRec?.has_ssh_target ? 1 : 0,
-    missingSig,
-    UI.spawnErr || '',
-    hostMetaSig,
-  ].join('\n');
-  const listSig = `${ctx.projects.join('\u0001')}\u0002${ctx.sessionCandidates.join('\u0001')}`;
-  return {
-    coreSig,
-    listSig,
-    projects: ctx.projects,
-    sessionCandidates: ctx.sessionCandidates,
-  };
-}
-
-function patchSpawnHostChips(dialogEl, ctx) {
-  if (!dialogEl || !ctx?.hasMultiHosts) return;
-  for (const btnEl of dialogEl.querySelectorAll('.sp-host-chip[data-sp-host]')) {
-    const hid = btnEl.getAttribute('data-sp-host');
-    if (!hid) continue;
-    const hr = S.hosts.get(hid);
-    if (!hr) continue;
-    const st = hr.status || 'online';
-    const allowed = ctx.allowedHosts.length === 0 || ctx.allowedHosts.includes(hid);
-    const lat = hostLatencyInfo(hid, hr);
-    const rttLabel = lat.show ? fmtRtt(lat.rttMs) : '';
-    const syncLabel = hid !== 'local' && st !== 'offline' && isFin(hr.sync_ms) && hr.sync_ms >= 0
-      ? L(`同步 ${fmtRtt(hr.sync_ms)}`, `Sync ${fmtRtt(hr.sync_ms)}`)
-      : '';
-    const autoSuspHint = hr.auto_suspend_idle_mins > 0
-      ? L(`闲置 ${hr.auto_suspend_idle_mins}m 自动休眠`, `Auto-suspend ${hr.auto_suspend_idle_mins}m idle`)
-      : '';
-    const disallowedTip = !allowed
-      ? L(`禁用: [agents.${ctx.agent}].allowed_hosts`, `Disabled by [agents.${ctx.agent}].allowed_hosts`)
-      : '';
-    const tip = [
-      `${hostDisplayName(hid)} (${hid})`,
-      hostStatusLabel(st),
-      lat.title || rttLabel,
-      syncLabel,
-      autoSuspHint,
-      disallowedTip,
-    ].filter(Boolean).join(' · ');
-    if (btnEl.title !== tip) btnEl.title = tip;
-    const badgeText = st === 'offline'
-      ? L('离线', 'Offline')
-      : (rttLabel || (st === 'degraded' ? L('降级', 'Degraded') : ''));
-    let rttEl = btnEl.querySelector('.sp-host-rtt');
-    if (badgeText) {
-      if (!rttEl) {
-        rttEl = span('sp-host-rtt tabular', badgeText);
-        btnEl.appendChild(rttEl);
-      } else if (rttEl.textContent !== badgeText) {
-        rttEl.textContent = badgeText;
-      }
-    } else if (rttEl) {
-      rttEl.remove();
-    }
-  }
-}
-
-function spawnModalBody(ctx = buildSpawnModalContext()) {
-  const {
-    hasMultiHosts,
-    targetHost,
-    isRemote,
-    targetHostRec,
-    targetOffline,
-    targetDegraded,
-    projects,
-    agent,
-    allowedHosts,
-    mInfo,
-    selKey,
-    effKey,
-    curSel,
-    fixedEffort,
-    curEff,
-    sessionCandidates,
-    loadingSessions,
-  } = ctx;
-  const curDir = '';
-  const modelOpts = [...mInfo.models.map((m) => [m.id, m.label]), ['__custom__', L('自定义模型…', 'Custom model…')]];
-  const effortOpts = fixedEffort ? [['', L('固定配置', 'Fixed')]] : ctx.effs.map((e) => [e, effortLabel(e)]);
+function createSpawnModalView() {
   const dlId = 'sp-projects';
+  const localDlId = 'sp-local-projects';
   const sessDlId = 'sp-sessions';
-  const persistCurrent = (ag, mSel, eSel) => {
+  const dlProj = h('datalist', { id: dlId });
+  const dlLocal = h('datalist', { id: localDlId });
+  const dlSess = h('datalist', { id: sessDlId });
+
+  const hostLbl = h('label', { class: 'lbl', style: 'margin:0' });
+  const hostChipsWrap = h('div', { class: 'chips sp-host-chips' });
+  const hostWarnSlot = h('div', { class: 'stack-xs ws-hidden' });
+  const hostBlock = h('div', { class: 'stack-xs ws-hidden' }, hostLbl, hostChipsWrap, hostWarnSlot);
+
+  const agentLbl = h('label', { class: 'lbl' });
+  const agentChipsWrap = h('div', { class: 'chips' });
+  const agentBlock = h('div', null, agentLbl, agentChipsWrap);
+
+  const modelLbl = h('label', { class: 'lbl', style: 'margin:0' });
+  const modelSel = h('select', { class: 'inp', style: 'width:100%' });
+  const customModelInp = field('sp:modelCustom', { class: 'inp sm mono ws-hidden', autocomplete: 'off' });
+  const effortLbl = h('label', { class: 'lbl', style: 'margin:0' });
+  const effortSel = h('select', { class: 'inp', style: 'width:100%' });
+  const modelEffortGrid = h('div', { class: 'opt-grid' },
+    h('div', { class: 'stack-xs' }, modelLbl, modelSel, customModelInp),
+    h('div', { class: 'stack-xs' }, effortLbl, effortSel));
+
+  const speedSlot = h('div', { class: 'ws-hidden' });
+  const workspaceSlot = h('div');
+  const tmuxSlot = h('div');
+  const promptLbl = h('label', { class: 'lbl' });
+  const promptTa = attachModalAutoGrow(field('sp:prompt', { tag: 'textarea', rows: 3, class: 'inp modal-autogrow-ta' }));
+  const promptBlock = h('div', null, promptLbl, promptTa);
+
+  const headTitle = h('h3', null);
+  const closeBtnEl = btn(L('关闭', 'Close'), { cls: 'ghost sm', onclick: closeModal });
+  const cancelBtnEl = btn(L('取消', 'Cancel'), { cls: 'ghost', onclick: closeModal });
+  const submitBtnEl = h('button', { type: 'button', class: 'btn primary' });
+
+  const root = h('div', { class: 'modal-shell' },
+    h('div', { class: 'sheet-handle', 'aria-hidden': 'true' }),
+    h('div', { class: 'modal-head' }, headTitle, closeBtnEl),
+    h('div', { class: 'modal-body stack' },
+      dlProj,
+      dlLocal,
+      dlSess,
+      hostBlock,
+      agentBlock,
+      modelEffortGrid,
+      speedSlot,
+      workspaceSlot,
+      tmuxSlot,
+      promptBlock),
+    h('div', { class: 'modal-foot' }, cancelBtnEl, submitBtnEl));
+
+  let latestCtx = buildSpawnModalContext();
+  const persistCurrent = (ag, mSel, eSel, sSel) => {
     const modelVal = mSel === '__custom__' ? draft('sp:modelCustom').trim() : String(mSel || '').trim();
-    saveSpawnPrefs(ag, { model: modelVal || undefined, effort: eSel || '' });
+    const patch = { model: modelVal || undefined, effort: eSel || '' };
+    if (ag === 'codex' && sSel !== undefined) patch.speed_tier = sSel || 'default';
+    saveSpawnPrefs(ag, patch);
   };
+  customModelInp.addEventListener('input', () => {
+    persistCurrent(latestCtx.agent, '__custom__', latestCtx.fixedEffort ? '' : latestCtx.curEff);
+  });
+
+  modelSel.addEventListener('change', () => {
+    const c = latestCtx;
+    const nextModel = modelSel.value;
+    UI.drafts.set(c.selKey, nextModel);
+    const nextEffs = effortsForModel(c.mInfo, nextModel);
+    let nextEff = UI.drafts.get(c.effKey) || c.mInfo.default_effort;
+    if (!nextEffs.length) nextEff = '';
+    else if (!nextEffs.includes(nextEff)) nextEff = nextEffs.includes(c.mInfo.default_effort) ? c.mInfo.default_effort : nextEffs[0];
+    UI.drafts.set(c.effKey, nextEff);
+    let nextSpeed;
+    if (c.agent === 'codex') {
+      const nextTiers = speedTiersForModel(c.mInfo, nextModel);
+      nextSpeed = UI.drafts.get(c.speedKey) || c.mInfo.default_speed_tier || 'default';
+      if (!nextTiers.includes(nextSpeed)) nextSpeed = nextTiers.includes('fast') && nextSpeed === 'ultrafast' ? 'fast' : 'default';
+      UI.drafts.set(c.speedKey, nextSpeed);
+    }
+    persistCurrent(c.agent, nextModel, nextEff, nextSpeed);
+    refreshSpawnModalInPlace();
+  });
+
+  effortSel.addEventListener('change', () => {
+    const c = latestCtx;
+    UI.drafts.set(c.effKey, effortSel.value);
+    persistCurrent(c.agent, c.curSel, effortSel.value, c.agent === 'codex' ? c.curSpeed : undefined);
+    if (c.agent === 'codex') refreshSpawnModalInPlace();
+  });
+
+  const readWsGroup = () => {
+    const sel = draft('sp:wsGroup').trim();
+    if (sel === '__custom__') return draft('sp:wsGroupCustom').trim();
+    return sel;
+  };
+
   const create = async (forceCreateDir = false) => {
     const busyKey = 'spawn-sess';
     if (UI.busy.has(busyKey)) return undefined;
@@ -2608,7 +2955,7 @@ function spawnModalBody(ctx = buildSpawnModalContext()) {
       UI.spawnErr = msg;
       UI.spawnMissingDir = null;
       toast(msg, 'err');
-      APP.rerender();
+      refreshSpawnModalInPlace();
       return undefined;
     }
     const remoteHost = isRemoteHost(effHost);
@@ -2618,42 +2965,72 @@ function spawnModalBody(ctx = buildSpawnModalContext()) {
       UI.spawnErr = msg;
       UI.spawnMissingDir = null;
       toast(msg, 'err');
-      APP.rerender();
+      refreshSpawnModalInPlace();
       return undefined;
     }
-    const wantCreateDir = Boolean(forceCreateDir || UI.drafts.get('sp:createDir') === '1');
+    const useWorkspaceSync = Boolean(remoteHost && effHostRec?.has_ssh_target === true && draft('sp:syncMode') === 'sync');
+    const syncLocalDir = useWorkspaceSync ? draft('sp:syncLocalDir').trim() : '';
+    if (useWorkspaceSync && !syncLocalDir) {
+      const msg = L('请选择或填写需要双向同步的本机工作区目录', 'Choose or enter a local workspace directory to sync');
+      UI.spawnErr = msg;
+      UI.spawnMissingDir = null;
+      toast(msg, 'err');
+      refreshSpawnModalInPlace();
+      return undefined;
+    }
+    if (useWorkspaceSync && S.sync?.available !== true) {
+      const msg = L(
+        '本机未检测到 Mutagen，无法开启双向同步；请先安装：brew install mutagen-io/mutagen/mutagen',
+        'Mutagen is unavailable on Hub; install with: brew install mutagen-io/mutagen/mutagen',
+      );
+      UI.spawnErr = msg;
+      UI.spawnMissingDir = null;
+      toast(msg, 'err');
+      refreshSpawnModalInPlace();
+      return undefined;
+    }
+    const wantCreateDir = Boolean(!useWorkspaceSync && (forceCreateDir || UI.drafts.get('sp:createDir') === '1'));
     UI.spawnErr = '';
     UI.spawnMissingDir = null;
     UI.busy.add(busyKey);
-    APP.schedule();
+    refreshSpawnModalInPlace();
     try {
-      const info = modelsForAgent(ag);
+      const info = modelsForAgent(ag, effHost);
       const picked = UI.drafts.get(`sp:modelSel:${ag}`) || info.default;
       const model = picked === '__custom__' ? draft('sp:modelCustom').trim() : String(picked || '').trim();
       const availEffs = effortsForModel(info, picked);
       const pickedEff = availEffs.length ? (UI.drafts.get(`sp:effort:${ag}`) || info.default_effort || availEffs[0]) : '';
-      const proj = draft('sp:dir', curDir).trim();
+      const rawSpeed = ag === 'codex' ? (UI.drafts.get(`sp:speed:${ag}`) || info.default_speed_tier || 'default') : '';
+      const serviceTier = rawSpeed === 'fast' ? 'priority' : rawSpeed;
+      const proj = draft('sp:dir', '').trim();
+      const wsGroup = useWorkspaceSync ? readWsGroup() : '';
       const tmuxSess = draft('sp:session').trim();
-      const canAttachSync = S.sync?.available === true && remoteHost && effHostRec?.has_ssh_target === true;
-      const syncLocalDir = canAttachSync ? draft('sp:syncLocalDir').trim() : '';
       const payload = {
         agent: ag,
-        host_id: remoteHost ? effHost : undefined,
+        host_id: effHost,
         project_root: proj || undefined,
         tmux_session: tmuxSess || undefined,
         model: model || undefined,
         effort: pickedEff || undefined,
+        service_tier: ag === 'codex' && serviceTier ? serviceTier : undefined,
         name: draft('sp:name').trim() || undefined,
         prompt: draft('sp:prompt').trim() || undefined,
         create_dir: wantCreateDir || undefined,
         sync_local_dir: syncLocalDir || undefined,
+        workspace_host: useWorkspaceSync ? 'local' : undefined,
+        workspace_group: useWorkspaceSync ? (wsGroup || tmuxSess || undefined) : undefined,
       };
       const r = await api('POST', '/api/sessions/spawn', payload);
-      saveSpawnPrefs(ag, { model: model || undefined, effort: pickedEff || '' });
-      ['sp:dir', 'sp:createDir', 'sp:session', 'sp:name', 'sp:prompt', 'sp:host', 'sp:hostManual', 'sp:syncLocalDir'].forEach((k) => UI.drafts.delete(k));
+      saveSpawnPrefs(ag, {
+        model: model || undefined,
+        effort: pickedEff || '',
+        ...(ag === 'codex' ? { speed_tier: rawSpeed || 'default' } : {}),
+      });
+      ['sp:dir', 'sp:createDir', 'sp:session', 'sp:sessionSel', 'sp:sessionCustom', 'sp:name', 'sp:prompt', 'sp:host', 'sp:hostManual', 'sp:syncMode', 'sp:syncLocalDir', 'sp:wsGroup', 'sp:wsGroupCustom', 'sp:wsGroupManual'].forEach((k) => UI.drafts.delete(k));
       UI.spawnMissingDir = null;
       UI.spawnErr = '';
       UI.modal = null;
+      spawnCtrl = null;
       if (r?.sync && S.sync?.available) {
         const rest = (S.sync.syncs || []).filter((x) => x && x.id !== r.sync.id);
         S.sync = { ...S.sync, syncs: [...rest, r.sync] };
@@ -2663,9 +3040,16 @@ function spawnModalBody(ctx = buildSpawnModalContext()) {
       const tgt = r?.tmux_target || r?.pane_id || '';
       const hid = r?.host_id || (remoteHost ? effHost : 'local');
       toast(hid && hid !== 'local'
-        ? L(`已在 ${hostDisplayName(hid)} 新建会话 ${tgt}`, `Created session ${tgt} on ${hostDisplayName(hid)}`)
+        ? (r?.sync
+          ? L(`已在 ${hostDisplayName(hid)} 启动工作区同步会话 ${tgt}`, `Started synced session ${tgt} on ${hostDisplayName(hid)}`)
+          : L(`已在 ${hostDisplayName(hid)} 新建会话 ${tgt}`, `Created session ${tgt} on ${hostDisplayName(hid)}`))
         : L(`已在 tmux 新建会话 ${tgt}`, `Created tmux session ${tgt}`), 'ok');
-      if (r?.sync_error) {
+      if (r?.sync_warning) {
+        toast(
+          L(`会话已创建（后台继续首轮同步）：${r.sync_warning}`, `Session created (initial sync continuing): ${r.sync_warning}`),
+          'warn',
+        );
+      } else if (r?.sync_error) {
         toast(
           L(`会话已创建，但双向同步绑定失败：${r.sync_error}`, `Session created, but Mutagen sync failed: ${r.sync_error}`),
           'warn',
@@ -2679,237 +3063,1111 @@ function spawnModalBody(ctx = buildSpawnModalContext()) {
       if (m) {
         UI.spawnMissingDir = { path: m[1].trim(), hostId: effHost };
         UI.spawnErr = '';
-        APP.rerender();
+        refreshSpawnModalInPlace();
         return undefined;
       }
       const msg = errText(e);
       UI.spawnErr = msg;
       UI.spawnMissingDir = null;
       toast(msg, 'err');
-      APP.rerender();
+      refreshSpawnModalInPlace();
       return undefined;
     } finally {
       UI.busy.delete(busyKey);
-      APP.schedule();
+      if (UI.modal === 'spawn') refreshSpawnModalInPlace();
+      else APP.schedule();
     }
   };
-  const modelSelect = selectField(selKey, modelOpts, curSel, { class: 'inp', style: 'width:100%' });
-  modelSelect.addEventListener('change', () => {
-    const nextModel = modelSelect.value;
-    const nextEffs = effortsForModel(mInfo, nextModel);
-    let nextEff = UI.drafts.get(effKey) || mInfo.default_effort;
-    if (!nextEffs.length) nextEff = '';
-    else if (!nextEffs.includes(nextEff)) nextEff = nextEffs.includes(mInfo.default_effort) ? mInfo.default_effort : nextEffs[0];
-    UI.drafts.set(effKey, nextEff);
-    persistCurrent(agent, nextModel, nextEff);
-    APP.rerender();
-  });
-  const effortSelect = selectField(effKey, effortOpts, fixedEffort ? '' : curEff, {
-    class: 'inp', style: 'width:100%', disabled: fixedEffort,
-  });
-  effortSelect.addEventListener('change', () => { persistCurrent(agent, curSel, effortSelect.value); });
-  const customModelInp = curSel === '__custom__' ? field('sp:modelCustom', { class: 'inp sm mono', placeholder: L('输入自定义模型 ID…', 'Enter custom model ID…'), autocomplete: 'off' }) : null;
-  if (customModelInp) customModelInp.addEventListener('input', () => persistCurrent(agent, '__custom__', fixedEffort ? '' : curEff));
-  const hostSelector = hasMultiHosts ? h('div', { class: 'stack-xs' },
-    h('label', { class: 'lbl', style: 'margin:0' }, L('目标主机', 'Target Host')),
-    h('div', { class: 'chips sp-host-chips' }, sortedHosts().map((hr) => {
-      const st = hr.status || 'online';
-      const allowed = allowedHosts.length === 0 || allowedHosts.includes(hr.id);
-      const selected = allowed && targetHost === hr.id;
-      const lat = hostLatencyInfo(hr.id, hr);
-      const rttLabel = lat.show ? fmtRtt(lat.rttMs) : '';
-      const syncLabel = hr.id !== 'local' && st !== 'offline' && isFin(hr.sync_ms) && hr.sync_ms >= 0
-        ? L(`同步 ${fmtRtt(hr.sync_ms)}`, `Sync ${fmtRtt(hr.sync_ms)}`)
-        : '';
-      const autoSuspHint = hr.auto_suspend_idle_mins > 0
-        ? L(`闲置 ${hr.auto_suspend_idle_mins}m 自动休眠`, `Auto-suspend ${hr.auto_suspend_idle_mins}m idle`)
-        : '';
-      const disallowedTip = !allowed
-        ? L(`禁用: [agents.${agent}].allowed_hosts`, `Disabled by [agents.${agent}].allowed_hosts`)
-        : '';
-      const tip = [
-        `${hostDisplayName(hr.id)} (${hr.id})`,
-        hostStatusLabel(st),
-        lat.title || rttLabel,
-        syncLabel,
-        autoSuspHint,
-        disallowedTip,
-      ].filter(Boolean).join(' · ');
-      return h('button', {
-        type: 'button',
-        class: `chip sp-host-chip${selected ? ' on' : ''}${!allowed ? ' is-disallowed' : ''}${st === 'offline' ? ' is-offline' : st === 'degraded' ? ' is-degraded' : ''}`,
-        'data-sp-host': hr.id,
-        disabled: !allowed,
-        title: tip,
-        onclick: () => {
-          if (!allowed || hr.id === targetHost) return;
-          const prevHost = targetHost;
-          const curDirVal = draft('sp:dir').trim();
-          if (curDirVal && knownProjects(prevHost).includes(curDirVal)) {
-            UI.drafts.delete('sp:dir');
-          }
-          UI.drafts.set('sp:host', hr.id);
-          UI.drafts.set('sp:hostManual', '1');
+  submitBtnEl.addEventListener('click', () => create(false));
+
+  const baseFolderName = (p) => {
+    const clean = String(p || '').trim().replace(/\/+$/, '');
+    if (!clean) return '';
+    const idx = clean.lastIndexOf('/');
+    return idx >= 0 ? clean.slice(idx + 1) : clean;
+  };
+
+  let sigs = {
+    lang: '',
+    hostsIds: '',
+    hostWarn: '',
+    agentsIds: '',
+    speed: '',
+    ws: '',
+    tmux: '',
+    lists: '',
+  };
+  let agentBtns = new Map();
+  let hostBtns = new Map();
+
+  const patch = (ctx) => {
+    latestCtx = ctx;
+    const lang = getLang();
+    if (sigs.lang !== lang) {
+      sigs.lang = lang;
+      headTitle.textContent = L('新建交互会话', 'New Interactive Session');
+      closeBtnEl.textContent = L('关闭', 'Close');
+      cancelBtnEl.textContent = L('取消', 'Cancel');
+      hostLbl.textContent = L('运行算力主机（Run on）', 'Compute Host (Run on)');
+      agentLbl.textContent = L('选择 Agent', 'Agent');
+      modelLbl.textContent = L('模型', 'Model');
+      effortLbl.textContent = L('思考强度', 'Effort');
+      customModelInp.placeholder = L('输入自定义模型 ID…', 'Enter custom model ID…');
+      promptLbl.textContent = L('首条消息（选填）', 'Initial prompt (optional)');
+      promptTa.placeholder = L('留空则仅打开干净的交互式会话…', 'Leave blank to open a fresh interactive session…');
+    }
+
+    const listKey = `${ctx.projects.join('\u0001')}\u0002${ctx.localProjects.join('\u0001')}\u0002${ctx.sessionCandidates.join('\u0001')}`;
+    if (sigs.lists !== listKey) {
+      sigs.lists = listKey;
+      dlProj.replaceChildren(...ctx.projects.map((p) => h('option', { value: p })));
+      dlLocal.replaceChildren(...ctx.localProjects.map((p) => h('option', { value: p })));
+      dlSess.replaceChildren(...ctx.sessionCandidates.map((s) => h('option', { value: s })));
+    }
+
+    // 1. Host chips — persistent button nodes so clicks never drop!
+    hostBlock.classList.toggle('ws-hidden', !ctx.hasMultiHosts);
+    if (ctx.hasMultiHosts) {
+      const hostsList = sortedHosts();
+      const hostsIds = hostsList.map((hr) => hr.id).join(',');
+      if (sigs.hostsIds !== hostsIds) {
+        sigs.hostsIds = hostsIds;
+        hostBtns = new Map();
+        hostChipsWrap.replaceChildren(...hostsList.map((hr) => {
+          const dot = h('i', { class: 'dot' });
+          const nameEl = h('span', null, hostDisplayName(hr.id));
+          const rttEl = span('sp-host-rtt tabular ws-hidden', '');
+          const b = h('button', {
+            type: 'button',
+            class: 'chip sp-host-chip',
+            'data-sp-host': hr.id,
+            onclick: () => {
+              const cur = latestCtx;
+              const isAllw = cur.allowedHosts.length === 0 || cur.allowedHosts.includes(hr.id);
+              if (!isAllw || hr.id === cur.targetHost) return;
+              if (draft('sp:dir').trim()) UI.drafts.delete('sp:dir');
+              UI.drafts.set('sp:host', hr.id);
+              UI.drafts.set('sp:hostManual', '1');
+              UI.spawnMissingDir = null;
+              UI.spawnErr = '';
+              loadModels(hr.id);
+              loadTmuxSessions(hr.id);
+              refreshSpawnModalInPlace();
+            },
+          }, dot, nameEl, rttEl);
+          hostBtns.set(hr.id, { b, dot, nameEl, rttEl });
+          return b;
+        }));
+      }
+      for (const hr of hostsList) {
+        const entry = hostBtns.get(hr.id);
+        if (!entry) continue;
+        const st = hr.status || 'online';
+        const allowed = ctx.allowedHosts.length === 0 || ctx.allowedHosts.includes(hr.id);
+        const selected = allowed && ctx.targetHost === hr.id;
+        const lat = hostLatencyInfo(hr.id, hr);
+        const rttLabel = lat.show ? fmtRtt(lat.rttMs) : '';
+        const syncLabel = hr.id !== 'local' && st !== 'offline' && isFin(hr.sync_ms) && hr.sync_ms >= 0
+          ? L(`同步 ${fmtRtt(hr.sync_ms)}`, `Sync ${fmtRtt(hr.sync_ms)}`)
+          : '';
+        const autoSuspHint = hr.auto_suspend_idle_mins > 0
+          ? L(`闲置 ${hr.auto_suspend_idle_mins}m 自动休眠`, `Auto-suspend ${hr.auto_suspend_idle_mins}m idle`)
+          : '';
+        const disallowedTip = !allowed
+          ? L(`禁用: [agents.${ctx.agent}].allowed_hosts`, `Disabled by [agents.${ctx.agent}].allowed_hosts`)
+          : '';
+        const tip = [`${hostDisplayName(hr.id)} (${hr.id})`, hostStatusLabel(st), lat.title || rttLabel, syncLabel, autoSuspHint, disallowedTip].filter(Boolean).join(' · ');
+        const wantCls = `chip sp-host-chip${selected ? ' on' : ''}${!allowed ? ' is-disallowed' : ''}${st === 'offline' ? ' is-offline' : st === 'degraded' ? ' is-degraded' : ''}`;
+        if (entry.b.className !== wantCls) entry.b.className = wantCls;
+        entry.b.disabled = !allowed;
+        if (entry.b.title !== tip) entry.b.title = tip;
+        const wantDot = `dot dot-${st}`;
+        if (entry.dot.className !== wantDot) entry.dot.className = wantDot;
+        const disp = hostDisplayName(hr.id);
+        if (entry.nameEl.textContent !== disp) entry.nameEl.textContent = disp;
+        const badgeText = st === 'offline' ? L('离线', 'Offline') : (rttLabel || (st === 'degraded' ? L('降级', 'Degraded') : ''));
+        entry.rttEl.classList.toggle('ws-hidden', !badgeText);
+        if (badgeText && entry.rttEl.textContent !== badgeText) entry.rttEl.textContent = badgeText;
+      }
+
+      const warnKey = `${lang}|${ctx.targetHost}|${ctx.targetOffline ? 1 : 0}|${ctx.targetDegraded ? 1 : 0}|${ctx.targetHostRec?.error || ''}|${UI.busy.has(`probe-host:${ctx.targetHost}`) ? 1 : 0}`;
+      if (sigs.hostWarn !== warnKey) {
+        sigs.hostWarn = warnKey;
+        const warnNodes = [];
+        if (ctx.targetOffline) {
+          warnNodes.push(h('div', { class: 'callout err sp-host-warn' },
+            h('span', { class: 'grow' }, L(
+              `主机「${hostDisplayName(ctx.targetHost)}」当前离线${ctx.targetHostRec?.error ? `（${ctx.targetHostRec.error}）` : ''}，请先重连后再新建会话。`,
+              `Host "${hostDisplayName(ctx.targetHost)}" is offline${ctx.targetHostRec?.error ? ` (${ctx.targetHostRec.error})` : ''} — reconnect before creating a session.`,
+            )),
+            btn(L('重连', 'Retry'), {
+              cls: 'xs',
+              busyKey: `probe-host:${ctx.targetHost}`,
+              onclick: async () => {
+                const r = await probeHostApi(ctx.targetHost);
+                if (r && r.status !== 'offline') loadTmuxSessions(ctx.targetHost);
+              },
+            })));
+        } else if (ctx.targetDegraded) {
+          warnNodes.push(h('div', { class: 'callout warn sp-host-warn' },
+            h('span', { class: 'grow' }, L(
+              `主机「${hostDisplayName(ctx.targetHost)}」连接降级${ctx.targetHostRec?.error ? `（${ctx.targetHostRec.error}）` : ''}，新建会话可能较慢。`,
+              `Host "${hostDisplayName(ctx.targetHost)}" is degraded${ctx.targetHostRec?.error ? ` (${ctx.targetHostRec.error})` : ''} — spawning may take longer.`,
+            )),
+            btn(L('重连', 'Retry'), {
+              cls: 'xs',
+              busyKey: `probe-host:${ctx.targetHost}`,
+              onclick: async () => {
+                const r = await probeHostApi(ctx.targetHost);
+                if (r && r.status !== 'offline') loadTmuxSessions(ctx.targetHost);
+              },
+            })));
+        }
+        hostWarnSlot.classList.toggle('ws-hidden', warnNodes.length === 0);
+        hostWarnSlot.replaceChildren(...warnNodes);
+      }
+    }
+
+    // 2. Agent chips — persistent button nodes so single click NEVER gets dropped!
+    const agents = allSpawnableAgents();
+    const agentsIds = `${lang}|${agents.map((a) => `${a}:${customAgentSpec(a)?.display_name || ''}:${customAgentSpec(a)?.bin || ''}`).join(',')}`;
+    if (sigs.agentsIds !== agentsIds) {
+      sigs.agentsIds = agentsIds;
+      agentBtns = new Map();
+      agentChipsWrap.replaceChildren(...agents.map((a) => {
+        const cSpec = customAgentSpec(a);
+        const b = h('button', {
+          type: 'button',
+          class: 'chip',
+          title: cSpec ? `${cSpec.display_name || a} (${cSpec.bin || a})` : undefined,
+          onclick: () => {
+            const c = latestCtx;
+            if (draft('sp:agent', c.agent) === a) return;
+            const prevHost = c.targetHost;
+            UI.drafts.set('sp:agent', a);
+            if (UI.drafts.get('sp:hostManual') === '1' && !isHostAllowedForAgent(a, prevHost)) {
+              UI.drafts.delete('sp:hostManual');
+            }
+            const nextHost = resolveSpawnTargetHost(a);
+            UI.drafts.set('sp:host', nextHost);
+            hydrateSpawnAgent(a, loadSpawnPrefs(), nextHost);
+            const nextModel = UI.drafts.get(`sp:modelSel:${a}`);
+            const nextEff = UI.drafts.get(`sp:effort:${a}`);
+            const nextSpeed = a === 'codex' ? UI.drafts.get(`sp:speed:${a}`) : undefined;
+            persistCurrent(a, nextModel, nextEff, nextSpeed);
+            if (nextHost !== prevHost) {
+              if (draft('sp:dir').trim()) UI.drafts.delete('sp:dir');
+              UI.spawnMissingDir = null;
+              UI.spawnErr = '';
+              if (!S.modelsByHost.has(nextHost)) loadModels(nextHost);
+              if (!S.tmuxSessionsByHost.has(nextHost)) loadTmuxSessions(nextHost);
+            }
+            refreshSpawnModalInPlace();
+          },
+        }, cSpec?.display_name || a);
+        agentBtns.set(a, b);
+        return b;
+      }));
+    }
+    for (const [a, b] of agentBtns.entries()) {
+      b.classList.toggle('on', ctx.agent === a);
+    }
+
+    // 3. Model & Effort selects (skip overwriting if currently opened by user).
+    const modelOpts = [...ctx.mInfo.models.map((m) => [m.id, m.label]), ['__custom__', L('自定义模型…', 'Custom model…')]];
+    const effortOpts = ctx.fixedEffort ? [['', L('固定配置', 'Fixed')]] : ctx.effs.map((e) => [e, effortLabel(e)]);
+    if (document.activeElement !== modelSel) syncSelectOptionsInPlace(modelSel, modelOpts, ctx.curSel);
+    customModelInp.classList.toggle('ws-hidden', ctx.curSel !== '__custom__');
+    effortSel.disabled = ctx.fixedEffort;
+    if (document.activeElement !== effortSel) syncSelectOptionsInPlace(effortSel, effortOpts, ctx.fixedEffort ? '' : ctx.curEff);
+
+    // 4. Codex speed panel slot.
+    const speedKeySig = ctx.agent === 'codex'
+      ? `${lang}|${ctx.curSel}|${ctx.curEff}|${ctx.curSpeed}|${ctx.speedTiers.join(',')}|${ctx.mInfo.models.length}`
+      : 'none';
+    if (sigs.speed !== speedKeySig) {
+      sigs.speed = speedKeySig;
+      if (ctx.agent !== 'codex') {
+        speedSlot.classList.add('ws-hidden');
+        speedSlot.replaceChildren();
+      } else {
+        speedSlot.classList.remove('ws-hidden');
+        const speedOpts = [
+          ['default', L('标准速度 (Default)', 'Standard (Default)')],
+          ...(ctx.speedTiers.includes('fast') ? [['fast', L('Fast · 快速 (/fast · 2x)', 'Fast · Priority (/fast · 2x)')]] : []),
+          ...(ctx.speedTiers.includes('ultrafast') ? [['ultrafast', L('Ultrafast · 极速 (/ultrafast)', 'Ultrafast (/ultrafast)')]] : []),
+        ];
+        const speedSelect = selectField(ctx.speedKey, speedOpts, ctx.curSpeed, { class: 'inp', style: 'width:100%' });
+        speedSelect.addEventListener('change', () => {
+          persistCurrent('codex', ctx.curSel, ctx.curEff, speedSelect.value);
+          refreshSpawnModalInPlace();
+        });
+        const ultrafastModel = (ctx.mInfo.models || []).find((m) => Array.isArray(m.speed_tiers) && m.speed_tiers.includes('ultrafast'));
+        const canPresetUltrafast = Boolean(ultrafastModel || ctx.speedTiers.includes('ultrafast'));
+        const applyUltrafastPreset = () => {
+          const targetModel = ctx.speedTiers.includes('ultrafast') ? ctx.curSel : (ultrafastModel?.id || ctx.curSel);
+          const nextEffs = effortsForModel(ctx.mInfo, targetModel);
+          let nextEff = ctx.curEff;
+          if (!nextEffs.includes(nextEff)) nextEff = nextEffs.includes(ctx.mInfo.default_effort) ? ctx.mInfo.default_effort : (nextEffs[0] || '');
+          UI.drafts.set(ctx.selKey, targetModel);
+          UI.drafts.set(ctx.effKey, nextEff);
+          UI.drafts.set(ctx.speedKey, 'ultrafast');
+          persistCurrent('codex', targetModel, nextEff, 'ultrafast');
+          refreshSpawnModalInPlace();
+        };
+        const applyUltraFastPreset = () => {
+          const ultraModel = ctx.speedTiers.includes('fast') && effortsForModel(ctx.mInfo, ctx.curSel).includes('ultra')
+            ? ctx.curSel
+            : ((ctx.mInfo.models || []).find((m) => Array.isArray(m.efforts) && m.efforts.includes('ultra') && Array.isArray(m.speed_tiers) && m.speed_tiers.includes('fast'))?.id || ctx.curSel);
+          const nextEffs = effortsForModel(ctx.mInfo, ultraModel);
+          const nextEff = nextEffs.includes('ultra') ? 'ultra' : (nextEffs[nextEffs.length - 1] || '');
+          const nextTiers = speedTiersForModel(ctx.mInfo, ultraModel);
+          const nextTier = nextTiers.includes('fast') ? 'fast' : 'default';
+          UI.drafts.set(ctx.selKey, ultraModel);
+          UI.drafts.set(ctx.effKey, nextEff);
+          UI.drafts.set(ctx.speedKey, nextTier);
+          persistCurrent('codex', ultraModel, nextEff, nextTier);
+          refreshSpawnModalInPlace();
+        };
+        const isUltrafastActive = ctx.curSpeed === 'ultrafast';
+        const isUltraFastActive = ctx.curEff === 'ultra' && ctx.curSpeed === 'fast';
+        speedSlot.replaceChildren(h('div', { class: 'opt-panel', style: 'margin-top:2px' },
+          h('div', { class: 'opt-grid', style: 'align-items:end' },
+            h('div', { class: 'stack-xs' },
+              h('label', { class: 'lbl', style: 'margin:0' }, L('服务速度档位（Codex service_tier）', 'Speed Tier (Codex service_tier)')),
+              speedSelect),
+            h('div', { class: 'stack-xs' },
+              h('label', { class: 'lbl', style: 'margin:0' }, L('快捷性能预设', 'Quick Presets')),
+              h('div', { class: 'chips' },
+                canPresetUltrafast ? h('button', {
+                  type: 'button',
+                  class: `chip${isUltrafastActive ? ' on' : ''}`,
+                  'data-sp-preset': 'ultrafast',
+                  title: L('最低延迟极速模式：等价于 /ultrafast（gpt-6.2-sol 支持）', 'Lowest-latency mode: equivalent to /ultrafast (gpt-6.2-sol)'),
+                  onclick: applyUltrafastPreset,
+                }, L('/ultrafast 极速', '/ultrafast')) : null,
+                h('button', {
+                  type: 'button',
+                  class: `chip${isUltraFastActive ? ' on' : ''}`,
+                  'data-sp-preset': 'ultra-fast',
+                  title: L('Ultra 最高思考强度 + Fast 2x 加速（比 Ultrafast 慢但推理更深）', 'Ultra reasoning effort + Fast 2x tier (deeper reasoning than Ultrafast)'),
+                  onclick: applyUltraFastPreset,
+                }, 'Ultra + Fast')))),
+          h('div', { class: 'muted', style: 'font-size:11.5px;line-height:1.45' },
+            L('/ultrafast 延迟最低（当前仅 GPT-6.2-Sol 支持）；Ultra + Fast 将思考强度设为 ultra 并开启 /fast 2x 加速。',
+              '/ultrafast minimizes latency (GPT-6.2-Sol); Ultra + Fast pairs ultra effort with /fast 2x priority speed.'))));
+      }
+    }
+
+    // 5. Workspace & Sync slot (replaces datalist trap with full-list <select> + custom input & smart auto-match).
+    const isSyncedWsMode = ctx.syncCapable && ctx.syncMode === 'sync';
+    const curSyncDir = draft('sp:syncLocalDir').trim();
+    const curWsGrp = draft('sp:wsGroup') || ctx.localDefaultGroup || DEFAULT_TMUX_SESSION;
+    const missingSig = UI.spawnMissingDir ? `${UI.spawnMissingDir.hostId}:${UI.spawnMissingDir.path}` : '';
+    const wsKeySig = [
+      lang,
+      ctx.hasMultiHosts ? 1 : 0,
+      ctx.targetHost,
+      ctx.syncCapable ? 1 : 0,
+      ctx.syncMode,
+      S.sync?.available ? 1 : 0,
+      S.sync?.version || '',
+      UI.drafts.get('sp:createDir') === '1' ? 1 : 0,
+      curSyncDir,
+      curWsGrp,
+      ctx.localProjects.slice(0, 6).join(','),
+      ctx.localGroups.join(','),
+      missingSig,
+      UI.spawnErr || '',
+      UI.busy.has('spawn-sess') ? 1 : 0,
+      ctx.targetOffline ? 1 : 0,
+    ].join('|');
+
+    const sessPlaceholder = ctx.loadingSessions
+      ? L('正在获取远端 tmux 会话…', 'Loading remote tmux sessions…')
+      : L(`默认 ${DEFAULT_TMUX_SESSION}（自动创建）`, `Default: ${DEFAULT_TMUX_SESSION} (auto-created)`);
+
+    if (sigs.ws !== wsKeySig) {
+      sigs.ws = wsKeySig;
+      const dirLabel = ctx.hasMultiHosts
+        ? L(`工作目录（${hostDisplayName(ctx.targetHost)}，留空默认 ~/.agent_session）`, `Working directory (${hostDisplayName(ctx.targetHost)}; defaults to ~/.agent_session)`)
+        : L('工作目录（留空默认 ~/.agent_session）', 'Working directory (defaults to ~/.agent_session)');
+      const dirPlaceholder = ctx.hasMultiHosts
+        ? L(`默认 ${hostDisplayName(ctx.targetHost)} 上的 ~/.agent_session`, `Defaults to ~/.agent_session on ${hostDisplayName(ctx.targetHost)}`)
+        : L('留空默认 ~/.agent_session', 'Defaults to ~/.agent_session');
+      const dirInp = field('sp:dir', { class: 'inp mono', list: dlId, placeholder: dirPlaceholder, autocomplete: 'off' }, '');
+      dirInp.addEventListener('input', () => {
+        if (UI.spawnMissingDir || UI.spawnErr) {
           UI.spawnMissingDir = null;
           UI.spawnErr = '';
-          loadTmuxSessions(hr.id);
-          APP.rerender();
-        },
-      },
-      h('i', { class: `dot dot-${st}` }),
-      h('span', null, hostDisplayName(hr.id)),
-      rttLabel ? span('sp-host-rtt tabular', rttLabel) : null,
-      st === 'offline' ? span('sp-host-rtt', L('离线', 'Offline')) : null,
-      st === 'degraded' && !rttLabel ? span('sp-host-rtt', L('降级', 'Degraded')) : null);
-    })),
-    targetOffline ? h('div', { class: 'callout err sp-host-warn' },
-      h('span', { class: 'grow' }, L(
-        `主机「${hostDisplayName(targetHost)}」当前离线${targetHostRec?.error ? `（${targetHostRec.error}）` : ''}，请先重连后再新建会话。`,
-        `Host "${hostDisplayName(targetHost)}" is offline${targetHostRec?.error ? ` (${targetHostRec.error})` : ''} — reconnect before creating a session.`,
-      )),
-      btn(L('重连', 'Retry'), {
-        cls: 'xs',
-        busyKey: `probe-host:${targetHost}`,
-        onclick: async () => {
-          const r = await probeHostApi(targetHost);
-          if (r && r.status !== 'offline') loadTmuxSessions(targetHost);
-        },
-      })) : null,
-    targetDegraded ? h('div', { class: 'callout warn sp-host-warn' },
-      h('span', { class: 'grow' }, L(
-        `主机「${hostDisplayName(targetHost)}」连接降级${targetHostRec?.error ? `（${targetHostRec.error}）` : ''}，新建会话可能较慢。`,
-        `Host "${hostDisplayName(targetHost)}" is degraded${targetHostRec?.error ? ` (${targetHostRec.error})` : ''} — spawning may take longer.`,
-      )),
-      btn(L('重连', 'Retry'), {
-        cls: 'xs',
-        busyKey: `probe-host:${targetHost}`,
-        onclick: async () => {
-          const r = await probeHostApi(targetHost);
-          if (r && r.status !== 'offline') loadTmuxSessions(targetHost);
-        },
-      })) : null) : null;
-  const dirLabel = hasMultiHosts
-    ? L(`工作目录（${hostDisplayName(targetHost)}，留空默认 ~/.agent_session）`, `Working directory (${hostDisplayName(targetHost)}; defaults to ~/.agent_session)`)
-    : L('工作目录（留空默认 ~/.agent_session）', 'Working directory (defaults to ~/.agent_session)');
-  const dirPlaceholder = L('留空默认 ~/.agent_session', 'Defaults to ~/.agent_session');
-  const sessPlaceholder = loadingSessions
-    ? L('正在获取远端 tmux 会话…', 'Loading remote tmux sessions…')
-    : L('默认 agent-session（自动创建）', 'Default: agent-session (auto-created)');
-  const dirInp = field('sp:dir', { class: 'inp mono', list: dlId, placeholder: dirPlaceholder, autocomplete: 'off' }, curDir);
-  dirInp.addEventListener('input', () => {
-    if (UI.spawnMissingDir || UI.spawnErr) {
-      UI.spawnMissingDir = null;
-      UI.spawnErr = '';
-      APP.rerender();
+          refreshSpawnModalInPlace();
+        }
+      });
+      const autoCreateDir = UI.drafts.get('sp:createDir') === '1';
+      const createDirChk = h('label', { class: 'sp-create-dir-opt' },
+        h('input', {
+          type: 'checkbox',
+          checked: autoCreateDir,
+          onchange: (e) => {
+            if (e.target.checked) UI.drafts.set('sp:createDir', '1');
+            else UI.drafts.delete('sp:createDir');
+            UI.spawnMissingDir = null;
+            UI.spawnErr = '';
+            refreshSpawnModalInPlace();
+          },
+        }),
+        L('目录不存在时自动创建', 'Auto-create directory if missing'));
+      const missingDirBanner = UI.spawnMissingDir
+        ? h('div', { class: 'callout warn sp-missing-dir' },
+          h('div', { class: 'sp-missing-dir-body' },
+            h('div', null, L(
+              `工作目录尚不存在${UI.spawnMissingDir.hostId !== 'local' ? `（${hostDisplayName(UI.spawnMissingDir.hostId)}）` : ''}：`,
+              `Working directory does not exist${UI.spawnMissingDir.hostId !== 'local' ? ` (on ${hostDisplayName(UI.spawnMissingDir.hostId)})` : ''}:`,
+            )),
+            h('code', null, UI.spawnMissingDir.path)),
+          btn(L('创建目录并启动', 'Create & Launch'), {
+            cls: 'sm primary',
+            busyKey: 'spawn-sess',
+            disabled: ctx.targetOffline,
+            onclick: () => create(true),
+          }))
+        : null;
+      const spawnErrBanner = UI.spawnErr
+        ? h('div', { class: 'callout err', style: 'margin-top:8px;padding:9px 12px;font-size:12.5px' },
+          h('span', { style: 'word-break:break-word' }, UI.spawnErr))
+        : null;
+
+      const buildSessInputBlock = (lblText) => h('div', null,
+        h('label', { class: 'lbl', title: L(`在 ${hostDisplayName(ctx.targetHost)} 上运行的 tmux 会话名`, `tmux session name on ${hostDisplayName(ctx.targetHost)}`) }, lblText),
+        field('sp:session', { class: 'inp mono', list: sessDlId, placeholder: sessPlaceholder, autocomplete: 'off' }));
+
+      if (ctx.syncCapable) {
+        const mutagenReady = S.sync?.available === true;
+        const switchSyncMode = (nextMode) => {
+          if (ctx.syncMode === nextMode) return;
+          UI.drafts.set('sp:syncMode', nextMode);
+          if (nextMode === 'sync') {
+            UI.drafts.delete('sp:dir');
+            if (!draft('sp:syncLocalDir').trim() && ctx.localDefaultProject) {
+              UI.drafts.set('sp:syncLocalDir', ctx.localDefaultProject);
+              if (UI.drafts.get('sp:wsGroupManual') !== '1') {
+                const matchedGrp = ctx.localProjectGroupMap.get(ctx.localDefaultProject);
+                if (matchedGrp) UI.drafts.set('sp:wsGroup', matchedGrp);
+              }
+            }
+          } else {
+            UI.drafts.delete('sp:syncLocalDir');
+          }
+          UI.spawnMissingDir = null;
+          UI.spawnErr = '';
+          refreshSpawnModalInPlace();
+        };
+        const bindLocalProject = (dirPath) => {
+          UI.drafts.set('sp:syncMode', 'sync');
+          UI.drafts.set('sp:syncLocalDir', dirPath);
+          if (!draft('sp:dir').trim()) UI.drafts.delete('sp:dir');
+          if (UI.drafts.get('sp:wsGroupManual') !== '1') {
+            const matchedGrp = ctx.localProjectGroupMap.get(dirPath) || ctx.localDefaultGroup || DEFAULT_TMUX_SESSION;
+            UI.drafts.set('sp:wsGroup', matchedGrp);
+          }
+          UI.spawnMissingDir = null;
+          UI.spawnErr = '';
+          refreshSpawnModalInPlace();
+        };
+        const syncLocalInp = field('sp:syncLocalDir', {
+          class: 'inp mono',
+          list: localDlId,
+          placeholder: L(`选择或输入本机（${hostDisplayName('local')}）工作区路径…`, `Pick or enter a workspace path on ${hostDisplayName('local')}…`),
+          autocomplete: 'off',
+        });
+        syncLocalInp.addEventListener('input', () => {
+          const val = syncLocalInp.value.trim();
+          const matchedGrp = val ? ctx.localProjectGroupMap.get(val) : '';
+          if (matchedGrp && UI.drafts.get('sp:wsGroupManual') !== '1' && UI.drafts.get('sp:wsGroup') !== matchedGrp) {
+            UI.drafts.set('sp:wsGroup', matchedGrp);
+            const gSel = workspaceSlot.querySelector('.sp-ws-group-sel');
+            if (gSel) gSel.value = matchedGrp;
+          }
+          if (UI.spawnErr) {
+            UI.spawnErr = '';
+            refreshSpawnModalInPlace();
+          }
+        });
+        const quickLocalChips = ctx.localProjects.slice(0, 6);
+        const wsGroupOpts = [
+          ...ctx.localGroups.map((g) => [g, g]),
+          ['__custom__', L('＋ 新建分组…', '+ New group…')],
+        ];
+        const wsGrpSel = selectField('sp:wsGroup', wsGroupOpts, curWsGrp, { class: 'inp sp-ws-group-sel', style: 'width:100%' });
+        wsGrpSel.addEventListener('change', () => {
+          UI.drafts.set('sp:wsGroupManual', '1');
+          refreshSpawnModalInPlace();
+        });
+        const customWsGrpInp = curWsGrp === '__custom__'
+          ? field('sp:wsGroupCustom', { class: 'inp sm mono', style: 'margin-top:6px', placeholder: L('输入新的侧边栏分组名…', 'Enter new sidebar group name…'), autocomplete: 'off' })
+          : null;
+
+        workspaceSlot.replaceChildren(h('div', { class: 'sp-ws-panel stack-xs' },
+          h('div', { class: 'sp-ws-head' },
+            h('label', { class: 'lbl', style: 'margin:0' }, L('工作区位置', 'Workspace Location')),
+            mutagenReady
+              ? span('tag soft-synced', `Mutagen ${S.sync?.version || 'ready'}`)
+              : span('tag soft-warn', L('需安装 Mutagen', 'Mutagen missing'))),
+          h('div', { class: 'chips' },
+            h('button', {
+              type: 'button',
+              class: `chip${!isSyncedWsMode ? ' on' : ''}`,
+              'data-sp-wsmode': 'native',
+              onclick: () => switchSyncMode('native'),
+            }, L(`使用 ${hostDisplayName(ctx.targetHost)} 目录`, `Use ${hostDisplayName(ctx.targetHost)} dir`)),
+            h('button', {
+              type: 'button',
+              class: `chip${isSyncedWsMode ? ' on' : ''}`,
+              'data-sp-wsmode': 'sync',
+              title: L('将本机工程实时双向同步到远端镜像目录，Agent 原生读写且侧边栏按本机工作区归组', 'Bidirectionally sync a local project to remote mirror dir; Agent edits natively and groups under local workspace'),
+              onclick: () => switchSyncMode('sync'),
+            }, L(`绑定 ${hostDisplayName('local')} 工作区（双向同步）`, `Sync ${hostDisplayName('local')} Workspace`))),
+          isSyncedWsMode
+            ? h('div', { class: 'stack-xs', style: 'margin-top:4px' },
+              !mutagenReady ? h('div', { class: 'callout warn', style: 'padding:8px 10px;font-size:12px' },
+                L('未检测到本地 mutagen 命令。请在本机执行 ', 'Mutagen CLI not found on Hub. Run '),
+                h('code', null, 'brew install mutagen-io/mutagen/mutagen'),
+                L(' 后即可自动双向同步。', ' to enable automatic bidirectional sync.')) : null,
+              h('div', null,
+                h('label', { class: 'lbl' }, L(`本机工作区目录（${hostDisplayName('local')}）`, `Local Workspace Directory (${hostDisplayName('local')})`)),
+                syncLocalInp,
+                quickLocalChips.length ? h('div', { class: 'chips sp-ws-quick', style: 'margin-top:6px' }, quickLocalChips.map((p) => {
+                  const isPicked = curSyncDir === p;
+                  const gHint = ctx.localProjectGroupMap.get(p);
+                  return h('button', {
+                    type: 'button',
+                    class: `chip sm${isPicked ? ' on' : ''}`,
+                    title: gHint ? `${p} (${gHint})` : p,
+                    onclick: () => bindLocalProject(p),
+                  }, baseFolderName(p) || p);
+                })) : null),
+              h('div', { class: 'opt-grid', style: 'margin-top:4px;align-items:start' },
+                h('div', null,
+                  h('label', { class: 'lbl', title: L(`将此远端会话归组在「${hostDisplayName('local')}」侧边栏的哪个分组下`, `Group this remote session under which group on ${hostDisplayName('local')}`) }, L(`归属分组（${hostDisplayName('local')}）`, `Group (${hostDisplayName('local')})`)),
+                  wsGrpSel,
+                  customWsGrpInp),
+                buildSessInputBlock(L('远端 tmux 会话（选填）', 'Remote tmux Session (opt)'))),
+              h('div', { class: 'sp-ws-note muted' },
+                L(
+                  `默认自动同步到 ${hostDisplayName(ctx.targetHost)} 的 ~/.starfane/synced/<项目>-<哈希>，启动前先行同步首轮文件；会话卡片将归组在「${hostDisplayName('local')}」并标注 ⚡ ${hostDisplayName(ctx.targetHost)}。`,
+                  `Auto-syncs into ~/.starfane/synced/<project>-<hash> on ${hostDisplayName(ctx.targetHost)} with initial pre-sync before launch, and groups under ${hostDisplayName('local')} with a ⚡ ${hostDisplayName(ctx.targetHost)} badge.`,
+                )),
+              h('details', { class: 'sp-ws-adv' },
+                h('summary', null, L('高级：指定远端镜像路径（通常留空自动生成）', 'Advanced: custom remote mirror path (leave blank to auto-derive)')),
+                h('div', { style: 'margin-top:6px' }, dirInp)),
+              spawnErrBanner)
+            : h('div', null,
+              h('label', { class: 'lbl' }, dirLabel),
+              dirInp,
+              createDirChk,
+              missingDirBanner,
+              spawnErrBanner)));
+      } else {
+        workspaceSlot.replaceChildren(h('div', null,
+          h('label', { class: 'lbl' }, dirLabel),
+          dirInp,
+          createDirChk,
+          missingDirBanner,
+          spawnErrBanner));
+      }
+
+      // 6. Tmux Window & (when native mode) Session input row.
+      const tmuxNameBlock = h('div', null,
+        h('label', { class: 'lbl' }, L('tmux 窗口名（Window，选填）', 'tmux Window (optional)')),
+        field('sp:name', { class: 'inp mono', placeholder: L(`留空顺延命名（如 ${ctx.agent}-1）`, `Auto-numbered if blank (e.g. ${ctx.agent}-1)`), autocomplete: 'off' }));
+      if (isSyncedWsMode) {
+        tmuxSlot.replaceChildren(tmuxNameBlock);
+      } else {
+        tmuxSlot.replaceChildren(h('div', { class: 'opt-grid', style: 'align-items:start' },
+          buildSessInputBlock(L('tmux 会话（Session，选填）', 'tmux Session (optional)')),
+          tmuxNameBlock));
+      }
+    } else {
+      // Even without rebuilding workspaceSlot, sync placeholders if loadingSessions/agent changed.
+      const sessInp = root.querySelector('[data-draft="sp:session"]');
+      if (sessInp && sessInp.placeholder !== sessPlaceholder) sessInp.placeholder = sessPlaceholder;
+      const nameInp = tmuxSlot.querySelector('[data-draft="sp:name"]');
+      if (nameInp) nameInp.placeholder = L(`留空顺延命名（如 ${ctx.agent}-1）`, `Auto-numbered if blank (e.g. ${ctx.agent}-1)`);
     }
-  });
-  const autoCreateDir = UI.drafts.get('sp:createDir') === '1';
-  const createDirChk = h('label', { class: 'sp-create-dir-opt' },
-    h('input', {
-      type: 'checkbox',
-      checked: autoCreateDir,
-      onchange: (e) => {
-        if (e.target.checked) UI.drafts.set('sp:createDir', '1');
-        else UI.drafts.delete('sp:createDir');
-        UI.spawnMissingDir = null;
-        UI.spawnErr = '';
-        APP.rerender();
-      },
-    }),
-    L('目录不存在时自动创建', 'Auto-create directory if missing'));
-  const missingDirBanner = UI.spawnMissingDir
-    ? h('div', { class: 'callout warn sp-missing-dir' },
-      h('div', { class: 'sp-missing-dir-body' },
-        h('div', null, L(
-          `工作目录尚不存在${UI.spawnMissingDir.hostId !== 'local' ? `（${hostDisplayName(UI.spawnMissingDir.hostId)}）` : ''}：`,
-          `Working directory does not exist${UI.spawnMissingDir.hostId !== 'local' ? ` (on ${hostDisplayName(UI.spawnMissingDir.hostId)})` : ''}:`,
-        )),
-        h('code', null, UI.spawnMissingDir.path)),
-      btn(L('创建目录并启动', 'Create & Launch'), {
-        cls: 'sm primary',
-        busyKey: 'spawn-sess',
-        disabled: targetOffline,
-        onclick: () => create(true),
-      }))
-    : null;
-  const spawnErrBanner = UI.spawnErr
-    ? h('div', { class: 'callout err', style: 'margin-top:8px;padding:9px 12px;font-size:12.5px' },
-      h('span', { style: 'word-break:break-word' }, UI.spawnErr))
-    : null;
-  const showSyncInput = S.sync?.available === true && isRemote && targetHostRec?.has_ssh_target === true;
-  const syncLocalBlock = showSyncInput ? h('div', null,
-    h('label', { class: 'lbl' }, L('本地双向同步目录（Mutagen，选填）', 'Local sync directory (Mutagen, optional)')),
-    field('sp:syncLocalDir', {
-      class: 'inp mono',
-      placeholder: L('例如 /Users/you/work/repo（留空则不同步）', 'e.g. /Users/you/work/repo (leave blank to skip)'),
-      autocomplete: 'off',
-    })) : null;
-  return h('div', { class: 'modal-shell' },
-    h('div', { class: 'sheet-handle', 'aria-hidden': 'true' }),
-    h('div', { class: 'modal-head' }, h('h3', null, L('新建交互会话', 'New Interactive Session')), btn(L('关闭', 'Close'), { cls: 'ghost sm', onclick: closeModal })),
-    h('div', { class: 'modal-body stack' },
-      h('datalist', { id: dlId }, projects.map((p) => h('option', { value: p }))),
-      h('datalist', { id: sessDlId }, sessionCandidates.map((s) => h('option', { value: s }))),
-      hostSelector,
-      h('div', null,
-        h('label', { class: 'lbl' }, L('选择 Agent', 'Agent')),
-        h('div', { class: 'chips' }, allSpawnableAgents().map((a) => {
-          const cSpec = customAgentSpec(a);
-          return h('button', {
-            type: 'button',
-            class: `chip${agent === a ? ' on' : ''}`,
-            title: cSpec ? `${cSpec.display_name || a} (${cSpec.bin || a})` : undefined,
-            onclick: () => {
-              const prevHost = targetHost;
-              UI.drafts.set('sp:agent', a);
-              hydrateSpawnAgent(a);
-              const nextModel = UI.drafts.get(`sp:modelSel:${a}`);
-              const nextEff = UI.drafts.get(`sp:effort:${a}`);
-              persistCurrent(a, nextModel, nextEff);
-              if (UI.drafts.get('sp:hostManual') === '1' && !isHostAllowedForAgent(a, prevHost)) {
-                UI.drafts.delete('sp:hostManual');
-              }
-              const nextHost = resolveSpawnTargetHost(a);
-              UI.drafts.set('sp:host', nextHost);
-              if (nextHost !== prevHost) {
-                const curDirVal = draft('sp:dir').trim();
-                if (curDirVal && knownProjects(prevHost).includes(curDirVal)) {
-                  UI.drafts.delete('sp:dir');
-                }
-                UI.spawnMissingDir = null;
-                UI.spawnErr = '';
-                loadTmuxSessions(nextHost);
-              }
-              APP.rerender();
+
+    // 7. Submit button state in place.
+    const isBusy = UI.busy.has('spawn-sess');
+    submitBtnEl.textContent = isBusy
+      ? (isSyncedWsMode ? L('同步并创建…', 'Syncing & Creating…') : L('创建中…', 'Creating…'))
+      : (isSyncedWsMode ? L('同步并新建会话', 'Sync & Create Session') : L('新建交互会话', 'Create Session'));
+    submitBtnEl.classList.toggle('is-busy', isBusy);
+    submitBtnEl.disabled = Boolean(isBusy || ctx.targetOffline);
+    submitBtnEl.title = ctx.targetOffline ? L('请先重连离线主机后再新建会话', 'Reconnect the offline host before creating a session') : '';
+  };
+
+  return { root, patch };
+}
+
+function cleanupScopedSessions() {
+  const scope = UI.cleanupScope;
+  const allActive = rootSessions().filter((s) => s.state !== 'ended');
+  if (!scope || !scope.hostId) return allActive;
+  return allActive.filter((s) => hostOf(s) === scope.hostId && (scope.group == null || tmuxGroupOf(s) === scope.group));
+}
+
+function cleanupPartition(list) {
+  const autoIdle = [];
+  const allIdle = [];
+  const suspended = [];
+  let workingCount = 0;
+  let autoCount = 0;
+  for (const s of list) {
+    const isAuto = isAutoSpawnedSession(s);
+    if (isAuto) autoCount++;
+    if (s.state === 'idle' && canSuspendSession(s)) {
+      allIdle.push(s);
+      if (isAuto) autoIdle.push(s);
+    } else if (s.state === 'suspended' && canCloseSessionWindow(s)) {
+      suspended.push(s);
+    } else if (['working', 'starting', 'needs_permission', 'needs_input', 'error'].includes(s.state)) {
+      workingCount++;
+    }
+  }
+  return { autoIdle, allIdle, suspended, workingCount, autoCount };
+}
+
+function computeCleanupModalSig() {
+  const lang = getLang();
+  const scope = UI.cleanupScope;
+  const scopeKey = scope?.hostId ? `${scope.hostId}:${scope.group ?? '*'}` : 'all';
+  const allActive = rootSessions().filter((s) => s.state !== 'ended');
+  const sessSig = allActive
+    .map((s) => `${s.session_id}:${s.state}:${hostOf(s)}:${tmuxGroupOf(s)}:${isAutoSpawnedSession(s) ? 1 : 0}:${canSuspendSession(s) ? 1 : 0}:${canCloseSessionWindow(s) ? 1 : 0}`)
+    .sort()
+    .join(',');
+  return [
+    'cleanup',
+    lang,
+    scopeKey,
+    UI.cleanupConfirmClose ? 1 : 0,
+    UI.cleanupPolicyIdleMins ?? '',
+    UI.cleanupPolicyCap ?? '',
+    discoveryPolicySig(S.discoveryPolicy),
+    UI.busy.has('batch:suspend_idle') ? 1 : 0,
+    UI.busy.has('batch:close_suspended') ? 1 : 0,
+    UI.busy.has('discovery:policy') ? 1 : 0,
+    sessSig,
+  ].join('|');
+}
+
+function cleanupPolicyChipValues(presets, current) {
+  return presets.includes(current) ? presets : [...presets, current].sort((a, b) => a - b);
+}
+
+function cleanupModalBody() {
+  const pol = normalizeDiscoveryPolicy(S.discoveryPolicy);
+  const selIdle = UI.cleanupPolicyIdleMins != null ? UI.cleanupPolicyIdleMins : pol.auto_spawned_idle_suspend_mins;
+  const selCap = UI.cleanupPolicyCap != null ? UI.cleanupPolicyCap : pol.auto_spawned_max_awake_idle_per_host;
+  const scope = UI.cleanupScope;
+  const scoped = cleanupScopedSessions();
+  const { autoIdle, allIdle, suspended, workingCount, autoCount } = cleanupPartition(scoped);
+  const userIdleCount = Math.max(0, allIdle.length - autoIdle.length);
+  const suspendBusy = UI.busy.has('batch:suspend_idle');
+  const closeBusy = UI.busy.has('batch:close_suspended');
+  const policyBusy = UI.busy.has('discovery:policy');
+  const anyBusy = suspendBusy || closeBusy || policyBusy;
+
+  const hosts = sortedHosts();
+  const scopePills = [];
+  scopePills.push(h('button', {
+    type: 'button',
+    class: `chip${!scope ? ' on' : ''}`,
+    disabled: anyBusy,
+    onclick: () => { UI.cleanupScope = null; UI.cleanupConfirmClose = false; APP.schedule(); },
+  }, L('全部主机', 'All Hosts')));
+  for (const hRec of hosts) {
+    if (!hRec?.id) continue;
+    const isHostActive = Boolean(scope && scope.hostId === hRec.id && scope.group == null);
+    scopePills.push(h('button', {
+      type: 'button',
+      class: `chip${isHostActive ? ' on' : ''}`,
+      disabled: anyBusy,
+      onclick: () => { UI.cleanupScope = { hostId: hRec.id, group: null }; UI.cleanupConfirmClose = false; APP.schedule(); },
+    }, hostDisplayName(hRec.id)));
+  }
+  if (scope?.hostId && scope.group != null) {
+    scopePills.push(h('button', {
+      type: 'button',
+      class: 'chip on',
+      disabled: anyBusy,
+      onclick: () => {},
+    }, `${hostDisplayName(scope.hostId)} · ${groupDisplayName(scope.group)}`));
+  }
+
+  const statGrid = h('div', { class: 'cleanup-stats' },
+    h('div', { class: 'cleanup-stat' },
+      span('cleanup-stat-lbl', L('自动开启空闲', 'Auto-spawned idle')),
+      span('cleanup-stat-val tabular', String(autoIdle.length)),
+      span('cleanup-stat-sub', L(`自动标记 ${autoCount} 个`, `${autoCount} auto-tagged`))),
+    h('div', { class: 'cleanup-stat' },
+      span('cleanup-stat-lbl', L('全部可休眠空闲', 'Resumable idle')),
+      span('cleanup-stat-val tabular', String(allIdle.length)),
+      span('cleanup-stat-sub', userIdleCount > 0 ? L(`含 ${userIdleCount} 个手动会话`, `incl. ${userIdleCount} manual`) : L('均可安全休眠', 'All safe to suspend'))),
+    h('div', { class: 'cleanup-stat' },
+      span('cleanup-stat-lbl', L('已休眠占位', 'Suspended')),
+      span('cleanup-stat-val tabular', String(suspended.length)),
+      span('cleanup-stat-sub', L('支持原位唤醒', 'Resumable later'))),
+    h('div', { class: 'cleanup-stat' },
+      span('cleanup-stat-lbl', L('工作中 / 受保护', 'Active / protected')),
+      span('cleanup-stat-val tabular', String(workingCount)),
+      span('cleanup-stat-sub', L('批量操作绝不触及', 'Never touched'))));
+
+  const quickActions = h('div', { class: 'cleanup-section' },
+    h('div', { class: 'cleanup-sec-head' },
+      h('span', { class: 'cleanup-sec-title' }, L('一键整理当前范围', 'Quick Cleanup')),
+      span('muted', L(`${scoped.length} 个未结束会话`, `${scoped.length} active root session(s)`))),
+    h('div', { class: 'cleanup-act-row' },
+      btn(
+        suspendBusy
+          ? L('正在休眠…', 'Suspending…')
+          : L(`休眠自动空闲 (${autoIdle.length})`, `Suspend Auto Idle (${autoIdle.length})`),
+        {
+          cls: 'primary sm',
+          disabled: !autoIdle.length || anyBusy,
+          title: L('仅休眠 Agent/流水线自动开启且支持续聊的空闲会话，不触碰手动会话', 'Suspend only agent/pipeline auto-spawned idle sessions'),
+          onclick: () => batchSessionsApi('suspend_idle', autoIdle.map((s) => s.session_id)),
+        },
+      ),
+      btn(
+        L(`休眠全部空闲 (${allIdle.length})`, `Suspend All Idle (${allIdle.length})`),
+        {
+          cls: 'sm',
+          disabled: !allIdle.length || anyBusy,
+          title: L('休眠当前范围内所有可原位唤醒的空闲会话', 'Suspend all resumable idle sessions in current scope'),
+          onclick: () => batchSessionsApi('suspend_idle', allIdle.map((s) => s.session_id)),
+        },
+      ),
+      !UI.cleanupConfirmClose
+        ? btn(
+          closeBusy
+            ? L('正在清理…', 'Closing…')
+            : L(`清理已休眠占位 (${suspended.length})`, `Close Suspended (${suspended.length})`),
+          {
+            cls: 'danger sm',
+            disabled: !suspended.length || anyBusy,
+            title: L('批量关闭当前范围内已休眠会话对应的 tmux 窗口（进入二次确认）', 'Close suspended tmux windows in scope (confirmation step)'),
+            onclick: () => { UI.cleanupConfirmClose = true; APP.schedule(); },
+          },
+        )
+        : null),
+    UI.cleanupConfirmClose && suspended.length > 0
+      ? h('div', { class: 'cleanup-confirm-box stack-xs' },
+        h('div', { class: 'cleanup-confirm-title' },
+          L(`确认关闭 ${suspended.length} 个已休眠会话的 tmux 窗口？`, `Close ${suspended.length} suspended session window(s)?`)),
+        h('p', { class: 'cleanup-confirm-desc' },
+          L('仅关闭已休眠占位窗口以释放侧栏与终端标签；工作中与空闲会话不会被关闭。', 'Only closes suspended placeholder windows; working and idle sessions stay intact.')),
+        h('ul', { class: 'cleanup-preview-list' },
+          ...suspended.slice(0, 8).map((s) => h('li', null,
+            span('cleanup-preview-host', hostDisplayName(hostOf(s))),
+            span('cleanup-preview-name trunc', `${sessionLabel(s)}${isAutoSpawnedSession(s) ? ` [${L('自动', 'Auto')}]` : ''}`),
+            span('mono muted', s.tmux_target || s.pane || ''))),
+          suspended.length > 8
+            ? h('li', { class: 'muted' }, L(`…以及其余 ${suspended.length - 8} 个已休眠会话`, `…and ${suspended.length - 8} more suspended session(s)`))
+            : null),
+        h('div', { class: 'row-nowrap', style: 'justify-content:flex-end;gap:8px' },
+          btn(L('取消', 'Cancel'), {
+            cls: 'ghost sm',
+            disabled: closeBusy,
+            onclick: () => { UI.cleanupConfirmClose = false; APP.schedule(); },
+          }),
+          btn(
+            closeBusy
+              ? L('正在关闭…', 'Closing…')
+              : L(`确认关闭 ${suspended.length} 个窗口`, `Confirm Close (${suspended.length})`),
+            {
+              cls: 'danger sm',
+              disabled: closeBusy,
+              onclick: () => batchSessionsApi('close_suspended', suspended.map((s) => s.session_id)),
             },
-          }, cSpec?.display_name || a);
-        }))),
-      h('div', { class: 'opt-grid' },
-        h('div', { class: 'stack-xs' }, h('label', { class: 'lbl', style: 'margin:0' }, L('模型', 'Model')), modelSelect, customModelInp),
-        h('div', { class: 'stack-xs' }, h('label', { class: 'lbl', style: 'margin:0' }, L('思考强度', 'Effort')), effortSelect)),
-      h('div', null,
-        h('label', { class: 'lbl' }, dirLabel),
-        dirInp,
-        createDirChk,
-        missingDirBanner,
-        spawnErrBanner),
-      syncLocalBlock,
-      h('div', { class: 'opt-grid' },
-        h('div', null, h('label', { class: 'lbl' }, L('tmux 会话（Session，选填）', 'tmux Session (optional)')),
-          field('sp:session', { class: 'inp mono', list: sessDlId, placeholder: sessPlaceholder, autocomplete: 'off' })),
-        h('div', null, h('label', { class: 'lbl' }, L('tmux 窗口名（Window，选填）', 'tmux Window (optional)')),
-          field('sp:name', { class: 'inp mono', placeholder: L(`留空顺延命名（如 ${agent}-1）`, `Auto-numbered if blank (e.g. ${agent}-1)`), autocomplete: 'off' }))),
-      h('div', null, h('label', { class: 'lbl' }, L('首条消息（选填）', 'Initial prompt (optional)')),
-        attachModalAutoGrow(field('sp:prompt', { tag: 'textarea', rows: 3, class: 'inp modal-autogrow-ta', placeholder: L('留空则仅打开干净的交互式会话…', 'Leave blank to open a fresh interactive session…') })))),
+          )))
+      : null);
+
+  const idleOpts = cleanupPolicyChipValues([0, 10, 20, 30, 60], selIdle);
+  const capOpts = cleanupPolicyChipValues([0, 4, 6, 8, 12], selCap);
+  const policyDirty = selIdle !== pol.auto_spawned_idle_suspend_mins
+    || selCap !== pol.auto_spawned_max_awake_idle_per_host;
+
+  const policySection = h('div', { class: 'cleanup-section' },
+    h('div', { class: 'cleanup-sec-head' },
+      h('span', { class: 'cleanup-sec-title' }, L('自动开启会话防爆策略', 'Auto-Spawned Protection Policy')),
+      span('tag', policyDirty ? L('未保存', 'Unsaved') : L('当前生效', 'Active'))),
+    h('p', { class: 'cleanup-policy-note' },
+      L('仅作用于 Agent / 流水线自动开启的会话（卡片标记「自动」）；用户手动开启的交互会话与原生终端窗格永不受自动休眠或数量上限影响。',
+        'Applies ONLY to agent/pipeline auto-spawned sessions (marked "Auto"). User-opened interactive sessions are never auto-suspended.')),
+    h('div', { class: 'cleanup-policy-row' },
+      span('cleanup-policy-lbl', L('闲置自动休眠阈值', 'Idle auto-suspend')),
+      h('div', { class: 'chips' }, ...idleOpts.map((mins) => h('button', {
+        type: 'button',
+        class: `chip${selIdle === mins ? ' on' : ''}`,
+        disabled: anyBusy,
+        onclick: () => { UI.cleanupPolicyIdleMins = mins; APP.schedule(); },
+      }, mins === 0 ? L('关闭', 'Off') : L(`${mins} 分钟`, `${mins}m`))))),
+    h('div', { class: 'cleanup-policy-row' },
+      span('cleanup-policy-lbl', L('单机清醒空闲上限（LRU 休眠）', 'Max awake idle / host (LRU)')),
+      h('div', { class: 'chips' }, ...capOpts.map((cap) => h('button', {
+        type: 'button',
+        class: `chip${selCap === cap ? ' on' : ''}`,
+        disabled: anyBusy,
+        onclick: () => { UI.cleanupPolicyCap = cap; APP.schedule(); },
+      }, cap === 0 ? L('不限', 'Unlimited') : L(`${cap} 个`, `${cap}`))))),
+    h('div', { class: 'row', style: 'justify-content:space-between;gap:8px;margin-top:4px' },
+      span('muted', pol.global_auto_suspend_idle_mins > 0
+        ? L(`注：全局兜底闲置休眠当前为 ${pol.global_auto_suspend_idle_mins} 分钟`, `Global idle suspend fallback: ${pol.global_auto_suspend_idle_mins}m`)
+        : L('手动会话全局兜底：已关闭（永久保护）', 'Global fallback for manual sessions: Off (protected)')),
+      btn(
+        policyBusy
+          ? L('保存并巡检中…', 'Applying…')
+          : (policyDirty ? L('保存并立即执行', 'Save & Apply Now') : L('立即执行策略巡检', 'Run Policy Sweep Now')),
+        {
+          cls: policyDirty ? 'primary sm' : 'sm',
+          disabled: anyBusy,
+          onclick: () => updateDiscoveryPolicyApi({
+            auto_spawned_idle_suspend_mins: selIdle,
+            auto_spawned_max_awake_idle_per_host: selCap,
+          }),
+        },
+      )));
+
+  return h('div', { class: 'modal-shell cleanup-modal' },
+    h('div', { class: 'sheet-handle', 'aria-hidden': 'true' }),
+    h('div', { class: 'modal-head' },
+      h('h3', null, L('整理与防爆控制', 'Session Cleanup & Safeguards')),
+      btn(L('关闭', 'Close'), { cls: 'ghost sm', onclick: closeModal })),
+    h('div', { class: 'modal-body stack' },
+      h('div', { class: 'chips cleanup-scope-chips' }, ...scopePills),
+      statGrid,
+      quickActions,
+      policySection),
     h('div', { class: 'modal-foot' },
-      btn(L('取消', 'Cancel'), { cls: 'ghost', onclick: closeModal }),
-      btn(L('新建交互会话', 'Create Session'), {
-        cls: 'primary',
-        busyKey: 'spawn-sess',
-        disabled: targetOffline,
-        title: targetOffline ? L('请先重连离线主机后再新建会话', 'Reconnect the offline host before creating a session') : undefined,
-        onclick: () => create(false),
-      })));
+      btn(L('完成', 'Done'), { cls: 'sm', onclick: closeModal })));
+}
+
+function computeRewindModalSig() {
+  const lang = getLang();
+  const sid = UI.rewindSessionId || '';
+  const s = sid ? S.sessions.get(sid) : null;
+  const st = sid ? S.checkpoints.get(sid) : null;
+  const items = st?.data?.checkpoints || [];
+  const itemSig = items
+    .map((c) => `${c.id}:${c.turn_index ?? ''}:${c.has_code_snapshot ? 1 : 0}:${c.snapshot_valid ? 1 : 0}:${c.diff_from_current?.files_changed ?? ''}`)
+    .join(',');
+  return [
+    'rewind',
+    lang,
+    sid,
+    s?.state || '',
+    s?.pane || '',
+    UI.rewindTurnIndex ?? '',
+    UI.rewindCheckpointId || '',
+    UI.rewindNotifyAgent ? 1 : 0,
+    UI.rewindErr || '',
+    UI.busy.has(`rewind:${sid}`) ? 1 : 0,
+    st?.state || 'idle',
+    st?.err || '',
+    st?.data?.is_git_repo ? 1 : 0,
+    itemSig,
+  ].join('|');
+}
+
+function rewindDiffLabel(ck) {
+  if (!ck.has_code_snapshot) return L('仅对话节点', 'Conversation turn');
+  if (!ck.snapshot_valid) return L('代码快照已过期', 'Snapshot expired');
+  const d = ck.diff_from_current;
+  if (!d) return L('有代码快照', 'Code snapshot');
+  if (!d.files_changed) return L('与当前代码一致', 'Matches current code');
+  return L(
+    `较当前变动 ${d.files_changed} 文件 (+${d.insertions} / -${d.deletions})`,
+    `${d.files_changed} file(s) changed since (+${d.insertions} / -${d.deletions})`,
+  );
+}
+
+function rewindModalBody() {
+  const sid = UI.rewindSessionId || '';
+  const s = sid ? S.sessions.get(sid) : null;
+  const entry = sid ? S.checkpoints.get(sid) : null;
+  const data = entry?.data || null;
+  const loading = entry?.state === 'loading' && !data;
+  const busy = UI.busy.has(`rewind:${sid}`);
+  const items = Array.isArray(data?.checkpoints) ? data.checkpoints : [];
+  const agent = String(s?.agent || '').toLowerCase();
+  const supportsInplace = Boolean(data?.supports_inplace_rewind)
+    || agent === 'claude'
+    || agent === 'agy'
+    || agent === 'codex';
+  const inplaceKind = data?.inplace_strategy || (agent === 'codex' ? 'codex_revert' : (supportsInplace ? 'native_tui' : ''));
+  const isWorking = s?.state === 'working';
+  const isEnded = s?.state === 'ended';
+  const isSuspended = s?.state === 'suspended';
+
+  let sel = items.find((c) => UI.rewindCheckpointId && c.id === UI.rewindCheckpointId)
+    || items.find((c) => UI.rewindTurnIndex != null && c.turn_index === UI.rewindTurnIndex)
+    || items[0]
+    || null;
+  const selId = sel?.id || '';
+
+  const headActs = [];
+  headActs.push(btn(L('刷新', 'Refresh'), {
+    cls: 'xs ghost',
+    disabled: busy || entry?.state === 'loading',
+    onclick: () => loadCheckpoints(sid),
+  }));
+  headActs.push(btn(L('关闭', 'Close'), { cls: 'ghost sm', onclick: closeModal }));
+
+  const metaTags = [];
+  if (s) {
+    metaTags.push(agentTag(s.custom_agent ? { ...s, agent: 'custom' } : s.agent));
+    metaTags.push(span('tag host-pfx', hostDisplayName(hostOf(s), s)));
+  }
+  if (data?.is_git_repo && data?.repo_root) {
+    metaTags.push(span('tag soft-green', `Git · ${base(data.repo_root)}`));
+  } else if (data && !data.is_git_repo) {
+    metaTags.push(span('tag soft-amber', L('非 Git 目录', 'Non-Git dir')));
+  }
+
+  let content = null;
+  if (!s) {
+    content = emptyState(L('会话不存在', 'Session Not Found'), L('该会话可能已关闭或被清理。', 'Session may have been closed.'));
+  } else if (loading) {
+    content = skeleton(5);
+  } else if (entry?.state === 'err' && !data) {
+    content = errorBanner(L(`读取检查点失败：${entry.err}`, `Failed to load checkpoints: ${entry.err}`), L('重试', 'Retry'), () => loadCheckpoints(sid));
+  } else if (!items.length) {
+    const canQuickNativeTui = inplaceKind === 'native_tui' && s.pane && !isEnded && !isSuspended && !isWorking;
+    content = emptyState(
+      L('暂无可回溯的轮次记录', 'No Rewind Points Yet'),
+      L('发送消息后会自动记录各轮检查点与 Git 代码快照；如果会话已经在终端内有多轮对话，也可以直接唤起原生 /rewind。',
+        'Prompts sent through Starfane automatically capture Git tree snapshots and turn checkpoints.'),
+      canQuickNativeTui ? btn(L('唤起原生 /rewind 菜单', 'Open Native /rewind'), {
+        cls: 'sm primary',
+        disabled: busy,
+        onclick: () => rewindSessionApi(sid, { strategy: 'inplace', mode: 'conversation' }),
+      }) : null,
+    );
+  } else {
+    const listEl = h('div', { class: 'rewind-list', role: 'listbox', 'aria-label': L('历史检查点', 'Checkpoints') },
+      ...items.map((ck) => {
+        const isSel = ck.id === selId;
+        const isBackup = ck.kind === 'pre_rewind';
+        const hasDiff = Boolean(ck.diff_from_current?.files_changed);
+        return h('button', {
+          type: 'button',
+          class: `rewind-item${isSel ? ' is-selected' : ''}${isBackup ? ' is-backup' : ''}`,
+          disabled: busy,
+          onclick: () => {
+            UI.rewindCheckpointId = ck.id;
+            UI.rewindTurnIndex = ck.turn_index ?? null;
+            UI.rewindErr = '';
+            APP.schedule();
+          },
+        },
+        h('div', { class: 'rewind-item-top' },
+          h('span', { class: 'row-nowrap', style: 'gap:6px;min-width:0' },
+            isBackup
+              ? span('tag soft-plum', L('回溯前备份', 'Pre-rewind Backup'))
+              : span('outline-item-idx', `#${ck.turn_index ?? '?'}`),
+            ck.created_ms ? span('muted tabular', clock(ck.created_ms)) : null),
+          span(
+            `tag ${!ck.has_code_snapshot ? '' : (!ck.snapshot_valid ? 'soft-red' : (hasDiff ? 'soft-amber' : 'soft-green'))}`,
+            rewindDiffLabel(ck),
+          )),
+        h('div', { class: 'rewind-item-prompt' }, ck.prompt_preview || L('（空消息）', '(empty prompt)')));
+      }));
+
+    const filesPreview = sel?.diff_from_current?.files?.length
+      ? h('div', { class: 'rewind-files' },
+        ...sel.diff_from_current.files.map((fp) => span('tag mono', fp)))
+      : null;
+
+    const isBackup = sel?.kind === 'pre_rewind';
+    const hasCodeSnap = Boolean(sel?.has_code_snapshot && sel?.snapshot_valid);
+    const canCode = Boolean(hasCodeSnap && !isWorking);
+    const canConv = Boolean(sel && !isBackup);
+    const canInplace = Boolean(
+      supportsInplace
+      && canConv
+      && !isEnded
+      && !isWorking
+      && !(inplaceKind === 'native_tui' && isSuspended),
+    );
+    const canInplaceBoth = Boolean(canInplace && canCode);
+    const inplaceBlockedMsg = isEnded
+      ? L('当前会话已结束，无法原地回溯；可使用下方「新建延续分支」。', 'Session ended; use Branch below instead.')
+      : isWorking
+        ? L('当前会话仍在生成中，请先按 Esc 中断停止后再执行回溯。', 'Session is actively working; interrupt with Esc before rewinding.')
+        : (inplaceKind === 'native_tui' && isSuspended)
+          ? L('会话当前已休眠：请先唤醒后再执行原地 /rewind，或直接使用下方「新建延续分支」。', 'Session is suspended; wake it first for native /rewind or use Branch below.')
+          : '';
+
+    const actionBox = sel
+      ? h('div', { class: 'rewind-act-box' },
+        h('div', { class: 'rewind-act-head' },
+          span('cleanup-sec-title', isBackup
+            ? L('已选中：回溯前安全备份', 'Selected: Pre-rewind Backup')
+            : L(`已选中：第 #${sel.turn_index ?? '?'} 轮之前`, `Selected: Before Turn #${sel.turn_index ?? '?'}`)),
+          sel.tree_sha ? span('tag mono', sel.tree_sha.slice(0, 8)) : null),
+        sel.prompt_text
+          ? h('div', { class: 'rewind-sel-full' }, sel.prompt_text)
+          : null,
+        filesPreview,
+        inplaceBlockedMsg
+          ? h('div', { class: 'rewind-tier-warn' }, inplaceBlockedMsg)
+          : null,
+        supportsInplace
+          ? h('div', { class: 'rewind-tier is-primary' },
+            h('div', { class: 'rewind-tier-head' },
+              span('cleanup-sec-title', L('原地回溯（不新开窗口）', 'In-place Rewind (same window)')),
+              span('tag soft-green', L('推荐', 'Recommended'))),
+            h('div', { class: 'rewind-tier-sub' },
+              inplaceKind === 'codex_revert'
+                ? L('使用 Codex thread/revert 裁掉第 #k 轮及之后历史，按需恢复 Git 代码后在原窗恢复会话，并自动把原 Prompt 填回输入框。',
+                  'Uses Codex thread/revert to roll back history in-place, restores Git if selected, resumes in the same pane, and refills the prompt.')
+                : L('若选「同时恢复代码」，会先还原工作区 Git 代码再在原终端唤起原生 /rewind 菜单。',
+                  'Restores Git files first if selected, then opens native /rewind directly in the active pane.')),
+            !isBackup
+              ? h('div', { class: 'cleanup-act-row' },
+                btn(
+                  busy ? L('执行中…', 'Rewinding…') : L('同时回滚代码与对话（原地）', 'Restore Code & Chat (In-place)'),
+                  {
+                    cls: canInplaceBoth ? 'primary sm' : 'sm',
+                    disabled: busy || !canInplaceBoth,
+                    title: !hasCodeSnap
+                      ? L('该轮未采集到 Git 代码快照', 'No Git snapshot recorded for this turn')
+                      : L('先恢复代码快照，再在原会话中回退对话（保留前序完整记忆）', 'Restore code snapshot and rewind conversation in-place'),
+                    onclick: () => rewindSessionApi(sid, {
+                      strategy: 'inplace',
+                      mode: 'both',
+                      checkpoint_id: sel.id,
+                      turn_index: sel.turn_index,
+                    }),
+                  },
+                ),
+                btn(L('仅回退对话（原地）', 'Rewind Chat Only (In-place)'), {
+                  cls: !canInplaceBoth && canInplace ? 'primary sm' : 'sm',
+                  disabled: busy || !canInplace,
+                  title: L('保留当前工作区文件，仅原地回溯对话至该轮之前', 'Keep files and rewind conversation in-place'),
+                  onclick: () => rewindSessionApi(sid, {
+                    strategy: 'inplace',
+                    mode: 'conversation',
+                    checkpoint_id: sel.id,
+                    turn_index: sel.turn_index,
+                  }),
+                }),
+                btn(
+                  L('仅回滚代码', 'Restore Code Only'),
+                  {
+                    cls: 'sm',
+                    disabled: busy || !canCode,
+                    title: L('仅恢复工作区文件（自动保留备份），不裁减对话', 'Restore workspace files only'),
+                    onclick: () => rewindSessionApi(sid, {
+                      mode: 'code',
+                      checkpoint_id: sel.id,
+                      turn_index: sel.turn_index,
+                      notify_agent: UI.rewindNotifyAgent,
+                    }),
+                  },
+                ))
+              : h('div', { class: 'cleanup-act-row' },
+                btn(busy ? L('恢复中…', 'Restoring…') : L('恢复到此备份代码', 'Restore Backup Code'), {
+                  cls: 'primary sm',
+                  disabled: busy || !canCode,
+                  onclick: () => rewindSessionApi(sid, {
+                    mode: 'code',
+                    checkpoint_id: sel.id,
+                    turn_index: sel.turn_index,
+                    notify_agent: UI.rewindNotifyAgent,
+                  }),
+                })))
+          : h('div', { class: 'rewind-tier is-primary' },
+            h('div', { class: 'rewind-tier-head' },
+              span('cleanup-sec-title', L('工作区代码回滚', 'Workspace Code Rollback'))),
+            h('div', { class: 'cleanup-act-row' },
+              btn(
+                busy ? L('执行中…', 'Restoring…') : (isBackup ? L('恢复到此备份代码', 'Restore Backup Code') : L('仅回滚代码', 'Restore Code Only')),
+                {
+                  cls: 'primary sm',
+                  disabled: busy || !canCode,
+                  onclick: () => rewindSessionApi(sid, {
+                    mode: 'code',
+                    checkpoint_id: sel.id,
+                    turn_index: sel.turn_index,
+                    notify_agent: UI.rewindNotifyAgent,
+                  }),
+                },
+              ))),
+        hasCodeSnap && !isBackup
+          ? h('label', { class: 'rewind-notify-opt' },
+            h('input', {
+              type: 'checkbox',
+              checked: UI.rewindNotifyAgent,
+              onchange: (e) => { UI.rewindNotifyAgent = Boolean(e.target.checked); },
+            }),
+            span(null, L('仅回滚代码时，自动提示当前 Agent 重新读取修改过的文件', 'Notify awake agent after code-only restore')))
+          : null,
+        !isBackup
+          ? h('div', { class: 'rewind-tier is-secondary' },
+            h('div', { class: 'rewind-tier-head' },
+              span('cleanup-sec-title', L('新建延续分支（保留原会话）', 'Branch New Session (keep original)'))),
+            h('div', { class: 'rewind-tier-sub' },
+              L('不改动原会话：新开一个干净分支并自动注入第 #1..#(k-1) 轮前序上下文（原空闲会话会休眠保留）。',
+                'Keeps original session untouched, spawns a new branch, and injects prior turns once ready.')),
+            h('div', { class: 'cleanup-act-row' },
+              btn(L('分支对话并回滚代码', 'Branch + Restore Code'), {
+                cls: supportsInplace ? 'ghost sm' : 'primary sm',
+                disabled: busy || !canCode || !canConv,
+                onclick: () => rewindSessionApi(sid, {
+                  mode: 'both',
+                  strategy: 'handoff',
+                  checkpoint_id: sel.id,
+                  turn_index: sel.turn_index,
+                }),
+              }),
+              btn(L('仅分支对话', 'Branch Chat Only'), {
+                cls: 'ghost sm',
+                disabled: busy || !canConv,
+                onclick: () => rewindSessionApi(sid, {
+                  mode: 'conversation',
+                  strategy: 'handoff',
+                  checkpoint_id: sel.id,
+                  turn_index: sel.turn_index,
+                }),
+              })))
+          : null)
+      : null;
+
+    content = h('div', { class: 'stack-sm' },
+      data && !data.is_git_repo
+        ? h('div', { class: 'cleanup-policy-note' },
+          L('提示：当前会话工作区未检测到 Git 仓库，Starfane 将以「仅回退对话」方式回溯（代码文件保持原样）。',
+            'Note: workspace is not a Git repository; conversation rewind works normally while code restore is disabled.'))
+        : null,
+      listEl,
+      actionBox);
+  }
+
+  return h('div', { class: 'modal-shell rewind-modal' },
+    h('div', { class: 'sheet-handle', 'aria-hidden': 'true' }),
+    h('div', { class: 'modal-head' },
+      h('div', { class: 'stack-xs', style: 'gap:4px' },
+        h('h3', null, L('时空回溯 · /rewind', 'Rewind · /rewind')),
+        metaTags.length ? h('div', { class: 'row', style: 'gap:5px;flex-wrap:wrap' }, ...metaTags) : null),
+      h('div', { class: 'row-nowrap', style: 'gap:6px' }, ...headActs)),
+    h('div', { class: 'modal-body stack' },
+      UI.rewindErr ? errorBanner(UI.rewindErr) : null,
+      content),
+    h('div', { class: 'modal-foot', style: 'justify-content:space-between' },
+      span('muted', L('回滚代码前会自动保存当前工作区快照；原地回溯不新开会话窗口。',
+        'Code restores auto-save a pre-rewind backup; in-place rewind stays in the same session.')),
+      btn(L('取消', 'Close'), { cls: 'sm', disabled: busy, onclick: closeModal })));
 }
 
 function pipelineModalBody(pb) {

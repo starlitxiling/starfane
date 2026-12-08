@@ -4,6 +4,7 @@ import {
   AGENTS,
   AGENT_DISPLAY,
   LIVE_TAIL_LINES,
+  AGENT_AUTO_TMUX_SESSION,
   NON_TMUX_GROUP,
   NON_TMUX_OPEN_KEY,
   OUTLINE_COLLAPSED_KEY,
@@ -14,6 +15,7 @@ import {
   STATE_PRIO,
   TRANSCRIPT_LIMIT,
   TRANSCRIPT_PAGE_STEP,
+  parseLeadingSlashToken,
 } from './constants.js';
 import {
   $,
@@ -61,6 +63,7 @@ import {
   recoveryCancelApi,
   recoveryContinueApi,
   resumeSessionApi,
+  sendSessionKeyApi,
   sessionNeedsLiveTail,
   suspendSessionApi,
   syncStateSilent,
@@ -72,7 +75,10 @@ import {
   closeSlashMenu,
   quoteReplyToComposer,
   renderAttachBar,
+  renderComposerModeHint,
   saveComposerSelection,
+  syncComposerBackdropScroll,
+  syncComposerSlashHighlight,
   syncSlashActive,
   updateSlashFromInput,
   uploadImageFiles,
@@ -100,6 +106,7 @@ import {
   addOptimisticTurn,
   agentDisplayName,
   base,
+  clearPendingRewindHandoff,
   currentSession,
   customAgentSpec,
   draft,
@@ -109,12 +116,14 @@ import {
   sessionAgentId,
   groupDisplayName,
   hasOptimisticTurn,
+  hasPendingRewindHandoff,
   hashMessage,
   hashStr,
   hostDisplayName,
   hostLatencyInfo,
   hostOf,
   hostStatusLabel,
+  isAutoSpawnedSession,
   isRemoteHost,
   modelEffortLabel,
   muxKindOf,
@@ -128,6 +137,7 @@ import {
   rttTone,
   saveCollapsedGroups,
   saveCollapsedHosts,
+  sessionDisplayGrouping,
   sessionLabel,
   short,
   shortPaneId,
@@ -291,6 +301,41 @@ function closeCrossIcon() {
     ['path', { d: 'M4 4L12 12' }],
     ['path', { d: 'M12 4L4 12' }],
   ]);
+}
+
+function rewindHistoryIcon(size = 14) {
+  return wsSvg({
+    class: 'ws-head-ico',
+    viewBox: '0 0 20 20',
+    width: String(size),
+    height: String(size),
+    fill: 'none',
+    stroke: 'currentColor',
+    'stroke-width': '1.85',
+    'stroke-linecap': 'round',
+    'stroke-linejoin': 'round',
+    'aria-hidden': 'true',
+  }, [
+    ['path', { d: 'M3.5 9.5a6.5 6.5 0 1 1 1.9 4.6' }],
+    ['polyline', { points: '3.5 5 3.5 9.5 8 9.5' }],
+    ['polyline', { points: '10 6.8 10 10.2 12.6 11.6' }],
+  ]);
+}
+
+function buildRewindHeaderButton(s) {
+  if (!s || s.is_subagent || s.agent === 'shell') return null;
+  const sid = s.session_id;
+  return h('button', {
+    type: 'button',
+    class: 'btn sm ws-rewind-btn',
+    'data-action': 'rewind',
+    'data-sid': sid,
+    'aria-label': L('打开时空回溯 (/rewind)', 'Open Rewind Timeline (/rewind)'),
+    title: L('时空回溯 /rewind：按轮次预览改动、回滚工作区代码或回退对话上下文', 'Rewind (/rewind): preview changes per turn, restore code or rewind conversation'),
+    onclick: () => APP.openRewindModal(sid),
+  },
+  rewindHistoryIcon(14),
+  span('ws-lbl-desk', L('回溯', 'Rewind')));
 }
 
 function menuDrawerIcon() {
@@ -665,15 +710,8 @@ function collectUserPromptsCached(s) {
   for (let i = 0; i < msgs.length; i++) {
     const m = msgs[i];
     if (m.role !== 'user') continue;
+    if (isSystemWakePrompt(m)) continue;
     const preview = String(m.text || '').replace(/\s+/g, ' ').trim();
-    if (
-      preview.startsWith('[后台任务')
-      || preview.startsWith('[Swarm 通知]')
-      || /^\[来自 [^\]]+ 消息\]/.test(preview)
-      || preview.startsWith('Task id "')
-    ) {
-      continue;
-    }
     uIdx++;
     const txt = preview || L('（空消息）', '(empty message)');
     out.push({ idx: uIdx, text: txt, ts_ms: m.ts_ms || null });
@@ -1014,7 +1052,31 @@ function buildRawToolbar(pane, curMode, actualLines, pv) {
         },
       }, step === 'all' ? L('全部历史', 'All history') : L(`${step} 行`, `${step} lines`)))),
       buildGlyphTogglePill(),
-      btn(L('刷新', 'Refresh'), { cls: 'xs', onclick: () => loadPreview(pane, { mode: curMode, silent: false }) })));
+      btn(L('刷新', 'Refresh'), { cls: 'xs', onclick: () => loadPreview(pane, { mode: curMode, silent: false, force: true }) })));
+}
+
+function buildRawKeybar(s) {
+  if (!s?.pane || s.state === 'ended' || s.state === 'suspended') return null;
+  const sid = s.session_id;
+  const busy = UI.busy.has(`key:${sid}`);
+  const keys = [
+    { key: 'Up', label: '↑', title: L('上移光标 (Up)', 'Move up (Up)') },
+    { key: 'Down', label: '↓', title: L('下移光标 (Down)', 'Move down (Down)') },
+    { key: 'Tab', label: 'Tab', title: L('切换焦点 / 补全 (Tab)', 'Tab') },
+    { key: 'Space', label: 'Space', title: L('切换选项 (Space)', 'Space') },
+    { key: 'Enter', label: L('↵ 确认', '↵ Enter'), cls: 'primary xs', title: L('发送回车确认当前选中项 (Enter)', 'Send Enter to confirm') },
+    { key: 'Escape', label: 'Esc', title: L('取消 / 退出当前菜单 (Esc)', 'Cancel / Escape') },
+    { key: 'C-c', label: 'Ctrl+C', title: L('中断当前输出 (Ctrl+C)', 'Interrupt (Ctrl+C)') },
+  ];
+  return h('div', { class: 'raw-keybar', role: 'toolbar', 'aria-label': L('终端交互快捷键', 'Terminal TUI keys') },
+    span('muted raw-keybar-lbl', L('终端快捷键', 'TUI Keys')),
+    h('div', { class: 'row-nowrap', style: 'gap:6px;flex-wrap:wrap' },
+      ...keys.map((spec) => btn(spec.label, {
+        cls: spec.cls || 'xs ghost',
+        disabled: busy,
+        title: spec.title,
+        onclick: () => sendSessionKeyApi(sid, spec.key),
+      }))));
 }
 
 function buildRawOlderBar(pane, pv) {
@@ -1038,10 +1100,40 @@ function buildRawOlderBar(pane, pv) {
       })));
 }
 
+function isSystemWakePrompt(m) {
+  if (!m || m.role !== 'user') return false;
+  const preview = String(m.text || '').replace(/\s+/g, ' ').trim();
+  if (/^(?:\/[a-z0-9_-]+\s+)?starfane:\s*/i.test(preview)) {
+    return /\b(?:read_inbox|ack_handoff|submit_review|submit_triage|submit_falsifier_verdict|report_milestone)\b/i.test(preview)
+      || /(?:^|\s)(?:新消息（M-|来自\s+\S+\s+的交接（H-|请验收\b|待证伪\b|任务\s+\S+|Stage\s+\S+:)/.test(preview)
+      || /^starfane:\s*【[^】]+】/.test(preview);
+  }
+  return preview.startsWith('[后台任务')
+    || preview.startsWith('[Swarm 通知]')
+    || /^\[来自 [^\]]+ 消息\]/.test(preview)
+    || /^Task id "[a-z0-9_-]+(?:\/task-[0-9]+)?"/i.test(preview);
+}
+
 function buildHistoryBar(s, tr) {
   if (!tr || tr.state !== 'ok' || tr.source !== 'transcript') return null;
-  const shown = tr.messages?.length || 0;
-  const total = tr.totalMessages || shown;
+  const msgs = Array.isArray(tr.messages) ? tr.messages : [];
+  const wakeCount = msgs.filter(isSystemWakePrompt).length;
+  const shown = msgs.length - (UI.showSystemWakes ? 0 : wakeCount);
+  const total = tr.totalMessages || msgs.length;
+  const wakeToggleBtn = wakeCount > 0
+    ? btn(
+      UI.showSystemWakes
+        ? L(`隐藏系统唤醒 (${wakeCount})`, `Hide wakeups (${wakeCount})`)
+        : L(`已隐藏 ${wakeCount} 条系统唤醒 · 显示`, `Hidden ${wakeCount} wakeups · Show`),
+      {
+        cls: 'ghost xs',
+        onclick: () => {
+          UI.showSystemWakes = !UI.showSystemWakes;
+          APP.rerender();
+        },
+      },
+    )
+    : null;
   const pausedTag = tr.autoPollPaused
     ? span('tag soft-blue', L('自动刷新已暂停', 'Auto-refresh paused'))
     : null;
@@ -1051,19 +1143,20 @@ function buildHistoryBar(s, tr) {
       onclick: () => loadTranscript(s.session_id, { silent: false, all: Boolean(tr.explicitAll) }),
     })
     : null;
-  const compactBtn = (shown > TRANSCRIPT_LIMIT)
+  const compactBtn = (msgs.length > TRANSCRIPT_LIMIT)
     ? btn(L(`收起至最近 ${TRANSCRIPT_LIMIT} 条`, `Compact to latest ${TRANSCRIPT_LIMIT}`), {
       cls: 'ghost xs',
       onclick: () => APP.compactTranscript(s.session_id),
     })
     : null;
   if (tr.hasMore) {
-    const earlier = tr.nextBefore ?? tr.startSeq ?? Math.max(0, total - shown);
+    const earlier = tr.nextBefore ?? tr.startSeq ?? Math.max(0, total - msgs.length);
     return h('div', { class: 'history-bar' },
       h('div', { class: 'row-nowrap', style: 'gap:8px;flex-wrap:wrap' },
         span('muted tabular', L(`已显示最近 ${shown} / 共 ${total} 条对话（上方还有 ${earlier} 条）`, `Showing latest ${shown} / ${total} messages (${earlier} earlier above)`)),
         pausedTag),
       h('div', { class: 'row-nowrap', style: 'gap:6px;flex-wrap:wrap' },
+        wakeToggleBtn,
         refreshLatestBtn,
         btn(L(`加载更早 (+${Math.min(TRANSCRIPT_PAGE_STEP, earlier)})`, `Load earlier (+${Math.min(TRANSCRIPT_PAGE_STEP, earlier)})`), {
           cls: 'xs',
@@ -1077,12 +1170,16 @@ function buildHistoryBar(s, tr) {
         }),
         compactBtn));
   }
-  if (shown > 120 || (tr.explicitAll && shown > TRANSCRIPT_LIMIT) || tr.autoPollPaused) {
+  if (msgs.length > 120 || (tr.explicitAll && msgs.length > TRANSCRIPT_LIMIT) || tr.autoPollPaused || wakeCount > 0) {
+    const summaryTxt = (msgs.length > 120 || (tr.explicitAll && msgs.length > TRANSCRIPT_LIMIT) || tr.autoPollPaused)
+      ? L(`已加载全部 ${shown} 条对话`, `Showing all ${shown} messages`)
+      : L('已开启纯净阅读（系统唤醒已隐藏）', 'Clean view (system wakeups hidden)');
     return h('div', { class: 'history-bar' },
       h('div', { class: 'row-nowrap', style: 'gap:8px;flex-wrap:wrap' },
-        span('muted tabular', L(`已加载全部 ${shown} 条历史对话`, `Showing all ${shown} messages`)),
+        span('muted tabular', summaryTxt),
         pausedTag),
       h('div', { class: 'row-nowrap', style: 'gap:6px;flex-wrap:wrap' },
+        wakeToggleBtn,
         refreshLatestBtn,
         compactBtn));
   }
@@ -1219,9 +1316,14 @@ function summarizeCollapsePreview(rawText) {
 }
 
 function renderMessageCard(s, msg, absSeq, userIdx = null, hasLaterAssistantInTurn = false, ctx = null) {
-  if (msg.role === 'system') {
+  if (msg.role === 'system' || isSystemWakePrompt(msg)) {
     const sysKey = `sys:${s.session_id}:${absSeq}:${msg.ts_ms || 0}`;
-    const { tag, preview, body } = parseSystemCardText(msg.text);
+    const rawSysText = isSystemWakePrompt(msg)
+      ? String(msg.text || '').replace(/^\s*(?:\/[a-z0-9_-]+\s+)?starfane:\s*/i, '')
+      : msg.text;
+    const parsed = parseSystemCardText(rawSysText);
+    const tag = isSystemWakePrompt(msg) ? L('系统唤醒', 'System Wake') : parsed.tag;
+    const { preview, body } = parsed;
     const initiallyOpen = UI.open.has(sysKey);
     let bodyRendered = false;
     const bodyWrap = body ? h('div', { class: 'msg-sys-body' }) : null;
@@ -1344,7 +1446,7 @@ function renderMessageCard(s, msg, absSeq, userIdx = null, hasLaterAssistantInTu
         buildDelegationPill(delegation)),
     h('span', { class: 'row' }, makeQuoteBtn(), msg.ts_ms ? span('tabular dim', clock(msg.ts_ms)) : null)),
   msg.text
-    ? renderMarkdown(msg.text)
+    ? renderMarkdown(msg.text, isUser && s.agent !== 'shell' ? { slashCommand: true } : null)
     : (delegation
       ? h('div', { class: 'msg-delegation-pending' },
         h('i', { class: 'msg-delegation-dot', 'aria-hidden': 'true' }),
@@ -1377,14 +1479,22 @@ function renderTimelineCards(s, list, startSeq = 0) {
     canQuoteBase: !s.is_subagent && s.state !== 'ended',
   };
   let uIdx = 0;
-  return list.map((msg, idx) => renderMessageCard(
-    s,
-    msg,
-    startSeq + idx,
-    msg.role === 'user' ? ++uIdx : null,
-    hasLaterAssistant[idx],
-    ctx,
-  ));
+  const outCards = [];
+  for (let idx = 0; idx < list.length; idx++) {
+    const msg = list[idx];
+    const isWake = isSystemWakePrompt(msg);
+    if (isWake && !UI.showSystemWakes) continue;
+    const userIdx = (msg.role === 'user' && !isWake) ? ++uIdx : null;
+    outCards.push(renderMessageCard(
+      s,
+      msg,
+      startSeq + idx,
+      userIdx,
+      hasLaterAssistant[idx],
+      ctx,
+    ));
+  }
+  return outCards;
 }
 
 function syncChildrenMinimal(parent, desired) {
@@ -1461,7 +1571,7 @@ function renderOptimisticCard(entry) {
         h('i', { class: `msg-opt-dot${isSending ? ' is-sending' : ' is-sent'}`, 'aria-hidden': 'true' }),
         statusLabel)),
     entry.created_ms ? span('tabular dim', clock(entry.created_ms)) : null),
-  entry.text ? renderMarkdown(entry.text) : null,
+  entry.text ? renderMarkdown(entry.text, { slashCommand: true }) : null,
   atts.length ? h('div', { class: 'msg-opt-atts' }, atts.map((a) => span(
     'tag mono',
     a.token || a.title || (a.kind === 'image' ? L('图片', 'Image') : L('粘贴片段', 'Paste')),
@@ -1537,12 +1647,14 @@ function reconcileTimelineChunks(tv, s, tr) {
     canQuoteBase: !s.is_subagent && s.state !== 'ended',
   };
   const lang = getLang();
-  const cardCtxSig = `${ctx.canQuoteBase ? 1 : 0}|${sessionAgentId(s)}|${ctx.meLabel}|${lang}`;
+  const cardCtxSig = `${ctx.canQuoteBase ? 1 : 0}|${sessionAgentId(s)}|${ctx.meLabel}|${UI.showSystemWakes ? 1 : 0}|${lang}`;
   const chunkSpecs = new Map();
   const chunkOrder = [];
   let uIdx = 0;
   for (let i = 0; i < n; i++) {
     const msg = list[i];
+    const isWake = isSystemWakePrompt(msg);
+    if (isWake && !UI.showSystemWakes) continue;
     const absSeq = startSeq + i;
     const chunkId = Math.floor(absSeq / TIMELINE_CHUNK_SIZE);
     let arr = chunkSpecs.get(chunkId);
@@ -1551,7 +1663,7 @@ function reconcileTimelineChunks(tv, s, tr) {
       chunkSpecs.set(chunkId, arr);
       chunkOrder.push(chunkId);
     }
-    const userIdx = msg.role === 'user' ? ++uIdx : null;
+    const userIdx = (msg.role === 'user' && !isWake) ? ++uIdx : null;
     const hasLater = hasLaterAssistant[i];
     const effectiveHasLater = msg.role === 'assistant' && !msg.kind && hasLater;
     const cardSig = `${hashMessage(msg)}|${delegationKindOf(msg) || ''}|${effectiveHasLater ? 1 : 0}|${cardCtxSig}`;
@@ -1719,20 +1831,21 @@ export function buildOutputBody(s) {
       return {
         sig: `raw:empty:${pane}:${curPvMode}:${errSig}:${lang}`,
         sourceLabel: L('原始终端', 'Raw terminal'),
-        node: h('div', { class: 'raw-shell stack-sm' }, alertBanner, buildRawToolbar(pane, curPvMode, 0, pv), emptyState(L('终端暂无可见输出', 'No visible terminal output'), s.last_message || L('向下方输入框发送一条消息试试。', 'Try sending a message from the composer below.'))),
+        node: h('div', { class: 'raw-shell stack-sm' }, alertBanner, buildRawToolbar(pane, curPvMode, 0, pv), buildRawKeybar(s), emptyState(L('终端暂无可见输出', 'No visible terminal output'), s.last_message || L('向下方输入框发送一条消息试试。', 'Try sending a message from the composer below.'))),
       };
     }
     const cleanRaw = formatTerminalText(pv.text);
     const actualLines = cleanRaw ? cleanRaw.split('\n').length : 0;
     return {
-      sig: `raw:ok:${pane}:${curPvMode}:${pv.hash}:${staleSig}:${glyphSig}:${errSig}:${UI.busy.has(`pvmore:${pane}`) ? 1 : 0}:${lang}`,
+      sig: `raw:ok:${pane}:${curPvMode}:${pv.hash}:${staleSig}:${glyphSig}:${errSig}:${UI.busy.has(`key:${s.session_id}`) ? 1 : 0}:${UI.busy.has(`pvmore:${pane}`) ? 1 : 0}:${lang}`,
       sourceLabel: L('原始终端', 'Raw terminal'),
       node: h('div', { class: 'raw-shell stack-sm' },
         alertBanner,
         buildRawToolbar(pane, curPvMode, actualLines, pv),
         pvStaleBanner,
         buildRawOlderBar(pane, pv),
-        renderChunkedTerminal(cleanRaw)),
+        renderChunkedTerminal(cleanRaw),
+        buildRawKeybar(s)),
     };
   }
 
@@ -1751,7 +1864,7 @@ export function buildOutputBody(s) {
     const tailSrc = resolveLiveTailSource(s, tr, pv);
     patchLiveTail(tv, s, tailSrc.rawText, sessionNeedsLiveTail(s, tr), `${tailSrc.hashPart}:${glyphSig}`);
     return {
-      sig: `read:tr:${s.session_id}:${tr.hash}:${hashStr(trStaleErr)}:${errSig}:${optSig}:${lang}`,
+      sig: `read:tr:${s.session_id}:${tr.hash}:${hashStr(trStaleErr)}:${errSig}:${optSig}:${UI.showSystemWakes ? 1 : 0}:${lang}`,
       sourceLabel: L('对话记录', 'Transcript'),
       node: tv.root,
     };
@@ -1781,17 +1894,40 @@ export function buildOutputBody(s) {
     if (optCards.length) {
       return { sig: `read:empty:${pane}:${curPvMode}:${errSig}:${optSig}:${lang}`, sourceLabel: L('阅读视图', 'Reading view'), node: h('div', { class: 'timeline' }, alertBanner, ...optCards) };
     }
+    if (hasPendingRewindHandoff(s)) {
+      return {
+        sig: `read:pending-rewind:${s.session_id}:${pane}:${curPvMode}:${errSig}:${lang}`,
+        sourceLabel: L('回溯上下文注入中', 'Injecting Rewind Context'),
+        node: h('div', { class: 'timeline' },
+          alertBanner,
+          emptyState(
+            L('⏳ 正在启动延续分支并注入回溯上下文…', '⏳ Launching branch & injecting rewind context…'),
+            L('已为你保留目标轮次之前的前序对话脉络，待新会话 CLI 就绪后将自动发送并同步到这里（也可切换右上角「终端」查看启动画面）。',
+              'Prior turns are queued and will be injected automatically once the CLI reaches idle prompt.'),
+          )),
+      };
+    }
     return { sig: `read:empty:${pane}:${curPvMode}:${errSig}:${lang}`, sourceLabel: L('终端 Markdown', 'Terminal Markdown'), node: h('div', { class: 'timeline' }, alertBanner, emptyState(L('终端暂无可见输出', 'No visible terminal output'), s.last_message || L('向下方输入框发送一条消息试试。', 'Try sending a message from the composer below.'))) };
   }
+  const pendingHandoff = hasPendingRewindHandoff(s);
   const turns = parseTerminalTurns(pv.text, s.agent);
+  if (turns.length) clearPendingRewindHandoff(s);
+  const pendingBanner = pendingHandoff && !turns.length
+    ? h('div', { class: 'stale-banner' },
+      span('stale-banner-msg', L(
+        '⏳ 新会话正在启动就绪中，即将自动注入第 #1 至目标轮次前的回溯上下文…',
+        '⏳ Branch session is starting up; prior rewind context will be injected automatically once idle…',
+      )))
+    : null;
   const fallbackToolbar = buildRawToolbar(pane, curPvMode, pv.text.split('\n').length, pv);
-  const pvSig = `read:pv:${pane}:${curPvMode}:${pv.hash}:${staleSig}:${glyphSig}:${errSig}:${UI.busy.has(`pvmore:${pane}`) ? 1 : 0}:${optSig}:${lang}`;
+  const pvSig = `read:pv:${pane}:${curPvMode}:${pv.hash}:${staleSig}:${glyphSig}:${errSig}:${pendingBanner ? 1 : 0}:${UI.busy.has(`pvmore:${pane}`) ? 1 : 0}:${optSig}:${UI.showSystemWakes ? 1 : 0}:${lang}`;
   if (!turns.length) {
     return {
       sig: pvSig,
       sourceLabel: L('终端 Markdown', 'Terminal Markdown'),
       node: h('div', { class: 'timeline' },
         alertBanner,
+        pendingBanner,
         fallbackToolbar,
         pvStaleBanner,
         buildRawOlderBar(pane, pv),
@@ -1834,19 +1970,20 @@ function syncOutputViewport(vp, s) {
   if (forceBottom) UI.forceScrollBottomSid = null;
 
   if (isTranscript) {
+    clearPendingRewindHandoff(s);
     const autoOpenTail = sessionNeedsLiveTail(s, tr);
     const tailOpen = UI.open.has(`tail:${s.session_id}`) || autoOpenTail;
     const staleErr = tr.staleErr || (tailOpen ? (pv?.staleErr || '') : '');
     const errSig = `${baseErrSig}:${hashStr(staleErr)}`;
     const tailSrc = resolveLiveTailSource(s, tr, pv);
     const tailSig = `${tailSrc.hashPart}:${glyphSig}:${autoOpenTail ? 1 : 0}:${paneDisplayId(s)}:${lang}`;
-    const historySig = `${tr.startSeq}:${tr.totalMessages}:${tr.messages.length}:${tr.hasMore ? 1 : 0}:${tr.explicitAll ? 1 : 0}:${tr.autoPollPaused ? 1 : 0}:${tr.latestTotalMessages || 0}:${UI.busy.has(`trmore:${s.session_id}`) ? 1 : 0}:${UI.busy.has(`trall:${s.session_id}`) ? 1 : 0}:${lang}`;
+    const historySig = `${tr.startSeq}:${tr.totalMessages}:${tr.messages.length}:${tr.hasMore ? 1 : 0}:${tr.explicitAll ? 1 : 0}:${tr.autoPollPaused ? 1 : 0}:${tr.latestTotalMessages || 0}:${UI.busy.has(`trmore:${s.session_id}`) ? 1 : 0}:${UI.busy.has(`trall:${s.session_id}`) ? 1 : 0}:${UI.showSystemWakes ? 1 : 0}:${lang}`;
     let delSig = '';
     for (let i = 0; i < tr.messages.length; i++) {
       const dk = tr.messages[i]?.delegation;
       if (dk) delSig += `${i}:${dk},`;
     }
-    const messagesSig = `${s.session_id}:${s.agent}:${s.model || ''}:${s.effort || ''}:${s.is_subagent ? 1 : 0}:${s.state === 'ended' ? 1 : 0}:${tr.hash}:${delSig}:${lang}`;
+    const messagesSig = `${s.session_id}:${s.agent}:${s.model || ''}:${s.effort || ''}:${s.is_subagent ? 1 : 0}:${s.state === 'ended' ? 1 : 0}:${tr.hash}:${delSig}:${UI.showSystemWakes ? 1 : 0}:${lang}`;
     const fullSig = `read:tr:${messagesSig}:${optSig}`;
     const renderAlertNodes = () => [
       sessionAlertBanner(s),
@@ -2044,10 +2181,21 @@ function outlineRailPane(s, prompts, linkedDocs = []) {
       },
       h('div', { class: 'outline-item-top' },
         span('outline-item-idx', `#${p.idx}`),
-        p.ts_ms ? span('tabular', clock(p.ts_ms)) : null),
+        p.ts_ms ? span('tabular outline-item-ts', clock(p.ts_ms)) : null),
       h('div', { class: 'outline-item-text' }, p.text));
+      const rwBtn = h('button', {
+        type: 'button',
+        class: 'outline-rewind-btn',
+        title: L(`回溯到此轮 (#${p.idx})`, `Rewind to Turn #${p.idx}`),
+        'aria-label': L(`回溯到第 #${p.idx} 轮`, `Rewind to turn #${p.idx}`),
+        onclick: (e) => {
+          e.stopPropagation();
+          APP.openRewindModal(s.session_id, p.idx);
+        },
+      }, rewindHistoryIcon(12));
+      const wrapEl = h('div', { class: 'outline-item-wrap' }, itemEl, rwBtn);
       itemByIdx.set(idxStr, itemEl);
-      frag.appendChild(itemEl);
+      frag.appendChild(wrapEl);
     }
     listEl.replaceChildren(frag);
     if (railEl) railEl._activeIdx = lastIdx;
@@ -2141,11 +2289,13 @@ function createSidebarItemEntry(W, s) {
   const topRow = h('div', { class: 'ws-item-top' }, dotEl, agentEl, targetEl, paneEl);
 
   const subMetaEl = h('span', { class: 'trunc grow' });
+  const computeTagEl = span('tag soft-compute ws-hidden', '');
   const suspTagEl = span('tag soft-suspended ws-hidden', L('已休眠', 'Suspended'));
+  const autoTagEl = span('tag soft-auto ws-hidden', L('自动', 'Auto'));
   const muxTagEl = span('tag mux-zj ws-hidden', 'zellij');
   const legacyTagEl = span('tag legacy ws-hidden', L('tmux 发现', 'tmux discovered'));
   const subCntTagEl = span('tag tabular ws-item-subcnt ws-hidden', '');
-  const subRow = h('div', { class: 'ws-item-sub' }, subMetaEl, suspTagEl, muxTagEl, legacyTagEl, subCntTagEl);
+  const subRow = h('div', { class: 'ws-item-sub' }, subMetaEl, computeTagEl, suspTagEl, autoTagEl, muxTagEl, legacyTagEl, subCntTagEl);
 
   const modelEl = h('div', { class: 'ws-item-model ws-hidden' });
 
@@ -2205,7 +2355,9 @@ function createSidebarItemEntry(W, s) {
     targetEl,
     paneEl,
     subMetaEl,
+    computeTagEl,
     suspTagEl,
+    autoTagEl,
     muxTagEl,
     legacyTagEl,
     subCntTagEl,
@@ -2247,10 +2399,17 @@ function reconcileSidebarItem(W, s, group, splitWindowKeys, curId, lang, seenIte
   const tpsVal = tpsOf(s.metrics);
   const ttftVal = ttftOf(s.metrics);
   const mux = muxKindOf(s);
+  const isAutoSpawned = isAutoSpawnedSession(s);
   const closable = canCloseSessionWindow(s);
   const isSplit = Boolean(closable && splitWindowKeys && splitWindowKeys.has(windowGroupKeyOf(s)));
+  const grp = sessionDisplayGrouping(s);
+  const showComputeBadge = grp.isWorkspaceBound && grp.displayHostId !== grp.computeHostId;
+  const computeHostLabel = showComputeBadge ? hostDisplayName(grp.computeHostId, s) : '';
+  const syncBadgeState = grp.sync
+    ? `${grp.sync.status || ''}:${grp.sync.paused ? 1 : 0}:${grp.sync.paused_by_suspend ? 1 : 0}:${grp.sync.conflicts_count || 0}:${grp.sync.local_path || ''}`
+    : '';
 
-  const cardSig = `${lang}|${group || ''}|${s.state}|${sel ? 1 : 0}|${s.agent}|${s.tmux_label || ''}|${s.tmux_target || ''}|${s.git_root || ''}|${s.cwd || ''}|${s.pane || ''}|${s.model || ''}|${s.effort || ''}|${mux}|${s.discovered_only ? 1 : 0}|${subCount}|${subs.length}|${subsOpen ? 1 : 0}|${closable ? 1 : 0}|${isSplit ? 1 : 0}|${pctVal ?? ''}|${tpsVal ?? ''}|${ttftVal ?? ''}|${s.metrics?.avg_ttft_ms ?? ''}|${hashStr(s.last_message || '')}`;
+  const cardSig = `${lang}|${group || ''}|${s.state}|${sel ? 1 : 0}|${s.agent}|${s.tmux_label || ''}|${s.tmux_target || ''}|${s.git_root || ''}|${s.cwd || ''}|${s.pane || ''}|${s.model || ''}|${s.effort || ''}|${mux}|${isAutoSpawned ? 1 : 0}|${s.discovered_only ? 1 : 0}|${subCount}|${subs.length}|${subsOpen ? 1 : 0}|${closable ? 1 : 0}|${isSplit ? 1 : 0}|${pctVal ?? ''}|${tpsVal ?? ''}|${ttftVal ?? ''}|${s.metrics?.avg_ttft_ms ?? ''}|${computeHostLabel}|${syncBadgeState}|${hashStr(s.last_message || '')}`;
   if (entry.cardSig !== cardSig) {
     entry.cardSig = cardSig;
     const fullTitle = s.tmux_label || s.tmux_target || base(s.git_root || s.cwd);
@@ -2292,9 +2451,36 @@ function reconcileSidebarItem(W, s, group, splitWindowKeys, curId, lang, seenIte
 
     if (entry.subMetaEl.title !== fullSubMeta) entry.subMetaEl.title = fullSubMeta;
     if (entry.subMetaEl.textContent !== subMeta) entry.subMetaEl.textContent = subMeta;
+    entry.computeTagEl.classList.toggle('ws-hidden', !showComputeBadge);
+    if (showComputeBadge) {
+      const compTxt = `⚡ ${computeHostLabel}`;
+      const compTip = grp.sync
+        ? L(
+          `算力运行在 ${computeHostLabel} · 本机 ${grp.sync.local_path} ↔ 远端 ${grp.sync.remote_path}`,
+          `Running on ${computeHostLabel} · synced ${grp.sync.local_path} ↔ ${grp.sync.remote_path}`,
+        )
+        : L(`算力运行在 ${computeHostLabel}`, `Running on ${computeHostLabel}`);
+      let compTone = '';
+      if (grp.sync?.status === 'conflict' || (grp.sync?.conflicts_count || 0) > 0 || grp.sync?.status === 'error') {
+        compTone = ' is-err';
+      } else if (grp.sync?.paused || grp.sync?.paused_by_suspend) {
+        compTone = ' is-paused';
+      }
+      const wantCompCls = `tag soft-compute${compTone}`;
+      if (entry.computeTagEl.className !== wantCompCls) entry.computeTagEl.className = wantCompCls;
+      if (entry.computeTagEl.textContent !== compTxt) entry.computeTagEl.textContent = compTxt;
+      if (entry.computeTagEl.title !== compTip) entry.computeTagEl.title = compTip;
+    }
     entry.suspTagEl.classList.toggle('ws-hidden', s.state !== 'suspended');
     const suspTxt = L('已休眠', 'Suspended');
     if (s.state === 'suspended' && entry.suspTagEl.textContent !== suspTxt) entry.suspTagEl.textContent = suspTxt;
+    entry.autoTagEl.classList.toggle('ws-hidden', !isAutoSpawned);
+    if (isAutoSpawned) {
+      const autoTxt = L('自动', 'Auto');
+      const autoTip = L('由 Agent/流水线自动开启，受闲置自动休眠与数量上限管控', 'Auto-spawned by agent/pipeline; governed by idle suspend & cap policy');
+      if (entry.autoTagEl.textContent !== autoTxt) entry.autoTagEl.textContent = autoTxt;
+      if (entry.autoTagEl.title !== autoTip) entry.autoTagEl.title = autoTip;
+    }
     entry.muxTagEl.classList.toggle('ws-hidden', mux !== 'zellij');
     const showLegacy = Boolean(s.discovered_only && mux !== 'zellij');
     entry.legacyTagEl.classList.toggle('ws-hidden', !showLegacy);
@@ -2419,12 +2605,25 @@ function reconcileSidebarGroup(W, hbId, g, list, isCollapsed, activeRootId, curI
         APP.rerender();
       },
     }, leftEl, cntEl);
+    const moreBtn = h('button', {
+      type: 'button',
+      class: 'ws-group-more',
+      title: L('整理或清理该分组', 'Organize or clean up this group'),
+      'aria-label': L('整理或清理该分组', 'Organize or clean up this group'),
+      onclick: (e) => {
+        e.stopPropagation();
+        APP.openCleanupModal({ hostId: entry.hbId, group: entry.g });
+      },
+    }, '⋯');
+    const headEl = h('div', { class: 'ws-group-head' }, btnEl, moreBtn);
     const bodyEl = h('div', { class: 'ws-group-body' });
-    const groupEl = h('div', { class: 'ws-group' }, btnEl, bodyEl);
-    entry = { groupEl, btnEl, caretEl, nameEl, attnDotEl, cntEl, bodyEl, cKey, g, headSig: '' };
+    const emptyEl = h('div', { class: 'ws-group-empty' });
+    const groupEl = h('div', { class: 'ws-group' }, headEl, bodyEl);
+    entry = { groupEl, headEl, btnEl, moreBtn, caretEl, nameEl, attnDotEl, cntEl, bodyEl, emptyEl, cKey, hbId, g, headSig: '' };
     W.sideGroupMap.set(cKey, entry);
   }
   entry.cKey = cKey;
+  entry.hbId = hbId;
   entry.g = g;
 
   const hasSel = list.some((s) => s.session_id === activeRootId);
@@ -2468,8 +2667,14 @@ function reconcileSidebarGroup(W, hbId, g, list, isCollapsed, activeRootId, curI
   }
 
   if (!isCollapsed) {
-    const itemEls = list.map((s) => reconcileSidebarItem(W, s, g, splitWindowKeys, curId, lang, seenItemIds, seenSubIds));
-    reconcileKeyed(entry.bodyEl, itemEls);
+    if (list.length) {
+      const itemEls = list.map((s) => reconcileSidebarItem(W, s, g, splitWindowKeys, curId, lang, seenItemIds, seenSubIds));
+      reconcileKeyed(entry.bodyEl, itemEls);
+    } else {
+      const emptyTxt = L('暂无窗口 / 窗格', 'No windows or panes');
+      if (entry.emptyEl.textContent !== emptyTxt) entry.emptyEl.textContent = emptyTxt;
+      reconcileKeyed(entry.bodyEl, [entry.emptyEl]);
+    }
   }
   return entry.groupEl;
 }
@@ -2742,11 +2947,14 @@ function reconcileSidebarHost(W, hb, q, activeRootId, curId, splitWindowKeys, la
 
   let bodyNodes = [];
   if (!hostCollapsed) {
+    const isBottomAgentGroup = (g) => g === AGENT_AUTO_TMUX_SESSION || g === 'starfane-session';
     const sortedGroups = [...hb.groups.entries()].sort((a, b) => {
       if (a[0] === NON_TMUX_GROUP) return 1;
       if (b[0] === NON_TMUX_GROUP) return -1;
-      const pa = Math.min(...a[1].map((s) => STATE_PRIO[s.state] ?? 5));
-      const pb = Math.min(...b[1].map((s) => STATE_PRIO[s.state] ?? 5));
+      if (isBottomAgentGroup(a[0]) && !isBottomAgentGroup(b[0])) return 1;
+      if (isBottomAgentGroup(b[0]) && !isBottomAgentGroup(a[0])) return -1;
+      const pa = a[1].length ? Math.min(...a[1].map((s) => STATE_PRIO[s.state] ?? 5)) : 99;
+      const pb = b[1].length ? Math.min(...b[1].map((s) => STATE_PRIO[s.state] ?? 5)) : 99;
       return pa - pb || a[0].localeCompare(b[0]);
     });
     if (sortedGroups.length) {
@@ -2824,6 +3032,7 @@ export function createWorkspaceShell() {
       h('div', { class: 'ws-side-top' },
         h('div', { class: 'ws-side-title' }, L('会话列表', 'Sessions'), sideCount),
         h('div', { class: 'row-nowrap ws-side-top-acts', style: 'gap:6px' },
+          btn(L('整理', 'Clean'), { cls: 'sm ghost ws-clean-btn', title: L('批量休眠空闲会话、清理已休眠占位与配置防爆策略', 'Batch suspend idle sessions, clean up suspended windows, and configure safeguards'), onclick: () => APP.openCleanupModal() }),
           btn([span('ws-new-desk', L('+ 新建交互会话', '+ New Session')), span('ws-new-mob', L('+ 新建', '+ New'))], { cls: 'sm', title: L('在 tmux 中新开 claude / codex / agy 交互会话（快捷键 n）', 'Spawn interactive claude / codex / agy session in tmux (shortcut n)'), onclick: () => APP.openSpawnModal() }),
           sideCloseBtn)),
       h('div', { class: 'ws-search-row' }, sideSearch, searchModeToggle, sideToggleSlot),
@@ -3172,14 +3381,18 @@ export function createWorkspaceShell() {
   };
   let taComposing = false;
   ta.addEventListener('compositionstart', () => { taComposing = true; });
+  ta.addEventListener('compositionupdate', () => { syncComposerSlashHighlight(comp); });
   ta.addEventListener('compositionend', () => {
     taComposing = false;
+    syncComposerSlashHighlight(comp);
     updateFileSuggestFromInput(ta, comp.sid, { composing: false });
   });
+  ta.addEventListener('scroll', () => { syncComposerBackdropScroll(comp); });
   ta.addEventListener('input', (e) => {
     if (comp.sid) UI.drafts.set(`ws:msg:${comp.sid}`, ta.value);
     saveComposerSelection(ta);
     fastAutoGrow();
+    syncComposerSlashHighlight(comp);
     const isComp = taComposing || Boolean(e?.isComposing);
     if (comp.agent !== 'shell' && (UI.slash.open || /^\s*\//.test(ta.value))) {
       updateSlashFromInput(ta, comp.agent);
@@ -3357,7 +3570,9 @@ export function createWorkspaceShell() {
     },
   }, L('两速查错', 'Debug'));
   const mobToolsBar = h('div', { class: 'comp-mob-tools ws-hidden' }, mobToolSlash, mobToolImg, mobToolFeature, mobToolDebug);
-  const directRow = h('div', { class: 'composer-direct-row' }, mobMoreBtn, ta, h('div', { class: 'composer-actions' }, imgInput, slashBtn, imgBtn, sendBtn));
+  const backdrop = h('div', { class: 'composer-backdrop', 'aria-hidden': 'true' });
+  const taWrap = h('div', { class: 'composer-ta-wrap' }, backdrop, ta);
+  const directRow = h('div', { class: 'composer-direct-row' }, mobMoreBtn, taWrap, h('div', { class: 'composer-actions' }, imgInput, slashBtn, imgBtn, sendBtn));
   const pipeSlot = h('div', { class: 'stack-sm ws-hidden' });
   const readonlyHint = h('div', { class: 'comp-readonly ws-hidden' });
   const suspendBanner = h('div', { class: 'comp-suspend-banner ws-hidden' });
@@ -3390,7 +3605,11 @@ export function createWorkspaceShell() {
   });
   const promptBarSlot = h('div', { class: 'prompt-dock-wrap ws-hidden' });
   const dock = h('div', { class: 'composer-dock' }, card);
-  const comp = { dock, card, slashEl, fileSuggestEl, readonlyHint, suspendBanner, modeBar, modeBtns, modeHint, deliveryAlertEl, renderDeliveryAlert, attachBar, mobToolsBar, mobMoreBtn, mobToolSlash, mobToolImg, mobToolFeature, mobToolDebug, directRow, ta, slashBtn, imgBtn, sendBtn, sendDeskLbl, pipeSlot, sid: null, agent: null, lastSel: null, syncTaMetrics };
+  const comp = { dock, card, slashEl, fileSuggestEl, readonlyHint, suspendBanner, modeBar, modeBtns, modeHint, deliveryAlertEl, renderDeliveryAlert, attachBar, mobToolsBar, mobMoreBtn, mobToolSlash, mobToolImg, mobToolFeature, mobToolDebug, directRow, taWrap, backdrop, ta, slashBtn, imgBtn, sendBtn, sendDeskLbl, pipeSlot, sid: null, agent: null, hostId: 'local', lastSel: null, hintState: null, activeSlashMatch: null, syncTaMetrics, syncSlashHighlight: () => syncComposerSlashHighlight(comp) };
+  ta._syncSlashHighlight = comp.syncSlashHighlight;
+  if (typeof ResizeObserver === 'function') {
+    new ResizeObserver(() => syncComposerBackdropScroll(comp)).observe(ta);
+  }
   const convCol = h('div', { class: 'ws-conv-col' }, cornerDock, chatStage, promptBarSlot, dock);
   const bodySplit = h('div', { class: 'ws-body-split' }, convCol);
   const emptyMain = emptyState(L('选择一个会话开始对话', 'Select a Session to Start'), L('从左侧点击任意正在运行的 tmux / Zellij 会话，即可查看实时终端并直接发送指令。', 'Pick any running tmux or Zellij session on the left to inspect output and send messages.'),
@@ -3574,10 +3793,15 @@ export function mountOrPatchWorkspace(el) {
 export function patchWorkspace(W) {
   const roots = rootSessions().filter((s) => UI.showEnded || s.state !== 'ended');
   const q = draft('ws:filter').trim().toLowerCase();
-  const hayOf = (s) => [
-    hostOf(s), hostDisplayName(hostOf(s), s), s.tmux_label, s.tmux_target,
-    s.pane, sessionAgentId(s), s.model, s.git_root, s.cwd, s.last_message, s.session_id,
-  ].join(' ').toLowerCase();
+  const hayOf = (s) => {
+    const grp = sessionDisplayGrouping(s);
+    return [
+      hostOf(s), hostDisplayName(hostOf(s), s), grp.displayHostId, grp.displayGroup,
+      grp.sync?.local_path || '', grp.sync?.remote_path || '',
+      s.tmux_label, s.tmux_target,
+      s.pane, sessionAgentId(s), s.model, s.git_root, s.cwd, s.last_message, s.session_id,
+    ].join(' ').toLowerCase();
+  };
   const match = (s) => (!UI.agentFilter || sessionAgentId(s) === UI.agentFilter)
     && (!q || hayOf(s).includes(q) || subagentsOf(s.session_id).some((c) => hayOf(c).includes(q)));
   const shown = roots.filter(match);
@@ -3604,12 +3828,21 @@ export function patchWorkspace(W) {
     }
   }
   for (const s of shown) {
-    const hid = hostOf(s);
+    const grp = sessionDisplayGrouping(s);
+    const hid = grp.displayHostId;
     const hb = ensureHostBucket(hid);
-    const g = tmuxGroupOf(s);
+    const g = grp.displayGroup;
     if (!hb.groups.has(g)) hb.groups.set(g, []);
     hb.groups.get(g).push(s);
     hb.total++;
+  }
+  if (!q && !UI.agentFilter) {
+    for (const hb of hostMap.values()) {
+      const hStatus = S.hosts.get(hb.id)?.status || 'online';
+      if ((hb.id === 'local' || hStatus !== 'offline' || hb.total > 0) && !hb.groups.has(AGENT_AUTO_TMUX_SESSION)) {
+        hb.groups.set(AGENT_AUTO_TMUX_SESSION, []);
+      }
+    }
   }
   hostOrder.sort((a, b) => {
     if (a === 'local') return -1;
@@ -3775,14 +4008,18 @@ export function patchWorkspace(W) {
   const dir = s.git_root || s.cwd || '';
   const meLabel = modelEffortLabel(s.model, s.effort);
   const paneBadge = paneDisplayId(s);
-  const titleTip = [hostDisplayName(hostOf(s), s), dir, s.tmux_target, paneBadge, meLabel].filter(Boolean).join(' · ');
+  const activeGrp = sessionDisplayGrouping(s);
+  const headHostId = hostOf(s);
+  const isWorkspaceBoundRemote = activeGrp.isWorkspaceBound && activeGrp.displayHostId !== activeGrp.computeHostId;
+  const showMobHost = isRemoteHost(headHostId);
+  const headHostLabel = showMobHost ? hostDisplayName(headHostId, s) : '';
+  const headHostChipLabel = isWorkspaceBoundRemote ? `⚡ ${headHostLabel}` : headHostLabel;
+  const wsTitleExtra = activeGrp.sync?.local_path ? `${hostDisplayName(activeGrp.displayHostId)}:${activeGrp.sync.local_path}` : '';
+  const titleTip = [wsTitleExtra, hostDisplayName(headHostId, s), dir, s.tmux_target, paneBadge, meLabel].filter(Boolean).join(' · ');
   const parent = s.is_subagent && s.parent_session_id ? S.sessions.get(s.parent_session_id) : null;
   const displayTitle = s.is_subagent ? subagentDisplayName(s) : sessionLabel(s);
   const isShell = s.agent === 'shell';
   const effectiveMode = isShell ? 'raw' : UI.outputMode;
-  const headHostId = hostOf(s);
-  const showMobHost = isRemoteHost(headHostId);
-  const headHostLabel = showMobHost ? hostDisplayName(headHostId, s) : '';
   const canSusp = canSuspendSession(s);
   const canWake = canResumeSession(s);
   const suspBusy = UI.busy.has(`suspend:${s.session_id}`);
@@ -3824,7 +4061,7 @@ export function patchWorkspace(W) {
     h('span', { class: 'ws-mob-sub-row' },
       span(`ws-mob-agent a-${s.custom_agent ? 'custom' : (s.agent || 'x')}`, s.custom_agent ? agentDisplayName(s) : (s.agent || '?')),
       buildMobCtxEl(s),
-      showMobHost ? h('span', { class: 'ws-mob-host trunc' }, headHostLabel) : null,
+      showMobHost ? h('span', { class: `ws-mob-host trunc${isWorkspaceBoundRemote ? ' is-compute' : ''}` }, headHostChipLabel) : null,
       mobPctVal == null && !showMobHost ? h('span', { class: 'trunc' }, stateText(s.state)) : null));
     const mobDocsBtn = h('button', {
       type: 'button',
@@ -3894,6 +4131,9 @@ export function patchWorkspace(W) {
     const deskModel = meLabel ? span('tag mono ws-model-pill ws-head-desk-item', meLabel) : null;
     const deskStatus = statusInd(s.state, stateText(s.state));
     deskStatus.classList.add('ws-head-desk-item');
+    const deskComputePill = isWorkspaceBoundRemote
+      ? span('tag soft-compute ws-head-desk-item', headHostChipLabel)
+      : null;
     const deskSyncPill = (() => {
       if (S.sync?.available !== true || !primarySync) return null;
       let cls = 'is-synced';
@@ -3941,6 +4181,7 @@ export function patchWorkspace(W) {
         deskAgent,
         deskMux,
         deskModel,
+        deskComputePill,
         deskStatus,
         deskSyncPill),
       h('div', { class: 'ws-head-right' },
@@ -3948,6 +4189,7 @@ export function patchWorkspace(W) {
         mobDocsBtn,
         mobOutlineBtn,
         buildGitDiffHeaderButton(s),
+        buildRewindHeaderButton(s),
         buildPortsHeaderControl(s),
         viewToggle,
         mobModeBtn,
@@ -3976,7 +4218,8 @@ export function patchWorkspace(W) {
   if (!isShell && !S.transcripts.has(s.session_id)) loadTranscript(s.session_id, { silent: false });
   if (s.pane && !S.previews.has(pvKeyOf(s.pane))) loadPreview(s.pane, { mode: pvModeOf(s.pane), silent: false });
   const effAgentId = sessionAgentId(s);
-  if (!isShell) loadSlashCommands(effAgentId);
+  const compHostId = hostOf(s);
+  if (!isShell) loadSlashCommands(effAgentId, compHostId);
   maybeAutoProbeSessionPorts(s);
 
   syncOutputViewport(W.vp, s);
@@ -3984,6 +4227,7 @@ export function patchWorkspace(W) {
   syncInteractivePromptBar(W, s);
 
   const C = W.comp;
+  C.hostId = compHostId;
   if (s.state === 'suspended') {
     if (C.sid && !C.directRow.classList.contains('ws-hidden')) {
       UI.drafts.set(`ws:msg:${C.sid}`, C.ta.value);
@@ -4047,7 +4291,6 @@ export function patchWorkspace(W) {
   } else {
     C.readonlyHint.classList.add('ws-hidden');
   }
-  const compHostId = hostOf(s);
   const compIsRemote = isRemoteHost(compHostId);
   const compHostRec = compIsRemote ? S.hosts.get(compHostId) : null;
   const sending = UI.busy.has(`send:${s.session_id}`);
@@ -4065,19 +4308,21 @@ export function patchWorkspace(W) {
     const compLat = hostLatencyInfo(compHostId, compHostRec);
     const rttPart = compLat.show ? ` · ${fmtRtt(compLat.rttMs)}` : '';
     const proto = compHostRec?.kind === 'peer' ? 'Peer' : 'SSH';
-    C.modeHint.textContent = compIsRemote
+    const hintText = compIsRemote
       ? L(`正在通过 ${proto} 发送至 ${hostDisplayName(compHostId, s)}${rttPart}…`, `Sending over ${proto} to ${hostDisplayName(compHostId, s)}${rttPart}…`)
       : L(`正在发送至 ${hostDisplayName(compHostId, s)}${rttPart}…`, `Sending to terminal${rttPart}…`);
     C.modeHint.classList.add('is-sending-hint', 'is-critical');
     C.card.classList.add('has-critical-hint');
+    C.hintState = { isCritical: true, isShell, mode: effCompMode, text: hintText };
   } else {
     C.modeHint.classList.remove('is-sending-hint');
     C.modeHint.classList.toggle('is-critical', isCriticalHint);
-    C.modeHint.textContent = readOnlyMsg || (isOfflineDirect
+    const hintText = readOnlyMsg || (isOfflineDirect
       ? L(`主机 ${hostDisplayName(compHostId, s)} 已离线 · 发送将尝试重连`, `Host ${hostDisplayName(compHostId, s)} is offline · send will attempt reconnect`)
       : (isShell
         ? L('发送终端命令或输入 · Cmd+Enter 执行', 'Send terminal command or input · Cmd+Enter to execute')
         : (effCompMode === 'direct' ? L('输入 / 命令 · @ 引用文件 · Cmd+Enter 发送', '/ commands · @ files · Cmd+Enter to send') : L('可选模板 · 留空使用默认配置', 'Optional routing · Leave blank for defaults'))));
+    C.hintState = { isCritical: isCriticalHint, isShell, mode: effCompMode, text: hintText };
   }
   const showMobTools = Boolean(UI.mobileComposerToolsOpen && effCompMode === 'direct' && !readOnlyMsg);
   C.card.classList.toggle('is-mob-tools-open', showMobTools);
@@ -4106,6 +4351,7 @@ export function patchWorkspace(W) {
       if (C.sid) UI.drafts.set(`ws:msg:${C.sid}`, C.ta.value);
       C.sid = s.session_id;
       C.agent = effAgentId;
+      C.hostId = compHostId;
       C.ta.dataset.draft = `ws:msg:${s.session_id}`;
       C.ta.value = draft(`ws:msg:${s.session_id}`);
       C.lastSel = { sid: s.session_id, start: C.ta.value.length, end: C.ta.value.length };
@@ -4121,6 +4367,7 @@ export function patchWorkspace(W) {
       C.mobToolsBar.classList.add('ws-hidden');
     } else {
       C.agent = effAgentId;
+      C.hostId = compHostId;
       if (isShell) {
         closeSlashMenu();
         closeFileSuggestMenu();
@@ -4132,6 +4379,11 @@ export function patchWorkspace(W) {
       C.sendBtn.setAttribute('aria-label', wantSendLabel);
     }
     C.ta.disabled = !!readOnlyMsg;
+    C.taWrap.classList.toggle('is-disabled', !!readOnlyMsg);
+    if (!isShell && parseLeadingSlashToken(C.ta.value)) {
+      loadSlashCommands(effAgentId, compHostId);
+    }
+    syncComposerSlashHighlight(C);
     C.slashBtn.classList.toggle('ws-hidden', isShell);
     C.slashBtn.disabled = !!readOnlyMsg;
     C.imgBtn.disabled = !!readOnlyMsg;
@@ -4147,6 +4399,7 @@ export function patchWorkspace(W) {
     C.pipeSlot.classList.remove('ws-hidden');
     closeSlashMenu();
     closeFileSuggestMenu();
+    renderComposerModeHint(C);
     C.pipeSlot.replaceChildren(workspacePipelineComposer(s, UI.composerMode));
   }
 }

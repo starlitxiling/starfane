@@ -141,6 +141,7 @@ export const S = {
   pipelines: new Map(),
   attention: [],
   models: null,
+  modelsByHost: new Map(),
   tmuxSessions: [],
   tmuxSessionsByHost: new Map(),
   terminalFont: '',
@@ -175,6 +176,13 @@ export const S = {
   feishuDiagnostics: null,
   agentPolicies: {},
   customAgents: [],
+  autoSpawnedIds: new Set(),
+  checkpoints: new Map(),
+  discoveryPolicy: {
+    global_auto_suspend_idle_mins: 0,
+    auto_spawned_idle_suspend_mins: 20,
+    auto_spawned_max_awake_idle_per_host: 6,
+  },
   sync: { available: false, version: null, syncs: [] },
   migrations: new Map(),
   hostBackups: new Map(),
@@ -234,6 +242,15 @@ export const UI = {
   backupLastReport: null,
   backupSnapshots: [],
   suspendFreshSessionId: null,
+  cleanupScope: null,
+  cleanupConfirmClose: false,
+  cleanupPolicyIdleMins: null,
+  cleanupPolicyCap: null,
+  rewindSessionId: null,
+  rewindTurnIndex: null,
+  rewindCheckpointId: null,
+  rewindNotifyAgent: true,
+  rewindErr: '',
   spawnMissingDir: null,
   spawnErr: '',
   migrateSessionId: null,
@@ -247,6 +264,7 @@ export const UI = {
   outputMode: 'reading',
   autoRefreshPreview: true,
   autoConfirm: true,
+  showSystemWakes: false,
   showEnded: false,
   agentFilter: '',
   pipeFilter: 'all',
@@ -257,6 +275,7 @@ export const UI = {
   drafts: new Map(),
   attachments: new Map(),
   optimisticTurns: new Map(),
+  pendingRewindHandoffs: new Map(),
   forceScrollBottomSid: null,
   busy: new Set(),
   open: new Set(),
@@ -296,6 +315,8 @@ export const UI = {
   memImportSelected: new Set(),
   memImportExpanded: new Set(),
   memImportOverwrite: true,
+  quotaResetConfirm: null,
+  quotaResetBusyKey: '',
   wsShell: null,
   topShell: null,
 };
@@ -1279,6 +1300,38 @@ export function knownProjects(hostId = null) {
   return [...set];
 }
 
+const REWIND_HANDOFF_PENDING_TTL_MS = 60000;
+
+export function markPendingRewindHandoff(sessionId, paneId) {
+  const now = Date.now();
+  for (const [k, v] of UI.pendingRewindHandoffs.entries()) {
+    if (!v || now - v.at > REWIND_HANDOFF_PENDING_TTL_MS) UI.pendingRewindHandoffs.delete(k);
+  }
+  const entry = { at: now };
+  if (sessionId) UI.pendingRewindHandoffs.set(`sid:${sessionId}`, entry);
+  if (paneId) UI.pendingRewindHandoffs.set(`pane:${paneId}`, entry);
+}
+
+export function hasPendingRewindHandoff(sess) {
+  if (!sess) return false;
+  const now = Date.now();
+  const keys = [`sid:${sess.session_id}`];
+  if (sess.pane) keys.push(`pane:${sess.pane}`);
+  for (const k of keys) {
+    const rec = UI.pendingRewindHandoffs.get(k);
+    if (!rec) continue;
+    if (now - rec.at <= REWIND_HANDOFF_PENDING_TTL_MS) return true;
+    UI.pendingRewindHandoffs.delete(k);
+  }
+  return false;
+}
+
+export function clearPendingRewindHandoff(sess) {
+  if (!sess) return;
+  if (sess.session_id) UI.pendingRewindHandoffs.delete(`sid:${sess.session_id}`);
+  if (sess.pane) UI.pendingRewindHandoffs.delete(`pane:${sess.pane}`);
+}
+
 export function migrateSessionSelection(oldId, newId) {
   if (!oldId || !newId || oldId === newId) return;
   if (UI.selSession === oldId) UI.selSession = newId;
@@ -1290,6 +1343,12 @@ export function migrateSessionSelection(oldId, newId) {
   const dkNew = `ws:msg:${newId}`;
   if (UI.drafts.has(dkOld) && !UI.drafts.has(dkNew)) UI.drafts.set(dkNew, UI.drafts.get(dkOld));
   if (UI.attachments.has(oldId) && !UI.attachments.has(newId)) UI.attachments.set(newId, UI.attachments.get(oldId));
+  const phOld = `sid:${oldId}`;
+  const phNew = `sid:${newId}`;
+  if (UI.pendingRewindHandoffs.has(phOld) && !UI.pendingRewindHandoffs.has(phNew)) {
+    UI.pendingRewindHandoffs.set(phNew, UI.pendingRewindHandoffs.get(phOld));
+    UI.pendingRewindHandoffs.delete(phOld);
+  }
   if (UI.optimisticTurns.has(oldId) && !UI.optimisticTurns.has(newId)) {
     UI.optimisticTurns.set(newId, UI.optimisticTurns.get(oldId));
     UI.optimisticTurns.delete(oldId);
@@ -1383,16 +1442,23 @@ export function pickDefaultSession() {
   }
 }
 
-export function slashCommandsFor(agent) {
+function slashCacheKey(agent, hostId = 'local') {
+  const ag = AGENTS.includes(agent) ? agent : 'claude';
+  const hid = (hostId && String(hostId).trim()) || 'local';
+  return `${hid}:${ag}`;
+}
+
+export function slashCommandsFor(agent, hostId = 'local') {
   if (customAgentSpec(agent) || (agent && !AGENTS.includes(agent))) {
     return starfaneSlash();
   }
   const ag = AGENTS.includes(agent) ? agent : 'claude';
-  if (S.slashCmds.has(ag)) return S.slashCmds.get(ag);
+  const key = slashCacheKey(ag, hostId);
+  if (S.slashCmds.has(key)) return S.slashCmds.get(key);
   return [...fallbackSlash(ag), ...starfaneSlash()];
 }
 
-export function modelsForAgent(agent) {
+export function modelsForAgent(agent, hostId = 'local') {
   const custom = customAgentSpec(agent);
   if (custom) {
     const effs = custom.effort_flag ? ['low', 'medium', 'high'] : [];
@@ -1412,25 +1478,34 @@ export function modelsForAgent(agent) {
     return { default: def || list[0]?.id || '', default_effort: defEff, efforts: effs, models: list };
   }
   const fb = FALLBACK_MODELS[agent] || { default: '', default_effort: 'high', efforts: [], models: [] };
-  const src = S.models?.[agent] || fb;
+  const hid = (hostId && String(hostId).trim()) || 'local';
+  const catalog = S.modelsByHost.get(hid) || (hid === 'local' ? S.models : null);
+  const src = catalog?.[agent] || fb;
   const def = src.default || fb.default || '';
   const defEff = src.default_effort || fb.default_effort || 'high';
   const agentEffs = Array.isArray(src.efforts) ? src.efforts : fb.efforts;
   const list = [];
   const seen = new Set();
-  const push = (id, label, efforts) => {
+  const push = (id, label, efforts, speedTiers) => {
     const k = String(id || '').trim();
     if (!k || seen.has(k)) return;
     seen.add(k);
     const effs = Array.isArray(efforts) ? efforts : agentEffs;
-    list.push({ id: k, label: label || k, efforts: effs });
+    const tiers = Array.isArray(speedTiers) ? speedTiers : [];
+    list.push({ id: k, label: label || k, efforts: effs, speed_tiers: tiers });
   };
   for (const item of src.models || []) {
-    if (typeof item === 'string') push(item, item, agentEffs);
-    else if (item?.id) push(item.id, item.label || item.id, item.efforts);
+    if (typeof item === 'string') push(item, item, agentEffs, []);
+    else if (item?.id) push(item.id, item.label || item.id, item.efforts, item.speed_tiers);
   }
-  if (def && !seen.has(def)) list.unshift({ id: def, label: L(`${def}（默认）`, `${def} (default)`), efforts: agentEffs });
-  return { default: def || list[0]?.id || '', default_effort: defEff, efforts: agentEffs, models: list };
+  if (def && !seen.has(def)) list.unshift({ id: def, label: L(`${def}（默认）`, `${def} (default)`), efforts: agentEffs, speed_tiers: [] });
+  return {
+    default: def || list[0]?.id || '',
+    default_effort: defEff,
+    default_speed_tier: src.default_speed_tier || (agent === 'codex' ? 'default' : ''),
+    efforts: agentEffs,
+    models: list,
+  };
 }
 
 export function effortsForModel(mInfo, modelId) {
@@ -1439,8 +1514,15 @@ export function effortsForModel(mInfo, modelId) {
   return found && Array.isArray(found.efforts) ? found.efforts : (mInfo.efforts || []);
 }
 
-export function hydrateSpawnAgent(ag, prefs = loadSpawnPrefs()) {
-  const mInfo = modelsForAgent(ag);
+export function speedTiersForModel(mInfo, modelId) {
+  if (!modelId || modelId === '__custom__') return ['default', 'fast', 'ultrafast'];
+  const found = (mInfo.models || []).find((m) => m.id === modelId);
+  const extra = found && Array.isArray(found.speed_tiers) ? found.speed_tiers : [];
+  return ['default', ...extra.filter((t) => t && t !== 'default')];
+}
+
+export function hydrateSpawnAgent(ag, prefs = loadSpawnPrefs(), hostId = 'local') {
+  const mInfo = modelsForAgent(ag, hostId);
   const saved = prefs.by_agent?.[ag] || {};
   const knownIds = new Set(mInfo.models.map((m) => m.id));
   let pickedModel = saved.model || mInfo.default;
@@ -1455,6 +1537,12 @@ export function hydrateSpawnAgent(ag, prefs = loadSpawnPrefs()) {
   const wantEff = saved.effort || mInfo.default_effort;
   const eff = effs.includes(wantEff) ? wantEff : (effs.includes(mInfo.default_effort) ? mInfo.default_effort : (effs[0] || ''));
   UI.drafts.set(`sp:effort:${ag}`, eff);
+  if (ag === 'codex') {
+    const tiers = speedTiersForModel(mInfo, UI.drafts.get(`sp:modelSel:${ag}`));
+    const wantTier = saved.speed_tier === 'priority' ? 'fast' : (saved.speed_tier || mInfo.default_speed_tier || 'default');
+    const tier = tiers.includes(wantTier) ? wantTier : (tiers.includes('fast') && wantTier === 'ultrafast' ? 'fast' : 'default');
+    UI.drafts.set(`sp:speed:${ag}`, tier);
+  }
 }
 
 export function syncsForSession(sessionId) {
@@ -1468,10 +1556,72 @@ export function syncOverviewSig(syncObj = S.sync) {
   const ver = syncObj?.version || '';
   const list = Array.isArray(syncObj?.syncs) ? syncObj.syncs : [];
   const items = list
-    .map((x) => `${x.id}|${x.session_id || ''}|${x.host_id || ''}|${x.ssh_target || ''}|${x.local_path || ''}|${x.remote_path || ''}|${x.status || ''}|${x.paused ? 1 : 0}|${x.paused_by_suspend ? 1 : 0}|${x.conflicts_count || 0}|${x.last_error || ''}`)
+    .map((x) => `${x.id}|${x.session_id || ''}|${x.host_id || ''}|${x.ssh_target || ''}|${x.local_path || ''}|${x.remote_path || ''}|${x.workspace_host || ''}|${x.workspace_group || ''}|${x.status || ''}|${x.paused ? 1 : 0}|${x.paused_by_suspend ? 1 : 0}|${x.conflicts_count || 0}|${x.last_error || ''}`)
     .sort()
     .join(';');
   return `${av}|${ver}|${items}`;
+}
+
+export function sessionDisplayGrouping(s) {
+  const computeHostId = hostOf(s);
+  const nativeGroup = tmuxGroupOf(s);
+  const syncs = s?.session_id ? syncsForSession(s.session_id) : [];
+  const bound = syncs.find((x) => x && (String(x.workspace_host || '').trim() || String(x.local_path || '').trim()));
+  if (bound && computeHostId !== 'local') {
+    const wsHost = String(bound.workspace_host || '').trim() || 'local';
+    const wsGroup = String(bound.workspace_group || '').trim() || nativeGroup;
+    return {
+      displayHostId: wsHost,
+      displayGroup: wsGroup,
+      computeHostId,
+      isWorkspaceBound: true,
+      sync: bound,
+    };
+  }
+  return {
+    displayHostId: computeHostId,
+    displayGroup: nativeGroup,
+    computeHostId,
+    isWorkspaceBound: false,
+    sync: syncs[0] || null,
+  };
+}
+
+export function isAutoSpawnedSession(s) {
+  return Boolean(s?.session_id && S.autoSpawnedIds instanceof Set && S.autoSpawnedIds.has(s.session_id));
+}
+
+export function autoSpawnedSig(ids = S.autoSpawnedIds) {
+  if (!ids) return '';
+  const arr = ids instanceof Set ? [...ids] : (Array.isArray(ids) ? ids : []);
+  return arr.filter(Boolean).sort().join(',');
+}
+
+export function normalizeDiscoveryPolicy(raw) {
+  const src = raw && typeof raw === 'object' ? raw : {};
+  const toNonNegInt = (v, fallback) => {
+    const n = Number(v);
+    return Number.isFinite(n) && n >= 0 ? Math.floor(n) : fallback;
+  };
+  return {
+    global_auto_suspend_idle_mins: toNonNegInt(src.global_auto_suspend_idle_mins, 0),
+    auto_spawned_idle_suspend_mins: toNonNegInt(src.auto_spawned_idle_suspend_mins, 20),
+    auto_spawned_max_awake_idle_per_host: toNonNegInt(src.auto_spawned_max_awake_idle_per_host, 6),
+  };
+}
+
+export function discoveryPolicySig(pol = S.discoveryPolicy) {
+  const p = normalizeDiscoveryPolicy(pol);
+  return `${p.global_auto_suspend_idle_mins}:${p.auto_spawned_idle_suspend_mins}:${p.auto_spawned_max_awake_idle_per_host}`;
+}
+
+export function applyDiscoveryState(st) {
+  if (!st || typeof st !== 'object') return;
+  const rawIds = Array.isArray(st.auto_spawned_ids) ? st.auto_spawned_ids : [];
+  S.autoSpawnedIds = new Set(rawIds.map((x) => String(x || '').trim()).filter(Boolean));
+  if (st.discovery_policy && typeof st.discovery_policy === 'object') {
+    S.discoveryPolicy = normalizeDiscoveryPolicy(st.discovery_policy);
+  }
 }
 
 export function agentPoliciesDiffSig(policies = S.agentPolicies) {
