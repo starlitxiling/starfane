@@ -1560,7 +1560,7 @@ pub(crate) fn scan_legacy_memories_with_roots(
             AgentKind::Claude => counts.claude_count += 1,
             AgentKind::Codex => counts.codex_count += 1,
             AgentKind::Agy => counts.agy_count += 1,
-            AgentKind::Shell => {}
+            AgentKind::Dsh | AgentKind::Shell => {}
         }
     }
 

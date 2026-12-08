@@ -52,7 +52,7 @@ struct CliArgs {
 
 fn default_idle_prompt(agent: AgentKind) -> &'static str {
     match agent {
-        AgentKind::Claude | AgentKind::Agy => "> ",
+        AgentKind::Claude | AgentKind::Agy | AgentKind::Dsh => "> ",
         AgentKind::Codex => "› ",
         AgentKind::Shell => "$ ",
     }
@@ -167,7 +167,7 @@ fn render_payload(
     if let Some(obj) = val.as_object_mut() {
         // Always stamp session_id / conversationId and cwd so sandbox runs isolate cleanly.
         match agent {
-            AgentKind::Claude | AgentKind::Codex => {
+            AgentKind::Claude | AgentKind::Codex | AgentKind::Dsh => {
                 obj.insert("session_id".into(), Value::String(session_id.to_string()));
                 if let Some(inp) = input {
                     if obj.contains_key("prompt") {

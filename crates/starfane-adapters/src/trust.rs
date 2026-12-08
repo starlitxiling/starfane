@@ -592,7 +592,7 @@ pub fn ensure_ancestor_trust_args(
                 extra.push(agy_trust_settings_json(&existing, &canonical_cwd));
             }
         }
-        AgentKind::Claude | AgentKind::Shell => {}
+        AgentKind::Claude | AgentKind::Dsh | AgentKind::Shell => {}
     }
 }
 
@@ -635,7 +635,7 @@ pub fn ensure_ancestor_trust_args_remote(
                 extra.push(agy_trust_settings_json(&existing, &canonical_cwd));
             }
         }
-        AgentKind::Claude | AgentKind::Shell => {}
+        AgentKind::Claude | AgentKind::Dsh | AgentKind::Shell => {}
     }
 }
 

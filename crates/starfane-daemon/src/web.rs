@@ -820,9 +820,9 @@ async fn slash_commands(
 fn parse_quota_agent(raw: &str) -> Result<AgentKind, ApiError> {
     let trimmed = raw.trim();
     match AgentKind::parse(trimmed) {
-        Some(a @ (AgentKind::Agy | AgentKind::Claude | AgentKind::Codex)) => Ok(a),
+        Some(a @ (AgentKind::Agy | AgentKind::Claude | AgentKind::Codex | AgentKind::Dsh)) => Ok(a),
         _ => Err(ApiError::bad_request(format!(
-            "unsupported quota agent {trimmed:?} (expected agy, claude, or codex)"
+            "unsupported quota agent {trimmed:?} (expected agy, claude, codex, or dsh)"
         ))),
     }
 }
@@ -1480,6 +1480,8 @@ struct SpawnSessionBody {
     #[serde(default)]
     service_tier: Option<String>,
     #[serde(default)]
+    permission_mode: Option<String>,
+    #[serde(default)]
     prompt: Option<String>,
     #[serde(default)]
     name: Option<String>,
@@ -1489,6 +1491,8 @@ struct SpawnSessionBody {
     auto_spawned: bool,
     #[serde(default)]
     sync_local_dir: Option<String>,
+    #[serde(default)]
+    sync_remote_dir: Option<String>,
     #[serde(default)]
     workspace_host: Option<String>,
     #[serde(default)]
@@ -1518,6 +1522,17 @@ async fn spawn_session(State(core): State<Core>, body: Bytes) -> Response {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string);
+        let sync_remote_dir = b
+            .sync_remote_dir
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        if sync_local_dir.is_some() && sync_remote_dir.is_some() {
+            return Err(ApiError::bad_request(
+                "cannot specify both sync_local_dir and sync_remote_dir",
+            ));
+        }
         let workspace_host = b
             .workspace_host
             .as_deref()
@@ -1532,13 +1547,15 @@ async fn spawn_session(State(core): State<Core>, body: Bytes) -> Response {
             .filter(|s| !s.is_empty())
             .map(str::to_string)
             .or_else(|| {
-                sync_local_dir.as_ref().and_then(|_| {
-                    b.tmux_session
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_string)
-                })
+                (sync_local_dir.is_some() || sync_remote_dir.is_some())
+                    .then(|| {
+                        b.tmux_session
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string)
+                    })
+                    .flatten()
             });
         let service_tier = match b
             .service_tier
@@ -1551,6 +1568,23 @@ async fn spawn_session(State(core): State<Core>, body: Bytes) -> Response {
                     .ok_or_else(|| {
                         ApiError::bad_request(format!(
                             "invalid service_tier {raw:?}; expected default, fast, priority, or ultrafast"
+                        ))
+                    })?
+                    .to_string(),
+            ),
+            None => None,
+        };
+        let permission_mode = match b
+            .permission_mode
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(raw) => Some(
+                starfane_adapters::normalize_dsh_permission_mode(raw)
+                    .ok_or_else(|| {
+                        ApiError::bad_request(format!(
+                            "invalid permission_mode {raw:?}; expected read-only, workspace-write, or danger-full-access"
                         ))
                     })?
                     .to_string(),
@@ -1580,6 +1614,14 @@ async fn spawn_session(State(core): State<Core>, body: Bytes) -> Response {
                 )));
             }
         }
+        if let Some(pm) = permission_mode.as_deref() {
+            let is_dsh = explicit_custom.is_none() && builtin_agent == Some(AgentKind::Dsh);
+            if !is_dsh && pm != starfane_adapters::DEFAULT_DSH_PERMISSION_MODE {
+                return Err(ApiError::bad_request(format!(
+                    "permission_mode {pm:?} is only supported for dsh"
+                )));
+            }
+        }
         let prepared_sync = if let Some(dir) = sync_local_dir.as_deref() {
             Some(
                 core.prepare_workspace_sync_before_spawn(
@@ -1587,6 +1629,24 @@ async fn spawn_session(State(core): State<Core>, body: Bytes) -> Response {
                     dir,
                     project_root_hint.as_deref(),
                     workspace_host.as_deref(),
+                    workspace_group.as_deref(),
+                )
+                .await?,
+            )
+        } else if let Some(rdir) = sync_remote_dir.as_deref() {
+            if host_id
+                .as_ref()
+                .is_some_and(|h| h.as_str() != starfane_proto::LOCAL_HOST_ID)
+            {
+                return Err(ApiError::bad_request(
+                    "sync_remote_dir is supported when spawning on the local Hub host (for remote hosts use sync_local_dir)",
+                ));
+            }
+            Some(
+                core.prepare_remote_workspace_sync_for_local_spawn(
+                    workspace_host.as_deref(),
+                    rdir,
+                    project_root_hint.as_deref(),
                     workspace_group.as_deref(),
                 )
                 .await?,
@@ -1625,6 +1685,7 @@ async fn spawn_session(State(core): State<Core>, body: Bytes) -> Response {
                 b.model,
                 effort,
                 service_tier,
+                permission_mode,
                 b.prompt,
                 b.name,
                 eff_create_dir,
@@ -3725,7 +3786,7 @@ mod tests {
         assert_eq!(snap["data"]["host_id"], "local");
         assert!(snap["data"]["updated_ms"].is_null());
         let agents = snap["data"]["agents"].as_array().unwrap();
-        assert_eq!(agents.len(), 3);
+        assert_eq!(agents.len(), 4);
         assert_eq!(agents[0]["agent"], "agy");
         assert_eq!(agents[0]["status"], "idle");
         assert_eq!(agents[0]["supported"], true);
@@ -3735,8 +3796,27 @@ mod tests {
         assert_eq!(agents[2]["agent"], "codex");
         assert_eq!(agents[2]["status"], "idle");
         assert_eq!(agents[2]["supported"], true);
+        assert_eq!(agents[3]["agent"], "dsh");
+        assert_eq!(agents[3]["status"], "idle");
+        assert_eq!(agents[3]["supported"], true);
+
+        let (st_bad_perm, bad_perm) = send_test_http(
+            addr,
+            &host_hdr,
+            "POST",
+            "/api/sessions/spawn",
+            Some(r#"{"agent":"dsh","permission_mode":"invalid-mode"}"#),
+        )
+        .await;
+        assert_eq!(st_bad_perm, 400);
+        assert_eq!(bad_perm["ok"], false);
 
         // Input validation on GET
+        let (st_dsh_get, dsh_get) =
+            send_test_http(addr, &host_hdr, "GET", "/api/quota?agent=dsh", None).await;
+        assert_eq!(st_dsh_get, 200);
+        assert_eq!(dsh_get["data"]["agents"][0]["agent"], "dsh");
+
         let (st_bad_ag, bad_ag) =
             send_test_http(addr, &host_hdr, "GET", "/api/quota?agent=invalid", None).await;
         assert_eq!(st_bad_ag, 400);

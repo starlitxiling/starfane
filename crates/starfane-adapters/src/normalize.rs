@@ -23,6 +23,7 @@ pub fn normalize_hook(
         AgentKind::Claude => normalize_claude(event_name, payload, env, recv_ts_ms),
         AgentKind::Codex => normalize_codex(event_name, payload, env, recv_ts_ms),
         AgentKind::Agy => normalize_agy(event_name, payload, env, recv_ts_ms),
+        AgentKind::Dsh => normalize_dsh(event_name, payload, env, recv_ts_ms),
         AgentKind::Shell => Err(AdapterError::InvalidInput(
             "shell panes do not emit hook events".into(),
         )),
@@ -33,7 +34,7 @@ pub fn normalize_hook(
 pub fn normalize_request(req: &EmitRequest) -> Result<NormalizedEvent, AdapterError> {
     let field = match req.agent {
         AgentKind::Agy => "hookEventName",
-        AgentKind::Claude | AgentKind::Codex => "hook_event_name",
+        AgentKind::Claude | AgentKind::Codex | AgentKind::Dsh => "hook_event_name",
         AgentKind::Shell => {
             return Err(AdapterError::InvalidInput(
                 "shell panes do not emit hook events".into(),
@@ -170,6 +171,63 @@ fn normalize_codex(
         id: EventId::new(new_id(prefix::EVENT)),
         ts_ms: recv_ts_ms,
         agent: AgentKind::Codex,
+        custom_agent: None,
+        kind,
+        confidence: Confidence::Exact,
+        session_id: SessionId::new(session_id),
+        subagent_id: opt_nonempty_str(payload, "agent_id"),
+        pane: env.pane_id(),
+        cwd: opt_nonempty_str(payload, "cwd"),
+        model: opt_nonempty_str(payload, "model"),
+        native_event: event_name.to_string(),
+        transcript_path: opt_nonempty_str(payload, "transcript_path"),
+        bind_token: env.bind_token.clone(),
+        detail,
+    })
+}
+
+fn normalize_dsh(
+    event_name: &str,
+    payload: &Value,
+    env: &EnvCtx,
+    recv_ts_ms: u64,
+) -> Result<NormalizedEvent, AdapterError> {
+    let session_id = required_str(payload, "session_id", AgentKind::Dsh)?;
+
+    let kind = match event_name {
+        "SessionStart" => EventKind::SessionStart,
+        "UserPromptSubmit" => EventKind::Working,
+        "PermissionRequest" => EventKind::NeedsPermission,
+        "PreToolUse" => EventKind::ToolStart,
+        "PostToolUse" => EventKind::ToolEnd,
+        "Stop" => EventKind::TurnComplete,
+        "Interrupt" => EventKind::Interrupted,
+        "SessionEnd" => EventKind::SessionEnd,
+        "SubagentStart" => EventKind::SubagentStart,
+        "SubagentStop" => EventKind::SubagentEnd,
+        _ => EventKind::Ignored,
+    };
+
+    let detail = EventDetail {
+        tool_name: opt_nonempty_str(payload, "tool_name"),
+        tool_summary: opt_nonempty_str(payload, "tool_summary")
+            .or_else(|| payload.get("tool_input").and_then(summarize_tool_input)),
+        last_message: opt_nonempty_str(payload, "last_assistant_message")
+            .or_else(|| opt_nonempty_str(payload, "last_message"))
+            .map(|s| truncate_chars(&s, MAX_LAST_MESSAGE_CHARS)),
+        notification_type: None,
+        termination_reason: None,
+        fully_idle: None,
+        continuation_active: None,
+        error: opt_nonempty_str(payload, "error"),
+        agent_type: opt_nonempty_str(payload, "agent_type"),
+    };
+
+    Ok(NormalizedEvent {
+        v: PROTO_VERSION,
+        id: EventId::new(new_id(prefix::EVENT)),
+        ts_ms: recv_ts_ms,
+        agent: AgentKind::Dsh,
         custom_agent: None,
         kind,
         confidence: Confidence::Exact,

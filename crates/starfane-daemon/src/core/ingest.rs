@@ -832,6 +832,11 @@ fn apply_event(
         st.reparent_children(&leg_id, &root_id);
         st.migrate_session_feishu_thread(&leg_id, &root_id);
         st.migrate_session_checkpoints(&leg_id, &root_id);
+        for sync_rec in st.syncs.values_mut() {
+            if sync_rec.session_id == leg_id {
+                sync_rec.session_id = root_id.clone();
+            }
+        }
         if was_auto_legacy
             || applied.bound_now.is_some()
             || pane
@@ -844,6 +849,11 @@ fn apply_event(
         let leg_id = super::discover::legacy_session_id(p);
         if leg_id != root_id {
             st.migrate_session_feishu_thread(&leg_id, &root_id);
+            for sync_rec in st.syncs.values_mut() {
+                if sync_rec.session_id == leg_id {
+                    sync_rec.session_id = root_id.clone();
+                }
+            }
         }
         if applied.bound_now.is_some() || st.auto_spawned_panes.contains(p) {
             st.mark_auto_spawned(&root_id, Some(p));

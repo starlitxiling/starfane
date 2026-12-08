@@ -35,6 +35,10 @@ impl Default for GateConfig {
         );
         idle_prompts.insert(AgentKind::Codex, vec!["› ".to_string()]);
         idle_prompts.insert(AgentKind::Agy, vec!["> ".to_string()]);
+        idle_prompts.insert(
+            AgentKind::Dsh,
+            vec!["❯\u{a0}".to_string(), "❯ ".to_string(), "> ".to_string()],
+        );
         GateConfig {
             user_inactive_secs: 15,
             paste_settle_ms: 250,
@@ -259,7 +263,7 @@ pub fn detect_folder_trust_prompt(agent: AgentKind, text: &str) -> Option<&'stat
             };
             hit.then_some("agy waiting for folder trust approval")
         }
-        AgentKind::Shell => None,
+        AgentKind::Dsh | AgentKind::Shell => None,
     }
 }
 
@@ -951,6 +955,7 @@ pub fn detect_interactive_permission_prompt(agent: AgentKind, text: &str) -> Opt
         AgentKind::Agy => "command permission awaiting approval in AGY",
         AgentKind::Claude => "command permission awaiting approval in Claude",
         AgentKind::Codex => "command permission awaiting approval in Codex",
+        AgentKind::Dsh => "command permission awaiting approval in DSH",
         AgentKind::Shell => unreachable!(),
     })
 }
@@ -987,6 +992,7 @@ pub fn detect_interactive_question_prompt(agent: AgentKind, text: &str) -> Optio
             AgentKind::Agy => "interactive question awaiting selection in AGY",
             AgentKind::Claude => "interactive question awaiting selection in Claude",
             AgentKind::Codex => "interactive question awaiting selection in Codex",
+            AgentKind::Dsh => "interactive question awaiting selection in DSH",
             AgentKind::Shell => unreachable!(),
         })
     } else {
@@ -1655,6 +1661,7 @@ fn line_starts_with_agent_prompt(agent: AgentKind, raw: &str) -> bool {
         AgentKind::Claude => &["❯\u{a0}", "❯ ", "❯", "> ", "│ > "],
         AgentKind::Codex => &["› ", "›"],
         AgentKind::Agy => &["> ", ">"],
+        AgentKind::Dsh => &["❯\u{a0}", "❯ ", "❯", "> "],
         AgentKind::Shell => return false,
     };
     let line = raw.trim_start_matches(['│', '┃', '║', ' ']);

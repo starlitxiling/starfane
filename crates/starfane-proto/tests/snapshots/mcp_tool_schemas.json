@@ -217,7 +217,8 @@
               "enum": [
                 "claude",
                 "codex",
-                "agy"
+                "agy",
+                "dsh"
               ],
               "type": "string"
             },
@@ -1234,7 +1235,7 @@
     "name": "start_pipeline"
   },
   {
-    "description": "Spawn a live interactive coding-agent session (claude, codex, or agy) in a tmux window when no suitable idle session exists in list_sessions. Prefer reusing an existing idle peer via create_handoff (or pass reuse_idle=true when prompt is omitted) instead of opening duplicate windows. Use list_hosts to inspect available hosts, [agents] routing policies, and synced project paths; note that remote hosts have separate filesystems from your local cwd. Newly spawned windows default to auto-managed lifecycle (idle auto-suspend / per-host LRU cap).",
+    "description": "Spawn a live interactive coding-agent session (claude, codex, agy, or dsh) in a tmux window when no suitable idle session exists in list_sessions. Prefer reusing an existing idle peer via create_handoff (or pass reuse_idle=true when prompt is omitted) instead of opening duplicate windows. Use list_hosts to inspect available hosts, [agents] routing policies, and synced project paths; note that remote hosts have separate filesystems from your local cwd. Newly spawned windows default to auto-managed lifecycle (idle auto-suspend / per-host LRU cap).",
     "inputSchema": {
       "properties": {
         "agent": {
@@ -1242,7 +1243,8 @@
           "enum": [
             "claude",
             "codex",
-            "agy"
+            "agy",
+            "dsh"
           ],
           "type": "string"
         },

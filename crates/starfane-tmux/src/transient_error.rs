@@ -628,6 +628,7 @@ fn inspect_prompt_line(agent: AgentKind, line: &str) -> Option<bool> {
         AgentKind::Agy => &[">"],
         AgentKind::Claude => &["│ >", "❯", ">"],
         AgentKind::Codex => &["›", ">"],
+        AgentKind::Dsh => &["❯", ">"],
         AgentKind::Shell => return None,
     };
     for &pfx in prefixes {

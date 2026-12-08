@@ -519,6 +519,12 @@ fn infer_session_id_from_transcript_path(agent: AgentKind, path: &Path) -> Strin
             .map(|n| n.to_string_lossy().into_owned())
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| path.to_string_lossy().into_owned()),
+        AgentKind::Dsh => path
+            .parent()
+            .and_then(Path::file_name)
+            .map(|n| n.to_string_lossy().into_owned())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| path.to_string_lossy().into_owned()),
         AgentKind::Shell => String::new(),
     }
 }
@@ -583,6 +589,16 @@ fn label_for_backfill(agent: AgentKind, path: &Path) -> Option<String> {
             };
             let short: String = stripped.chars().take(8).collect();
             (!short.is_empty()).then(|| format!("codex-{short}"))
+        }
+        AgentKind::Dsh => {
+            let sid = infer_session_id_from_transcript_path(AgentKind::Dsh, path);
+            let short: String = sid
+                .strip_prefix("session-")
+                .unwrap_or(&sid)
+                .chars()
+                .take(8)
+                .collect();
+            (!short.is_empty()).then(|| format!("dsh-{short}"))
         }
         AgentKind::Shell => None,
     }
@@ -685,6 +701,25 @@ fn collect_recent_local_transcripts(
                 .join("transcript.jsonl");
             if tp.is_file() {
                 push_if_recent(&mut out, AgentKind::Agy, tp);
+            }
+        }
+    }
+
+    // 4. DSH: `<home>/.dsh/sessions/<ws>/<session-id>/session.v4.jsonl.zstd`
+    let dsh_root = home.join(".dsh").join("sessions");
+    if let Ok(ws_dirs) = std::fs::read_dir(dsh_root) {
+        for ws in ws_dirs.flatten() {
+            let ws_path = ws.path();
+            if !ws_path.is_dir() {
+                continue;
+            }
+            if let Ok(sess_dirs) = std::fs::read_dir(&ws_path) {
+                for sd in sess_dirs.flatten() {
+                    let tp = sd.path().join("session.v4.jsonl.zstd");
+                    if tp.is_file() {
+                        push_if_recent(&mut out, AgentKind::Dsh, tp);
+                    }
+                }
             }
         }
     }

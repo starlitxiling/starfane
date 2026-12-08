@@ -222,6 +222,8 @@ pub struct RestoreOptions {
     pub claude_bin: String,
     pub codex_bin: String,
     pub agy_bin: String,
+    pub dsh_bin: String,
+    pub starfane_bin: String,
 }
 
 impl Default for RestoreOptions {
@@ -234,6 +236,8 @@ impl Default for RestoreOptions {
             claude_bin: "claude".into(),
             codex_bin: "codex".into(),
             agy_bin: "agy".into(),
+            dsh_bin: "dsh".into(),
+            starfane_bin: "starfane".into(),
         }
     }
 }
@@ -501,6 +505,32 @@ pub fn build_resume_argv(
                 argv.push("--dangerously-skip-permissions".into());
             }
         }
+        AgentKind::Dsh => {
+            argv.push(non_empty_or(&opts.starfane_bin, "starfane"));
+            argv.push("dsh-session".into());
+            argv.push("--resume".into());
+            argv.push(rid.to_string());
+            if let Some(dir) = cwd.map(str::trim).filter(|s| !s.is_empty()) {
+                argv.push("--cwd".into());
+                argv.push(dir.to_string());
+            }
+            if let Some(m) = model.map(str::trim).filter(|s| !s.is_empty()) {
+                argv.push("--model".into());
+                argv.push(m.to_string());
+            }
+            if let Some(e) = parsed_effort {
+                argv.push("--effort".into());
+                argv.push(e.for_agent(AgentKind::Dsh).to_string());
+            }
+            let dsh_b = opts.dsh_bin.trim();
+            if !dsh_b.is_empty() && dsh_b != "dsh" {
+                argv.push("--bin".into());
+                argv.push(dsh_b.to_string());
+            }
+            if opts.restore_bypass_permissions {
+                argv.push("--dangerously-skip-permissions".into());
+            }
+        }
         AgentKind::Shell => return None,
     }
     Some(argv)
@@ -550,6 +580,7 @@ pub fn build_suspend_waiter_script(
         AgentKind::Claude => "Claude",
         AgentKind::Codex => "Codex",
         AgentKind::Agy => "AGY",
+        AgentKind::Dsh => "DSH",
         AgentKind::Shell => "Shell",
     };
     format!(

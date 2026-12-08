@@ -11,9 +11,9 @@ export function viewLabel(v) {
     memory: L('记忆', 'Memory'),
   }[v] || String(v ?? '');
 }
-export const AGENTS = ['claude', 'codex', 'agy'];
-export const AGENT_DISPLAY = { claude: 'Claude', codex: 'Codex', agy: 'AGY', shell: 'Shell' };
-export const EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'];
+export const AGENTS = ['claude', 'codex', 'agy', 'dsh'];
+export const AGENT_DISPLAY = { claude: 'Claude', codex: 'Codex', agy: 'AGY', dsh: 'DSH', shell: 'Shell' };
+export const EFFORTS = ['off', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'];
 export const DEPTHS = ['D0', 'D1', 'D2', 'D3'];
 export const SEVERITIES = ['blocker', 'major', 'minor', 'nit'];
 export const SSE_TYPES = ['event', 'session', 'host', 'output', 'pipeline', 'artifact', 'review', 'delivery', 'attention', 'notifiers', 'migration', 'memories', 'resync', 'ping', 'restarting'];
@@ -129,6 +129,7 @@ export const PASTE_LINE_LIMIT = 24;
 export const IMG_MAX_BYTES = 10 * 1024 * 1024;
 export function effortLabel(e) {
   return {
+    off: L('off · 关闭', 'off'),
     low: L('low · 低', 'low'),
     medium: L('medium · 中', 'medium'),
     high: L('high · 高', 'high'),
@@ -188,6 +189,15 @@ export function fallbackSlash(agent) {
       { cmd: '/mcp', args_hint: '', desc: L('查看 MCP 工具连接', 'Inspect MCP tool connections'), group: 'native' },
       { cmd: '/help', args_hint: '', desc: L('查看 Codex 命令帮助', 'Show Codex command help'), group: 'native' },
     ],
+    dsh: [
+      { cmd: '/compact', args_hint: '', desc: L('压缩上下文释放窗口', 'Compact context window'), group: 'native' },
+      { cmd: '/model', args_hint: L('<模型>', '<model>'), desc: L('切换 DeepSeek 模型', 'Switch DeepSeek model'), group: 'native', needs_args: true },
+      { cmd: '/effort', args_hint: L('<档位>', '<effort>'), desc: L('调整思考强度（off/low/high/max）', 'Adjust reasoning effort (off/low/high/max)'), group: 'native', needs_args: true },
+      { cmd: '/new', args_hint: '', desc: L('开启全新 ACP 会话', 'Start a fresh ACP session'), group: 'native' },
+      { cmd: '/clear', args_hint: '', desc: L('清空当前对话上下文', 'Clear current conversation context'), group: 'native' },
+      { cmd: '/help', args_hint: '', desc: L('查看 dsh-session 桥接命令帮助', 'Show dsh-session bridge commands'), group: 'native' },
+      { cmd: '/exit', args_hint: '', desc: L('退出交互会话', 'Exit interactive session'), group: 'native' },
+    ],
   };
   return catalogs[agent] || catalogs.claude;
 }
@@ -240,6 +250,16 @@ export const FALLBACK_MODELS = {
       { id: 'claude-opus-5-5', label: 'Claude Opus 5.5', efforts: ['low', 'medium', 'high'] },
       { id: 'Orchestrator (Neon)', label: 'Orchestrator (Neon)', efforts: [] },
       { id: 'Orchestrator (Carbon)', label: 'Orchestrator (Carbon)', efforts: [] },
+    ],
+  },
+  dsh: {
+    default: 'deepseek-v4-pro',
+    default_effort: 'high',
+    efforts: ['off', 'low', 'high', 'max'],
+    models: [
+      { id: 'deepseek-v4-pro', label: 'DeepSeek-V4-Pro', efforts: ['off', 'low', 'high', 'max'] },
+      { id: 'deepseek-flash', label: 'DeepSeek-V4.1-Flash', efforts: ['off', 'low', 'high', 'max'] },
+      { id: 'deepseek-v4-flash', label: 'deepseek-v4-flash', efforts: ['off', 'low', 'high', 'max'] },
     ],
   },
 };

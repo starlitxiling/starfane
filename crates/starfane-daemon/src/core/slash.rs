@@ -80,7 +80,12 @@ pub fn build_catalog(
 
     let agents: Vec<AgentKind> = match agent {
         Some(a) => vec![a],
-        None => vec![AgentKind::Agy, AgentKind::Claude, AgentKind::Codex],
+        None => vec![
+            AgentKind::Agy,
+            AgentKind::Claude,
+            AgentKind::Codex,
+            AgentKind::Dsh,
+        ],
     };
 
     for a in agents {
@@ -349,6 +354,23 @@ pub fn native_commands_for_lang(agent: AgentKind, is_en: bool) -> Vec<SlashComma
                 native(agent, "/mcp", "", "Check MCP tool connections", false),
                 native(agent, "/help", "", "Show Codex CLI help", false),
             ],
+            AgentKind::Dsh => vec![
+                native(
+                    agent,
+                    "/model",
+                    "[model]",
+                    "Switch DeepSeek Harness model",
+                    false,
+                ),
+                native(
+                    agent,
+                    "/effort",
+                    "[off|low|high|max]",
+                    "Adjust reasoning effort",
+                    false,
+                ),
+                native(agent, "/exit", "", "Close interactive ACP session", false),
+            ],
             AgentKind::Shell => Vec::new(),
         };
     }
@@ -403,6 +425,23 @@ pub fn native_commands_for_lang(agent: AgentKind, is_en: bool) -> Vec<SlashComma
             native(agent, "/permissions", "", "查看或调整沙箱与审批权限", false),
             native(agent, "/mcp", "", "查看 MCP 工具连接状态", false),
             native(agent, "/help", "", "查看 Codex CLI 帮助", false),
+        ],
+        AgentKind::Dsh => vec![
+            native(
+                agent,
+                "/model",
+                "[模型]",
+                "切换 DeepSeek Harness 模型",
+                false,
+            ),
+            native(
+                agent,
+                "/effort",
+                "[级别]",
+                "调整推理思考强度（off|low|high|max）",
+                false,
+            ),
+            native(agent, "/exit", "", "结束当前 DSH ACP 交互会话", false),
         ],
         AgentKind::Shell => Vec::new(),
     }
@@ -501,6 +540,11 @@ pub fn scan_all_local_skills(home: Option<&Path>) -> BTreeMap<AgentKind, Vec<Sla
     );
     sort_and_dedup(&mut agy);
     map.insert(AgentKind::Agy, agy);
+
+    let mut dsh = Vec::new();
+    scan_skill_dirs(&home.join(".dsh").join("skills"), AgentKind::Dsh, &mut dsh);
+    sort_and_dedup(&mut dsh);
+    map.insert(AgentKind::Dsh, dsh);
 
     map
 }

@@ -4,9 +4,9 @@
 //! - Strictly **on-demand**: never spawns CLI subprocesses or background pollers during startup,
 //!   host discovery sync, or `GET /api/quota` cache reads.
 //! - Uses only documented, read-only print-mode commands (`agy --output-format json -p /usage` and
-//!   `-p /credits`, which consume 0 model quota and create 0 conversations).
-//! - Pluggable `QuotaProvider` interface ships live `agy` support alongside `claude` and `codex`
-//!   stub providers ready for future account quota adapters.
+//!   `-p /credits`, `codex app-server --stdio`, DeepSeek Harness account/API balance endpoints).
+//! - Pluggable `QuotaProvider` interface ships live `agy`, `codex`, and `dsh` support alongside `claude`
+//!   stub provider ready for future account quota adapters.
 
 use super::lock;
 use crate::notice::BoxFuture;
@@ -22,7 +22,14 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::watch;
 
-pub const QUOTA_AGENTS: [AgentKind; 3] = [AgentKind::Agy, AgentKind::Claude, AgentKind::Codex];
+pub const QUOTA_AGENTS: [AgentKind; 4] = [
+    AgentKind::Agy,
+    AgentKind::Claude,
+    AgentKind::Codex,
+    AgentKind::Dsh,
+];
+const DSH_HTTP_TIMEOUT_SECS: &str = "8";
+const DSH_APP_VERSION: &str = "0.2.2-rc.5";
 pub(crate) const AGY_PRINT_TIMEOUT_ARG: &str = "18s";
 const AGY_EXEC_TIMEOUT: Duration = Duration::from_secs(22);
 const CODEX_APP_SERVER_TIMEOUT: Duration = Duration::from_secs(12);
@@ -157,6 +164,24 @@ pub struct QuotaResetCreditOutcomeResponse {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DshWalletDetails {
+    pub currency: String,
+    pub total_balance: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub normal_balance: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bonus_balance: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_cost: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub is_api_banned: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub is_available: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AgentQuotaReport {
     pub agent: AgentKind,
     pub host_id: String,
@@ -169,6 +194,8 @@ pub struct AgentQuotaReport {
     pub groups: Vec<QuotaGroup>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub credits: Option<QuotaCredits>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wallet: Option<DshWalletDetails>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub details: Option<CodexQuotaDetails>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -219,6 +246,7 @@ pub fn idle_report(
         plan_note: None,
         groups: Vec::new(),
         credits: None,
+        wallet: None,
         details: None,
         message: None,
         fetched_at_ms: None,
@@ -237,6 +265,7 @@ pub fn not_implemented_report(agent: AgentKind, host_id: &str) -> AgentQuotaRepo
         plan_note: None,
         groups: Vec::new(),
         credits: None,
+        wallet: None,
         details: None,
         message: Some("暂未接入该 Agent 账号额度查询接口（后端与 UI 接口已预留）".to_string()),
         fetched_at_ms: None,
@@ -261,6 +290,7 @@ pub fn error_report(
         plan_note: None,
         groups: Vec::new(),
         credits: None,
+        wallet: None,
         details: None,
         message: Some(msg.into()),
         fetched_at_ms: Some(id::now_ms()),
@@ -285,6 +315,7 @@ pub fn not_configured_report(
         plan_note: None,
         groups: Vec::new(),
         credits: None,
+        wallet: None,
         details: None,
         message: Some(msg.into()),
         fetched_at_ms: Some(id::now_ms()),
@@ -397,6 +428,26 @@ struct StubQuotaProvider {
     agent: AgentKind,
 }
 
+/// Live quota provider for DeepSeek Harness (`dsh`):
+/// 1) `~/.dsh/.credentials.yaml` (`deepseek-account-platform/default`) via read-only GET wallet & user endpoints.
+/// 2) Fallback to `DEEPSEEK_API_KEY` (`https://api.deepseek.com/user/balance`).
+pub struct DshQuotaProvider;
+
+impl QuotaProvider for DshQuotaProvider {
+    fn agent(&self) -> AgentKind {
+        AgentKind::Dsh
+    }
+    fn is_supported(&self) -> bool {
+        true
+    }
+    fn source_name(&self) -> &'static str {
+        "dsh_account"
+    }
+    fn fetch<'a>(&'a self, ctx: &'a QuotaQueryContext) -> BoxFuture<'a, AgentQuotaReport> {
+        Box::pin(async move { fetch_local_dsh_quota(&ctx.host_id).await })
+    }
+}
+
 impl QuotaProvider for StubQuotaProvider {
     fn agent(&self) -> AgentKind {
         self.agent
@@ -433,6 +484,7 @@ impl QuotaRegistry {
                     agent: AgentKind::Claude,
                 }),
                 Arc::new(CodexQuotaProvider),
+                Arc::new(DshQuotaProvider),
             ],
         }
     }
@@ -1740,6 +1792,7 @@ fn finalize_codex_quota_from_ids(
         plan_note: (!note_parts.is_empty()).then(|| note_parts.join(" · ")),
         groups,
         credits,
+        wallet: None,
         details,
         message: None,
         fetched_at_ms: Some(id::now_ms()),
@@ -2022,12 +2075,679 @@ pub(crate) fn parse_agy_usage_json(
         plan_note,
         groups,
         credits: None,
+        wallet: None,
         details: None,
         message: None,
         fetched_at_ms: Some(fetched_at_ms),
         duration_ms: Some(duration_ms),
         cached: false,
     })
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DshAccountGrant {
+    pub issuer: String,
+    pub token: String,
+}
+
+fn unquote_yaml_scalar(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.len() >= 2
+        && ((trimmed.starts_with('"') && trimmed.ends_with('"'))
+            || (trimmed.starts_with('\'') && trimmed.ends_with('\'')))
+    {
+        return trimmed[1..trimmed.len() - 1].to_string();
+    }
+    trimmed
+        .split_once(" #")
+        .map(|(v, _)| v.trim())
+        .unwrap_or(trimmed)
+        .to_string()
+}
+
+fn valid_dsh_issuer_origin(raw: &str) -> Option<String> {
+    let clean = raw.trim().trim_end_matches('/');
+    if clean.is_empty() || clean.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return None;
+    }
+    let valid_scheme = clean.starts_with("https://")
+        || clean.starts_with("http://localhost:")
+        || clean.starts_with("http://localhost")
+        || clean.starts_with("http://127.0.0.1");
+    valid_scheme.then(|| clean.to_string())
+}
+
+/// Parse `~/.dsh/.credentials.yaml` for the DeepSeek Platform auth grant
+/// (`records.deepseek-account-platform/default.payload.{token, issuer}`).
+pub(crate) fn parse_dsh_credentials_yaml(yaml: &str) -> Option<DshAccountGrant> {
+    let mut records_indent: Option<usize> = None;
+    let mut active_grant_key: Option<String> = None;
+    let mut grant_indent: Option<usize> = None;
+    let mut default_tok: Option<String> = None;
+    let mut default_issuer: Option<String> = None;
+    let mut any_tok: Option<String> = None;
+    let mut any_issuer: Option<String> = None;
+
+    for raw_line in yaml.lines() {
+        let trimmed_start = raw_line.trim_start();
+        if trimmed_start.is_empty() || trimmed_start.starts_with('#') {
+            continue;
+        }
+        let indent = raw_line.len() - trimmed_start.len();
+        let line = trimmed_start.trim_end();
+
+        if let Some(rec_ind) = records_indent {
+            if indent <= rec_ind {
+                records_indent = None;
+                active_grant_key = None;
+                grant_indent = None;
+            }
+        }
+        if records_indent.is_none() {
+            if line == "records:" {
+                records_indent = Some(indent);
+            }
+            continue;
+        }
+
+        if let Some(g_ind) = grant_indent {
+            if indent <= g_ind {
+                active_grant_key = None;
+                grant_indent = None;
+            }
+        }
+
+        if active_grant_key.is_none() {
+            if let Some(key) = line.strip_suffix(':') {
+                let clean_key = unquote_yaml_scalar(key);
+                if clean_key == "deepseek-account-platform/default"
+                    || (clean_key.starts_with("deepseek-account-platform/")
+                        && clean_key != "deepseek-account-platform/device")
+                {
+                    active_grant_key = Some(clean_key);
+                    grant_indent = Some(indent);
+                }
+            }
+            continue;
+        }
+
+        let Some((k, v)) = line.split_once(':') else {
+            continue;
+        };
+        let key_name = k.trim();
+        let val = unquote_yaml_scalar(v);
+        if val.is_empty() || val.chars().any(|c| c.is_control() || c.is_whitespace()) {
+            continue;
+        }
+        let is_default = active_grant_key.as_deref() == Some("deepseek-account-platform/default");
+        match key_name {
+            "token" => {
+                if is_default {
+                    default_tok = Some(val);
+                } else if any_tok.is_none() {
+                    any_tok = Some(val);
+                }
+            }
+            "issuer" => {
+                if let Some(clean_iss) = valid_dsh_issuer_origin(&val) {
+                    if is_default {
+                        default_issuer = Some(clean_iss);
+                    } else if any_issuer.is_none() {
+                        any_issuer = Some(clean_iss);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let token = default_tok.or(any_tok)?;
+    let issuer = default_issuer
+        .or(any_issuer)
+        .unwrap_or_else(|| "https://platform.deepseek.com".to_string());
+    Some(DshAccountGrant { issuer, token })
+}
+
+fn sanitize_curl_header_value(raw: &str) -> String {
+    raw.replace(['\r', '\n', '"', '\\'], "")
+}
+
+struct CurlHttpResponse {
+    status: Option<u16>,
+    body: String,
+}
+
+async fn run_curl_get_json(
+    url: &str,
+    headers: &[(&str, &str)],
+) -> Result<CurlHttpResponse, String> {
+    let mut cfg = String::new();
+    for (k, v) in headers {
+        let key = sanitize_curl_header_value(k);
+        let val = sanitize_curl_header_value(v);
+        if val.is_empty() {
+            cfg.push_str(&format!("header = \"{key};\"\n"));
+        } else {
+            cfg.push_str(&format!("header = \"{key}: {val}\"\n"));
+        }
+    }
+
+    let mut cmd = Command::new("curl");
+    cmd.args([
+        "-sS",
+        "--max-time",
+        DSH_HTTP_TIMEOUT_SECS,
+        "-w",
+        "\n__SF_HTTP_CODE__:%{http_code}",
+        "-K",
+        "-",
+        url,
+    ])
+    .stdin(Stdio::piped())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped());
+
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            return Err("系统未找到 `curl` 命令，无法查询 DeepSeek 账户余额".to_string());
+        }
+        Err(e) => return Err(format!("启动 curl 查询失败：{e}")),
+    };
+
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(cfg.as_bytes()).await;
+        let _ = stdin.shutdown().await;
+    }
+
+    let out = tokio::time::timeout(Duration::from_secs(10), child.wait_with_output())
+        .await
+        .map_err(|_| "查询 DeepSeek 账户余额超时（>10s）".to_string())?
+        .map_err(|e| format!("等待 curl 响应失败：{e}"))?;
+
+    let raw_out = String::from_utf8_lossy(&out.stdout).to_string();
+    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+    let (body, status) = if let Some((b, code_part)) = raw_out.rsplit_once("\n__SF_HTTP_CODE__:") {
+        (b.to_string(), code_part.trim().parse::<u16>().ok())
+    } else if let Some(code_part) = raw_out.strip_prefix("__SF_HTTP_CODE__:") {
+        (String::new(), code_part.trim().parse::<u16>().ok())
+    } else {
+        (raw_out, None)
+    };
+
+    if !out.status.success() && status.unwrap_or(0) == 0 {
+        let detail = if stderr.is_empty() {
+            preview_text(&body, 180)
+        } else {
+            preview_text(&stderr, 180)
+        };
+        return Err(format!("请求 DeepSeek 接口失败：{detail}"));
+    }
+
+    Ok(CurlHttpResponse { status, body })
+}
+
+fn parse_dsh_decimal(v: Option<&Value>) -> Option<f64> {
+    let val = v?;
+    if let Some(n) = val.as_f64() {
+        return n.is_finite().then_some(n);
+    }
+    val.as_str()
+        .and_then(|s| s.trim().parse::<f64>().ok())
+        .filter(|n| n.is_finite())
+}
+
+fn fmt_currency_amt(currency: &str, amount: f64) -> String {
+    match currency.trim().to_ascii_uppercase().as_str() {
+        "CNY" | "RMB" => format!("¥{amount:.2}"),
+        "USD" => format!("${amount:.2}"),
+        other => format!("{amount:.2} {other}"),
+    }
+}
+
+fn pick_primary_currency<'a, I>(preferred: Option<&str>, available: I) -> Option<String>
+where
+    I: IntoIterator<Item = &'a str>,
+{
+    let items: Vec<String> = available
+        .into_iter()
+        .map(|s| s.trim().to_ascii_uppercase())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if items.is_empty() {
+        return None;
+    }
+    if let Some(pref) = preferred.map(|s| s.trim().to_ascii_uppercase()) {
+        if items.iter().any(|c| c == &pref) {
+            return Some(pref);
+        }
+    }
+    if items.iter().any(|c| c == "CNY") {
+        return Some("CNY".to_string());
+    }
+    items.into_iter().next()
+}
+
+pub(crate) fn finalize_dsh_account_quota(
+    summary_body: &str,
+    summary_status: Option<u16>,
+    current_body: Option<&str>,
+    current_status: Option<u16>,
+    host_id: &str,
+    source: &str,
+    elapsed_ms: u64,
+) -> AgentQuotaReport {
+    if matches!(summary_status, Some(401 | 403)) || matches!(current_status, Some(401 | 403)) {
+        return error_report(
+            AgentKind::Dsh,
+            host_id,
+            source,
+            "DeepSeek Harness 账号登录凭证已过期，请在 DeepSeek Harness 重新登录后重试",
+            Some(elapsed_ms),
+        );
+    }
+    if matches!(summary_status, Some(429)) {
+        return error_report(
+            AgentKind::Dsh,
+            host_id,
+            source,
+            "DeepSeek 平台限流（HTTP 429），请稍后再试",
+            Some(elapsed_ms),
+        );
+    }
+    if let Some(st) = summary_status {
+        if !(200..300).contains(&st) {
+            return error_report(
+                AgentKind::Dsh,
+                host_id,
+                source,
+                format!(
+                    "查询 DeepSeek 账户余额失败（HTTP {st}）：{}",
+                    preview_text(summary_body, 160)
+                ),
+                Some(elapsed_ms),
+            );
+        }
+    }
+
+    let Some(root) = extract_json_object(summary_body) else {
+        return error_report(
+            AgentKind::Dsh,
+            host_id,
+            source,
+            format!(
+                "解析 DeepSeek 账户余额 JSON 失败：{}",
+                preview_text(summary_body, 160)
+            ),
+            Some(elapsed_ms),
+        );
+    };
+
+    let biz_code = root
+        .pointer("/data/biz_code")
+        .and_then(Value::as_i64)
+        .or_else(|| root.get("code").and_then(Value::as_i64))
+        .unwrap_or(0);
+    if biz_code != 0 {
+        let msg = root
+            .pointer("/data/biz_msg")
+            .or_else(|| root.get("msg"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("DeepSeek 接口返回认证或业务异常");
+        let friendly = if biz_code == 40003 {
+            "DeepSeek Harness 账号登录凭证已过期（code=40003），请重新登录后重试".to_string()
+        } else {
+            format!("DeepSeek 查询失败（code={biz_code}）：{msg}")
+        };
+        return error_report(AgentKind::Dsh, host_id, source, friendly, Some(elapsed_ms));
+    }
+
+    let Some(biz_data) = root.pointer("/data/biz_data") else {
+        return error_report(
+            AgentKind::Dsh,
+            host_id,
+            source,
+            "DeepSeek 余额响应缺少 data.biz_data 字段",
+            Some(elapsed_ms),
+        );
+    };
+
+    let current_biz = current_body
+        .filter(|_| !matches!(current_status, Some(s) if !(200..300).contains(&s)))
+        .and_then(extract_json_object)
+        .filter(|v| {
+            v.pointer("/data/biz_code")
+                .and_then(Value::as_i64)
+                .unwrap_or(0)
+                == 0
+        })
+        .and_then(|v| v.pointer("/data/biz_data").cloned());
+
+    let pref_cur = current_biz
+        .as_ref()
+        .and_then(|v| v.get("currency"))
+        .and_then(Value::as_str);
+    let normal_arr = biz_data
+        .get("normal_wallets")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let bonus_arr = biz_data
+        .get("bonus_wallets")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let costs_arr = biz_data
+        .get("total_costs")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+
+    let currency = pick_primary_currency(
+        pref_cur,
+        normal_arr
+            .iter()
+            .chain(bonus_arr.iter())
+            .chain(costs_arr.iter())
+            .filter_map(|w| w.get("currency").and_then(Value::as_str)),
+    )
+    .unwrap_or_else(|| "CNY".to_string());
+
+    let sum_for_currency = |arr: &[Value], field: &str| -> Option<f64> {
+        let mut found = false;
+        let mut sum = 0.0;
+        for item in arr {
+            let item_cur = item
+                .get("currency")
+                .and_then(Value::as_str)
+                .map(|s| s.trim().to_ascii_uppercase());
+            if item_cur.as_deref() == Some(currency.as_str()) {
+                if let Some(val) = parse_dsh_decimal(item.get(field)) {
+                    sum += val;
+                    found = true;
+                }
+            }
+        }
+        found.then_some(sum)
+    };
+
+    let normal_balance = sum_for_currency(normal_arr, "balance");
+    let bonus_balance = sum_for_currency(bonus_arr, "balance");
+    let total_cost = sum_for_currency(costs_arr, "amount");
+    let total_balance = normal_balance.unwrap_or(0.0) + bonus_balance.unwrap_or(0.0);
+
+    let email = current_biz
+        .as_ref()
+        .and_then(|v| v.get("email"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let mobile = current_biz
+        .as_ref()
+        .and_then(|v| v.get("mobile_number"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let account_label = match (email, mobile) {
+        (Some(e), Some(m)) => Some(format!("{e} ({m})")),
+        (Some(e), None) => Some(e),
+        (None, Some(m)) => Some(m),
+        (None, None) => None,
+    };
+    let is_api_banned = current_biz
+        .as_ref()
+        .and_then(|v| v.get("is_api_banned"))
+        .and_then(Value::as_bool);
+
+    let mut note_parts = vec!["DeepSeek 开放平台钱包".to_string()];
+    if let Some(ref acct) = account_label {
+        note_parts.push(acct.clone());
+    }
+    if let Some(nb) = normal_balance {
+        note_parts.push(format!("充值 {}", fmt_currency_amt(&currency, nb)));
+    }
+    if let Some(bb) = bonus_balance {
+        note_parts.push(format!("赠送 {}", fmt_currency_amt(&currency, bb)));
+    }
+    if let Some(tc) = total_cost {
+        note_parts.push(format!("累计消费 {}", fmt_currency_amt(&currency, tc)));
+    }
+
+    AgentQuotaReport {
+        agent: AgentKind::Dsh,
+        host_id: host_id.to_string(),
+        status: QuotaStatus::Ok,
+        supported: true,
+        source: source.to_string(),
+        plan_note: Some(note_parts.join(" · ")),
+        groups: Vec::new(),
+        credits: Some(QuotaCredits {
+            remaining: total_balance,
+            unit: currency.clone(),
+            label: Some("可用余额".to_string()),
+        }),
+        wallet: Some(DshWalletDetails {
+            currency,
+            total_balance,
+            normal_balance,
+            bonus_balance,
+            total_cost,
+            account_label,
+            is_api_banned,
+            is_available: Some(!is_api_banned.unwrap_or(false) && total_balance > 0.0),
+        }),
+        details: None,
+        message: None,
+        fetched_at_ms: Some(id::now_ms()),
+        duration_ms: Some(elapsed_ms),
+        cached: false,
+    }
+}
+
+pub(crate) fn finalize_dsh_api_key_quota(
+    body: &str,
+    status: Option<u16>,
+    host_id: &str,
+    source: &str,
+    elapsed_ms: u64,
+) -> AgentQuotaReport {
+    if matches!(status, Some(401 | 403)) {
+        return error_report(
+            AgentKind::Dsh,
+            host_id,
+            source,
+            "DEEPSEEK_API_KEY 无效或已失效，请检查密钥后重试",
+            Some(elapsed_ms),
+        );
+    }
+    if let Some(st) = status {
+        if !(200..300).contains(&st) {
+            return error_report(
+                AgentKind::Dsh,
+                host_id,
+                source,
+                format!(
+                    "查询 DeepSeek API 余额失败（HTTP {st}）：{}",
+                    preview_text(body, 160)
+                ),
+                Some(elapsed_ms),
+            );
+        }
+    }
+    let Some(root) = extract_json_object(body) else {
+        return error_report(
+            AgentKind::Dsh,
+            host_id,
+            source,
+            format!(
+                "解析 DeepSeek API 余额 JSON 失败：{}",
+                preview_text(body, 160)
+            ),
+            Some(elapsed_ms),
+        );
+    };
+    let is_available = root.get("is_available").and_then(Value::as_bool);
+    let infos = root
+        .get("balance_infos")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let currency = pick_primary_currency(
+        None,
+        infos
+            .iter()
+            .filter_map(|w| w.get("currency").and_then(Value::as_str)),
+    )
+    .unwrap_or_else(|| "CNY".to_string());
+    let picked = infos.iter().find(|w| {
+        w.get("currency")
+            .and_then(Value::as_str)
+            .is_some_and(|c| c.trim().eq_ignore_ascii_case(&currency))
+    });
+    let total_balance = picked
+        .and_then(|w| parse_dsh_decimal(w.get("total_balance")))
+        .unwrap_or(0.0);
+    let normal_balance = picked.and_then(|w| parse_dsh_decimal(w.get("topped_up_balance")));
+    let bonus_balance = picked.and_then(|w| parse_dsh_decimal(w.get("granted_balance")));
+
+    let mut note_parts = vec!["DeepSeek API Key 账户余额".to_string()];
+    if let Some(nb) = normal_balance {
+        note_parts.push(format!("充值 {}", fmt_currency_amt(&currency, nb)));
+    }
+    if let Some(bb) = bonus_balance {
+        note_parts.push(format!("赠送 {}", fmt_currency_amt(&currency, bb)));
+    }
+
+    AgentQuotaReport {
+        agent: AgentKind::Dsh,
+        host_id: host_id.to_string(),
+        status: QuotaStatus::Ok,
+        supported: true,
+        source: source.to_string(),
+        plan_note: Some(note_parts.join(" · ")),
+        groups: Vec::new(),
+        credits: Some(QuotaCredits {
+            remaining: total_balance,
+            unit: currency.clone(),
+            label: Some("可用余额".to_string()),
+        }),
+        wallet: Some(DshWalletDetails {
+            currency,
+            total_balance,
+            normal_balance,
+            bonus_balance,
+            total_cost: None,
+            account_label: Some("DEEPSEEK_API_KEY".to_string()),
+            is_api_banned: None,
+            is_available,
+        }),
+        details: None,
+        message: None,
+        fetched_at_ms: Some(id::now_ms()),
+        duration_ms: Some(elapsed_ms),
+        cached: false,
+    }
+}
+
+pub(crate) async fn fetch_dsh_account_with_grant(
+    grant: &DshAccountGrant,
+    host_id: &str,
+    source: &str,
+    base_elapsed_ms: u64,
+) -> AgentQuotaReport {
+    let started = Instant::now();
+    let client_platform = if cfg!(target_os = "macos") {
+        "desktop-mac"
+    } else if cfg!(target_os = "windows") {
+        "desktop-win"
+    } else {
+        "desktop-linux"
+    };
+    let ua = format!("DeepSeekHarness/{DSH_APP_VERSION}");
+    let headers = [
+        ("x-dsh-auth-token", grant.token.as_str()),
+        ("accept", "application/json"),
+        ("x-client-platform", client_platform),
+        ("x-client-bundle-id", ""),
+        ("x-client-version", DSH_APP_VERSION),
+        ("x-client-locale", "zh_CN"),
+        ("x-client-timezone-offset", "-480"),
+        ("user-agent", ua.as_str()),
+    ];
+    let summary_url = format!("{}/api/v0/users/get_user_summary", grant.issuer);
+    let current_url = format!("{}/auth-api/v0/users/current", grant.issuer);
+    let (summary_res, current_res) = tokio::join!(
+        run_curl_get_json(&summary_url, &headers),
+        run_curl_get_json(&current_url, &headers),
+    );
+    let elapsed_ms = base_elapsed_ms.saturating_add(started.elapsed().as_millis() as u64);
+    match summary_res {
+        Err(err) => error_report(AgentKind::Dsh, host_id, source, err, Some(elapsed_ms)),
+        Ok(sum) => {
+            let (cur_body, cur_status) = match &current_res {
+                Ok(c) => (Some(c.body.as_str()), c.status),
+                Err(_) => (None, None),
+            };
+            finalize_dsh_account_quota(
+                &sum.body, sum.status, cur_body, cur_status, host_id, source, elapsed_ms,
+            )
+        }
+    }
+}
+
+async fn fetch_local_dsh_quota(host_id: &str) -> AgentQuotaReport {
+    let started = Instant::now();
+    let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+    let cred_path = home.map(|h| h.join(".dsh").join(".credentials.yaml"));
+    let yaml_grant = cred_path
+        .as_deref()
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .and_then(|txt| parse_dsh_credentials_yaml(&txt));
+
+    if let Some(grant) = yaml_grant {
+        return fetch_dsh_account_with_grant(&grant, host_id, "dsh_account", 0).await;
+    }
+
+    if let Ok(api_key) = std::env::var("DEEPSEEK_API_KEY") {
+        let trimmed = api_key.trim();
+        if !trimmed.is_empty() {
+            let auth = format!("Bearer {trimmed}");
+            let headers = [
+                ("authorization", auth.as_str()),
+                ("accept", "application/json"),
+            ];
+            let res = run_curl_get_json("https://api.deepseek.com/user/balance", &headers).await;
+            let elapsed_ms = started.elapsed().as_millis() as u64;
+            return match res {
+                Err(err) => error_report(
+                    AgentKind::Dsh,
+                    host_id,
+                    "dsh_api_key",
+                    err,
+                    Some(elapsed_ms),
+                ),
+                Ok(out) => finalize_dsh_api_key_quota(
+                    &out.body,
+                    out.status,
+                    host_id,
+                    "dsh_api_key",
+                    elapsed_ms,
+                ),
+            };
+        }
+    }
+
+    not_configured_report(
+        AgentKind::Dsh,
+        host_id,
+        "dsh_account",
+        "未检测到 DeepSeek Harness 账号凭证（~/.dsh/.credentials.yaml）或 DEEPSEEK_API_KEY；请先在 DeepSeek Harness 登录账号后重试。",
+        Some(started.elapsed().as_millis() as u64),
+    )
 }
 
 /// Parse `agy --output-format json -p /credits` output into `QuotaCredits`.
@@ -2364,7 +3084,7 @@ __SF_QUOTA_CREDITS_END__
     async fn quota_manager_is_lazy_idle_and_coalesces_concurrent_refreshes() {
         let mgr = QuotaManager::new();
         let snap = mgr.cached_snapshot("local", None);
-        assert_eq!(snap.agents.len(), 3);
+        assert_eq!(snap.agents.len(), 4);
         assert_eq!(snap.agents[0].agent, AgentKind::Agy);
         assert_eq!(snap.agents[0].status, QuotaStatus::Idle);
         assert!(snap.agents[0].supported);
@@ -2374,6 +3094,9 @@ __SF_QUOTA_CREDITS_END__
         assert_eq!(snap.agents[2].agent, AgentKind::Codex);
         assert_eq!(snap.agents[2].status, QuotaStatus::Idle);
         assert!(snap.agents[2].supported);
+        assert_eq!(snap.agents[3].agent, AgentKind::Dsh);
+        assert_eq!(snap.agents[3].status, QuotaStatus::Idle);
+        assert!(snap.agents[3].supported);
         assert!(snap.updated_ms.is_none());
 
         let calls = Arc::new(AtomicUsize::new(0));
@@ -2558,5 +3281,73 @@ __SF_QUOTA_CREDITS_END__
         )
         .unwrap_err();
         assert!(err.message.contains("codex login"));
+    }
+
+    #[test]
+    fn parses_dsh_credentials_yaml_and_wallet_balances() {
+        let yaml = r#"version: 1
+records:
+  client-connection/browser-session:
+    kind: grant
+    payload:
+      secret: abc
+  deepseek-account-platform/default:
+    kind: grant
+    payload:
+      version: 1
+      token: tok_1234567890
+      issuer: https://platform.deepseek.com
+"#;
+        let grant = parse_dsh_credentials_yaml(yaml).expect("grant parsed");
+        assert_eq!(grant.issuer, "https://platform.deepseek.com");
+        assert_eq!(grant.token, "tok_1234567890");
+
+        let summary_json = r#"{"code":0,"msg":"","data":{"biz_code":0,"biz_msg":"","biz_data":{"normal_wallets":[{"currency":"CNY","balance":"48.6739"}],"bonus_wallets":[{"currency":"CNY","balance":"0.4151"}],"total_costs":[{"currency":"CNY","amount":"34.1282"}]}}}"#;
+        let current_json = r#"{"code":0,"msg":"","data":{"biz_code":0,"biz_msg":"","biz_data":{"email":"175*****01@qq.com","mobile_number":"185******38","currency":"CNY","is_api_banned":false}}}"#;
+        let rep = finalize_dsh_account_quota(
+            summary_json,
+            Some(200),
+            Some(current_json),
+            Some(200),
+            "local",
+            "dsh_account",
+            180,
+        );
+        assert_eq!(rep.agent, AgentKind::Dsh);
+        assert_eq!(rep.status, QuotaStatus::Ok);
+        let cr = rep.credits.expect("credits");
+        assert!((cr.remaining - 49.089).abs() < 1e-4);
+        assert_eq!(cr.unit, "CNY");
+        let w = rep.wallet.expect("wallet details");
+        assert_eq!(
+            w.account_label.as_deref(),
+            Some("175*****01@qq.com (185******38)")
+        );
+        assert!((w.normal_balance.unwrap() - 48.6739).abs() < 1e-4);
+        assert!((w.bonus_balance.unwrap() - 0.4151).abs() < 1e-4);
+        assert!((w.total_cost.unwrap() - 34.1282).abs() < 1e-4);
+
+        let expired = finalize_dsh_account_quota(
+            r#"{"code":0,"data":{"biz_code":40003,"biz_msg":"unauthorized"}}"#,
+            Some(200),
+            None,
+            None,
+            "local",
+            "dsh_account",
+            90,
+        );
+        assert_eq!(expired.status, QuotaStatus::Error);
+        assert!(expired.message.unwrap().contains("40003"));
+
+        let api_rep = finalize_dsh_api_key_quota(
+            r#"{"is_available":true,"balance_infos":[{"currency":"USD","total_balance":"12.50","granted_balance":"2.50","topped_up_balance":"10.00"}]}"#,
+            Some(200),
+            "local",
+            "dsh_api_key",
+            110,
+        );
+        assert_eq!(api_rep.status, QuotaStatus::Ok);
+        assert_eq!(api_rep.credits.as_ref().unwrap().unit, "USD");
+        assert!((api_rep.credits.as_ref().unwrap().remaining - 12.50).abs() < 1e-6);
     }
 }

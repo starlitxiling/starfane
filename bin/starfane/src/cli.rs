@@ -18,7 +18,7 @@ const EXIT_GATE: i32 = 4;
 #[command(
     name = "starfane",
     version,
-    about = "Interactive multi-agent coordinator for tmux (claude / codex / agy)"
+    about = "Interactive multi-agent coordinator for tmux (claude / codex / agy / dsh)"
 )]
 struct Cli {
     /// Machine-readable JSON output.
@@ -93,6 +93,8 @@ enum Cmd {
     },
     /// Migrate a live or suspended session to another host (Native state rewrite or Handoff).
     Migrate(MigrateArgs),
+    /// Run an interactive DeepSeek Harness (`dsh`) ACP bridge session inside tmux.
+    DshSession(crate::dsh_session::DshSessionArgs),
 }
 
 #[derive(Debug, Args)]
@@ -376,6 +378,7 @@ pub fn run() -> i32 {
         Cmd::Web { print_url, no_open } => web(&ctx, print_url, no_open),
         Cmd::Tmux { cmd } => tmux_cmd(&ctx, cmd),
         Cmd::Migrate(a) => migrate(&ctx, a),
+        Cmd::DshSession(a) => return crate::dsh_session::run_dsh_session(a),
     };
     match result {
         Ok(()) => 0,
@@ -1700,6 +1703,10 @@ fn tmux_cmd(ctx: &Ctx, cmd: TmuxCmd) -> R<()> {
                 claude_bin: cfg.agent_bin(AgentKind::Claude),
                 codex_bin: cfg.agent_bin(AgentKind::Codex),
                 agy_bin: cfg.agent_bin(AgentKind::Agy),
+                dsh_bin: cfg.agent_bin(AgentKind::Dsh),
+                starfane_bin: std::env::current_exe()
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .unwrap_or_else(|_| "starfane".into()),
             };
             let mut rep = if snap.sessions.is_empty() && !snap.zellij_sessions.is_empty() {
                 match tmux.restore_snapshot(&snap, &opts) {

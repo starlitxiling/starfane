@@ -119,7 +119,9 @@ import {
   hostOf,
   hostRecord,
   hostStatusLabel,
+  DSH_PERMISSION_MODES,
   hydrateSpawnAgent,
+  normalizeDshPermissionMode,
   isAutoSpawnedSession,
   isRemoteHost,
   isTmuxSession,
@@ -250,6 +252,7 @@ export function openSpawnModal() {
   UI.drafts.delete('sp:dir');
   UI.drafts.delete('sp:createDir');
   UI.drafts.delete('sp:syncMode');
+  UI.drafts.delete('sp:syncHost');
   UI.drafts.delete('sp:syncLocalDir');
   UI.drafts.delete('sp:wsGroup');
   UI.drafts.delete('sp:wsGroupCustom');
@@ -259,7 +262,7 @@ export function openSpawnModal() {
   UI.drafts.delete('sp:sessionCustom');
   UI.spawnMissingDir = null;
   UI.spawnErr = '';
-  const { defaultGroup } = rankedLocalWorkspaces();
+  const { defaultGroup } = rankedHostWorkspaces('local');
   if (defaultGroup) UI.drafts.set('sp:wsGroup', defaultGroup);
   const defaultHost = resolveSpawnTargetHost(ag);
   hydrateSpawnAgent(ag, prefs, defaultHost);
@@ -1407,6 +1410,23 @@ function fmtCreditsVal(v) {
   return Math.abs(v - Math.round(v)) < 0.05 ? String(Math.round(v)) : v.toFixed(1);
 }
 
+function fmtCurrencyAmt(v, unit = 'CNY') {
+  const num = isFin(v) ? v : 0;
+  const u = String(unit || '').trim().toUpperCase();
+  if (u === 'CNY' || u === 'RMB') return `¥${num.toFixed(2)}`;
+  if (u === 'USD') return `$${num.toFixed(2)}`;
+  return `${num.toFixed(2)}${u ? ` ${u}` : ''}`;
+}
+
+function fmtQuotaCreditsPillText(credits) {
+  const lbl = credits?.label || 'Credits';
+  const unit = String(credits?.unit || '').trim().toUpperCase();
+  if (unit === 'CNY' || unit === 'RMB' || unit === 'USD') {
+    return `${lbl}: ${fmtCurrencyAmt(credits.remaining, unit)}`;
+  }
+  return `${lbl}: ${fmtCreditsVal(credits?.remaining)}`;
+}
+
 function fmtCodexDurationSec(rawSec) {
   const s = Number(rawSec);
   if (!Number.isFinite(s) || s <= 0) return '0s';
@@ -1569,12 +1589,35 @@ function renderCodexQuotaDetails(rep, hid) {
   return h('div', { class: 'stack-sm' }, usageEl, resetPanel);
 }
 
+function renderDshWalletDetails(rep) {
+  const w = rep?.wallet;
+  if (!w || typeof w !== 'object') return null;
+  const cur = w.currency || rep?.credits?.unit || 'CNY';
+  return h('div', { class: 'quota-codex-usage' },
+    h('div', { class: 'quota-usage-stat' },
+      h('span', { class: 'quota-usage-lbl' }, L('可用总余额', 'Total Balance')),
+      h('strong', { class: 'quota-usage-val mono tabular' }, fmtCurrencyAmt(w.total_balance, cur))),
+    isFin(w.normal_balance) ? h('div', { class: 'quota-usage-stat' },
+      h('span', { class: 'quota-usage-lbl' }, L('充值钱包', 'Topped-up Wallet')),
+      h('strong', { class: 'quota-usage-val mono tabular' }, fmtCurrencyAmt(w.normal_balance, cur))) : null,
+    isFin(w.bonus_balance) ? h('div', { class: 'quota-usage-stat' },
+      h('span', { class: 'quota-usage-lbl' }, L('赠送额度', 'Bonus Wallet')),
+      h('strong', { class: 'quota-usage-val mono tabular' }, fmtCurrencyAmt(w.bonus_balance, cur))) : null,
+    isFin(w.total_cost) ? h('div', { class: 'quota-usage-stat' },
+      h('span', { class: 'quota-usage-lbl' }, L('历史累计消费', 'Total Spent')),
+      h('strong', { class: 'quota-usage-val mono tabular' }, fmtCurrencyAmt(w.total_cost, cur))) : null);
+}
+
 function quotaSourceLabel(src) {
   return {
     agy_cli: L('本地 agy CLI', 'Local agy CLI'),
     ssh_agy_cli: L('远程 SSH · agy CLI', 'Remote SSH · agy CLI'),
     codex_app_server: L('本地 codex CLI', 'Local codex CLI'),
     ssh_codex_app_server: L('远程 SSH · codex CLI', 'Remote SSH · codex CLI'),
+    dsh_account: L('DeepSeek 平台账号', 'DeepSeek Account'),
+    dsh_api_key: L('DeepSeek API Key', 'DeepSeek API Key'),
+    ssh_dsh_account: L('远程 SSH · DeepSeek 账号', 'Remote SSH · DeepSeek Account'),
+    ssh_dsh_api_key: L('远程 SSH · DeepSeek API Key', 'Remote SSH · DeepSeek API Key'),
     peer_daemon: L('Peer Daemon 转发', 'Peer Daemon'),
     stub: L('预留接口', 'Stub'),
   }[src] || String(src || '');
@@ -1695,17 +1738,23 @@ function renderQuotaAgentCard(rep, hid) {
               '正在通过 Codex app-server 同步最新实时配额（约需 1–2 秒），下方先展示上次缓存快照…',
               'Syncing live quota via Codex app-server (~1–2s) — showing cached snapshot meanwhile…',
             )
-            : L(
-              `正在通过 ${title} CLI 同步最新实时配额（约需 4–5 秒），下方先展示上次缓存快照…`,
-              `Syncing live quota via ${title} CLI (~4–5s) — showing cached snapshot meanwhile…`,
-            )))
+            : ag === 'dsh'
+              ? L(
+                '正在向 DeepSeek 开放平台只读查询最新账户余额，下方先展示上次缓存快照…',
+                'Fetching live DeepSeek wallet balance — showing cached snapshot meanwhile…',
+              )
+              : L(
+                `正在通过 ${title} CLI 同步最新实时配额（约需 4–5 秒），下方先展示上次缓存快照…`,
+                `Syncing live quota via ${title} CLI (~4–5s) — showing cached snapshot meanwhile…`,
+              )))
         : null,
       rep.plan_note
         ? h('div', { class: 'quota-plan-note' }, rep.plan_note)
         : null,
       groups.length
         ? h('div', { class: 'quota-groups' }, groups.map(renderQuotaGroup))
-        : emptyState(L('暂无分组配额数据', 'No quota groups returned'), L('CLI 未返回模型池明细。', 'No model pools were present in the CLI output.')),
+        : (rep?.wallet ? null : emptyState(L('暂无分组配额数据', 'No quota groups returned'), L('CLI 未返回模型池明细。', 'No model pools were present in the CLI output.'))),
+      renderDshWalletDetails(rep),
       renderCodexQuotaDetails(rep, hid));
   } else if (busy && rep?.supported) {
     bodyEl = h('div', { class: 'quota-querying-box', role: 'status', 'aria-live': 'polite' },
@@ -1718,10 +1767,15 @@ function renderQuotaAgentCard(rep, hid) {
           '正在启动只读 Codex app-server 查询账号套餐、限额窗口与 Credits（约需 1–2 秒，查询结果仅缓存在当前进程内存）。',
           'Running read-only Codex app-server query for plan, rate-limit windows, and Credits (~1–2s; cached in process memory only).',
         )
-        : L(
-          `正在启动 ${title} CLI 只读查询 5 小时 / 周限额窗口与 Credits（冷启动约需 4–6 秒，查询结果仅缓存在当前进程内存）。`,
-          `Running read-only ${title} CLI query for 5h/weekly windows and Credits (~4–6s cold start; cached in process memory only).`,
-        )),
+        : ag === 'dsh'
+          ? L(
+            '正在只读请求 DeepSeek 开放平台钱包与账户接口（基于本地 ~/.dsh/.credentials.yaml 或 DEEPSEEK_API_KEY，消耗 0 Token）。',
+            'Querying read-only DeepSeek account wallet & balance endpoints (using local ~/.dsh/.credentials.yaml or DEEPSEEK_API_KEY; 0 token spend).',
+          )
+          : L(
+            `正在启动 ${title} CLI 只读查询 5 小时 / 周限额窗口与 Credits（冷启动约需 4–6 秒，查询结果仅缓存在当前进程内存）。`,
+            `Running read-only ${title} CLI query for 5h/weekly windows and Credits (~4–6s cold start; cached in process memory only).`,
+          )),
       h('div', { class: 'quota-query-progress', 'aria-hidden': 'true' },
         h('div', { class: 'quota-query-progress-bar' })));
   } else if (rep?.status === 'idle') {
@@ -1732,10 +1786,15 @@ function renderQuotaAgentCard(rep, hid) {
           '严格按需触发（打开弹窗不发外部请求）。点击「查询额度」将调用只读 `codex app-server` 采集额度窗口、Credits 与重置券，消耗 0 模型额度。',
           'Strictly on-demand (opening this view runs zero external requests). Click "Query Quota" to inspect rate-limit windows, Credits, and reset credits via read-only `codex app-server` with 0 token spend.',
         )
-        : L(
-          '严格按需触发（打开弹窗不发外部请求）。点击「查询额度」将调用只读 CLI 采集 5 小时 / 周额度窗口与 Credits，消耗 0 模型额度。',
-          'Strictly on-demand (opening this view runs zero CLI queries). Click "Query Quota" to fetch 5h/weekly windows and Credits read-only with 0 token spend.',
-        )));
+        : ag === 'dsh'
+          ? L(
+            '严格按需触发（打开弹窗不发外部请求）。点击「查询额度」将读取 DeepSeek Harness 登录态（~/.dsh/.credentials.yaml 或 DEEPSEEK_API_KEY）只读查询账户钱包余额与赠送金，消耗 0 模型额度。',
+            'Strictly on-demand (opening this view runs zero external requests). Click "Query Quota" to fetch read-only DeepSeek wallet balance & bonus grants using `~/.dsh/.credentials.yaml` or `DEEPSEEK_API_KEY` with 0 token spend.',
+          )
+          : L(
+            '严格按需触发（打开弹窗不发外部请求）。点击「查询额度」将调用只读 CLI 采集 5 小时 / 周额度窗口与 Credits，消耗 0 模型额度。',
+            'Strictly on-demand (opening this view runs zero CLI queries). Click "Query Quota" to fetch 5h/weekly windows and Credits read-only with 0 token spend.',
+          )));
   } else if (rep?.status === 'not_implemented') {
     bodyEl = h('div', { class: 'quota-stub-box' },
       h('p', { class: 'quota-stub-msg' }, rep.message || L(
@@ -1775,7 +1834,7 @@ function renderQuotaAgentCard(rep, hid) {
           ? h('span', {
             class: 'quota-credits-pill mono tabular',
             title: credits.label || 'AI Credits',
-          }, `${credits.label || 'Credits'}: ${fmtCreditsVal(credits.remaining)}`)
+          }, fmtQuotaCreditsPillText(credits))
           : null,
         actionEl)),
     bodyEl,
@@ -1849,7 +1908,7 @@ function quotaTabBody() {
     cardsEl);
 }
 
-const USAGE_AGENT_ORDER = ['claude', 'codex', 'agy'];
+const USAGE_AGENT_ORDER = ['claude', 'codex', 'agy', 'dsh'];
 
 function usageModalBody() {
   const activeTab = UI.usageTab === 'quota' ? 'quota' : 'tokens';
@@ -2672,10 +2731,38 @@ function refreshSpawnModalInPlace() {
   }
 }
 
-function rankedLocalWorkspaces() {
+function availableAgentsSetForHost(hostId) {
+  const hr = hostRecord(hostId);
+  const avail = Array.isArray(hr?.available_agents) ? hr.available_agents : [];
+  if (!avail.length) return null;
+  return new Set(avail.map((a) => String(a || '').trim().toLowerCase()).filter(Boolean));
+}
+
+function spawnableAgentsForHost(hostId) {
+  const availSet = availableAgentsSetForHost(hostId);
+  const all = allSpawnableAgents();
+  if (!availSet) return all;
+  const filtered = all.filter((a) => !AGENTS.includes(a) || availSet.has(a));
+  return filtered.length ? filtered : all;
+}
+
+function syncSourceHostsForTarget(targetHost, targetHostRec) {
+  const hosts = sortedHosts();
+  if (targetHost === 'local') {
+    return hosts.filter((h) => h && h.id !== 'local' && h.has_ssh_target === true);
+  }
+  if (targetHostRec?.has_ssh_target === true) {
+    const localRec = hostRecord('local') || { id: 'local', display_name: hostDisplayName('local') };
+    return [localRec];
+  }
+  return [];
+}
+
+function rankedHostWorkspaces(targetWsHost = 'local') {
+  const wsHost = (targetWsHost && String(targetWsHost).trim()) || 'local';
   const cur = currentSession();
-  const curLocalDir = cur && hostOf(cur) === 'local' ? String(cur.git_root || cur.cwd || '').trim() : '';
-  const curLocalGroup = cur && hostOf(cur) === 'local' ? tmuxGroupOf(cur) : '';
+  const curHostDir = cur && hostOf(cur) === wsHost ? String(cur.git_root || cur.cwd || '').trim() : '';
+  const curHostGroup = cur && hostOf(cur) === wsHost ? tmuxGroupOf(cur) : '';
   const cleanGrp = (g) => (g && g !== NON_TMUX_GROUP && g !== 'tmux' ? g : '');
 
   const projBest = new Map();
@@ -2686,7 +2773,7 @@ function rankedLocalWorkspaces() {
     return 2;
   };
   for (const s of S.sessions.values()) {
-    if (s.is_subagent || hostOf(s) !== 'local') continue;
+    if (s.is_subagent || hostOf(s) !== wsHost) continue;
     const dir = String(s.git_root || s.cwd || '').trim();
     const grp = cleanGrp(tmuxGroupOf(s));
     const stTier = scoreState(s);
@@ -2709,10 +2796,12 @@ function rankedLocalWorkspaces() {
       if (!prevG || rank > prevG) groupBest.set(grp, rank);
     }
   }
-  for (const p of S.pipelines.values()) {
-    const dir = String(p.project?.root || '').trim();
-    if (dir && !projBest.has(dir)) {
-      projBest.set(dir, { dir, group: '', rank: 0, stTier: 0 });
+  if (wsHost === 'local') {
+    for (const p of S.pipelines.values()) {
+      const dir = String(p.project?.root || '').trim();
+      if (dir && !projBest.has(dir)) {
+        projBest.set(dir, { dir, group: '', rank: 0, stTier: 0 });
+      }
     }
   }
 
@@ -2724,16 +2813,16 @@ function rankedLocalWorkspaces() {
     if (x.group) projectGroupMap.set(x.dir, x.group);
   }
   const orderedGroups = [...new Set([
-    ...(cleanGrp(curLocalGroup) ? [cleanGrp(curLocalGroup)] : []),
+    ...(cleanGrp(curHostGroup) ? [cleanGrp(curHostGroup)] : []),
     ...[...groupBest.entries()].sort((a, b) => b[1] - a[1]).map(([g]) => g),
     DEFAULT_TMUX_SESSION,
   ])];
-  const curGrp = cleanGrp(curLocalGroup) || orderedGroups[0] || DEFAULT_TMUX_SESSION;
+  const curGrp = cleanGrp(curHostGroup) || orderedGroups[0] || DEFAULT_TMUX_SESSION;
   return {
     projects: orderedProjs,
     projectGroupMap,
     groups: orderedGroups,
-    defaultProject: curLocalDir || orderedProjs[0] || '',
+    defaultProject: curHostDir || orderedProjs[0] || '',
     defaultGroup: curGrp,
   };
 }
@@ -2752,9 +2841,7 @@ function syncSelectOptionsInPlace(selEl, opts, value) {
 function buildSpawnModalContext() {
   const hasMultiHosts = S.hosts.size > 1;
   const prefs = loadSpawnPrefs();
-  const agent = draft('sp:agent', prefs.last_agent || 'claude');
-  const policy = agentPolicyOf(agent);
-  const allowedHosts = allowedHostsForAgent(agent);
+  let agent = draft('sp:agent', prefs.last_agent || 'claude');
   const prevDraftHost = UI.drafts.get('sp:host');
   const targetHost = resolveSpawnTargetHost(agent);
   if (prevDraftHost !== targetHost) {
@@ -2763,25 +2850,41 @@ function buildSpawnModalContext() {
     }
     UI.drafts.set('sp:host', targetHost);
   }
+  const availableAgents = spawnableAgentsForHost(targetHost);
+  if (!availableAgents.includes(agent) && availableAgents.length) {
+    agent = availableAgents[0];
+    UI.drafts.set('sp:agent', agent);
+  }
+  const policy = agentPolicyOf(agent);
+  const allowedHosts = allowedHostsForAgent(agent);
   const isRemote = isRemoteHost(targetHost);
   const targetHostRec = hostRecord(targetHost);
   const targetHostStatus = targetHostRec?.status || 'online';
   const targetOffline = isRemote && targetHostStatus === 'offline';
   const targetDegraded = isRemote && targetHostStatus === 'degraded';
   const projects = knownProjects(targetHost);
-  const localWs = rankedLocalWorkspaces();
-  const localProjects = localWs.projects;
-  const localGroups = [...new Set([
-    ...localWs.groups,
+  const syncSources = syncSourceHostsForTarget(targetHost, targetHostRec);
+  const syncCapable = syncSources.length > 0;
+  const rawSyncMode = UI.drafts.get('sp:syncMode');
+  const rawSyncHost = UI.drafts.get('sp:syncHost') || '';
+  const syncMode = syncCapable && rawSyncMode === 'sync' ? 'sync' : 'native';
+  const syncHost = syncMode === 'sync'
+    ? (syncSources.some((h) => h.id === rawSyncHost) ? rawSyncHost : syncSources[0].id)
+    : '';
+  if (syncMode === 'sync' && UI.drafts.get('sp:syncHost') !== syncHost) {
+    UI.drafts.set('sp:syncHost', syncHost);
+  }
+  const syncWs = rankedHostWorkspaces(syncHost || (isRemote ? 'local' : targetHost));
+  const syncProjects = syncWs.projects;
+  const syncGroups = [...new Set([
+    ...syncWs.groups,
     ...(draft('sp:wsGroup') && draft('sp:wsGroup') !== '__custom__' ? [draft('sp:wsGroup').trim()] : []),
   ])].filter(Boolean);
-  const syncCapable = isRemote && targetHostRec?.has_ssh_target === true;
-  const rawSyncMode = UI.drafts.get('sp:syncMode');
-  const syncMode = syncCapable ? (rawSyncMode === 'sync' ? 'sync' : 'native') : 'native';
   const mInfo = modelsForAgent(agent, targetHost);
   const selKey = `sp:modelSel:${agent}`;
   const effKey = `sp:effort:${agent}`;
   const speedKey = `sp:speed:${agent}`;
+  const permKey = `sp:permMode:${agent}`;
   if (!UI.drafts.has(selKey)) hydrateSpawnAgent(agent, prefs, targetHost);
   const curSel = UI.drafts.get(selKey) || mInfo.default;
   const effs = effortsForModel(mInfo, curSel);
@@ -2798,6 +2901,12 @@ function buildSpawnModalContext() {
   if (agent === 'codex' && !speedTiers.includes(curSpeed)) {
     curSpeed = speedTiers.includes('fast') && curSpeed === 'ultrafast' ? 'fast' : 'default';
     UI.drafts.set(speedKey, curSpeed);
+  }
+  let curPerm = agent === 'dsh'
+    ? normalizeDshPermissionMode(UI.drafts.get(permKey) || prefs.by_agent?.dsh?.permission_mode)
+    : '';
+  if (agent === 'dsh' && UI.drafts.get(permKey) !== curPerm) {
+    UI.drafts.set(permKey, curPerm);
   }
   const cachedHostSessions = S.tmuxSessionsByHost.get(targetHost)
     || (!isRemote ? S.tmuxSessions : null);
@@ -2818,11 +2927,14 @@ function buildSpawnModalContext() {
     targetOffline,
     targetDegraded,
     projects,
-    localProjects,
-    localProjectGroupMap: localWs.projectGroupMap,
-    localDefaultProject: localWs.defaultProject,
-    localDefaultGroup: localWs.defaultGroup,
-    localGroups,
+    availableAgents,
+    syncSources,
+    syncHost,
+    syncProjects,
+    syncProjectGroupMap: syncWs.projectGroupMap,
+    syncDefaultProject: syncWs.defaultProject,
+    syncDefaultGroup: syncWs.defaultGroup,
+    syncGroups,
     syncCapable,
     syncMode,
     agent,
@@ -2832,12 +2944,14 @@ function buildSpawnModalContext() {
     selKey,
     effKey,
     speedKey,
+    permKey,
     curSel,
     effs,
     fixedEffort,
     curEff,
     speedTiers,
     curSpeed,
+    curPerm,
     sessionCandidates,
     loadingSessions,
   };
@@ -2898,10 +3012,11 @@ function createSpawnModalView() {
     h('div', { class: 'modal-foot' }, cancelBtnEl, submitBtnEl));
 
   let latestCtx = buildSpawnModalContext();
-  const persistCurrent = (ag, mSel, eSel, sSel) => {
+  const persistCurrent = (ag, mSel, eSel, sSel, pSel) => {
     const modelVal = mSel === '__custom__' ? draft('sp:modelCustom').trim() : String(mSel || '').trim();
     const patch = { model: modelVal || undefined, effort: eSel || '' };
     if (ag === 'codex' && sSel !== undefined) patch.speed_tier = sSel || 'default';
+    if (ag === 'dsh' && pSel !== undefined) patch.permission_mode = normalizeDshPermissionMode(pSel);
     saveSpawnPrefs(ag, patch);
   };
   customModelInp.addEventListener('input', () => {
@@ -2968,10 +3083,29 @@ function createSpawnModalView() {
       refreshSpawnModalInPlace();
       return undefined;
     }
-    const useWorkspaceSync = Boolean(remoteHost && effHostRec?.has_ssh_target === true && draft('sp:syncMode') === 'sync');
-    const syncLocalDir = useWorkspaceSync ? draft('sp:syncLocalDir').trim() : '';
-    if (useWorkspaceSync && !syncLocalDir) {
-      const msg = L('请选择或填写需要双向同步的本机工作区目录', 'Choose or enter a local workspace directory to sync');
+    const availSet = availableAgentsSetForHost(effHost);
+    if (availSet && AGENTS.includes(ag) && !availSet.has(ag)) {
+      const msg = L(
+        `主机「${hostDisplayName(effHost)}」未安装 ${ag}，请切换其他 Agent`,
+        `Agent "${ag}" is not installed on host "${hostDisplayName(effHost)}"`,
+      );
+      UI.spawnErr = msg;
+      UI.spawnMissingDir = null;
+      toast(msg, 'err');
+      refreshSpawnModalInPlace();
+      return undefined;
+    }
+    const syncHostsForEff = syncSourceHostsForTarget(effHost, effHostRec);
+    const useWorkspaceSync = Boolean(syncHostsForEff.length > 0 && draft('sp:syncMode') === 'sync');
+    const syncSourceHost = useWorkspaceSync
+      ? (syncHostsForEff.some((h) => h.id === draft('sp:syncHost')) ? draft('sp:syncHost') : syncHostsForEff[0].id)
+      : '';
+    const syncSourceDir = useWorkspaceSync ? draft('sp:syncLocalDir').trim() : '';
+    if (useWorkspaceSync && !syncSourceDir) {
+      const msg = L(
+        `请选择或填写需要双向同步的 ${hostDisplayName(syncSourceHost)} 工作区目录`,
+        `Choose or enter a workspace directory on ${hostDisplayName(syncSourceHost)} to sync`,
+      );
       UI.spawnErr = msg;
       UI.spawnMissingDir = null;
       toast(msg, 'err');
@@ -3002,6 +3136,9 @@ function createSpawnModalView() {
       const pickedEff = availEffs.length ? (UI.drafts.get(`sp:effort:${ag}`) || info.default_effort || availEffs[0]) : '';
       const rawSpeed = ag === 'codex' ? (UI.drafts.get(`sp:speed:${ag}`) || info.default_speed_tier || 'default') : '';
       const serviceTier = rawSpeed === 'fast' ? 'priority' : rawSpeed;
+      const permMode = ag === 'dsh'
+        ? normalizeDshPermissionMode(UI.drafts.get(`sp:permMode:${ag}`) || loadSpawnPrefs().by_agent?.dsh?.permission_mode)
+        : '';
       const proj = draft('sp:dir', '').trim();
       const wsGroup = useWorkspaceSync ? readWsGroup() : '';
       const tmuxSess = draft('sp:session').trim();
@@ -3013,11 +3150,13 @@ function createSpawnModalView() {
         model: model || undefined,
         effort: pickedEff || undefined,
         service_tier: ag === 'codex' && serviceTier ? serviceTier : undefined,
+        permission_mode: ag === 'dsh' && permMode ? permMode : undefined,
         name: draft('sp:name').trim() || undefined,
         prompt: draft('sp:prompt').trim() || undefined,
         create_dir: wantCreateDir || undefined,
-        sync_local_dir: syncLocalDir || undefined,
-        workspace_host: useWorkspaceSync ? 'local' : undefined,
+        sync_local_dir: (useWorkspaceSync && remoteHost) ? syncSourceDir : undefined,
+        sync_remote_dir: (useWorkspaceSync && !remoteHost) ? syncSourceDir : undefined,
+        workspace_host: useWorkspaceSync ? syncSourceHost : undefined,
         workspace_group: useWorkspaceSync ? (wsGroup || tmuxSess || undefined) : undefined,
       };
       const r = await api('POST', '/api/sessions/spawn', payload);
@@ -3025,8 +3164,9 @@ function createSpawnModalView() {
         model: model || undefined,
         effort: pickedEff || '',
         ...(ag === 'codex' ? { speed_tier: rawSpeed || 'default' } : {}),
+        ...(ag === 'dsh' ? { permission_mode: permMode } : {}),
       });
-      ['sp:dir', 'sp:createDir', 'sp:session', 'sp:sessionSel', 'sp:sessionCustom', 'sp:name', 'sp:prompt', 'sp:host', 'sp:hostManual', 'sp:syncMode', 'sp:syncLocalDir', 'sp:wsGroup', 'sp:wsGroupCustom', 'sp:wsGroupManual'].forEach((k) => UI.drafts.delete(k));
+      ['sp:dir', 'sp:createDir', 'sp:session', 'sp:sessionSel', 'sp:sessionCustom', 'sp:name', 'sp:prompt', 'sp:host', 'sp:hostManual', 'sp:syncMode', 'sp:syncHost', 'sp:syncLocalDir', 'sp:wsGroup', 'sp:wsGroupCustom', 'sp:wsGroupManual'].forEach((k) => UI.drafts.delete(k));
       UI.spawnMissingDir = null;
       UI.spawnErr = '';
       UI.modal = null;
@@ -3117,11 +3257,11 @@ function createSpawnModalView() {
       promptTa.placeholder = L('留空则仅打开干净的交互式会话…', 'Leave blank to open a fresh interactive session…');
     }
 
-    const listKey = `${ctx.projects.join('\u0001')}\u0002${ctx.localProjects.join('\u0001')}\u0002${ctx.sessionCandidates.join('\u0001')}`;
+    const listKey = `${ctx.projects.join('\u0001')}\u0002${ctx.syncProjects.join('\u0001')}\u0002${ctx.sessionCandidates.join('\u0001')}`;
     if (sigs.lists !== listKey) {
       sigs.lists = listKey;
       dlProj.replaceChildren(...ctx.projects.map((p) => h('option', { value: p })));
-      dlLocal.replaceChildren(...ctx.localProjects.map((p) => h('option', { value: p })));
+      dlLocal.replaceChildren(...ctx.syncProjects.map((p) => h('option', { value: p })));
       dlSess.replaceChildren(...ctx.sessionCandidates.map((s) => h('option', { value: s })));
     }
 
@@ -3146,6 +3286,9 @@ function createSpawnModalView() {
               const isAllw = cur.allowedHosts.length === 0 || cur.allowedHosts.includes(hr.id);
               if (!isAllw || hr.id === cur.targetHost) return;
               if (draft('sp:dir').trim()) UI.drafts.delete('sp:dir');
+              UI.drafts.delete('sp:syncMode');
+              UI.drafts.delete('sp:syncHost');
+              UI.drafts.delete('sp:syncLocalDir');
               UI.drafts.set('sp:host', hr.id);
               UI.drafts.set('sp:hostManual', '1');
               UI.spawnMissingDir = null;
@@ -3228,9 +3371,9 @@ function createSpawnModalView() {
       }
     }
 
-    // 2. Agent chips — persistent button nodes so single click NEVER gets dropped!
-    const agents = allSpawnableAgents();
-    const agentsIds = `${lang}|${agents.map((a) => `${a}:${customAgentSpec(a)?.display_name || ''}:${customAgentSpec(a)?.bin || ''}`).join(',')}`;
+    // 2. Agent chips — filtered to agents installed on `ctx.targetHost` when probed.
+    const agents = ctx.availableAgents;
+    const agentsIds = `${lang}|${ctx.targetHost}|${agents.map((a) => `${a}:${customAgentSpec(a)?.display_name || ''}:${customAgentSpec(a)?.bin || ''}`).join(',')}`;
     if (sigs.agentsIds !== agentsIds) {
       sigs.agentsIds = agentsIds;
       agentBtns = new Map();
@@ -3254,7 +3397,8 @@ function createSpawnModalView() {
             const nextModel = UI.drafts.get(`sp:modelSel:${a}`);
             const nextEff = UI.drafts.get(`sp:effort:${a}`);
             const nextSpeed = a === 'codex' ? UI.drafts.get(`sp:speed:${a}`) : undefined;
-            persistCurrent(a, nextModel, nextEff, nextSpeed);
+            const nextPerm = a === 'dsh' ? UI.drafts.get(`sp:permMode:${a}`) : undefined;
+            persistCurrent(a, nextModel, nextEff, nextSpeed, nextPerm);
             if (nextHost !== prevHost) {
               if (draft('sp:dir').trim()) UI.drafts.delete('sp:dir');
               UI.spawnMissingDir = null;
@@ -3281,13 +3425,41 @@ function createSpawnModalView() {
     effortSel.disabled = ctx.fixedEffort;
     if (document.activeElement !== effortSel) syncSelectOptionsInPlace(effortSel, effortOpts, ctx.fixedEffort ? '' : ctx.curEff);
 
-    // 4. Codex speed panel slot.
+    // 4. Agent-specific option panel (Codex service tier OR DeepSeek Harness permission preset).
     const speedKeySig = ctx.agent === 'codex'
-      ? `${lang}|${ctx.curSel}|${ctx.curEff}|${ctx.curSpeed}|${ctx.speedTiers.join(',')}|${ctx.mInfo.models.length}`
-      : 'none';
+      ? `codex|${lang}|${ctx.curSel}|${ctx.curEff}|${ctx.curSpeed}|${ctx.speedTiers.join(',')}|${ctx.mInfo.models.length}`
+      : ctx.agent === 'dsh'
+        ? `dsh|${lang}|${ctx.curPerm}`
+        : 'none';
     if (sigs.speed !== speedKeySig) {
       sigs.speed = speedKeySig;
-      if (ctx.agent !== 'codex') {
+      if (ctx.agent === 'dsh') {
+        speedSlot.classList.remove('ws-hidden');
+        const activeMeta = DSH_PERMISSION_MODES.find((m) => m.id === ctx.curPerm) || DSH_PERMISSION_MODES[1];
+        speedSlot.replaceChildren(h('div', { class: 'opt-panel', style: 'margin-top:2px' },
+          h('div', { class: 'stack-xs' },
+            h('label', { class: 'lbl', style: 'margin:0' }, L('权限限制（DeepSeek Harness）', 'Permission Preset (DeepSeek Harness)')),
+            h('div', { class: 'chips', role: 'radiogroup', 'aria-label': L('权限限制', 'Permission Preset') },
+              DSH_PERMISSION_MODES.map((m) => {
+                const active = ctx.curPerm === m.id;
+                const label = L(m.zh, m.en);
+                return h('button', {
+                  type: 'button',
+                  class: `chip${active ? ' on' : ''}`,
+                  role: 'radio',
+                  'aria-checked': active ? 'true' : 'false',
+                  'data-sp-dsh-perm': m.id,
+                  title: L(m.descZh, m.descEn),
+                  onclick: () => {
+                    UI.drafts.set(ctx.permKey, m.id);
+                    persistCurrent('dsh', ctx.curSel, ctx.curEff, undefined, m.id);
+                    refreshSpawnModalInPlace();
+                  },
+                }, active ? `✓ ${label}` : label);
+              }))),
+          h('div', { class: 'muted', style: 'font-size:11.5px;line-height:1.45' },
+            L(activeMeta.descZh, activeMeta.descEn))));
+      } else if (ctx.agent !== 'codex') {
         speedSlot.classList.add('ws-hidden');
         speedSlot.replaceChildren();
       } else {
@@ -3359,10 +3531,10 @@ function createSpawnModalView() {
       }
     }
 
-    // 5. Workspace & Sync slot (replaces datalist trap with full-list <select> + custom input & smart auto-match).
+    // 5. Workspace & Sync slot (supports symmetrical workspace binding across local and all SSH hosts).
     const isSyncedWsMode = ctx.syncCapable && ctx.syncMode === 'sync';
     const curSyncDir = draft('sp:syncLocalDir').trim();
-    const curWsGrp = draft('sp:wsGroup') || ctx.localDefaultGroup || DEFAULT_TMUX_SESSION;
+    const curWsGrp = draft('sp:wsGroup') || ctx.syncDefaultGroup || DEFAULT_TMUX_SESSION;
     const missingSig = UI.spawnMissingDir ? `${UI.spawnMissingDir.hostId}:${UI.spawnMissingDir.path}` : '';
     const wsKeySig = [
       lang,
@@ -3370,13 +3542,15 @@ function createSpawnModalView() {
       ctx.targetHost,
       ctx.syncCapable ? 1 : 0,
       ctx.syncMode,
+      ctx.syncHost,
+      ctx.syncSources.map((h) => `${h.id}:${hostDisplayName(h.id)}`).join(','),
       S.sync?.available ? 1 : 0,
       S.sync?.version || '',
       UI.drafts.get('sp:createDir') === '1' ? 1 : 0,
       curSyncDir,
       curWsGrp,
-      ctx.localProjects.slice(0, 6).join(','),
-      ctx.localGroups.join(','),
+      ctx.syncProjects.slice(0, 6).join(','),
+      ctx.syncGroups.join(','),
       missingSig,
       UI.spawnErr || '',
       UI.busy.has('spawn-sess') ? 1 : 0,
@@ -3443,46 +3617,59 @@ function createSpawnModalView() {
 
       if (ctx.syncCapable) {
         const mutagenReady = S.sync?.available === true;
-        const switchSyncMode = (nextMode) => {
-          if (ctx.syncMode === nextMode) return;
+        const activeWsHost = ctx.syncHost || ctx.syncSources[0]?.id || 'local';
+        const activeWsName = hostDisplayName(activeWsHost);
+        const switchSyncMode = (nextMode, nextSyncHost = '') => {
+          const same = ctx.syncMode === nextMode && (nextMode !== 'sync' || ctx.syncHost === nextSyncHost);
+          if (same) return;
           UI.drafts.set('sp:syncMode', nextMode);
           if (nextMode === 'sync') {
+            UI.drafts.set('sp:syncHost', nextSyncHost);
             UI.drafts.delete('sp:dir');
-            if (!draft('sp:syncLocalDir').trim() && ctx.localDefaultProject) {
-              UI.drafts.set('sp:syncLocalDir', ctx.localDefaultProject);
+            if (ctx.syncHost !== nextSyncHost) {
+              UI.drafts.delete('sp:syncLocalDir');
+              UI.drafts.delete('sp:wsGroupManual');
+            }
+            const nextWs = rankedHostWorkspaces(nextSyncHost);
+            if (!draft('sp:syncLocalDir').trim() && nextWs.defaultProject) {
+              UI.drafts.set('sp:syncLocalDir', nextWs.defaultProject);
               if (UI.drafts.get('sp:wsGroupManual') !== '1') {
-                const matchedGrp = ctx.localProjectGroupMap.get(ctx.localDefaultProject);
+                const matchedGrp = nextWs.projectGroupMap.get(nextWs.defaultProject) || nextWs.defaultGroup;
                 if (matchedGrp) UI.drafts.set('sp:wsGroup', matchedGrp);
               }
+            } else if (UI.drafts.get('sp:wsGroupManual') !== '1' && nextWs.defaultGroup) {
+              UI.drafts.set('sp:wsGroup', nextWs.defaultGroup);
             }
           } else {
+            UI.drafts.delete('sp:syncHost');
             UI.drafts.delete('sp:syncLocalDir');
           }
           UI.spawnMissingDir = null;
           UI.spawnErr = '';
           refreshSpawnModalInPlace();
         };
-        const bindLocalProject = (dirPath) => {
+        const bindSourceProject = (dirPath) => {
           UI.drafts.set('sp:syncMode', 'sync');
+          UI.drafts.set('sp:syncHost', activeWsHost);
           UI.drafts.set('sp:syncLocalDir', dirPath);
           if (!draft('sp:dir').trim()) UI.drafts.delete('sp:dir');
           if (UI.drafts.get('sp:wsGroupManual') !== '1') {
-            const matchedGrp = ctx.localProjectGroupMap.get(dirPath) || ctx.localDefaultGroup || DEFAULT_TMUX_SESSION;
+            const matchedGrp = ctx.syncProjectGroupMap.get(dirPath) || ctx.syncDefaultGroup || DEFAULT_TMUX_SESSION;
             UI.drafts.set('sp:wsGroup', matchedGrp);
           }
           UI.spawnMissingDir = null;
           UI.spawnErr = '';
           refreshSpawnModalInPlace();
         };
-        const syncLocalInp = field('sp:syncLocalDir', {
+        const syncSourceInp = field('sp:syncLocalDir', {
           class: 'inp mono',
           list: localDlId,
-          placeholder: L(`选择或输入本机（${hostDisplayName('local')}）工作区路径…`, `Pick or enter a workspace path on ${hostDisplayName('local')}…`),
+          placeholder: L(`选择或输入 ${activeWsName} 工作区路径…`, `Pick or enter a workspace path on ${activeWsName}…`),
           autocomplete: 'off',
         });
-        syncLocalInp.addEventListener('input', () => {
-          const val = syncLocalInp.value.trim();
-          const matchedGrp = val ? ctx.localProjectGroupMap.get(val) : '';
+        syncSourceInp.addEventListener('input', () => {
+          const val = syncSourceInp.value.trim();
+          const matchedGrp = val ? ctx.syncProjectGroupMap.get(val) : '';
           if (matchedGrp && UI.drafts.get('sp:wsGroupManual') !== '1' && UI.drafts.get('sp:wsGroup') !== matchedGrp) {
             UI.drafts.set('sp:wsGroup', matchedGrp);
             const gSel = workspaceSlot.querySelector('.sp-ws-group-sel');
@@ -3493,9 +3680,9 @@ function createSpawnModalView() {
             refreshSpawnModalInPlace();
           }
         });
-        const quickLocalChips = ctx.localProjects.slice(0, 6);
+        const quickSourceChips = ctx.syncProjects.slice(0, 6);
         const wsGroupOpts = [
-          ...ctx.localGroups.map((g) => [g, g]),
+          ...ctx.syncGroups.map((g) => [g, g]),
           ['__custom__', L('＋ 新建分组…', '+ New group…')],
         ];
         const wsGrpSel = selectField('sp:wsGroup', wsGroupOpts, curWsGrp, { class: 'inp sp-ws-group-sel', style: 'width:100%' });
@@ -3520,13 +3707,20 @@ function createSpawnModalView() {
               'data-sp-wsmode': 'native',
               onclick: () => switchSyncMode('native'),
             }, L(`使用 ${hostDisplayName(ctx.targetHost)} 目录`, `Use ${hostDisplayName(ctx.targetHost)} dir`)),
-            h('button', {
-              type: 'button',
-              class: `chip${isSyncedWsMode ? ' on' : ''}`,
-              'data-sp-wsmode': 'sync',
-              title: L('将本机工程实时双向同步到远端镜像目录，Agent 原生读写且侧边栏按本机工作区归组', 'Bidirectionally sync a local project to remote mirror dir; Agent edits natively and groups under local workspace'),
-              onclick: () => switchSyncMode('sync'),
-            }, L(`绑定 ${hostDisplayName('local')} 工作区（双向同步）`, `Sync ${hostDisplayName('local')} Workspace`))),
+            ...ctx.syncSources.map((sh) => {
+              const shName = hostDisplayName(sh.id);
+              const isThisSync = isSyncedWsMode && activeWsHost === sh.id;
+              return h('button', {
+                type: 'button',
+                class: `chip${isThisSync ? ' on' : ''}`,
+                'data-sp-wsmode': `sync:${sh.id}`,
+                title: L(
+                  `将「${shName}」工程与「${hostDisplayName(ctx.targetHost)}」镜像目录实时双向同步，Agent 原生读写且侧边栏按「${shName}」归组`,
+                  `Bidirectionally sync a ${shName} project with ${hostDisplayName(ctx.targetHost)}; Agent edits natively and groups under ${shName}`,
+                ),
+                onclick: () => switchSyncMode('sync', sh.id),
+              }, L(`绑定 ${shName} 工作区（双向同步）`, `Sync ${shName} Workspace`));
+            })),
           isSyncedWsMode
             ? h('div', { class: 'stack-xs', style: 'margin-top:4px' },
               !mutagenReady ? h('div', { class: 'callout warn', style: 'padding:8px 10px;font-size:12px' },
@@ -3534,31 +3728,31 @@ function createSpawnModalView() {
                 h('code', null, 'brew install mutagen-io/mutagen/mutagen'),
                 L(' 后即可自动双向同步。', ' to enable automatic bidirectional sync.')) : null,
               h('div', null,
-                h('label', { class: 'lbl' }, L(`本机工作区目录（${hostDisplayName('local')}）`, `Local Workspace Directory (${hostDisplayName('local')})`)),
-                syncLocalInp,
-                quickLocalChips.length ? h('div', { class: 'chips sp-ws-quick', style: 'margin-top:6px' }, quickLocalChips.map((p) => {
+                h('label', { class: 'lbl' }, L(`${activeWsName} 工作区目录（${activeWsName}）`, `${activeWsName} Workspace Directory (${activeWsName})`)),
+                syncSourceInp,
+                quickSourceChips.length ? h('div', { class: 'chips sp-ws-quick', style: 'margin-top:6px' }, quickSourceChips.map((p) => {
                   const isPicked = curSyncDir === p;
-                  const gHint = ctx.localProjectGroupMap.get(p);
+                  const gHint = ctx.syncProjectGroupMap.get(p);
                   return h('button', {
                     type: 'button',
                     class: `chip sm${isPicked ? ' on' : ''}`,
                     title: gHint ? `${p} (${gHint})` : p,
-                    onclick: () => bindLocalProject(p),
+                    onclick: () => bindSourceProject(p),
                   }, baseFolderName(p) || p);
                 })) : null),
               h('div', { class: 'opt-grid', style: 'margin-top:4px;align-items:start' },
                 h('div', null,
-                  h('label', { class: 'lbl', title: L(`将此远端会话归组在「${hostDisplayName('local')}」侧边栏的哪个分组下`, `Group this remote session under which group on ${hostDisplayName('local')}`) }, L(`归属分组（${hostDisplayName('local')}）`, `Group (${hostDisplayName('local')})`)),
+                  h('label', { class: 'lbl', title: L(`将此会话归组在「${activeWsName}」侧边栏的哪个分组下`, `Group this session under which group on ${activeWsName}`) }, L(`归属分组（${activeWsName}）`, `Group (${activeWsName})`)),
                   wsGrpSel,
                   customWsGrpInp),
-                buildSessInputBlock(L('远端 tmux 会话（选填）', 'Remote tmux Session (opt)'))),
+                buildSessInputBlock(L('算力端 tmux 会话（选填）', 'Compute tmux Session (opt)'))),
               h('div', { class: 'sp-ws-note muted' },
                 L(
-                  `默认自动同步到 ${hostDisplayName(ctx.targetHost)} 的 ~/.starfane/synced/<项目>-<哈希>，启动前先行同步首轮文件；会话卡片将归组在「${hostDisplayName('local')}」并标注 ⚡ ${hostDisplayName(ctx.targetHost)}。`,
-                  `Auto-syncs into ~/.starfane/synced/<project>-<hash> on ${hostDisplayName(ctx.targetHost)} with initial pre-sync before launch, and groups under ${hostDisplayName('local')} with a ⚡ ${hostDisplayName(ctx.targetHost)} badge.`,
+                  `默认自动与 ${hostDisplayName(ctx.targetHost)} 的 ~/.starfane/synced/<项目>-<哈希> 实时双向同步，启动前先行同步首轮文件；会话卡片将归组在「${activeWsName}」并标注 ⚡ ${hostDisplayName(ctx.targetHost)}。`,
+                  `Auto-syncs with ~/.starfane/synced/<project>-<hash> on ${hostDisplayName(ctx.targetHost)} with initial pre-sync before launch, and groups under ${activeWsName} with a ⚡ ${hostDisplayName(ctx.targetHost)} badge.`,
                 )),
               h('details', { class: 'sp-ws-adv' },
-                h('summary', null, L('高级：指定远端镜像路径（通常留空自动生成）', 'Advanced: custom remote mirror path (leave blank to auto-derive)')),
+                h('summary', null, L(`高级：指定 ${hostDisplayName(ctx.targetHost)} 镜像路径（通常留空自动生成）`, `Advanced: custom ${hostDisplayName(ctx.targetHost)} mirror path (leave blank to auto-derive)`)),
                 h('div', { style: 'margin-top:6px' }, dirInp)),
               spawnErrBanner)
             : h('div', null,

@@ -18,6 +18,54 @@ pub struct SpawnRequest {
     pub extra_args: Vec<String>,
 }
 
+/// Default permission preset for DeepSeek Harness (`dsh`) interactive sessions.
+pub const DEFAULT_DSH_PERMISSION_MODE: &str = "workspace-write";
+
+/// Canonicalize a DeepSeek Harness (`dsh`) permission preset name into one of:
+/// - `"read-only"` (`仅可查看`)
+/// - `"workspace-write"` (`工作区内修改`, default)
+/// - `"danger-full-access"` (`完全权限`)
+pub fn normalize_dsh_permission_mode(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "read-only" | "read_only" | "readonly" | "view-only" | "ro" => Some("read-only"),
+        "workspace-write" | "workspace_write" | "workspace" | "default" | "standard" => {
+            Some("workspace-write")
+        }
+        "danger-full-access" | "danger_full_access" | "full-access" | "full_access" | "full"
+        | "bypass" => Some("danger-full-access"),
+        _ => None,
+    }
+}
+
+/// Append `--permission-mode <mode>` for DeepSeek Harness (`dsh`) spawns unless `extra`
+/// already sets `--permission-mode`, `--approval-policy`, or `--dangerously-skip-permissions`.
+/// When `permission_mode` is `None`, defaults to `workspace-write` (`工作区内修改`).
+pub fn push_dsh_permission_mode_arg(
+    agent: AgentKind,
+    permission_mode: Option<&str>,
+    extra: &mut Vec<String>,
+) {
+    if agent != AgentKind::Dsh {
+        return;
+    }
+    let already_set = extra.iter().any(|arg| {
+        let a = arg.trim();
+        a == "--dangerously-skip-permissions"
+            || a == "--approval-policy"
+            || a.starts_with("--approval-policy=")
+            || a == "--permission-mode"
+            || a.starts_with("--permission-mode=")
+    });
+    if already_set {
+        return;
+    }
+    let mode = permission_mode
+        .and_then(normalize_dsh_permission_mode)
+        .unwrap_or(DEFAULT_DSH_PERMISSION_MODE);
+    extra.push("--permission-mode".into());
+    extra.push(mode.to_string());
+}
+
 /// Canonicalize a Codex `service_tier` value into the CLI/config keyword expected by `codex`.
 /// Accepts `"default"` / `"standard"` -> `"default"`, `"fast"` / `"priority"` -> `"priority"`,
 /// and `"ultrafast"` -> `"ultrafast"`.
@@ -90,6 +138,7 @@ pub const fn default_bypass_permission_flag(agent: AgentKind) -> &'static str {
         AgentKind::Claude => "--dangerously-skip-permissions",
         AgentKind::Codex => "--dangerously-bypass-approvals-and-sandbox",
         AgentKind::Agy => "--dangerously-skip-permissions",
+        AgentKind::Dsh => "--dangerously-skip-permissions",
         AgentKind::Shell => "",
     }
 }
@@ -124,6 +173,13 @@ pub fn ensure_bypass_permission_arg(agent: AgentKind, extra: &mut Vec<String>) {
                     || a == "--mode"
                     || a.starts_with("--mode=")
                     || a == "--sandbox"
+            }
+            AgentKind::Dsh => {
+                a == "--dangerously-skip-permissions"
+                    || a == "--approval-policy"
+                    || a.starts_with("--approval-policy=")
+                    || a == "--permission-mode"
+                    || a.starts_with("--permission-mode=")
             }
             AgentKind::Shell => true,
         }
@@ -165,7 +221,7 @@ pub fn build_l4_spawn_cmd(req: &SpawnRequest) -> Result<Vec<String>, AdapterErro
         ));
     }
 
-    let mut argv = vec![bin];
+    let mut argv = vec![bin.clone()];
 
     match req.agent {
         AgentKind::Claude => {
@@ -215,6 +271,35 @@ pub fn build_l4_spawn_cmd(req: &SpawnRequest) -> Result<Vec<String>, AdapterErro
                     argv.push("--effort".into());
                     argv.push(e.for_agent(AgentKind::Agy).to_string());
                 }
+            }
+            argv.extend(req.extra_args.iter().cloned());
+            argv.push("-i".into());
+            argv.push(prompt.to_string());
+        }
+        AgentKind::Dsh => {
+            let is_starfane_bin = req
+                .bin
+                .file_name()
+                .and_then(|s| s.to_str())
+                .is_some_and(|n| n.eq_ignore_ascii_case("starfane"));
+            if !is_starfane_bin {
+                argv = vec!["starfane".into(), "dsh-session".into(), "--bin".into(), bin];
+            } else {
+                argv.push("dsh-session".into());
+            }
+            argv.push("--cwd".into());
+            argv.push(req.cwd.to_string_lossy().into_owned());
+            if let Some(m) = req.model.as_deref().filter(|s| !s.trim().is_empty()) {
+                argv.push("--model".into());
+                argv.push(m.to_string());
+            }
+            if let Some(e) = req.effort {
+                argv.push("--effort".into());
+                argv.push(e.for_agent(AgentKind::Dsh).to_string());
+            }
+            if let Some(n) = req.name.as_deref().filter(|s| !s.trim().is_empty()) {
+                argv.push("--name".into());
+                argv.push(n.to_string());
             }
             argv.extend(req.extra_args.iter().cloned());
             argv.push("-i".into());
@@ -281,7 +366,7 @@ pub fn build_resume_cmd(req: &ResumeRequest) -> Result<Vec<String>, AdapterError
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| req.agent.as_str().to_string());
     let parsed_effort = normalize_resume_effort(req.effort.as_deref());
-    let mut argv = vec![bin];
+    let mut argv = vec![bin.clone()];
 
     match req.agent {
         AgentKind::Claude => {
@@ -353,6 +438,48 @@ pub fn build_resume_cmd(req: &ResumeRequest) -> Result<Vec<String>, AdapterError
                 argv.push("--dangerously-skip-permissions".into());
             }
         }
+        AgentKind::Dsh => {
+            let is_starfane_bin = req
+                .bin
+                .as_deref()
+                .and_then(|p| p.file_name())
+                .and_then(|s| s.to_str())
+                .is_some_and(|n| n.eq_ignore_ascii_case("starfane"));
+            let dsh_bin = argv.pop().unwrap_or_else(|| "dsh".into());
+            if is_starfane_bin {
+                argv.push(dsh_bin);
+                argv.push("dsh-session".into());
+            } else {
+                argv.push("starfane".into());
+                argv.push("dsh-session".into());
+                if dsh_bin.trim() != "dsh" {
+                    argv.push("--bin".into());
+                    argv.push(dsh_bin);
+                }
+            }
+            argv.push("--resume".into());
+            argv.push(rid.to_string());
+            if let Some(dir) = req.cwd.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                argv.push("--cwd".into());
+                argv.push(dir.to_string());
+            }
+            if let Some(m) = req
+                .model
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                argv.push("--model".into());
+                argv.push(m.to_string());
+            }
+            if let Some(e) = parsed_effort {
+                argv.push("--effort".into());
+                argv.push(e.for_agent(AgentKind::Dsh).to_string());
+            }
+            if req.bypass_permissions {
+                argv.push("--dangerously-skip-permissions".into());
+            }
+        }
         AgentKind::Shell => unreachable!("checked above"),
     }
 
@@ -377,6 +504,7 @@ pub fn build_tmux_suspend_waiter_script(
         AgentKind::Claude => "Claude",
         AgentKind::Codex => "Codex",
         AgentKind::Agy => "AGY",
+        AgentKind::Dsh => "DSH",
         AgentKind::Shell => "Shell",
     };
     format!(
@@ -587,6 +715,25 @@ mod tests {
         let mut ag_custom = vec!["--mode".into(), "auto".into()];
         ensure_bypass_permission_arg(AgentKind::Agy, &mut ag_custom);
         assert_eq!(ag_custom, vec!["--mode", "auto"]);
+
+        let mut dsh_default = Vec::new();
+        push_dsh_permission_mode_arg(AgentKind::Dsh, None, &mut dsh_default);
+        ensure_bypass_permission_arg(AgentKind::Dsh, &mut dsh_default);
+        assert_eq!(dsh_default, vec!["--permission-mode", "workspace-write"]);
+
+        let mut dsh_ro = Vec::new();
+        push_dsh_permission_mode_arg(AgentKind::Dsh, Some("read-only"), &mut dsh_ro);
+        ensure_bypass_permission_arg(AgentKind::Dsh, &mut dsh_ro);
+        assert_eq!(dsh_ro, vec!["--permission-mode", "read-only"]);
+
+        let mut dsh_full = Vec::new();
+        push_dsh_permission_mode_arg(AgentKind::Dsh, Some("danger-full-access"), &mut dsh_full);
+        assert_eq!(dsh_full, vec!["--permission-mode", "danger-full-access"]);
+        assert_eq!(
+            normalize_dsh_permission_mode("workspace"),
+            Some("workspace-write")
+        );
+        assert_eq!(normalize_dsh_permission_mode("unknown"), None);
     }
 
     #[test]

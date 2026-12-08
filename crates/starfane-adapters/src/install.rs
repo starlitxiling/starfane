@@ -101,6 +101,8 @@ pub fn hook_config_path(agent: AgentKind, home: &Path, scope: &Scope) -> PathBuf
         (AgentKind::Codex, Scope::Project(root)) => root.join(".codex").join("hooks.json"),
         (AgentKind::Agy, Scope::User) => home.join(".gemini").join("config").join("hooks.json"),
         (AgentKind::Agy, Scope::Project(root)) => root.join(".agents").join("hooks.json"),
+        (AgentKind::Dsh, Scope::User) => home.join(".dsh").join("starfane-hooks.json"),
+        (AgentKind::Dsh, Scope::Project(root)) => root.join(".dsh").join("starfane-hooks.json"),
         (AgentKind::Shell, Scope::User) => home.join(".starfane").join("shell-hooks.json"),
         (AgentKind::Shell, Scope::Project(root)) => root.join(".starfane").join("shell-hooks.json"),
     }
@@ -115,6 +117,7 @@ pub fn instructions_path(agent: AgentKind, home: &Path, scope: &Scope) -> Option
         (AgentKind::Agy, Scope::User) => Some(home.join(".gemini").join("AGENTS.md")),
         (AgentKind::Claude, Scope::User) => Some(home.join(".claude").join("CLAUDE.md")),
         (AgentKind::Codex, Scope::User) => Some(home.join(".codex").join("AGENTS.md")),
+        (AgentKind::Dsh, Scope::User) => Some(home.join(".dsh").join("AGENTS.md")),
         _ => None,
     }
 }
@@ -155,6 +158,16 @@ pub fn install_plan(
         }
         AgentKind::Agy => {
             upsert_agy_hooks(&mut root, &opts.starfane_bin, opts.agy_permission_heuristic);
+        }
+        AgentKind::Dsh => {
+            root.insert(
+                "starfane".to_string(),
+                serde_json::json!({
+                    "bridge": "acp",
+                    "managed_by": "starfane",
+                    "mcp": opts.register_mcp
+                }),
+            );
         }
         AgentKind::Shell => {
             return Err(AdapterError::InvalidInput(
@@ -245,7 +258,7 @@ pub fn uninstall_plan(
             AgentKind::Claude | AgentKind::Codex => {
                 remove_grouped_hooks(&mut root, &marker_prefix);
             }
-            AgentKind::Agy | AgentKind::Shell => {
+            AgentKind::Agy | AgentKind::Dsh | AgentKind::Shell => {
                 root.remove(AGY_HOOK_GROUP_KEY);
             }
         }
@@ -684,7 +697,7 @@ fn mcp_add_command(agent: AgentKind, scope: &Scope, starfane_bin: &Path) -> Vec<
             "--agent".into(),
             "agy".into(),
         ],
-        AgentKind::Shell => Vec::new(),
+        AgentKind::Dsh | AgentKind::Shell => Vec::new(),
     }
 }
 
@@ -716,7 +729,7 @@ fn mcp_remove_command(agent: AgentKind, scope: &Scope) -> Vec<String> {
             "remove".into(),
             "starfane".into(),
         ],
-        AgentKind::Shell => Vec::new(),
+        AgentKind::Dsh | AgentKind::Shell => Vec::new(),
     }
 }
 

@@ -11,18 +11,25 @@ pub enum AgentKind {
     Claude,
     Codex,
     Agy,
+    Dsh,
     Shell,
 }
 
 impl AgentKind {
     /// Hook-capable coding agents (excludes plain discovered shell panes).
-    pub const ALL: [AgentKind; 3] = [AgentKind::Claude, AgentKind::Codex, AgentKind::Agy];
+    pub const ALL: [AgentKind; 4] = [
+        AgentKind::Claude,
+        AgentKind::Codex,
+        AgentKind::Agy,
+        AgentKind::Dsh,
+    ];
 
     pub fn as_str(self) -> &'static str {
         match self {
             AgentKind::Claude => "claude",
             AgentKind::Codex => "codex",
             AgentKind::Agy => "agy",
+            AgentKind::Dsh => "dsh",
             AgentKind::Shell => "shell",
         }
     }
@@ -35,25 +42,26 @@ impl AgentKind {
         !self.is_shell()
     }
 
-    /// Case-insensitive parse of `claude` / `codex` / `agy` / `shell`.
+    /// Case-insensitive parse of `claude` / `codex` / `agy` / `dsh` / `shell`.
     pub fn parse(s: &str) -> Option<Self> {
         match s.trim().to_ascii_lowercase().as_str() {
             "claude" => Some(AgentKind::Claude),
             "codex" => Some(AgentKind::Codex),
             "agy" => Some(AgentKind::Agy),
+            "dsh" | "deepseek" | "deepseek-harness" => Some(AgentKind::Dsh),
             "shell" => Some(AgentKind::Shell),
             _ => None,
         }
     }
 
-    /// Case-insensitive parse accepting only hook-capable coding agents (`claude` / `codex` / `agy`).
+    /// Case-insensitive parse accepting only hook-capable coding agents (`claude` / `codex` / `agy` / `dsh`).
     pub fn parse_coding_agent(s: &str) -> Option<Self> {
         Self::parse(s).filter(|a| a.is_coding_agent())
     }
 }
 
 /// Validate a custom external CLI adapter slug: lowercase ASCII `[a-z0-9_-]{2,32}`,
-/// not starting with `'-'`, and not colliding with built-in `claude` / `codex` / `agy` / `shell`.
+/// not starting with `'-'`, and not colliding with built-in `claude` / `codex` / `agy` / `dsh` / `shell`.
 pub fn is_valid_custom_agent_id(id: &str) -> bool {
     let bytes = id.as_bytes();
     if !(2..=32).contains(&bytes.len()) || bytes[0] == b'-' {
@@ -65,7 +73,7 @@ pub fn is_valid_custom_agent_id(id: &str) -> bool {
     {
         return false;
     }
-    !matches!(id, "claude" | "codex" | "agy" | "shell")
+    !matches!(id, "claude" | "codex" | "agy" | "dsh" | "shell")
 }
 
 impl fmt::Display for AgentKind {
@@ -117,6 +125,11 @@ impl Effort {
             },
             AgentKind::Agy | AgentKind::Shell => match self {
                 Effort::Ultra => "xhigh",
+                other => other.as_str(),
+            },
+            AgentKind::Dsh => match self {
+                Effort::Medium => "high",
+                Effort::Xhigh | Effort::Ultra => "max",
                 other => other.as_str(),
             },
         }
@@ -208,7 +221,10 @@ mod tests {
         assert_eq!(AgentKind::parse_coding_agent("shell"), None);
         assert!(AgentKind::Shell.is_shell());
         assert!(!AgentKind::Claude.is_shell());
-        assert_eq!(AgentKind::ALL.len(), 3);
+        assert_eq!(AgentKind::ALL.len(), 4);
+        assert_eq!(AgentKind::parse("dsh"), Some(AgentKind::Dsh));
+        assert_eq!(AgentKind::parse("deepseek"), Some(AgentKind::Dsh));
+        assert!(!is_valid_custom_agent_id("dsh"));
         assert_eq!(AgentKind::parse("gpt"), None);
         assert_eq!(serde_json::to_string(&AgentKind::Agy).unwrap(), "\"agy\"");
         assert_eq!(

@@ -550,7 +550,7 @@ pub struct RecoveryConfig {
     pub continue_text: String,
     /// Whether to emit an initial Feishu / notifier alert as soon as auto-retry is scheduled.
     pub notify_on_retry: bool,
-    /// Eligible agent kinds (lowercase: `"agy"`, `"claude"`, `"codex"`).
+    /// Eligible agent kinds (lowercase: `"agy"`, `"claude"`, `"codex"`, `"dsh"`).
     pub agents: Vec<String>,
 }
 
@@ -564,7 +564,12 @@ impl Default for RecoveryConfig {
             max_retries_per_hour: 6,
             continue_text: "continue".to_string(),
             notify_on_retry: true,
-            agents: vec!["agy".to_string(), "claude".to_string(), "codex".to_string()],
+            agents: vec![
+                "agy".to_string(),
+                "claude".to_string(),
+                "codex".to_string(),
+                "dsh".to_string(),
+            ],
         }
     }
 }
@@ -610,9 +615,9 @@ impl RecoveryConfig {
         }
         for raw in &self.agents {
             let norm = raw.trim().to_ascii_lowercase();
-            if !matches!(norm.as_str(), "agy" | "claude" | "codex") {
+            if !matches!(norm.as_str(), "agy" | "claude" | "codex" | "dsh") {
                 return Err(format!(
-                    "invalid [recovery].agents entry {raw:?}: expected one of \"agy\", \"claude\", \"codex\""
+                    "invalid [recovery].agents entry {raw:?}: expected one of \"agy\", \"claude\", \"codex\", \"dsh\""
                 ));
             }
         }
@@ -652,6 +657,7 @@ pub struct PathsConfig {
     pub claude: String,
     pub codex: String,
     pub agy: String,
+    pub dsh: String,
     pub tmux: String,
     pub zellij: String,
     pub mutagen: String,
@@ -1376,6 +1382,8 @@ pub struct NodeConfig {
     pub codex_bin: String,
     /// Optional remote `agy` binary override for SSH spawns (empty defaults to `"agy"`).
     pub agy_bin: String,
+    /// Optional remote `dsh` binary override for SSH spawns (empty defaults to `"dsh"`).
+    pub dsh_bin: String,
     pub include_shell_panes: bool,
     /// Candidate outbound HTTP(S) base URLs tried in priority order when `kind = "peer"`.
     pub endpoints: Vec<String>,
@@ -1438,6 +1446,7 @@ impl Default for NodeConfig {
             claude_bin: String::new(),
             codex_bin: String::new(),
             agy_bin: String::new(),
+            dsh_bin: String::new(),
             include_shell_panes: false,
             endpoints: Vec::new(),
             token: String::new(),
@@ -1494,6 +1503,7 @@ impl NodeConfig {
             starfane_proto::AgentKind::Claude => &self.claude_bin,
             starfane_proto::AgentKind::Codex => &self.codex_bin,
             starfane_proto::AgentKind::Agy => &self.agy_bin,
+            starfane_proto::AgentKind::Dsh => &self.dsh_bin,
             starfane_proto::AgentKind::Shell => return "sh".to_string(),
         };
         non_empty(configured).unwrap_or_else(|| agent.as_str().to_string())
@@ -1532,6 +1542,7 @@ impl NodeConfig {
                 )?;
                 validate_no_control_chars(&format!("ssh node {id:?} codex_bin"), &self.codex_bin)?;
                 validate_no_control_chars(&format!("ssh node {id:?} agy_bin"), &self.agy_bin)?;
+                validate_no_control_chars(&format!("ssh node {id:?} dsh_bin"), &self.dsh_bin)?;
             }
             NodeKindConfig::Peer => {
                 let has_ssh_tunnel = !self.ssh_target.trim().is_empty();
@@ -1603,6 +1614,7 @@ impl NodeConfig {
                     &self.codex_bin,
                 )?;
                 validate_no_control_chars(&format!("bridge node {id:?} agy_bin"), &self.agy_bin)?;
+                validate_no_control_chars(&format!("bridge node {id:?} dsh_bin"), &self.dsh_bin)?;
             }
         }
         Ok(())
@@ -1689,6 +1701,7 @@ pub struct AgentsConfig {
     pub claude: AgentHostPolicy,
     pub codex: AgentHostPolicy,
     pub agy: AgentHostPolicy,
+    pub dsh: AgentHostPolicy,
 }
 
 impl AgentsConfig {
@@ -1697,6 +1710,7 @@ impl AgentsConfig {
             starfane_proto::AgentKind::Claude => Some(&self.claude),
             starfane_proto::AgentKind::Codex => Some(&self.codex),
             starfane_proto::AgentKind::Agy => Some(&self.agy),
+            starfane_proto::AgentKind::Dsh => Some(&self.dsh),
             starfane_proto::AgentKind::Shell => None,
         }
     }
@@ -2107,6 +2121,7 @@ impl StarfaneConfig {
             starfane_proto::AgentKind::Claude => &self.paths.claude,
             starfane_proto::AgentKind::Codex => &self.paths.codex,
             starfane_proto::AgentKind::Agy => &self.paths.agy,
+            starfane_proto::AgentKind::Dsh => &self.paths.dsh,
             starfane_proto::AgentKind::Shell => return "sh".to_string(),
         };
         non_empty(configured).unwrap_or_else(|| agent.as_str().to_string())

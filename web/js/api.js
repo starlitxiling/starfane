@@ -1681,7 +1681,7 @@ export async function loadUsage(days = S.usageDays, { silent = false } = {}) {
   }
 }
 
-const QUOTA_AGENT_ORDER = ['agy', 'claude', 'codex'];
+const QUOTA_AGENT_ORDER = ['agy', 'codex', 'dsh', 'claude'];
 
 function mergeQuotaSnapshot(prevSnap, nextSnap, hostId) {
   const map = new Map();

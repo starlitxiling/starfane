@@ -1569,7 +1569,7 @@ pub enum HostEndpoint {
         control_path: PathBuf,
         tmux_bin: String,
         tmux_socket: Option<String>,
-        agent_bins: [String; 3],
+        agent_bins: [String; 4],
     },
 }
 
@@ -1620,6 +1620,7 @@ impl HostEndpoint {
                 cfg.agent_bin(AgentKind::Claude),
                 cfg.agent_bin(AgentKind::Codex),
                 cfg.agent_bin(AgentKind::Agy),
+                cfg.agent_bin(AgentKind::Dsh),
             ],
         })
     }
@@ -1652,6 +1653,7 @@ impl HostEndpoint {
                 AgentKind::Claude => agent_bins[0].clone(),
                 AgentKind::Codex => agent_bins[1].clone(),
                 AgentKind::Agy => agent_bins[2].clone(),
+                AgentKind::Dsh => agent_bins[3].clone(),
                 AgentKind::Shell => "sh".to_string(),
             },
         }
@@ -3198,6 +3200,7 @@ pub async fn run_migration_job(
                     )
                     .await
                 }
+                AgentKind::Dsh => Err("cannot transfer state for dsh yet".to_string()),
                 AgentKind::Shell => Err("cannot transfer state for shell".to_string()),
             };
             match res {
@@ -5394,7 +5397,7 @@ mod tests {
             control_path: tmp.path().join("cm-gpu.sock"),
             tmux_bin: "tmux".to_string(),
             tmux_socket: None,
-            agent_bins: ["claude".into(), "codex".into(), "agy".into()],
+            agent_bins: ["claude".into(), "codex".into(), "agy".into(), "dsh".into()],
         };
 
         let argv = build_rsync_argv(

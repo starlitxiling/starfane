@@ -332,6 +332,23 @@ fn map_sync_exec_err(msg: String) -> ApiError {
     }
 }
 
+pub(crate) fn detect_local_available_agents(cfg: &crate::config::StarfaneConfig) -> Vec<AgentKind> {
+    let env = starfane_adapters::DoctorEnv::capture();
+    let mut avail = Vec::new();
+    for ag in [
+        AgentKind::Claude,
+        AgentKind::Codex,
+        AgentKind::Agy,
+        AgentKind::Dsh,
+    ] {
+        let configured = cfg.agent_bin(ag);
+        if starfane_adapters::resolve_configured_agent_bin(ag, &configured, &env).is_some() {
+            avail.push(ag);
+        }
+    }
+    avail
+}
+
 impl Core {
     /// Build a core (loads the snapshot if present).
     pub fn new(cfg: &DaemonConfig) -> Result<Core, DaemonError> {
@@ -482,6 +499,7 @@ impl Core {
                 s.host_display_name = Some(local_display.clone());
             }
         }
+        let local_available_agents = detect_local_available_agents(&cfg.config);
         state.hosts.insert(
             local_id.clone(),
             HostRecord {
@@ -502,6 +520,7 @@ impl Core {
                     let m = cfg.config.effective_auto_suspend_idle_mins(LOCAL_HOST_ID);
                     (m > 0).then_some(m)
                 },
+                available_agents: local_available_agents,
             },
         );
         for (hid, provider) in &remote_nodes {
@@ -535,6 +554,7 @@ impl Core {
                     retry_paused: false,
                     has_ssh_target: cfg.config.host_has_ssh_target(hid.as_str()),
                     auto_suspend_idle_mins,
+                    available_agents: Vec::new(),
                 },
             );
         }
@@ -1982,6 +2002,7 @@ impl Core {
                     retry_paused: false,
                     has_ssh_target,
                     auto_suspend_idle_mins,
+                    available_agents: Vec::new(),
                 });
             }
         }
@@ -2158,6 +2179,7 @@ impl Core {
                         kind,
                         None,
                     ),
+                    available_agents: Vec::new(),
                 }
             });
             rec.session_count = count;
@@ -3087,6 +3109,7 @@ impl Core {
                         || p.retry_paused != snap.host.retry_paused
                         || p.has_ssh_target != snap.host.has_ssh_target
                         || p.auto_suspend_idle_mins != snap.host.auto_suspend_idle_mins
+                        || p.available_agents != snap.host.available_agents
                 });
             updated_host = host_diff.then(|| snap.host.clone());
             maybe_auto_restore = !is_partial
@@ -3226,6 +3249,10 @@ impl Core {
                     kind,
                     prev.as_ref().and_then(|p| p.auto_suspend_idle_mins),
                 ),
+                available_agents: prev
+                    .as_ref()
+                    .map(|p| p.available_agents.clone())
+                    .unwrap_or_default(),
             };
             let diff = force_publish_host
                 || prev.as_ref().is_none_or(|p| {
@@ -3353,6 +3380,10 @@ impl Core {
                     provider.kind(),
                     prev.as_ref().and_then(|p| p.auto_suspend_idle_mins),
                 ),
+                available_agents: prev
+                    .as_ref()
+                    .map(|p| p.available_agents.clone())
+                    .unwrap_or_default(),
             };
             st.hosts.insert(hid.clone(), rec.clone());
             rec
@@ -4039,6 +4070,174 @@ printf '__SF_DIR_OK__:%s\n' "$CANON"
         Ok(PreparedWorkspaceSync {
             record,
             resolved_remote_dir,
+            sync_warning,
+        })
+    }
+
+    /// Symmetrical Mutagen sync when spawning an agent locally (`host_id == "local"`) against
+    /// a workspace residing on a remote SSH host (`workspace_host`).
+    /// Validates `sync_remote_dir` exists on the remote host, creates `~/.starfane/synced/<folder>`
+    /// locally, binds Mutagen sync, and runs a bounded pre-spawn flush.
+    pub async fn prepare_remote_workspace_sync_for_local_spawn(
+        &self,
+        workspace_host: Option<&str>,
+        sync_remote_dir: &str,
+        local_mirror_hint: Option<&str>,
+        workspace_group: Option<&str>,
+    ) -> Result<PreparedWorkspaceSync, ApiError> {
+        let ws_host_trimmed = workspace_host
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != LOCAL_HOST_ID)
+            .ok_or_else(|| {
+                ApiError::bad_request(
+                    "sync_remote_dir requires selecting a remote workspace_host with ssh_target",
+                )
+            })?;
+        let hid = HostId::new(ws_host_trimmed);
+        let remote_trimmed = sync_remote_dir.trim();
+        if remote_trimmed.is_empty() {
+            return Err(ApiError::bad_request("sync_remote_dir cannot be empty"));
+        }
+        if remote_trimmed.starts_with('-')
+            || remote_trimmed.chars().any(|c| c == '\0' || c.is_control())
+        {
+            return Err(ApiError::bad_request(format!(
+                "invalid remote workspace path {remote_trimmed:?}"
+            )));
+        }
+        if Path::new(remote_trimmed)
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+        {
+            return Err(ApiError::bad_request(
+                "remote workspace path cannot contain '..' segments",
+            ));
+        }
+
+        let ssh_target = self
+            .inner
+            .cfg
+            .nodes
+            .iter()
+            .find(|n| n.id.trim() == hid.as_str())
+            .map(|n| n.ssh_target.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                ApiError::bad_request(format!(
+                    "host {hid} has no ssh_target configured; set nodes[].ssh_target for Mutagen sync"
+                ))
+            })?;
+
+        if self.inner.sync_client.probe_version().await.is_none() {
+            return Err(ApiError::bad_request(
+                "Mutagen is not installed or unavailable on Hub; install with `brew install mutagen-io/mutagen/mutagen`",
+            ));
+        }
+
+        let raw_q = git_diff::shell_single_quote(remote_trimmed);
+        let check_script = format!(
+            r#"RAW_DIR={raw_q}
+if [ "$RAW_DIR" = "~" ]; then
+  TARGET="$HOME"
+else
+  case "$RAW_DIR" in
+    "~/"*) TARGET="$HOME/${{RAW_DIR#~/}}" ;;
+    *) TARGET="$RAW_DIR" ;;
+  esac
+fi
+if [ ! -d "$TARGET" ]; then
+  printf '__SF_DIR_ERR__:remote workspace directory does not exist: %s\n' "$TARGET"
+  exit 0
+fi
+CANON=$(cd "$TARGET" 2>/dev/null && pwd -P) || {{ printf '__SF_DIR_ERR__:cannot resolve remote dir: %s\n' "$TARGET"; exit 0; }}
+printf '__SF_DIR_OK__:%s\n' "$CANON"
+"#
+        );
+        let resolved_remote_dir = self
+            .ensure_remote_workspace_dir(&hid, &ssh_target, &check_script)
+            .await?;
+
+        let home_dir = self.effective_home_dir().ok_or_else(|| {
+            ApiError::internal("cannot determine local HOME for ~/.starfane/synced")
+        })?;
+        let explicit_local = local_mirror_hint
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let local_target_pb = if let Some(raw) = explicit_local {
+            if raw.starts_with('-') || raw.chars().any(|c| c == '\0' || c.is_control()) {
+                return Err(ApiError::bad_request(format!(
+                    "invalid local mirror path {raw:?}"
+                )));
+            }
+            if Path::new(&raw)
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir))
+            {
+                return Err(ApiError::bad_request(
+                    "local mirror path cannot contain '..' segments",
+                ));
+            }
+            if raw == "~" {
+                home_dir
+            } else if let Some(rest) = raw.strip_prefix("~/") {
+                home_dir.join(rest)
+            } else {
+                PathBuf::from(raw)
+            }
+        } else {
+            let folder = crate::sync::derive_remote_mirror_folder_name(&resolved_remote_dir)
+                .map_err(ApiError::bad_request)?;
+            home_dir.join(".starfane").join("synced").join(folder)
+        };
+        if local_target_pb.exists() && !local_target_pb.is_dir() {
+            return Err(ApiError::bad_request(format!(
+                "local mirror path {:?} exists and is not a directory",
+                local_target_pb.display()
+            )));
+        }
+        std::fs::create_dir_all(&local_target_pb).map_err(|e| {
+            ApiError::internal(format!(
+                "failed to create local mirror dir {}: {e}",
+                local_target_pb.display()
+            ))
+        })?;
+        let canon_local = std::fs::canonicalize(&local_target_pb)
+            .unwrap_or(local_target_pb)
+            .to_string_lossy()
+            .into_owned();
+
+        let pre_seed = SessionId::new(format!("local:pre-{}", id::now_ms()));
+        let req = crate::sync::CreateSyncRequest {
+            session_id: pre_seed,
+            host_id: hid,
+            ssh_target,
+            local_path: canon_local.clone(),
+            remote_path: resolved_remote_dir,
+            extra_ignores: Vec::new(),
+            workspace_host: Some(ws_host_trimmed.to_string()),
+            workspace_group: workspace_group
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
+        };
+        let record = self
+            .inner
+            .sync_client
+            .create_sync(&req)
+            .await
+            .map_err(map_sync_exec_err)?;
+
+        let sync_warning = self
+            .inner
+            .sync_client
+            .flush_sync_bounded(&record.id, Duration::from_secs(8))
+            .await
+            .err();
+
+        Ok(PreparedWorkspaceSync {
+            record,
+            resolved_remote_dir: canon_local,
             sync_warning,
         })
     }
@@ -5784,6 +5983,7 @@ pub(crate) fn build_core_with_mock_provider<P: NodeProvider + 'static>(
             retry_paused: false,
             has_ssh_target: true,
             auto_suspend_idle_mins: None,
+            available_agents: Vec::new(),
         },
     );
     let (events, _) = broadcast::channel(EVENT_CHANNEL);
@@ -5972,6 +6172,7 @@ mod push_tests {
                         retry_paused: false,
                         has_ssh_target: self.kind == HostKind::Ssh,
                         auto_suspend_idle_mins: None,
+                        available_agents: Vec::new(),
                     },
                     sessions: vec![
                         self.mk_session("tmux-%1", "%1", SessionState::Idle),
@@ -6010,6 +6211,7 @@ mod push_tests {
                         retry_paused: false,
                         has_ssh_target: self.kind == HostKind::Ssh,
                         auto_suspend_idle_mins: None,
+                        available_agents: Vec::new(),
                     },
                     sessions: vec![self.mk_session("tmux-%1", "%1", SessionState::Working)],
                     live_pane_ids: HashSet::new(),
@@ -6152,6 +6354,7 @@ mod push_tests {
                 retry_paused: false,
                 has_ssh_target: true,
                 auto_suspend_idle_mins: None,
+                available_agents: Vec::new(),
             },
         );
         let (events, _) = broadcast::channel(EVENT_CHANNEL);
@@ -6485,6 +6688,7 @@ mod push_tests {
                             retry_paused: false,
                             has_ssh_target: true,
                             auto_suspend_idle_mins: None,
+                            available_agents: Vec::new(),
                         },
                         sessions: vec![self.mk_session("tmux-%1", "%1", SessionState::Working)],
                         live_pane_ids: HashSet::new(),
@@ -6537,6 +6741,7 @@ mod push_tests {
                             retry_paused: false,
                             has_ssh_target: true,
                             auto_suspend_idle_mins: None,
+                            available_agents: Vec::new(),
                         },
                         sessions: vec![self.mk_session("tmux-%1", "%1", st)],
                         live_pane_ids: HashSet::new(),
@@ -6808,6 +7013,7 @@ mod push_tests {
                                 retry_paused: self.is_retry_paused(),
                                 has_ssh_target: true,
                                 auto_suspend_idle_mins: None,
+                                available_agents: Vec::new(),
                             },
                             sessions: Vec::new(),
                             live_pane_ids: HashSet::new(),
@@ -6987,6 +7193,7 @@ mod push_tests {
                 retry_paused: false,
                 has_ssh_target: true,
                 auto_suspend_idle_mins: None,
+                available_agents: Vec::new(),
             },
         );
         let (events, _) = broadcast::channel(EVENT_CHANNEL);
@@ -7152,6 +7359,7 @@ mod push_tests {
             retry_paused: false,
             has_ssh_target: true,
             auto_suspend_idle_mins: None,
+            available_agents: Vec::new(),
         };
 
         // 1. Stale pre-suspend in-flight sync (sync_started = 10_020 - 100 = 9_920 <= 10_000):

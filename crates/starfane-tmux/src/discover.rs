@@ -942,13 +942,16 @@ fn extract_cli_resume_id(agent: AgentKind, args: &str) -> Option<String> {
     let tokens: Vec<&str> = args.split_whitespace().collect();
     for (idx, &raw_tok) in tokens.iter().enumerate() {
         let tok = raw_tok.trim_matches(['"', '\'']);
-        if let Some(eq_val) = tok.strip_prefix("--resume=") {
+        if let Some(eq_val) = tok
+            .strip_prefix("--resume=")
+            .or_else(|| tok.strip_prefix("--session-id="))
+        {
             let cand = eq_val.trim_matches(['"', '\'']);
             if is_valid_cli_resume_id(cand) {
                 return Some(cand.to_string());
             }
         }
-        if matches!(tok, "--resume" | "-r") {
+        if matches!(tok, "--resume" | "-r" | "--session-id") {
             if let Some(next) = tokens.get(idx + 1) {
                 let cand = next.trim_matches(['"', '\'']);
                 if is_valid_cli_resume_id(cand) {
@@ -987,6 +990,7 @@ fn classify_command_name(cmd: &str) -> Option<AgentKind> {
         "claude" => Some(AgentKind::Claude),
         "codex" => Some(AgentKind::Codex),
         "agy" => Some(AgentKind::Agy),
+        "dsh" => Some(AgentKind::Dsh),
         _ => None,
     }
 }
@@ -1004,6 +1008,10 @@ fn classify_cmdline(args: &str) -> Option<AgentKind> {
     let tokens: Vec<&str> = args.split_whitespace().collect();
     let first = *tokens.first()?;
     let base = first.rsplit('/').next().unwrap_or(first);
+
+    if base.eq_ignore_ascii_case("starfane") && tokens.get(1).copied() == Some("dsh-session") {
+        return Some(AgentKind::Dsh);
+    }
 
     // Ignore starfane itself (and leftover baton MCP children during transition).
     if base.eq_ignore_ascii_case("starfane") || base.eq_ignore_ascii_case("baton") {
@@ -1078,7 +1086,7 @@ fn extract_effort_flag(agent: AgentKind, args: &str) -> Option<String> {
     while i < tokens.len() {
         let tok = tokens[i];
         match agent {
-            AgentKind::Claude | AgentKind::Agy => {
+            AgentKind::Claude | AgentKind::Agy | AgentKind::Dsh => {
                 if let Some(val) = tok.strip_prefix("--effort=") {
                     let v = val.trim_matches(['"', '\'']).trim();
                     if !v.is_empty() {

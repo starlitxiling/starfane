@@ -4403,6 +4403,7 @@ fn parse_fallback_agent(raw: &str) -> AgentKind {
     match raw.trim().to_ascii_lowercase().as_str() {
         "claude" => AgentKind::Claude,
         "codex" => AgentKind::Codex,
+        "dsh" | "deepseek" | "deepseek-harness" => AgentKind::Dsh,
         _ => AgentKind::Agy,
     }
 }

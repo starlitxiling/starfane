@@ -312,7 +312,10 @@ fn start_pipeline_bindings_are_shorthands() {
 fn spawn_session_schema_and_command_roundtrip() {
     let schema = tool("spawn_session");
     let props = schema["inputSchema"]["properties"].as_object().unwrap();
-    assert_eq!(props["agent"]["enum"], json!(["claude", "codex", "agy"]));
+    assert_eq!(
+        props["agent"]["enum"],
+        json!(["claude", "codex", "agy", "dsh"])
+    );
     assert_eq!(
         props["effort"]["enum"],
         json!(["low", "medium", "high", "xhigh", "max", "ultra"])

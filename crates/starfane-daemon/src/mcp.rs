@@ -1528,6 +1528,7 @@ fn agents_config_from_policy_map(
         claude: to_policy("claude"),
         codex: to_policy("codex"),
         agy: to_policy("agy"),
+        dsh: to_policy("dsh"),
     }
 }
 

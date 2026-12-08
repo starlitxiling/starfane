@@ -33,9 +33,51 @@ pub struct DoctorEnv {
     pub starfane_bin: PathBuf,
 }
 
-/// Resolve an agent CLI's absolute path from `env.path_var` (and common user locations).
+impl DoctorEnv {
+    /// Capture current `HOME`, `PATH`, and executable path from process environment.
+    pub fn capture() -> Self {
+        let home = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("."));
+        let path_var = std::env::var("PATH").unwrap_or_default();
+        let starfane_bin = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("starfane"));
+        Self {
+            home,
+            path_var,
+            starfane_bin,
+        }
+    }
+}
+
+pub const DEFAULT_MACOS_DSH_CLI: &str =
+    "/Applications/DeepSeek Harness.app/Contents/Resources/runtime/cli/bin/dsh";
+
+/// Resolve an agent CLI's absolute path from `env.path_var` (and common user / app-bundle locations).
 pub fn resolve_agent_bin(agent: AgentKind, env: &DoctorEnv) -> Option<PathBuf> {
-    resolve_bin(agent.as_str(), env)
+    if let Some(found) = resolve_bin(agent.as_str(), env) {
+        return Some(found);
+    }
+    if agent == AgentKind::Dsh {
+        let app_dsh = PathBuf::from(DEFAULT_MACOS_DSH_CLI);
+        if is_executable(&app_dsh) {
+            return Some(app_dsh);
+        }
+    }
+    None
+}
+
+/// Resolve an agent CLI honoring a custom configured command/path (`[paths]`), falling back
+/// to [`resolve_agent_bin`] when `configured` is blank or matches the canonical agent name.
+pub fn resolve_configured_agent_bin(
+    agent: AgentKind,
+    configured: &str,
+    env: &DoctorEnv,
+) -> Option<PathBuf> {
+    let trimmed = configured.trim();
+    if !trimmed.is_empty() && trimmed != agent.as_str() {
+        return resolve_bin(trimmed, env);
+    }
+    resolve_agent_bin(agent, env)
 }
 
 /// Run all read-only environment & integration diagnostics.
@@ -217,7 +259,7 @@ fn check_agent_hooks(agent: AgentKind, env: &DoctorEnv, findings: &mut Vec<Docto
                 })
             })
             .unwrap_or(false),
-        AgentKind::Agy => val.get("starfane").is_some(),
+        AgentKind::Agy | AgentKind::Dsh => val.get("starfane").is_some(),
         AgentKind::Shell => false,
     };
 

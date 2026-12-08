@@ -421,7 +421,7 @@ pub fn mcp_tool_schemas() -> Value {
                     "properties": {
                         "session_id": string(),
                         "pane": string_desc("tmux pane id, e.g. %12"),
-                        "agent": str_enum(&["claude", "codex", "agy"]),
+                        "agent": str_enum(&["claude", "codex", "agy", "dsh"]),
                         "stage": stage_ref()
                     }
                 },
@@ -516,11 +516,11 @@ pub fn mcp_tool_schemas() -> Value {
         ),
         tool(
             "spawn_session",
-            "Spawn a live interactive coding-agent session (claude, codex, or agy) in a tmux window when no suitable idle session exists in list_sessions. Prefer reusing an existing idle peer via create_handoff (or pass reuse_idle=true when prompt is omitted) instead of opening duplicate windows. Use list_hosts to inspect available hosts, [agents] routing policies, and synced project paths; note that remote hosts have separate filesystems from your local cwd. Newly spawned windows default to auto-managed lifecycle (idle auto-suspend / per-host LRU cap).",
+            "Spawn a live interactive coding-agent session (claude, codex, agy, or dsh) in a tmux window when no suitable idle session exists in list_sessions. Prefer reusing an existing idle peer via create_handoff (or pass reuse_idle=true when prompt is omitted) instead of opening duplicate windows. Use list_hosts to inspect available hosts, [agents] routing policies, and synced project paths; note that remote hosts have separate filesystems from your local cwd. Newly spawned windows default to auto-managed lifecycle (idle auto-suspend / per-host LRU cap).",
             json!({
                 "agent": {
                     "type": "string",
-                    "enum": ["claude", "codex", "agy"],
+                    "enum": ["claude", "codex", "agy", "dsh"],
                     "description": "Coding agent CLI to launch interactively."
                 },
                 "host_id": string_desc("Optional target host id ('local' or a node id from list_hosts); when omitted, routes via [agents.<kind>].default_host or 'local'."),

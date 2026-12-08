@@ -395,6 +395,14 @@ pub(crate) fn extract_executor(clause: &str, ctx: &BindingContext) -> Option<Sta
                 binding.model = Some(tl);
             }
             matched_any = true;
+        } else if tl.starts_with("deepseek-") && tl.len() > "deepseek-".len() {
+            if binding.agent.is_none() {
+                binding.agent = Some(AgentKind::Dsh);
+            }
+            if binding.model.is_none() {
+                binding.model = Some(tl);
+            }
+            matched_any = true;
         }
     }
 
@@ -422,6 +430,9 @@ pub(crate) fn extract_executor(clause: &str, ctx: &BindingContext) -> Option<Sta
             matched_any = true;
         } else if contains_ascii_word(&lower, "agy") || contains_ascii_word(&lower, "antigravity") {
             binding.agent = Some(AgentKind::Agy);
+            matched_any = true;
+        } else if contains_ascii_word(&lower, "dsh") || contains_ascii_word(&lower, "deepseek") {
+            binding.agent = Some(AgentKind::Dsh);
             matched_any = true;
         }
     }

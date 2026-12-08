@@ -876,8 +876,12 @@ impl Core {
 
         // Capture lightweight pre-paste screen for TUI agents so we can detect if Enter was
         // absorbed by paste-burst handling and safely retry submit before declaring delivery.
-        let tui_agent =
-            agent.filter(|a| matches!(a, AgentKind::Claude | AgentKind::Codex | AgentKind::Agy));
+        let tui_agent = agent.filter(|a| {
+            matches!(
+                a,
+                AgentKind::Claude | AgentKind::Codex | AgentKind::Agy | AgentKind::Dsh
+            )
+        });
         let pre_screen = if tui_agent.is_some() {
             let core_cap = self.clone();
             let pane_cap = pane.clone();

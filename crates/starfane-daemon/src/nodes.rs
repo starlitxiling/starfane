@@ -435,6 +435,7 @@ pub struct RemoteSpawnReq {
     pub model: Option<String>,
     pub effort: Option<Effort>,
     pub service_tier: Option<String>,
+    pub permission_mode: Option<String>,
     pub prompt: Option<String>,
     pub known_host_projects: Vec<String>,
     pub create_dir: bool,
@@ -1263,6 +1264,7 @@ struct RemoteAgyChildRow {
 #[derive(Debug, Default)]
 pub(crate) struct SshDiscoveryState {
     pub(crate) remote_home: Option<String>,
+    pub(crate) available_agents: Vec<AgentKind>,
     /// Monotonic discovery tick counter used to stagger active-pane verification captures.
     pub(crate) discover_tick: u64,
     /// OS process birth timestamps strictly in the **Remote Host Clock Domain** (`remote_now_ms - etime`).
@@ -1548,6 +1550,7 @@ pub struct ParsedZellijSessionData {
 pub struct ParsedSshDiscoveryV2 {
     pub remote_now_ms: u64,
     pub remote_home: String,
+    pub available_agents: Vec<AgentKind>,
     pub panes: Vec<PaneInfo>,
     pub ps_for_classify: String,
     pub pid_birth_remote_ms: HashMap<u32, u64>,
@@ -1722,6 +1725,14 @@ pub fn parse_ssh_compound_v2_output(
             }
         } else if let Some(v) = t.strip_prefix("REMOTE_HOME=") {
             out.remote_home = v.trim().to_string();
+        } else if let Some(v) = t.strip_prefix("AVAIL_AGENTS=") {
+            for tok in v.split(',') {
+                if let Some(ag) = AgentKind::parse(tok.trim()) {
+                    if !ag.is_shell() && !out.available_agents.contains(&ag) {
+                        out.available_agents.push(ag);
+                    }
+                }
+            }
         }
     }
     out.remote_now_ms = remote_now_s
@@ -2955,6 +2966,20 @@ pub(crate) fn reconcile_ssh_discovery_inner(
                     unmatched_agy.push(dp);
                 }
             }
+            AgentKind::Dsh => {
+                if let Some(rid) = dp.codex_resume_id.as_deref() {
+                    newly_claimed_ids.insert(rid.to_string());
+                    let path = format!("{remote_home}/.dsh/sessions/{rid}/session.v4.jsonl.zstd");
+                    upsert_resolved_transcript(
+                        state,
+                        &dp.pane_id,
+                        path,
+                        Some(rid.to_string()),
+                        true,
+                        None,
+                    );
+                }
+            }
             AgentKind::Shell => {}
         }
     }
@@ -3736,6 +3761,7 @@ pub struct SshMuxNodeProvider {
     claude_bin: String,
     codex_bin: String,
     agy_bin: String,
+    dsh_bin: String,
     mirror: Arc<RemoteTranscriptMirror>,
     transcript_index: Arc<Mutex<TranscriptIndexCache>>,
     /// Bounds background SSH channels and >64 KiB one-shot `stage_input_files` uploads.
@@ -3871,6 +3897,7 @@ impl SshMuxNodeProvider {
             claude_bin: cfg.agent_bin(AgentKind::Claude),
             codex_bin: cfg.agent_bin(AgentKind::Codex),
             agy_bin: cfg.agent_bin(AgentKind::Agy),
+            dsh_bin: cfg.agent_bin(AgentKind::Dsh),
             mirror,
             transcript_index,
             io_sem: Arc::new(Semaphore::new(SSH_BG_MAX_CONCURRENT)),
@@ -3945,7 +3972,12 @@ impl SshMuxNodeProvider {
 
     fn extra_agent_bin_names(&self) -> String {
         let mut names = Vec::new();
-        for raw in [&self.claude_bin, &self.codex_bin, &self.agy_bin] {
+        for raw in [
+            &self.claude_bin,
+            &self.codex_bin,
+            &self.agy_bin,
+            &self.dsh_bin,
+        ] {
             let base = Path::new(raw)
                 .file_name()
                 .and_then(|s| s.to_str())
@@ -3953,7 +3985,7 @@ impl SshMuxNodeProvider {
                 .trim()
                 .to_ascii_lowercase();
             if !base.is_empty()
-                && !matches!(base.as_str(), "claude" | "codex" | "agy" | "sh")
+                && !matches!(base.as_str(), "claude" | "codex" | "agy" | "dsh" | "sh")
                 && base
                     .bytes()
                     .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
@@ -3981,6 +4013,7 @@ impl SshMuxNodeProvider {
             AgentKind::Claude => &self.claude_bin,
             AgentKind::Codex => &self.codex_bin,
             AgentKind::Agy => &self.agy_bin,
+            AgentKind::Dsh => &self.dsh_bin,
             AgentKind::Shell => "sh",
         }
     }
@@ -4214,6 +4247,13 @@ REMOTE_NOW_S=$(date +%s)
 printf '{sec_meta}\n'
 printf 'REMOTE_NOW_S=%s\n' "$REMOTE_NOW_S"
 printf 'REMOTE_HOME=%s\n' "$HOME"
+_sf_avail=""
+for _ag in claude codex agy dsh; do
+  if command -v "$_ag" >/dev/null 2>&1 || [ "$_ag" = "dsh" -a -x "/Applications/DeepSeek Harness.app/Contents/Resources/runtime/cli/bin/dsh" ]; then
+    _sf_avail="${{_sf_avail}}${{_sf_avail:+,}}$_ag"
+  fi
+done
+printf 'AVAIL_AGENTS=%s\n' "$_sf_avail"
 
 printf '\n{sec_panes}\n'
 PANES_OUT=$({tmux} list-panes -a -F {pane_fmt} 2>/dev/null || true)
@@ -4986,7 +5026,14 @@ fi"#
             AgentKind::Agy => {
                 r#"[ -f "$HOME/.gemini/antigravity-cli/settings.json" ] && head -c 65536 "$HOME/.gemini/antigravity-cli/settings.json" 2>/dev/null || true"#
             }
-            AgentKind::Claude | AgentKind::Shell => "true",
+            AgentKind::Claude | AgentKind::Dsh | AgentKind::Shell => "true",
+        };
+        let dsh_fallback = if agent == AgentKind::Dsh {
+            r#"if [ -z "$RESOLVED_BIN" ] && [ -x "/Applications/DeepSeek Harness.app/Contents/Resources/runtime/cli/bin/dsh" ]; then
+  RESOLVED_BIN="/Applications/DeepSeek Harness.app/Contents/Resources/runtime/cli/bin/dsh"
+fi"#
+        } else {
+            ""
         };
         format!(
             r#"{bootstrap}
@@ -5021,6 +5068,7 @@ while :; do
 done
 AGENT_BIN={agent_bin}
 RESOLVED_BIN=$(command -v "$AGENT_BIN" 2>/dev/null || true)
+{dsh_fallback}
 if [ -z "$RESOLVED_BIN" ]; then
   printf 'ERR:MISSING_BIN:%s\n' "$AGENT_BIN"
   exit 0
@@ -5043,6 +5091,7 @@ printf '\n{pf_cfg}\n'
             bootstrap = REMOTE_PATH_BOOTSTRAP,
             raw_cwd_q = raw_cwd_q,
             agent_bin = agent_bin,
+            dsh_fallback = dsh_fallback,
             pf_meta = PF_META,
             pf_win = PF_WINDOWS,
             pf_team = PF_TEAM_TOML,
@@ -5263,7 +5312,7 @@ if [ "$_has_chat" = "0" ]; then
   esac
 fi"#
                 .to_string(),
-            None => String::new(),
+            Some(AgentKind::Dsh) | None => String::new(),
         };
 
         format!(
@@ -5503,6 +5552,7 @@ printf 'POST_META:%s\n__SF_POST__\n%s\n__SF_POST_END__\n' "$POST_META" "$POST"
             }
         };
         let hot_deltas = std::mem::take(&mut parsed.hot_deltas);
+        let avail_agents = std::mem::take(&mut parsed.available_agents);
 
         self.circuit
             .lock()
@@ -5854,6 +5904,7 @@ printf 'POST_META:%s\n__SF_POST__\n%s\n__SF_POST_END__\n' "$POST_META" "$POST"
             ds.last_emitted_watermarks
                 .retain(|sid, _| live_sids.contains(sid));
             ds.last_sessions = sessions.clone();
+            ds.available_agents = avail_agents.clone();
         }
 
         // Proactively pre-warm Hub RAM `TranscriptIndexCache` (`tail(60)`) for top 8 active
@@ -5886,6 +5937,7 @@ printf 'POST_META:%s\n__SF_POST__\n%s\n__SF_POST_END__\n' "$POST_META" "$POST"
                 retry_paused: false,
                 has_ssh_target: true,
                 auto_suspend_idle_mins: self.auto_suspend_idle_mins,
+                available_agents: avail_agents,
             },
             sessions,
             live_pane_ids,
@@ -6147,7 +6199,14 @@ fi
                 .await;
         }
 
-        let (remote_home, has_baseline, unknown_pane, targets, cached_sessions) = {
+        let (
+            remote_home,
+            has_baseline,
+            unknown_pane,
+            targets,
+            cached_sessions,
+            cached_avail_agents,
+        ) = {
             let ds = self.discovery.lock().unwrap_or_else(|p| p.into_inner());
             let rh = ds.remote_home.clone().unwrap_or_default();
             let has_base = !rh.is_empty() && !ds.last_sessions.is_empty();
@@ -6193,7 +6252,14 @@ fi
             } else {
                 None
             };
-            (rh, has_base, unknown, tgts, cached)
+            (
+                rh,
+                has_base,
+                unknown,
+                tgts,
+                cached,
+                ds.available_agents.clone(),
+            )
         };
 
         if unknown_pane || !has_baseline {
@@ -6223,6 +6289,7 @@ fi
                     retry_paused: false,
                     has_ssh_target: true,
                     auto_suspend_idle_mins: self.auto_suspend_idle_mins,
+                    available_agents: cached_avail_agents,
                 },
                 sessions,
                 live_pane_ids: HashSet::new(),
@@ -6442,7 +6509,7 @@ fi
         let mut output_deltas = Vec::new();
         let mut emitted_sids = HashSet::new();
 
-        let sessions = {
+        let (sessions, avail_agents_dirty) = {
             let mut ds = self.discovery.lock().unwrap_or_else(|p| p.into_inner());
             let mut sessions = ds.last_sessions.clone();
             for (path, stat) in &parsed.tr_stats {
@@ -6628,7 +6695,7 @@ fi
             }
 
             ds.last_sessions = sessions.clone();
-            sessions
+            (sessions, ds.available_agents.clone())
         };
 
         let elapsed_ms = started.elapsed().as_millis().min((RTT_UNSET - 1) as u128) as u64;
@@ -6658,6 +6725,7 @@ fi
                 retry_paused: false,
                 has_ssh_target: true,
                 auto_suspend_idle_mins: self.auto_suspend_idle_mins,
+                available_agents: avail_agents_dirty,
             },
             sessions,
             live_pane_ids,
@@ -7588,6 +7656,29 @@ pub(crate) fn build_remote_bare_interactive_cmd(
             }
             argv.extend(effective_extra);
         }
+        AgentKind::Dsh => {
+            argv = vec![
+                "starfane".into(),
+                "dsh-session".into(),
+                "--bin".into(),
+                bin.into(),
+                "--cwd".into(),
+                cwd.into(),
+            ];
+            if let Some(m) = model {
+                argv.push("--model".into());
+                argv.push(m.into());
+            }
+            if let Some(e) = effort {
+                argv.push("--effort".into());
+                argv.push(e.for_agent(AgentKind::Dsh).into());
+            }
+            if let Some(n) = name {
+                argv.push("--name".into());
+                argv.push(n.into());
+            }
+            argv.extend(effective_extra);
+        }
         AgentKind::Shell => {}
     }
     argv
@@ -8207,6 +8298,11 @@ impl NodeProvider for SshMuxNodeProvider {
                 .and_then(|t| TeamConfig::parse(t).ok())
                 .and_then(|t| t.spawn_args.get(&req.agent).cloned())
                 .unwrap_or_default();
+            starfane_adapters::push_dsh_permission_mode_arg(
+                req.agent,
+                req.permission_mode.as_deref(),
+                &mut extra,
+            );
             starfane_adapters::ensure_bypass_permission_arg(req.agent, &mut extra);
             starfane_adapters::ensure_ancestor_trust_args_remote(
                 req.agent,
@@ -10060,17 +10156,19 @@ printf 'STATUS:OK\n'
     ) -> BoxFuture<'a, Result<crate::core::quota::AgentQuotaReport, ApiError>> {
         Box::pin(async move {
             use crate::core::quota::{
-                error_report, extract_delimited_section, finalize_agy_usage_output,
-                finalize_codex_quota_output, not_configured_report, not_implemented_report,
+                error_report, extract_delimited_section, fetch_dsh_account_with_grant,
+                finalize_agy_usage_output, finalize_codex_quota_output, finalize_dsh_api_key_quota,
+                not_configured_report, not_implemented_report, parse_dsh_credentials_yaml,
                 AGY_PRINT_TIMEOUT_ARG, CODEX_QUOTA_RPC_REQUESTS,
             };
 
             let host = self.host_id.as_str();
-            if !matches!(agent, AgentKind::Agy | AgentKind::Codex) {
+            if !matches!(agent, AgentKind::Agy | AgentKind::Codex | AgentKind::Dsh) {
                 return Ok(not_implemented_report(agent, host));
             }
             let err_source = match agent {
                 AgentKind::Codex => "ssh_codex_app_server",
+                AgentKind::Dsh => "ssh_dsh_account",
                 _ => "ssh_agy_cli",
             };
             {
@@ -10269,6 +10367,123 @@ printf 'STATUS:OK\n'
                     host,
                     "ssh_codex_app_server",
                     elapsed_ms,
+                ));
+            }
+
+            if agent == AgentKind::Dsh {
+                let script = format!(
+                    concat!(
+                        "set +e\n",
+                        "{bootstrap}",
+                        "CRED=\"$HOME/.dsh/.credentials.yaml\"\n",
+                        "if [ -f \"$CRED\" ]; then\n",
+                        "  printf '__SF_DSH_MODE__:cred\\n'\n",
+                        "  printf '__SF_DSH_CRED_BEGIN__\\n'\n",
+                        "  head -c 16384 \"$CRED\" 2>/dev/null\n",
+                        "  printf '\\n__SF_DSH_CRED_END__\\n'\n",
+                        "elif [ -n \"${{DEEPSEEK_API_KEY:-}}\" ]; then\n",
+                        "  printf '__SF_DSH_MODE__:api_key\\n'\n",
+                        "  _out=$(curl -sS --max-time 8 -w '\\n__SF_HTTP_CODE__:%{{http_code}}' -H \"Authorization: Bearer $DEEPSEEK_API_KEY\" -H 'Accept: application/json' 'https://api.deepseek.com/user/balance' 2>/dev/null)\n",
+                        "  printf '__SF_DSH_BAL_BEGIN__\\n%s\\n__SF_DSH_BAL_END__\\n' \"$_out\"\n",
+                        "else\n",
+                        "  printf '__SF_DSH_NOT_CONFIGURED__\\n'\n",
+                        "fi\n",
+                    ),
+                    bootstrap = REMOTE_PATH_BOOTSTRAP,
+                );
+                let transport = self.transport.clone();
+                let raw_res = tokio::task::spawn_blocking(move || {
+                    transport.run_shell_bytes(&script, None, Duration::from_secs(18))
+                })
+                .await
+                .map_err(|e| ApiError::internal(format!("ssh dsh quota join: {e}")))?;
+                let elapsed_ms = started.elapsed().as_millis() as u64;
+                let out = match raw_res {
+                    Ok(o) => o.into_utf8_lossy(),
+                    Err(e) => {
+                        let msg = format!("ssh {host} dsh 额度查询失败：{e}");
+                        self.circuit
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .record_failure(id::now_ms(), msg.clone());
+                        return Ok(error_report(
+                            agent,
+                            host,
+                            "ssh_dsh_account",
+                            msg,
+                            Some(elapsed_ms),
+                        ));
+                    }
+                };
+                if out.code == Some(255) {
+                    let msg = format!("ssh {host} 连接断开（exit=255）：{}", out.stderr.trim());
+                    self.circuit
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .record_failure(id::now_ms(), msg.clone());
+                    return Ok(error_report(
+                        agent,
+                        host,
+                        "ssh_dsh_account",
+                        msg,
+                        Some(elapsed_ms),
+                    ));
+                }
+                self.circuit
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .record_success();
+                if out.stdout.contains("__SF_DSH_NOT_CONFIGURED__") {
+                    return Ok(not_configured_report(
+                        agent,
+                        host,
+                        "ssh_dsh_account",
+                        format!("远程主机 {host} 未检测到 ~/.dsh/.credentials.yaml 登录凭证或 DEEPSEEK_API_KEY"),
+                        Some(elapsed_ms),
+                    ));
+                }
+                if out.stdout.contains("__SF_DSH_MODE__:api_key") {
+                    let raw = extract_delimited_section(
+                        &out.stdout,
+                        "__SF_DSH_BAL_BEGIN__",
+                        "__SF_DSH_BAL_END__",
+                    )
+                    .unwrap_or("");
+                    let (body, code) = if let Some((b, c)) = raw.rsplit_once("\n__SF_HTTP_CODE__:")
+                    {
+                        (b, c.trim().parse::<u16>().ok())
+                    } else {
+                        (raw, None)
+                    };
+                    return Ok(finalize_dsh_api_key_quota(
+                        body,
+                        code,
+                        host,
+                        "ssh_dsh_api_key",
+                        elapsed_ms,
+                    ));
+                }
+                if let Some(yaml) = extract_delimited_section(
+                    &out.stdout,
+                    "__SF_DSH_CRED_BEGIN__",
+                    "__SF_DSH_CRED_END__",
+                ) {
+                    if let Some(grant) = parse_dsh_credentials_yaml(yaml) {
+                        return Ok(fetch_dsh_account_with_grant(
+                            &grant,
+                            host,
+                            "ssh_dsh_account",
+                            elapsed_ms,
+                        )
+                        .await);
+                    }
+                }
+                return Ok(not_configured_report(
+                    agent,
+                    host,
+                    "ssh_dsh_account",
+                    format!("远程主机 {host} 未找到可用的 DeepSeek 平台授权凭证"),
+                    Some(elapsed_ms),
                 ));
             }
 
@@ -12738,6 +12953,7 @@ impl PeerDaemonNodeProvider {
                 retry_paused: false,
                 has_ssh_target: self.tunnel.is_some(),
                 auto_suspend_idle_mins: peer_auto_suspend,
+                available_agents: Vec::new(),
             },
             sessions: qualified,
             live_pane_ids,
@@ -12835,6 +13051,14 @@ impl NodeProvider for PeerDaemonNodeProvider {
                 .filter(|s| !s.is_empty())
             {
                 body.insert("service_tier".into(), Value::String(st.to_string()));
+            }
+            if let Some(pm) = req
+                .permission_mode
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                body.insert("permission_mode".into(), Value::String(pm.to_string()));
             }
             if let Some(p) = req
                 .prompt
@@ -13566,7 +13790,7 @@ impl NodeProvider for PeerDaemonNodeProvider {
             };
 
             let host = self.host_id.as_str();
-            if !matches!(agent, AgentKind::Agy | AgentKind::Codex) {
+            if !matches!(agent, AgentKind::Agy | AgentKind::Codex | AgentKind::Dsh) {
                 return Ok(not_implemented_report(agent, host));
             }
             {
@@ -15175,6 +15399,7 @@ gpt-5.4 high · 90% context left · ~/repo
                     model: Some("gpt-6.2-sol".into()),
                     effort: Some(Effort::High),
                     service_tier: None,
+                    permission_mode: None,
                     prompt: None,
                     known_host_projects: Vec::new(),
                     create_dir: false,
@@ -15194,6 +15419,7 @@ gpt-5.4 high · 90% context left · ~/repo
                     model: None,
                     effort: None,
                     service_tier: None,
+                    permission_mode: None,
                     prompt: None,
                     known_host_projects: Vec::new(),
                     create_dir: false,

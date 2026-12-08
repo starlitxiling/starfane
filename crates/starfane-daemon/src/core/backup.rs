@@ -242,6 +242,10 @@ impl Core {
             claude_bin: cfg.agent_bin(AgentKind::Claude),
             codex_bin: cfg.agent_bin(AgentKind::Codex),
             agy_bin: cfg.agent_bin(AgentKind::Agy),
+            dsh_bin: cfg.agent_bin(AgentKind::Dsh),
+            starfane_bin: std::env::current_exe()
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_else(|_| "starfane".into()),
         }
     }
 
@@ -678,7 +682,9 @@ impl Core {
                                     .or_else(|| dp.codex_resume_id.clone())
                             }
                         }
-                        AgentKind::Codex | AgentKind::Agy => dp.codex_resume_id.clone(),
+                        AgentKind::Codex | AgentKind::Agy | AgentKind::Dsh => {
+                            dp.codex_resume_id.clone()
+                        }
                         AgentKind::Shell => None,
                     };
                     match hints.get_mut(&dp.pane_id) {
@@ -736,9 +742,10 @@ impl Core {
                                 continue;
                             }
                             let fallback_resume = match dp.agent {
-                                AgentKind::Codex | AgentKind::Claude | AgentKind::Agy => {
-                                    dp.codex_resume_id.clone()
-                                }
+                                AgentKind::Codex
+                                | AgentKind::Claude
+                                | AgentKind::Agy
+                                | AgentKind::Dsh => dp.codex_resume_id.clone(),
                                 AgentKind::Shell => None,
                             };
                             match hints.get_mut(&dp.pane_id) {
@@ -1609,6 +1616,7 @@ exit 1
                             retry_paused: false,
                             has_ssh_target: true,
                             auto_suspend_idle_mins: None,
+                            available_agents: Vec::new(),
                         },
                         sessions: Vec::new(),
                         live_pane_ids: HashSet::new(),
@@ -1833,6 +1841,7 @@ exit 1
                     retry_paused: false,
                     has_ssh_target: true,
                     auto_suspend_idle_mins: None,
+                    available_agents: Vec::new(),
                 },
             );
             st.sessions.insert(
@@ -1981,6 +1990,7 @@ exit 1
                 retry_paused: false,
                 has_ssh_target: true,
                 auto_suspend_idle_mins: None,
+                available_agents: Vec::new(),
             },
             sessions: Vec::new(),
             live_pane_ids: HashSet::new(),

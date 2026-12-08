@@ -17,7 +17,9 @@ pub use custom::{
     parse_adapter_toml_str, preset_custom_agent, split_cmdline_words, CustomAgentSpec,
     CUSTOM_AGENT_PRESETS,
 };
-pub use doctor::{doctor_checks, resolve_agent_bin, DoctorEnv, DoctorFinding, Level};
+pub use doctor::{
+    doctor_checks, resolve_agent_bin, resolve_configured_agent_bin, DoctorEnv, DoctorFinding, Level,
+};
 pub use error::AdapterError;
 pub use install::{
     apply_plan, hook_config_path, install_plan, instructions_path, uninstall_plan, FileChange,
@@ -27,8 +29,9 @@ pub use normalize::{normalize_hook, normalize_request};
 pub use spawn::{
     build_l4_spawn_cmd, build_resume_cmd, build_tmux_suspend_waiter_script,
     default_bypass_permission_flag, ensure_bypass_permission_arg, is_fixed_effort_agy_model,
-    normalize_codex_service_tier, push_codex_service_tier_arg, resolve_agy_model_id,
-    shell_single_quote, ResumeRequest, SpawnRequest,
+    normalize_codex_service_tier, normalize_dsh_permission_mode, push_codex_service_tier_arg,
+    push_dsh_permission_mode_arg, resolve_agy_model_id, shell_single_quote, ResumeRequest,
+    SpawnRequest, DEFAULT_DSH_PERMISSION_MODE,
 };
 pub use trust::{
     agy_trust_settings_json, codex_mcp_env_vars_override_from_toml, codex_trust_override_arg,

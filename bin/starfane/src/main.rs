@@ -4,6 +4,7 @@
 //! builds a tokio runtime or parses clap (contracts §2, §8).
 
 mod cli;
+mod dsh_session;
 mod logger;
 mod service;
 
@@ -57,6 +58,8 @@ fn emit_main(args: &[String]) -> i32 {
     // Unknown or invalid agent: print `{}` (harmless for claude/codex, required by agy) and report on stderr.
     let mut out = std::io::stdout();
     let _best_effort = out.write_all(b"{}\n");
-    eprintln!("starfane emit: missing or invalid --agent (expected claude|codex|agy|<custom_id>)");
+    eprintln!(
+        "starfane emit: missing or invalid --agent (expected claude|codex|agy|dsh|<custom_id>)"
+    );
     0
 }

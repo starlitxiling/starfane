@@ -701,6 +701,7 @@ fn cross_host_handoff_and_inspection_payloads_roundtrip() {
                 retry_paused: false,
                 has_ssh_target: false,
                 auto_suspend_idle_mins: Some(20),
+                available_agents: vec![],
             },
             known_projects: vec!["/srv/repo".into()],
         }],

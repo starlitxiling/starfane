@@ -2484,7 +2484,9 @@ function reconcileSidebarItem(W, s, group, splitWindowKeys, curId, lang, seenIte
     entry.muxTagEl.classList.toggle('ws-hidden', mux !== 'zellij');
     const showLegacy = Boolean(s.discovered_only && mux !== 'zellij');
     entry.legacyTagEl.classList.toggle('ws-hidden', !showLegacy);
-    const legTxt = L('tmux 发现', 'tmux discovered');
+    const legTxt = (s.agent === 'dsh' && !s.pane)
+      ? L('桌面历史', 'Desktop history')
+      : L('tmux 发现', 'tmux discovered');
     if (showLegacy && entry.legacyTagEl.textContent !== legTxt) entry.legacyTagEl.textContent = legTxt;
     entry.subCntTagEl.classList.toggle('ws-hidden', !subCount);
     if (subCount) {
@@ -3033,7 +3035,7 @@ export function createWorkspaceShell() {
         h('div', { class: 'ws-side-title' }, L('会话列表', 'Sessions'), sideCount),
         h('div', { class: 'row-nowrap ws-side-top-acts', style: 'gap:6px' },
           btn(L('整理', 'Clean'), { cls: 'sm ghost ws-clean-btn', title: L('批量休眠空闲会话、清理已休眠占位与配置防爆策略', 'Batch suspend idle sessions, clean up suspended windows, and configure safeguards'), onclick: () => APP.openCleanupModal() }),
-          btn([span('ws-new-desk', L('+ 新建交互会话', '+ New Session')), span('ws-new-mob', L('+ 新建', '+ New'))], { cls: 'sm', title: L('在 tmux 中新开 claude / codex / agy 交互会话（快捷键 n）', 'Spawn interactive claude / codex / agy session in tmux (shortcut n)'), onclick: () => APP.openSpawnModal() }),
+          btn([span('ws-new-desk', L('+ 新建交互会话', '+ New Session')), span('ws-new-mob', L('+ 新建', '+ New'))], { cls: 'sm', title: L('在 tmux 中新开 claude / codex / agy / dsh 交互会话（快捷键 n）', 'Spawn interactive claude / codex / agy / dsh session in tmux (shortcut n)'), onclick: () => APP.openSpawnModal() }),
           sideCloseBtn)),
       h('div', { class: 'ws-search-row' }, sideSearch, searchModeToggle, sideToggleSlot),
       sideFtCtaSlot,
@@ -4249,26 +4251,34 @@ export function patchWorkspace(W) {
     C.suspendBanner.classList.remove('ws-hidden');
     const wakeInFlight = UI.busy.has(`resume:${s.session_id}`);
     const hasResume = Boolean(s.resume_id);
-    const suspSig = `${s.session_id}|${s.resume_id || ''}|${wakeInFlight ? 1 : 0}|${lang}`;
+    const isDesktopTakeover = !s.pane && s.agent === 'dsh' && Boolean(s.discovered_only);
+    const suspSig = `${s.session_id}|${s.resume_id || ''}|${wakeInFlight ? 1 : 0}|${isDesktopTakeover ? 1 : 0}|${lang}`;
     if (C.suspendBanner.dataset.sig !== suspSig) {
       C.suspendBanner.dataset.sig = suspSig;
       C.suspendBanner.replaceChildren(
         h('div', { class: 'comp-suspend-info' },
           h('div', { class: 'comp-suspend-title' },
-            L('会话已休眠 · 资源已释放', 'Session suspended · resources reclaimed'),
+            isDesktopTakeover
+              ? L('DeepSeek Harness 桌面会话 · 待接管', 'DeepSeek Harness Desktop · Ready to take over')
+              : L('会话已休眠 · 资源已释放', 'Session suspended · resources reclaimed'),
             hasResume
               ? h('code', { class: 'comp-suspend-rid' }, short(s.resume_id, 14))
               : span('tag', L('重开空白会话', 'Fresh on wake'))),
           h('div', { class: 'comp-suspend-sub' },
-            hasResume
+            isDesktopTakeover
               ? L(
-                'Agent 进程已安全退出以节省 CPU/内存，终端窗口与对话记录已保留；点击右侧按钮或在终端按 Enter 即可原地恢复原会话。',
-                'Agent process exited to save CPU/RAM while keeping your pane and transcript intact. Click Wake or press Enter in the terminal to resume in-place.',
+                '已从本地 DeepSeek Harness Desktop 历史只读发现；点击右侧「唤醒原会话」将创建受管 tmux 窗口并接管继续对话（需 Desktop 未占用写入锁）。',
+                'Discovered read-only from local DeepSeek Harness Desktop history. Click Wake Session to take over inside a managed tmux window (requires Desktop not holding the write lock).',
               )
-              : L(
-                'Agent 进程已退出以节省 CPU/内存，终端窗口已保留；点击右侧按钮或在终端按 Enter 将在该目录启动全新交互会话。',
-                'Agent process exited to save CPU/RAM while keeping your pane open. Click Wake or press Enter in the terminal to launch a fresh interactive session.',
-              ))),
+              : hasResume
+                ? L(
+                  'Agent 进程已安全退出以节省 CPU/内存，终端窗口与对话记录已保留；点击右侧按钮或在终端按 Enter 即可原地恢复原会话。',
+                  'Agent process exited to save CPU/RAM while keeping your pane and transcript intact. Click Wake or press Enter in the terminal to resume in-place.',
+                )
+                : L(
+                  'Agent 进程已退出以节省 CPU/内存，终端窗口已保留；点击右侧按钮或在终端按 Enter 将在该目录启动全新交互会话。',
+                  'Agent process exited to save CPU/RAM while keeping your pane open. Click Wake or press Enter in the terminal to launch a fresh interactive session.',
+                ))),
         btn(hasResume ? L('唤醒原会话', 'Wake Session') : L('唤醒会话', 'Relaunch Session'), {
           cls: 'sm primary comp-wake-btn',
           busyKey: `resume:${s.session_id}`,

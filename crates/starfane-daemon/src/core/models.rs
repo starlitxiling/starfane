@@ -19,6 +19,7 @@ const CLAUDE_EFFORTS: [&str; 4] = ["low", "medium", "high", "max"];
 const CODEX_EFFORTS: [&str; 6] = ["low", "medium", "high", "xhigh", "max", "ultra"];
 const CODEX_SPEED_ORDER: [&str; 2] = ["fast", "ultrafast"];
 const AGY_DEFAULT_EFFORTS: [&str; 4] = ["low", "medium", "high", "xhigh"];
+const DSH_EFFORTS: [&str; 4] = ["off", "low", "high", "max"];
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModelOption {
@@ -45,6 +46,7 @@ pub struct ModelCatalog {
     pub claude: AgentModelCatalog,
     pub codex: AgentModelCatalog,
     pub agy: AgentModelCatalog,
+    pub dsh: AgentModelCatalog,
 }
 
 /// Pure built-in model catalog with zero CLI invocations or filesystem reads
@@ -54,10 +56,11 @@ pub fn builtin_model_catalog() -> ModelCatalog {
         claude: build_claude_catalog(None, &[]),
         codex: build_codex_catalog(None, &[]),
         agy: build_agy_catalog(None, "", &[]),
+        dsh: build_dsh_catalog(&[]),
     }
 }
 
-/// Discover the local model catalog for all three agents. Never fails; missing CLIs
+/// Discover the local model catalog for all coding agents. Never fails; missing CLIs
 /// or config files fall back to curated defaults.
 pub fn discover_model_catalog(agy_bin: &str) -> ModelCatalog {
     let home = std::env::var_os("HOME").map(PathBuf::from);
@@ -69,8 +72,14 @@ pub fn discover_model_catalog(agy_bin: &str) -> ModelCatalog {
     let claude = build_claude_catalog(home.as_deref(), &cc_models.claude);
     let codex = build_codex_catalog(home.as_deref(), &cc_models.codex);
     let agy = build_agy_catalog(home.as_deref(), agy_bin, &cc_models.agy);
+    let dsh = build_dsh_catalog(&cc_models.dsh);
 
-    ModelCatalog { claude, codex, agy }
+    ModelCatalog {
+        claude,
+        codex,
+        agy,
+        dsh,
+    }
 }
 
 #[derive(Default)]
@@ -78,6 +87,7 @@ struct RecentCcModels {
     claude: Vec<String>,
     codex: Vec<String>,
     agy: Vec<String>,
+    dsh: Vec<String>,
 }
 
 fn read_recent_cc_switch_models(home: &Path) -> RecentCcModels {
@@ -116,6 +126,7 @@ fn read_recent_cc_switch_models(home: &Path) -> RecentCcModels {
             "claude" => res.claude.push(m.to_string()),
             "codex" => res.codex.push(m.to_string()),
             "agy" => res.agy.push(m.to_string()),
+            "dsh" | "deepseek" => res.dsh.push(m.to_string()),
             _ => {}
         }
     }
@@ -780,6 +791,28 @@ fn resolve_agy_default(models: &[ModelOption], settings_val: Option<&str>) -> (S
         .map(|m| m.id.clone())
         .unwrap_or_else(|| "gemini-4-neon".into());
     (first, "high".to_string())
+}
+
+pub(crate) fn build_dsh_catalog(recent: &[String]) -> AgentModelCatalog {
+    let mut models = Vec::new();
+    let mut seen = HashSet::new();
+    for (id, label) in [
+        ("deepseek-v4-pro", "DeepSeek-V4-Pro"),
+        ("deepseek-flash", "DeepSeek-V4.1-Flash"),
+        ("deepseek-v4-flash", "deepseek-v4-flash"),
+    ] {
+        push_unique_model(&mut models, &mut seen, id, label, &DSH_EFFORTS);
+    }
+    for m in recent {
+        push_unique_model(&mut models, &mut seen, m, m, &DSH_EFFORTS);
+    }
+    AgentModelCatalog {
+        default: "deepseek-v4-pro".to_string(),
+        default_effort: "high".to_string(),
+        default_speed_tier: None,
+        efforts: str_vec(&DSH_EFFORTS),
+        models,
+    }
 }
 
 #[cfg(test)]

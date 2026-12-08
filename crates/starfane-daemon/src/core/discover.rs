@@ -84,7 +84,21 @@ pub(crate) struct DiscoveryScanCache {
     last_auto_suspend_sweep_ms: u64,
     /// Per-session backoff deadline (epoch ms) after an idle auto-suspend error (5 minutes).
     auto_suspend_cooldown: HashMap<SessionId, u64>,
+    /// Fingerprinted metadata cache for `~/.dsh/sessions/*/*/session.v4.jsonl.zstd`.
+    dsh_desktop_cache: HashMap<PathBuf, (u64, u64, Option<DshDesktopMeta>)>,
     pub(crate) home_override: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct DshDesktopMeta {
+    pub session_id: String,
+    pub cwd: Option<String>,
+    pub created_ms: u64,
+    pub updated_ms: u64,
+    pub title: Option<String>,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    pub last_message: Option<String>,
 }
 
 const MAX_CODEX_RESUME_PATH_CACHE: usize = 512;
@@ -3383,6 +3397,200 @@ impl Core {
                 }
             }
         }
+        if let Some(dsh_updated) = self
+            .sync_local_dsh_desktop_sessions(home_dir.as_deref(), poll_now)
+            .await
+        {
+            if !dsh_updated.is_empty() {
+                self.mark_dirty();
+                for s in dsh_updated {
+                    self.publish_session(s);
+                }
+            }
+        }
+    }
+
+    async fn sync_local_dsh_desktop_sessions(
+        &self,
+        home_dir: Option<&Path>,
+        poll_now: u64,
+    ) -> Option<Vec<SessionRecord>> {
+        let home = home_dir?.to_path_buf();
+        let core = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let sessions_root = home.join(".dsh").join("sessions");
+            if !sessions_root.is_dir() {
+                return None;
+            }
+            let Ok(ws_dirs) = std::fs::read_dir(&sessions_root) else {
+                return None;
+            };
+            let mut zstd_files: Vec<(PathBuf, u64, u64)> = Vec::new();
+            for ws_ent in ws_dirs.flatten() {
+                let ws_path = ws_ent.path();
+                if !ws_path.is_dir() {
+                    continue;
+                }
+                let Ok(sess_dirs) = std::fs::read_dir(&ws_path) else {
+                    continue;
+                };
+                for sd in sess_dirs.flatten() {
+                    let f = sd.path().join("session.v4.jsonl.zstd");
+                    if let Ok(meta) = std::fs::metadata(&f) {
+                        if meta.is_file() && meta.len() > 0 {
+                            let mtime_ns = meta
+                                .modified()
+                                .ok()
+                                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                                .map(|d| d.as_nanos().min(u128::from(u64::MAX)) as u64)
+                                .unwrap_or(0);
+                            zstd_files.push((f, mtime_ns, meta.len()));
+                        }
+                    }
+                }
+            }
+            if zstd_files.is_empty() {
+                return None;
+            }
+
+            let prev_cache: HashMap<PathBuf, (u64, u64, Option<DshDesktopMeta>)> =
+                { lock(&core.inner.discovery_cache).dsh_desktop_cache.clone() };
+            let mut parsed_list: Vec<(PathBuf, u64, u64, Option<DshDesktopMeta>)> =
+                Vec::with_capacity(zstd_files.len());
+            let mut any_cache_miss = false;
+            for (path, mtime_ns, len) in zstd_files {
+                if let Some((cm, cl, cmeta)) = prev_cache.get(&path) {
+                    if *cm == mtime_ns && *cl == len {
+                        parsed_list.push((path, mtime_ns, len, cmeta.clone()));
+                        continue;
+                    }
+                }
+                any_cache_miss = true;
+                let meta = parse_dsh_desktop_meta(&path, mtime_ns);
+                parsed_list.push((path, mtime_ns, len, meta));
+            }
+            if any_cache_miss {
+                let mut dc = lock(&core.inner.discovery_cache);
+                dc.dsh_desktop_cache.clear();
+                for (path, mtime_ns, len, meta) in &parsed_list {
+                    dc.dsh_desktop_cache
+                        .insert(path.clone(), (*mtime_ns, *len, meta.clone()));
+                }
+            }
+
+            let mut updated = Vec::new();
+            {
+                let mut st = lock(&core.inner.state);
+                for (path, _, _, meta_opt) in parsed_list {
+                    let Some(meta) = meta_opt else {
+                        continue;
+                    };
+                    let tp_str = path.to_string_lossy().into_owned();
+                    // Never overwrite a live pane-bound or already-hooked session with the same ID or transcript path.
+                    let already_live = st.sessions.values().any(|s| {
+                        s.agent == AgentKind::Dsh
+                            && (s.session_id.as_str() == meta.session_id
+                                || s.resume_id.as_deref() == Some(meta.session_id.as_str())
+                                || s.transcript_path.as_deref() == Some(tp_str.as_str()))
+                            && (s.pane.is_some() || !s.discovered_only)
+                    });
+                    if already_live {
+                        continue;
+                    }
+                    let sid = SessionId::new(meta.session_id.clone());
+                    let git_root = meta
+                        .cwd
+                        .as_deref()
+                        .and_then(|c| crate::core::util::git_root(Path::new(c)));
+                    let default_lbl = {
+                        let short: String = meta
+                            .session_id
+                            .strip_prefix("session-")
+                            .unwrap_or(&meta.session_id)
+                            .chars()
+                            .take(8)
+                            .collect();
+                        format!("dsh-{short}")
+                    };
+                    let rec = st.sessions.entry(sid.clone()).or_insert_with(|| {
+                        let ts_ms = meta.updated_ms.max(meta.created_ms).max(poll_now);
+                        SessionRecord {
+                            session_id: sid.clone(),
+                            agent: AgentKind::Dsh,
+                            custom_agent: None,
+                            pane: None,
+                            pane_resolution: PaneResolution::Unknown,
+                            cwd: meta.cwd.clone(),
+                            git_root: git_root.clone(),
+                            model: meta.model.clone(),
+                            effort: meta.effort.clone(),
+                            state: SessionState::Suspended,
+                            state_since_ms: ts_ms,
+                            last_event_id: None,
+                            last_event_ms: ts_ms,
+                            last_message: meta.last_message.clone(),
+                            last_error: None,
+                            parent_session_id: None,
+                            is_subagent: false,
+                            subagent_count: 0,
+                            active_subagents: 0,
+                            stage: None,
+                            unread_inbox: 0,
+                            confidence: Confidence::Heuristic,
+                            tmux_target: None,
+                            tmux_label: Some(meta.title.clone().unwrap_or(default_lbl.clone())),
+                            discovered_only: true,
+                            transcript_path: Some(tp_str.clone()),
+                            metrics: None,
+                            host_id: None,
+                            host_display_name: None,
+                            mux_kind: None,
+                            resume_id: Some(meta.session_id.clone()),
+                            suspended_at_ms: None,
+                            recovery: None,
+                        }
+                    });
+                    let mut changed = false;
+                    if rec.discovered_only && rec.pane.is_none() {
+                        if rec.transcript_path.as_deref() != Some(tp_str.as_str()) {
+                            rec.transcript_path = Some(tp_str);
+                            changed = true;
+                        }
+                        if rec.resume_id.as_deref() != Some(meta.session_id.as_str()) {
+                            rec.resume_id = Some(meta.session_id.clone());
+                            changed = true;
+                        }
+                        if meta.model.is_some() && rec.model != meta.model {
+                            rec.model = meta.model.clone();
+                            changed = true;
+                        }
+                        if meta.effort.is_some() && rec.effort != meta.effort {
+                            rec.effort = meta.effort.clone();
+                            changed = true;
+                        }
+                        if meta.last_message.is_some() && rec.last_message != meta.last_message {
+                            rec.last_message = meta.last_message.clone();
+                            changed = true;
+                        }
+                        if meta.title.is_some() && rec.tmux_label != meta.title {
+                            rec.tmux_label = meta.title.clone();
+                            changed = true;
+                        }
+                        if rec.last_event_ms < meta.updated_ms {
+                            rec.last_event_ms = meta.updated_ms;
+                            changed = true;
+                        }
+                    }
+                    if changed || any_cache_miss {
+                        updated.push(rec.clone());
+                    }
+                }
+            }
+            (!updated.is_empty()).then_some(updated)
+        })
+        .await
+        .ok()
+        .flatten()
     }
 
     /// Lightweight cached metrics refresh for a single session (called on Hook Stop/Start).
@@ -3642,6 +3850,7 @@ impl Core {
             model,
             effort,
             service_tier,
+            None,
             prompt,
             name,
             false,
@@ -3672,6 +3881,7 @@ impl Core {
             tmux_session,
             model,
             effort,
+            None,
             None,
             prompt,
             name,
@@ -3705,6 +3915,7 @@ impl Core {
             model,
             effort,
             service_tier,
+            None,
             prompt,
             name,
             create_dir,
@@ -3741,6 +3952,7 @@ impl Core {
         model: Option<String>,
         effort: Option<Effort>,
         service_tier: Option<String>,
+        permission_mode: Option<String>,
         prompt: Option<String>,
         name: Option<String>,
         create_dir: bool,
@@ -3810,6 +4022,7 @@ impl Core {
                 model,
                 effort,
                 service_tier,
+                permission_mode,
                 prompt,
                 known_host_projects,
                 create_dir,
@@ -3875,10 +4088,32 @@ impl Core {
             }
         };
 
-        let bin = PathBuf::from(self.inner.cfg.agent_bin(agent));
+        let configured_bin = self.inner.cfg.agent_bin(agent);
+        let doctor_env = starfane_adapters::DoctorEnv::capture();
+        if starfane_adapters::resolve_configured_agent_bin(agent, &configured_bin, &doctor_env)
+            .is_none()
+        {
+            return Err(ApiError::new(
+                ErrorCode::Unavailable,
+                format!(
+                    "未在本机找到 {} 可执行文件（{configured_bin:?}）；请先安装或在 config.toml [paths] 中配置路径",
+                    agent.as_str()
+                ),
+            ));
+        }
         let mut extra = crate::config::TeamConfig::load(Path::new(&cwd))
             .map(|t| t.spawn_args.get(&agent).cloned().unwrap_or_default())
             .unwrap_or_default();
+        let bin = if agent == AgentKind::Dsh {
+            resolve_starfane_dsh_bin_and_extra(&configured_bin, &mut extra)
+        } else {
+            PathBuf::from(configured_bin)
+        };
+        starfane_adapters::push_dsh_permission_mode_arg(
+            agent,
+            permission_mode.as_deref(),
+            &mut extra,
+        );
         starfane_adapters::ensure_bypass_permission_arg(agent, &mut extra);
         starfane_adapters::ensure_ancestor_trust_args(
             agent,
@@ -4622,6 +4857,39 @@ impl Core {
                     argv.push(starfane_adapters::default_bypass_permission_flag(agent).to_string());
                 }
             }
+            AgentKind::Dsh => {
+                let is_starfane_bin = Path::new(&argv[0])
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|n| n.eq_ignore_ascii_case("starfane"));
+                let dsh_bin = argv.pop().unwrap_or_else(|| "dsh".into());
+                if is_starfane_bin {
+                    argv.push(dsh_bin);
+                    argv.push("dsh-session".into());
+                } else {
+                    argv.push(resolve_starfane_self_exe());
+                    argv.push("dsh-session".into());
+                    if dsh_bin.trim() != "dsh" {
+                        argv.push("--bin".into());
+                        argv.push(dsh_bin);
+                    }
+                }
+                if let Some(dir) = cwd.map(str::trim).filter(|s| !s.is_empty()) {
+                    argv.push("--cwd".into());
+                    argv.push(dir.to_string());
+                }
+                if let Some(m) = model.map(str::trim).filter(|s| !s.is_empty()) {
+                    argv.push("--model".into());
+                    argv.push(m.to_string());
+                }
+                if let Some(e) = parsed_effort {
+                    argv.push("--effort".into());
+                    argv.push(e.for_agent(AgentKind::Dsh).to_string());
+                }
+                if bypass_permissions {
+                    argv.push(starfane_adapters::default_bypass_permission_flag(agent).to_string());
+                }
+            }
             AgentKind::Shell => unreachable!("checked above"),
         }
         Ok(argv)
@@ -4650,7 +4918,7 @@ impl Core {
                 .ok_or_else(|| ApiError::not_found(format!("session {session_id}")))?;
             if s.is_subagent || s.agent.is_shell() {
                 return Err(ApiError::bad_request(
-                    "only root claude/codex/agy sessions can be suspended",
+                    "only root claude/codex/agy/dsh sessions can be suspended",
                 ));
             }
             if s.state == SessionState::Ended {
@@ -4791,6 +5059,7 @@ impl Core {
                             )
                             .map(|(cid, _)| cid)
                     }
+                    AgentKind::Dsh => dp.and_then(|d| d.codex_resume_id.clone()),
                     AgentKind::Shell => None,
                 }
             })
@@ -5207,7 +5476,7 @@ impl Core {
         &self,
         session_id: &SessionId,
     ) -> Result<serde_json::Value, ApiError> {
-        let (rec_snapshot, pane, host_id, resume_id_opt, bypass_perms, local_bin) = {
+        let (rec_snapshot, pane_opt, host_id, resume_id_opt, bypass_perms, local_bin) = {
             let st = lock(&self.inner.state);
             let s = st
                 .sessions
@@ -5224,17 +5493,27 @@ impl Core {
                     "session is not suspended",
                 ));
             }
-            let Some(pane) = s.pane.clone() else {
+            if s.pane.is_none() && s.agent != AgentKind::Dsh {
                 return Err(ApiError::bad_request(
                     "suspended session has no terminal pane",
                 ));
-            };
+            }
             let rid_opt = self.resolve_session_resume_id(s);
+            if s.pane.is_none() && rid_opt.is_none() {
+                return Err(ApiError::bad_request(
+                    "suspended session has no resumable conversation id",
+                ));
+            }
             let host_id = HostId::new(s.effective_host_id());
             let bypass = self.inner.cfg.tmux.backup.restore_bypass_permissions;
-            let bin = (host_id.as_str() == LOCAL_HOST_ID)
-                .then(|| PathBuf::from(self.inner.cfg.agent_bin(s.agent)));
-            (s.clone(), pane, host_id, rid_opt, bypass, bin)
+            let bin = (host_id.as_str() == LOCAL_HOST_ID).then(|| {
+                if s.agent == AgentKind::Dsh {
+                    PathBuf::from(resolve_starfane_self_exe())
+                } else {
+                    PathBuf::from(self.inner.cfg.agent_bin(s.agent))
+                }
+            });
+            (s.clone(), s.pane.clone(), host_id, rid_opt, bypass, bin)
         };
 
         let had_resume_id = resume_id_opt.is_some();
@@ -5287,49 +5566,84 @@ impl Core {
             )?,
         };
 
-        let new_pane = if host_id.as_str() != LOCAL_HOST_ID {
-            let provider = self
-                .inner
-                .remote_nodes
-                .get(&host_id)
-                .cloned()
-                .ok_or_else(|| ApiError::not_found(format!("unknown remote host {host_id}")))?;
-            let (_, local_pane) = starfane_tmux::split_host_prefix(pane.as_str());
-            let remote_sid = session_id
-                .as_str()
-                .strip_prefix(&format!("{}:", host_id.as_str()))
-                .map(SessionId::new)
-                .unwrap_or_else(|| session_id.clone());
-            let new_local = provider
-                .wake_suspended_pane(&remote_sid, &PaneId::new(local_pane))
-                .await?;
-            starfane_tmux::qualify_host_pane(&host_id, &new_local)
+        let new_pane = if let Some(ref pane) = pane_opt {
+            if host_id.as_str() != LOCAL_HOST_ID {
+                let provider = self
+                    .inner
+                    .remote_nodes
+                    .get(&host_id)
+                    .cloned()
+                    .ok_or_else(|| ApiError::not_found(format!("unknown remote host {host_id}")))?;
+                let (_, local_pane) = starfane_tmux::split_host_prefix(pane.as_str());
+                let remote_sid = session_id
+                    .as_str()
+                    .strip_prefix(&format!("{}:", host_id.as_str()))
+                    .map(SessionId::new)
+                    .unwrap_or_else(|| session_id.clone());
+                let new_local = provider
+                    .wake_suspended_pane(&remote_sid, &PaneId::new(local_pane))
+                    .await?;
+                starfane_tmux::qualify_host_pane(&host_id, &new_local)
+            } else {
+                let core = self.clone();
+                let req = starfane_tmux::WakePaneReq {
+                    pane: pane.clone(),
+                    cwd: rec_snapshot.cwd.clone(),
+                    pane_name: rec_snapshot
+                        .tmux_label
+                        .clone()
+                        .or_else(|| rec_snapshot.tmux_target.clone()),
+                    resume_argv,
+                };
+                tokio::task::spawn_blocking(move || core.inner.mux.wake_suspended_pane(&req))
+                    .await
+                    .map_err(|e| ApiError::internal(e.to_string()))?
+                    .map_err(|e| match e {
+                        starfane_tmux::TmuxError::InvalidRequest(m) => ApiError::bad_request(m),
+                        other => {
+                            ApiError::new(ErrorCode::Unavailable, format!("resume pane: {other}"))
+                        }
+                    })?
+            }
         } else {
+            // Takeover of discovered DeepSeek Harness Desktop session into a new managed tmux window.
+            let target_sess = Self::resolve_default_tmux_session(None, false)?;
+            let win_name = rec_snapshot
+                .tmux_label
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| "dsh-takeover".to_string());
+            let cwd_dir = rec_snapshot
+                .cwd
+                .as_deref()
+                .map(PathBuf::from)
+                .filter(|p| p.is_dir())
+                .unwrap_or_else(|| PathBuf::from("."));
             let core = self.clone();
-            let req = starfane_tmux::WakePaneReq {
-                pane: pane.clone(),
-                cwd: rec_snapshot.cwd.clone(),
-                pane_name: rec_snapshot
-                    .tmux_label
-                    .clone()
-                    .or_else(|| rec_snapshot.tmux_target.clone()),
-                resume_argv,
-            };
-            tokio::task::spawn_blocking(move || core.inner.mux.wake_suspended_pane(&req))
-                .await
-                .map_err(|e| ApiError::internal(e.to_string()))?
-                .map_err(|e| match e {
-                    starfane_tmux::TmuxError::InvalidRequest(m) => ApiError::bad_request(m),
-                    other => ApiError::new(ErrorCode::Unavailable, format!("resume pane: {other}")),
-                })?
+            tokio::task::spawn_blocking(move || {
+                core.inner.tmux.spawn_window(&starfane_tmux::SpawnWindow {
+                    target_session: Some(target_sess),
+                    create_session: true,
+                    window_name: win_name,
+                    cwd: cwd_dir,
+                    env: Vec::new(),
+                    argv: resume_argv,
+                })
+            })
+            .await
+            .map_err(|e| ApiError::internal(e.to_string()))?
+            .map_err(|e| ApiError::new(ErrorCode::Unavailable, format!("takeover pane: {e}")))?
         };
 
         let now_ms = id::now_ms();
         let (updated_rec, syncs_to_resume) = {
             let mut st = lock(&self.inner.state);
-            if st.is_auto_spawned(Some(session_id), Some(&pane)) {
-                st.auto_spawned_panes.remove(&pane);
-                st.mark_auto_spawned(session_id, Some(&new_pane));
+            if let Some(ref old_pane) = pane_opt {
+                if st.is_auto_spawned(Some(session_id), Some(old_pane)) {
+                    st.auto_spawned_panes.remove(old_pane);
+                    st.mark_auto_spawned(session_id, Some(&new_pane));
+                }
+                st.pane_watch.remove(old_pane);
             }
             let rec = st
                 .sessions
@@ -5337,12 +5651,12 @@ impl Core {
                 .ok_or_else(|| ApiError::not_found(format!("session {session_id}")))?;
             rec.state = SessionState::Starting;
             rec.suspended_at_ms = None;
+            rec.discovered_only = false;
             rec.pane = Some(new_pane.clone());
             rec.state_since_ms = now_ms;
             rec.last_event_ms = now_ms;
             rec.last_error = None;
             let snap = rec.clone();
-            st.pane_watch.remove(&pane);
             st.pane_watch.remove(&new_pane);
             super::prune_feishu_unread_for_state(&mut st);
             let mut to_resume = Vec::new();
@@ -5356,7 +5670,9 @@ impl Core {
         };
         if host_id.as_str() == LOCAL_HOST_ID {
             let mut dc = lock(&self.inner.discovery_cache);
-            dc.evict_pane(&pane);
+            if let Some(ref pane) = pane_opt {
+                dc.evict_pane(pane);
+            }
             dc.evict_pane(&new_pane);
             dc.pane_first_seen_ms.insert(new_pane.clone(), now_ms);
             dc.pane_birth_ms.insert(new_pane.clone(), now_ms);
@@ -5541,9 +5857,163 @@ fn build_bare_interactive_cmd(
             }
             argv.extend(effective_extra);
         }
+        AgentKind::Dsh => {
+            argv.push("dsh-session".into());
+            argv.push("--cwd".into());
+            argv.push(cwd.into());
+            if let Some(m) = model {
+                argv.push("--model".into());
+                argv.push(m.into());
+            }
+            if let Some(e) = effort {
+                argv.push("--effort".into());
+                argv.push(e.for_agent(AgentKind::Dsh).into());
+            }
+            if let Some(n) = name {
+                argv.push("--name".into());
+                argv.push(n.into());
+            }
+            argv.extend(effective_extra);
+        }
         AgentKind::Shell => {}
     }
     argv
+}
+
+fn resolve_starfane_self_exe() -> String {
+    if let Ok(exe) = std::env::current_exe() {
+        if exe
+            .file_name()
+            .and_then(|s| s.to_str())
+            .is_some_and(|n| n.eq_ignore_ascii_case("starfane"))
+        {
+            return exe.to_string_lossy().into_owned();
+        }
+    }
+    "starfane".to_string()
+}
+
+fn resolve_starfane_dsh_bin_and_extra(cfg_dsh_bin: &str, extra: &mut Vec<String>) -> PathBuf {
+    let trimmed = cfg_dsh_bin.trim();
+    if !trimmed.is_empty() && trimmed != "dsh" {
+        extra.push("--bin".into());
+        extra.push(trimmed.to_string());
+    }
+    PathBuf::from(resolve_starfane_self_exe())
+}
+
+fn parse_dsh_desktop_meta(path: &Path, mtime_ns: u64) -> Option<DshDesktopMeta> {
+    let text = super::transcript::decompress_zstd_text(path)?;
+    let mut session_id: Option<String> = None;
+    let mut cwd: Option<String> = None;
+    let mut created_ms: u64 = 0;
+    let mut updated_ms: u64 = mtime_ns / 1_000_000;
+    let mut title: Option<String> = None;
+    let mut model: Option<String> = None;
+    let mut effort: Option<String> = None;
+    let mut last_message: Option<String> = None;
+
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if !trimmed.starts_with('{') {
+            continue;
+        }
+        let Ok(obj) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+            continue;
+        };
+        let kind = obj
+            .get("type")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("");
+        if let Some(ts) = obj
+            .get("createdAt")
+            .or_else(|| obj.get("ts"))
+            .or_else(|| obj.get("timestamp"))
+            .and_then(serde_json::Value::as_u64)
+        {
+            if created_ms == 0 {
+                created_ms = ts;
+            }
+            updated_ms = updated_ms.max(ts);
+        }
+        match kind {
+            "session" => {
+                if let Some(id) = obj.get("id").and_then(serde_json::Value::as_str) {
+                    session_id = Some(id.to_string());
+                }
+                if let Some(c) = obj.get("cwd").and_then(serde_json::Value::as_str) {
+                    cwd = Some(c.to_string());
+                }
+            }
+            "model/selection" => {
+                if let Some(m) = obj
+                    .pointer("/data/selection/model")
+                    .or_else(|| obj.pointer("/data/model"))
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    model = Some(m.to_string());
+                }
+                if let Some(e) = obj
+                    .pointer("/data/selection/reasoningEffort")
+                    .or_else(|| obj.pointer("/data/reasoningEffort"))
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    effort = Some(e.to_ascii_lowercase());
+                }
+            }
+            "session/title" => {
+                if let Some(t) = obj
+                    .pointer("/data/title")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    title = Some(t.to_string());
+                }
+            }
+            "assistant/message" => {
+                if let Some(arr) = obj
+                    .pointer("/data/message/content")
+                    .and_then(serde_json::Value::as_array)
+                {
+                    for b in arr {
+                        if b.get("type").and_then(serde_json::Value::as_str) == Some("text") {
+                            if let Some(t) = b
+                                .get("text")
+                                .and_then(serde_json::Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                            {
+                                last_message = Some(t.chars().take(200).collect());
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let sid = session_id.or_else(|| {
+        path.parent()
+            .and_then(Path::file_name)
+            .and_then(|s| s.to_str())
+            .map(str::to_string)
+    })?;
+    Some(DshDesktopMeta {
+        session_id: sid,
+        cwd,
+        created_ms,
+        updated_ms,
+        title,
+        model,
+        effort,
+        last_message,
+    })
 }
 
 /// Helper map of pane_id -> tmux_target from live non-Ended sessions (for hook ingest enrichment).

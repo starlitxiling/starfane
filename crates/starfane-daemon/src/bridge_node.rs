@@ -624,6 +624,7 @@ pub struct BridgeNodeProvider {
     claude_bin: String,
     codex_bin: String,
     agy_bin: String,
+    dsh_bin: String,
     mirror: Arc<RemoteTranscriptMirror>,
     transcript_index: Arc<Mutex<TranscriptIndexCache>>,
     io_sem: Arc<Semaphore>,
@@ -712,6 +713,7 @@ impl BridgeNodeProvider {
             claude_bin: cfg.agent_bin(AgentKind::Claude),
             codex_bin: cfg.agent_bin(AgentKind::Codex),
             agy_bin: cfg.agent_bin(AgentKind::Agy),
+            dsh_bin: cfg.agent_bin(AgentKind::Dsh),
             mirror,
             transcript_index,
             io_sem: Arc::new(Semaphore::new(BRIDGE_BG_MAX_CONCURRENT)),
@@ -802,13 +804,19 @@ impl BridgeNodeProvider {
             AgentKind::Claude => &self.claude_bin,
             AgentKind::Codex => &self.codex_bin,
             AgentKind::Agy => &self.agy_bin,
+            AgentKind::Dsh => &self.dsh_bin,
             AgentKind::Shell => "sh",
         }
     }
 
     fn extra_agent_bin_names(&self) -> String {
         let mut names = Vec::new();
-        for raw in [&self.claude_bin, &self.codex_bin, &self.agy_bin] {
+        for raw in [
+            &self.claude_bin,
+            &self.codex_bin,
+            &self.agy_bin,
+            &self.dsh_bin,
+        ] {
             let base = Path::new(raw)
                 .file_name()
                 .and_then(|s| s.to_str())
@@ -816,7 +824,7 @@ impl BridgeNodeProvider {
                 .trim()
                 .to_ascii_lowercase();
             if !base.is_empty()
-                && !matches!(base.as_str(), "claude" | "codex" | "agy" | "sh")
+                && !matches!(base.as_str(), "claude" | "codex" | "agy" | "dsh" | "sh")
                 && base
                     .bytes()
                     .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
@@ -1936,6 +1944,7 @@ printf '\n__SF_TR_END__\n'
                 retry_paused: false,
                 has_ssh_target: false,
                 auto_suspend_idle_mins: self.auto_suspend_idle_mins,
+                available_agents: Vec::new(),
             },
             sessions,
             live_pane_ids,
@@ -2116,7 +2125,7 @@ impl NodeProvider for BridgeNodeProvider {
                 AgentKind::Agy => {
                     "[ -f \"$HOME/.gemini/antigravity-cli/settings.json\" ] && head -c 65536 \"$HOME/.gemini/antigravity-cli/settings.json\" 2>/dev/null || true"
                 }
-                AgentKind::Claude | AgentKind::Shell => "true",
+                AgentKind::Claude | AgentKind::Dsh | AgentKind::Shell => "true",
             };
             let pf_script = format!(
                 r#"{bootstrap}
@@ -2200,6 +2209,11 @@ printf '\n__SF_PF_AGENT_CFG__\n'
                 .and_then(|t| TeamConfig::parse(t).ok())
                 .and_then(|t| t.spawn_args.get(&req.agent).cloned())
                 .unwrap_or_default();
+            starfane_adapters::push_dsh_permission_mode_arg(
+                req.agent,
+                req.permission_mode.as_deref(),
+                &mut extra,
+            );
             starfane_adapters::ensure_bypass_permission_arg(req.agent, &mut extra);
             starfane_adapters::ensure_ancestor_trust_args_remote(
                 req.agent,

@@ -1521,6 +1521,41 @@ export function speedTiersForModel(mInfo, modelId) {
   return ['default', ...extra.filter((t) => t && t !== 'default')];
 }
 
+export const DEFAULT_DSH_PERMISSION_MODE = 'workspace-write';
+
+export const DSH_PERMISSION_MODES = [
+  {
+    id: 'read-only',
+    zh: '仅可查看',
+    en: 'Read-only',
+    descZh: '仅分析与读取工作区文件，改动与命令执行将受限并触发确认。',
+    descEn: 'Read-only inspection; file writes and commands require approval.',
+  },
+  {
+    id: 'workspace-write',
+    zh: '工作区内修改',
+    en: 'Workspace write',
+    descZh: '默认推荐：允许在工作区内读写编辑，越界目录与高风险操作仍需确认。',
+    descEn: 'Recommended default: edit inside workspace; out-of-scope actions ask.',
+  },
+  {
+    id: 'danger-full-access',
+    zh: '完全权限',
+    en: 'Full access',
+    descZh: '跳过沙盒与交互审批确认，自动放行全部工具调用与 Shell 命令。',
+    descEn: 'Bypass sandbox & prompts; auto-approve all tools and commands.',
+  },
+];
+
+export function normalizeDshPermissionMode(raw) {
+  const s = String(raw || '').trim().toLowerCase();
+  if (s === 'read-only' || s === 'read_only' || s === 'readonly' || s === 'ro') return 'read-only';
+  if (s === 'danger-full-access' || s === 'danger_full_access' || s === 'full-access' || s === 'full' || s === 'bypass') {
+    return 'danger-full-access';
+  }
+  return DEFAULT_DSH_PERMISSION_MODE;
+}
+
 export function hydrateSpawnAgent(ag, prefs = loadSpawnPrefs(), hostId = 'local') {
   const mInfo = modelsForAgent(ag, hostId);
   const saved = prefs.by_agent?.[ag] || {};
@@ -1542,6 +1577,8 @@ export function hydrateSpawnAgent(ag, prefs = loadSpawnPrefs(), hostId = 'local'
     const wantTier = saved.speed_tier === 'priority' ? 'fast' : (saved.speed_tier || mInfo.default_speed_tier || 'default');
     const tier = tiers.includes(wantTier) ? wantTier : (tiers.includes('fast') && wantTier === 'ultrafast' ? 'fast' : 'default');
     UI.drafts.set(`sp:speed:${ag}`, tier);
+  } else if (ag === 'dsh') {
+    UI.drafts.set(`sp:permMode:${ag}`, normalizeDshPermissionMode(saved.permission_mode));
   }
 }
 
@@ -1567,16 +1604,18 @@ export function sessionDisplayGrouping(s) {
   const nativeGroup = tmuxGroupOf(s);
   const syncs = s?.session_id ? syncsForSession(s.session_id) : [];
   const bound = syncs.find((x) => x && (String(x.workspace_host || '').trim() || String(x.local_path || '').trim()));
-  if (bound && computeHostId !== 'local') {
+  if (bound) {
     const wsHost = String(bound.workspace_host || '').trim() || 'local';
-    const wsGroup = String(bound.workspace_group || '').trim() || nativeGroup;
-    return {
-      displayHostId: wsHost,
-      displayGroup: wsGroup,
-      computeHostId,
-      isWorkspaceBound: true,
-      sync: bound,
-    };
+    if (wsHost !== computeHostId) {
+      const wsGroup = String(bound.workspace_group || '').trim() || nativeGroup;
+      return {
+        displayHostId: wsHost,
+        displayGroup: wsGroup,
+        computeHostId,
+        isWorkspaceBound: true,
+        sync: bound,
+      };
+    }
   }
   return {
     displayHostId: computeHostId,
@@ -1626,7 +1665,7 @@ export function applyDiscoveryState(st) {
 
 export function agentPoliciesDiffSig(policies = S.agentPolicies) {
   if (!policies || typeof policies !== 'object') return '';
-  return ['claude', 'codex', 'agy']
+  return AGENTS
     .map((ag) => {
       const p = policies[ag];
       if (!p) return `${ag}:`;

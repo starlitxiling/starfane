@@ -523,6 +523,26 @@ impl TranscriptIndex {
             }
             return true;
         }
+        if is_zstd_transcript_path(path) {
+            let Some(text) = decompress_zstd_text(path) else {
+                return false;
+            };
+            *self = Self::new(self.agent, dev, ino);
+            for line in text.lines() {
+                let trimmed = line.trim();
+                if !trimmed.starts_with('{') {
+                    continue;
+                }
+                if let Ok(obj) = serde_json::from_str::<Value>(trimmed) {
+                    self.telemetry.feed_obj(&obj);
+                    self.feed_turn_obj(&obj);
+                }
+            }
+            self.scanned_offset = file_len;
+            self.mtime_ns = mtime_ns;
+            self.file_len = file_len;
+            return true;
+        }
         let Ok(mut file) = File::open(path) else {
             return false;
         };
@@ -597,6 +617,7 @@ impl TranscriptIndex {
             AgentKind::Claude => self.feed_claude_turn(obj),
             AgentKind::Codex => self.feed_codex_turn(obj),
             AgentKind::Agy => self.feed_agy_turn(obj),
+            AgentKind::Dsh => self.feed_dsh_turn(obj),
             AgentKind::Shell => {}
         }
     }
@@ -1076,6 +1097,82 @@ impl TranscriptIndex {
                         needs_content_hydration: false,
                         needs_tools_hydration: false,
                         hydrated: true,
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn feed_dsh_turn(&mut self, obj: &Value) {
+        let kind = obj.get("type").and_then(Value::as_str).unwrap_or("");
+        let ts_ms = obj
+            .get("ts")
+            .or_else(|| obj.get("timestamp"))
+            .or_else(|| obj.get("createdAt"))
+            .and_then(Value::as_u64);
+        match kind {
+            "user/message" => {
+                self.pending_tools.clear();
+                self.pending_delegation = None;
+                let content = obj
+                    .pointer("/data/message/content")
+                    .or_else(|| obj.pointer("/data/content"));
+                if let Some(val) = content {
+                    if let Some(clean) = extract_claude_user_text(val) {
+                        self.push_std_turn(TranscriptMessage {
+                            role: TranscriptRole::User,
+                            text: truncate_utf8(&clean, MAX_MESSAGE_BYTES),
+                            ts_ms,
+                            tools: Vec::new(),
+                            kind: None,
+                            delegation: None,
+                        });
+                    }
+                }
+            }
+            "tool/call" => {
+                if let Some(name) = obj
+                    .pointer("/data/name")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    push_unique(&mut self.pending_tools, name);
+                }
+            }
+            "assistant/message" => {
+                let mut texts = Vec::new();
+                if let Some(blocks) = obj
+                    .pointer("/data/message/content")
+                    .or_else(|| obj.pointer("/data/content"))
+                    .and_then(Value::as_array)
+                {
+                    for b in blocks {
+                        let bt = b.get("type").and_then(Value::as_str).unwrap_or("");
+                        if bt == "text" {
+                            if let Some(t) = b
+                                .get("text")
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                            {
+                                texts.push(t);
+                            }
+                        }
+                    }
+                }
+                let attached = std::mem::take(&mut self.pending_tools);
+                if !texts.is_empty() || !attached.is_empty() {
+                    let msg_text = texts.join("\n\n");
+                    let has_text = !msg_text.is_empty();
+                    self.push_std_turn(TranscriptMessage {
+                        role: TranscriptRole::Assistant,
+                        text: truncate_utf8(&msg_text, MAX_MESSAGE_BYTES),
+                        ts_ms,
+                        tools: attached,
+                        kind: has_text.then_some(TranscriptMessageKind::Final),
+                        delegation: None,
                     });
                 }
             }
@@ -2120,8 +2217,110 @@ pub(crate) fn resolve_transcript_path_in(home: &Path, session: &SessionRecord) -
             }
             resolve_codex_transcript_by_id_in(home, sid)
         }
+        AgentKind::Dsh => {
+            if sid.starts_with("tmux-") || sid.contains('/') {
+                return None;
+            }
+            resolve_dsh_transcript_by_id_in(
+                home,
+                sid,
+                session.cwd.as_deref().or(session.git_root.as_deref()),
+            )
+        }
         AgentKind::Shell => None,
     }
+}
+
+pub(crate) fn encode_dsh_workspace_dir(dir: &str) -> String {
+    let trimmed = dir.trim().trim_end_matches('/');
+    let body = trimmed.trim_start_matches('/').replace('/', "-");
+    format!("--{body}--")
+}
+
+pub(crate) fn is_zstd_transcript_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("zstd") || ext.eq_ignore_ascii_case("zst"))
+}
+
+pub(crate) fn decompress_zstd_text(path: &Path) -> Option<String> {
+    if !path.is_file() {
+        return None;
+    }
+    for (bin, args) in [
+        ("/opt/homebrew/bin/zstdcat", &[][..]),
+        ("/usr/local/bin/zstdcat", &[][..]),
+        ("zstdcat", &[][..]),
+        ("/opt/homebrew/bin/zstd", &["-dc"][..]),
+        ("/usr/local/bin/zstd", &["-dc"][..]),
+        ("zstd", &["-dc"][..]),
+    ] {
+        let ok_exists = !bin.starts_with('/') || Path::new(bin).is_file();
+        if !ok_exists {
+            continue;
+        }
+        if let Ok(out) = std::process::Command::new(bin)
+            .args(args)
+            .arg(path)
+            .output()
+        {
+            if out.status.success() {
+                return Some(String::from_utf8_lossy(&out.stdout).into_owned());
+            }
+        }
+    }
+    for node_bin in [
+        "node",
+        "/Applications/DeepSeek Harness.app/Contents/MacOS/DeepSeek Harness",
+    ] {
+        let mut cmd = std::process::Command::new(node_bin);
+        if node_bin.ends_with("DeepSeek Harness") {
+            if !Path::new(node_bin).is_file() {
+                continue;
+            }
+            cmd.env("ELECTRON_RUN_AS_NODE", "1");
+        }
+        if let Ok(out) = cmd
+            .args([
+                "-e",
+                "const fs=require('fs'),z=require('zlib');process.stdout.write(z.zstdDecompressSync(fs.readFileSync(process.argv[1])))",
+            ])
+            .arg(path)
+            .output()
+        {
+            if out.status.success() {
+                return Some(String::from_utf8_lossy(&out.stdout).into_owned());
+            }
+        }
+    }
+    None
+}
+
+pub(crate) fn resolve_dsh_transcript_by_id_in(
+    home: &Path,
+    sid: &str,
+    cwd_hint: Option<&str>,
+) -> Option<PathBuf> {
+    let sessions_dir = home.join(".dsh").join("sessions");
+    if let Some(dir) = cwd_hint.map(str::trim).filter(|s| !s.is_empty()) {
+        let slug = encode_dsh_workspace_dir(dir);
+        let cand = sessions_dir
+            .join(slug)
+            .join(sid)
+            .join("session.v4.jsonl.zstd");
+        if cand.is_file() {
+            return Some(cand);
+        }
+    }
+    if let Ok(entries) = std::fs::read_dir(&sessions_dir) {
+        for entry in entries.flatten() {
+            let cand = entry.path().join(sid).join("session.v4.jsonl.zstd");
+            if cand.is_file() {
+                return Some(cand);
+            }
+        }
+    }
+    None
 }
 
 fn contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {

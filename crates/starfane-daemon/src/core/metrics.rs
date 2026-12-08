@@ -324,6 +324,10 @@ pub(crate) fn infer_session_effort(
             .map(str::to_ascii_lowercase)
             .or_else(|| home.and_then(read_codex_default_effort)),
         AgentKind::Claude => home.and_then(|h| read_claude_default_effort(h, model)),
+        AgentKind::Dsh => jsonl_effort
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_ascii_lowercase),
         AgentKind::Shell => None,
     }
 }
@@ -948,6 +952,7 @@ pub(crate) fn infer_context_window(
                 None
             }
         }
+        AgentKind::Dsh => Some(128_000),
         AgentKind::Shell => None,
     }
 }
@@ -2128,6 +2133,14 @@ pub(crate) fn extract_session_id_from_transcript_path(
             }
             None
         }
+        AgentKind::Dsh => {
+            // `<home>/.dsh/sessions/<slug>/<session-id>/session.v4.jsonl.zstd`
+            path.parent()
+                .and_then(Path::file_name)
+                .and_then(|s| s.to_str())
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        }
         AgentKind::Shell => None,
     }
 }
@@ -2441,6 +2454,18 @@ struct AgyFold {
     latest_event_ts: Option<u64>,
 }
 
+#[derive(Debug, Clone, Default)]
+struct DshFold {
+    latest_ctx: Option<u64>,
+    latest_model: Option<String>,
+    latest_effort: Option<String>,
+    total_in: u64,
+    total_out: u64,
+    total_cache_read: u64,
+    buckets: BTreeMap<u64, DailyTokenCounts>,
+    latest_event_ts: Option<u64>,
+}
+
 /// Single-pass, append-only telemetry accumulator for JSONL transcripts.
 /// Eliminates redundant second scans of JSONL files for metrics/model/effort extraction.
 #[derive(Debug, Clone)]
@@ -2449,6 +2474,7 @@ pub(crate) struct TelemetryFold {
     claude: ClaudeFold,
     codex: CodexFold,
     agy: AgyFold,
+    dsh: DshFold,
 }
 
 impl TelemetryFold {
@@ -2458,6 +2484,7 @@ impl TelemetryFold {
             claude: ClaudeFold::default(),
             codex: CodexFold::default(),
             agy: AgyFold::default(),
+            dsh: DshFold::default(),
         }
     }
 
@@ -2479,7 +2506,79 @@ impl TelemetryFold {
             AgentKind::Claude => self.feed_claude(obj),
             AgentKind::Codex => self.feed_codex(obj),
             AgentKind::Agy => self.feed_agy(obj),
+            AgentKind::Dsh => self.feed_dsh(obj),
             AgentKind::Shell => {}
+        }
+    }
+
+    fn feed_dsh(&mut self, obj: &Value) {
+        let f = &mut self.dsh;
+        let kind = obj.get("type").and_then(Value::as_str).unwrap_or("");
+        let ts_ms = obj
+            .get("createdAt")
+            .or_else(|| obj.get("ts"))
+            .or_else(|| obj.get("timestamp"))
+            .and_then(Value::as_u64);
+        if let Some(t) = ts_ms {
+            f.latest_event_ts = Some(f.latest_event_ts.map_or(t, |cur| cur.max(t)));
+        }
+        if kind == "model/selection" {
+            if let Some(m) = obj
+                .pointer("/data/selection/model")
+                .or_else(|| obj.pointer("/data/model"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                f.latest_model = Some(m.to_string());
+            }
+            if let Some(e) = obj
+                .pointer("/data/selection/reasoningEffort")
+                .or_else(|| obj.pointer("/data/reasoningEffort"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                f.latest_effort = Some(e.to_ascii_lowercase());
+            }
+        }
+        if let Some(u) = obj.pointer("/data/usage") {
+            let inp = u
+                .get("inputTokens")
+                .or_else(|| u.get("promptTokens"))
+                .or_else(|| u.get("input_tokens"))
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let out = u
+                .get("outputTokens")
+                .or_else(|| u.get("completionTokens"))
+                .or_else(|| u.get("output_tokens"))
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let cache_r = u
+                .get("cacheReadTokens")
+                .or_else(|| u.get("cache_read_tokens"))
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            if inp > 0 {
+                f.latest_ctx = Some(inp.saturating_add(cache_r));
+                f.total_in = f.total_in.saturating_add(inp);
+            }
+            if out > 0 {
+                f.total_out = f.total_out.saturating_add(out);
+            }
+            if cache_r > 0 {
+                f.total_cache_read = f.total_cache_read.saturating_add(cache_r);
+            }
+            if (inp > 0 || out > 0 || cache_r > 0) && f.latest_event_ts.is_some() {
+                add_quarter_hour_tokens(
+                    &mut f.buckets,
+                    f.latest_event_ts.unwrap(),
+                    inp,
+                    out,
+                    cache_r,
+                );
+            }
         }
     }
 
@@ -2918,6 +3017,40 @@ impl TelemetryFold {
                 let effort = model.as_deref().and_then(extract_agy_effort_from_model);
                 (metrics, model, effort)
             }
+            AgentKind::Dsh => {
+                let f = &self.dsh;
+                let metrics =
+                    (f.total_in > 0 || f.total_out > 0 || f.latest_ctx.is_some()).then(|| {
+                        let ctx_window = infer_context_window(
+                            AgentKind::Dsh,
+                            f.latest_model.as_deref(),
+                            f.latest_ctx,
+                            None,
+                        );
+                        let ctx_pct = match (f.latest_ctx, ctx_window) {
+                            (Some(u), Some(w)) => pct_1dp(u, w),
+                            _ => None,
+                        };
+                        SessionMetrics {
+                            context_used_tokens: f.latest_ctx,
+                            context_window_tokens: ctx_window,
+                            context_used_pct: ctx_pct,
+                            tps: None,
+                            ttft_ms: None,
+                            avg_ttft_ms: None,
+                            last_output_tokens: None,
+                            last_duration_ms: None,
+                            total_input_tokens: (f.total_in > 0).then_some(f.total_in),
+                            total_output_tokens: (f.total_out > 0).then_some(f.total_out),
+                            total_cache_read_tokens: (f.total_cache_read > 0)
+                                .then_some(f.total_cache_read),
+                            recent_turns: Vec::new(),
+                            source: "transcript".into(),
+                            updated_ms: f.latest_event_ts.unwrap_or(now_ms),
+                        }
+                    });
+                (metrics, f.latest_model.clone(), f.latest_effort.clone())
+            }
             AgentKind::Shell => (None, None, None),
         }
     }
@@ -3133,6 +3266,7 @@ impl TelemetryFold {
             AgentKind::Claude => self.claude.latest_event_ts,
             AgentKind::Codex => self.codex.latest_event_ts,
             AgentKind::Agy => self.agy.latest_event_ts,
+            AgentKind::Dsh => self.dsh.latest_event_ts,
             AgentKind::Shell => None,
         }
     }
@@ -3142,6 +3276,7 @@ impl TelemetryFold {
             AgentKind::Claude => self.claude.latest_model.clone(),
             AgentKind::Codex => self.codex.latest_model.clone(),
             AgentKind::Agy => self.agy.latest_model.clone(),
+            AgentKind::Dsh => self.dsh.latest_model.clone(),
             AgentKind::Shell => None,
         }
     }
@@ -3231,6 +3366,17 @@ impl TelemetryFold {
                     }
                 }
             }
+            AgentKind::Dsh => {
+                for (&bucket, &counts) in &self.dsh.buckets {
+                    let mid_ms = bucket.saturating_mul(QUARTER_HOUR_MS);
+                    let ymd = epoch_ms_to_ymd(mid_ms, tz_offset_ms);
+                    by_day.entry(ymd).or_default().add_counts(
+                        counts.input_tokens,
+                        counts.output_tokens,
+                        counts.cache_read_tokens,
+                    );
+                }
+            }
             AgentKind::Shell => {}
         }
         by_day
@@ -3250,26 +3396,40 @@ pub(crate) fn parse_transcript_usage_file(
     tz_offset_ms: i64,
     fallback_ts_ms: Option<u64>,
 ) -> std::io::Result<ParsedTranscriptUsage> {
-    let file = File::open(path)?;
-    let mut reader = BufReader::with_capacity(64 * 1024, file);
-    let mut line_buf: Vec<u8> = Vec::with_capacity(4096);
     let mut fold = TelemetryFold::new(agent);
-    loop {
-        match super::transcript::read_bounded_jsonl_line(
-            &mut reader,
-            &mut line_buf,
-            4 * 1024 * 1024,
-        )? {
-            super::transcript::BoundedLine::Eof => break,
-            super::transcript::BoundedLine::Skipped { .. } => continue,
-            super::transcript::BoundedLine::Line { .. } => {
-                let s = String::from_utf8_lossy(&line_buf);
-                let trimmed = s.trim();
-                if !trimmed.starts_with('{') {
-                    continue;
-                }
-                if let Ok(obj) = serde_json::from_str::<Value>(trimmed) {
-                    fold.feed_obj(&obj);
+    if path.extension().and_then(|e| e.to_str()) == Some("zstd") {
+        let text = super::transcript::decompress_zstd_text(path).ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "failed to decompress zstd transcript",
+            )
+        })?;
+        for trimmed in text.lines().map(str::trim).filter(|s| s.starts_with('{')) {
+            if let Ok(obj) = serde_json::from_str::<Value>(trimmed) {
+                fold.feed_obj(&obj);
+            }
+        }
+    } else {
+        let file = File::open(path)?;
+        let mut reader = BufReader::with_capacity(64 * 1024, file);
+        let mut line_buf: Vec<u8> = Vec::with_capacity(4096);
+        loop {
+            match super::transcript::read_bounded_jsonl_line(
+                &mut reader,
+                &mut line_buf,
+                4 * 1024 * 1024,
+            )? {
+                super::transcript::BoundedLine::Eof => break,
+                super::transcript::BoundedLine::Skipped { .. } => continue,
+                super::transcript::BoundedLine::Line { .. } => {
+                    let s = String::from_utf8_lossy(&line_buf);
+                    let trimmed = s.trim();
+                    if !trimmed.starts_with('{') {
+                        continue;
+                    }
+                    if let Ok(obj) = serde_json::from_str::<Value>(trimmed) {
+                        fold.feed_obj(&obj);
+                    }
                 }
             }
         }

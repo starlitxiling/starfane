@@ -55,6 +55,9 @@ pub struct HostRecord {
     /// Effective configured idle auto-suspend threshold in minutes (omitted when disabled / 0).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_suspend_idle_mins: Option<u64>,
+    /// Built-in coding agents detected as executable on this host (empty when not yet probed).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub available_agents: Vec<AgentKind>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -394,6 +397,7 @@ mod tests {
         assert!(ser_legacy.get("retry_paused").is_none());
         assert!(ser_legacy.get("has_ssh_target").is_none());
         assert!(ser_legacy.get("auto_suspend_idle_mins").is_none());
+        assert!(ser_legacy.get("available_agents").is_none());
 
         let with_net = HostRecord {
             rtt_ms: Some(142),
@@ -402,6 +406,7 @@ mod tests {
             retry_paused: true,
             has_ssh_target: true,
             auto_suspend_idle_mins: Some(30),
+            available_agents: vec![AgentKind::Claude, AgentKind::Codex],
             ..legacy
         };
         let ser = serde_json::to_value(&with_net).unwrap();
@@ -411,6 +416,10 @@ mod tests {
         assert_eq!(ser["retry_paused"], true);
         assert_eq!(ser["has_ssh_target"], true);
         assert_eq!(ser["auto_suspend_idle_mins"], 30);
+        assert_eq!(
+            ser["available_agents"],
+            serde_json::json!(["claude", "codex"])
+        );
         let back: HostRecord = serde_json::from_value(ser).unwrap();
         assert_eq!(back, with_net);
     }
