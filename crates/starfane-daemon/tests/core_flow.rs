@@ -132,6 +132,7 @@ async fn ingest_aggregates_sessions_and_subagents() {
             &f.core,
             DaemonCommand::ListSessions {
                 project: None,
+                host_id: None,
                 include_subagents: false,
                 include_ended: false,
             },
@@ -155,6 +156,7 @@ async fn ingest_aggregates_sessions_and_subagents() {
             &f.core,
             DaemonCommand::ListSessions {
                 project: None,
+                host_id: None,
                 include_subagents: true,
                 include_ended: false,
             },
@@ -388,6 +390,7 @@ async fn feature_pipeline_binding_plan_and_approval() {
             &f.core,
             DaemonCommand::ListSessions {
                 project: None,
+                host_id: None,
                 include_subagents: false,
                 include_ended: false,
             },

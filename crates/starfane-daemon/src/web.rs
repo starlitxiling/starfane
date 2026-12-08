@@ -210,6 +210,7 @@ pub fn router(core: Core) -> Router {
         .route("/api/usage", get(usage_summary))
         .route("/api/quota", get(quota_snapshot))
         .route("/api/quota/refresh", post(quota_refresh))
+        .route("/api/quota/reset-credit", post(quota_reset_credit))
         .route("/api/models", get(models))
         .route("/api/slash-commands", get(slash_commands))
         .route("/api/events", get(events))
@@ -221,6 +222,8 @@ pub fn router(core: Core) -> Router {
         .route("/api/tmux/backups", get(tmux_backups))
         .route("/api/tmux/backups/status", get(tmux_backups_status))
         .route("/api/sessions/spawn", post(spawn_session))
+        .route("/api/sessions/batch", post(batch_sessions))
+        .route("/api/discovery/policy", post(update_discovery_policy))
         .route("/api/sessions/{id}/focus", post(focus))
         .route("/api/sessions/{id}/suspend", post(suspend_session))
         .route("/api/sessions/{id}/resume", post(resume_session))
@@ -242,8 +245,11 @@ pub fn router(core: Core) -> Router {
         )
         .route("/api/sessions/{id}/transcript", get(session_transcript))
         .route("/api/sessions/{id}/git-diff", get(session_git_diff))
+        .route("/api/sessions/{id}/checkpoints", get(session_checkpoints))
+        .route("/api/sessions/{id}/rewind", post(rewind_session))
         .route("/api/sessions/{id}/ports", get(session_ports))
         .route("/api/sessions/{id}/files", get(session_files))
+        .route("/api/sessions/{id}/file-read", get(session_file_read))
         .route("/api/panes/{pane_id}/preview", get(pane_preview))
         .route("/api/pipelines/parse", post(parse))
         .route("/api/pipelines", get(list_pipelines).post(create_pipeline))
@@ -253,6 +259,7 @@ pub fn router(core: Core) -> Router {
         .route("/api/debug", post(create_debug))
         .route("/api/debug/{id}/{verb}", post(debug_verb))
         .route("/api/handoffs", get(list_handoffs).post(create_handoff))
+        .route("/api/peer/handoffs/deliver", post(peer_handoff_deliver))
         .route("/api/artifacts/{id}", get(get_artifact))
         .route("/api/reviews", get(list_reviews))
         .route("/api/reviews/precision", get(precision))
@@ -456,10 +463,7 @@ fn forbidden(msg: &str) -> Response {
 }
 
 fn session_cookie(token: &str) -> HeaderValue {
-    HeaderValue::from_str(&format!(
-        "{COOKIE}={token}; Path=/; HttpOnly; SameSite=Strict"
-    ))
-    .unwrap_or_else(|_| HeaderValue::from_static(""))
+    pairing_cookie(token).unwrap_or_else(|| HeaderValue::from_static(""))
 }
 
 async fn auth(State(core): State<Core>, req: Request, next: Next) -> Response {
@@ -784,9 +788,9 @@ async fn usage_summary(
     )
 }
 
-async fn models(State(core): State<Core>) -> Response {
+async fn models(State(core): State<Core>, Query(q): Query<HashMap<String, String>>) -> Response {
     let r = core
-        .model_catalog()
+        .model_catalog_for_host(q.get("host").map(String::as_str))
         .await
         .and_then(|c| serde_json::to_value(c).map_err(|e| ApiError::internal(e.to_string())));
     respond(r)
@@ -805,7 +809,9 @@ async fn slash_commands(
             },
             None => None,
         };
-        let cat = core.slash_commands(agent).await?;
+        let cat = core
+            .slash_commands_for_host(agent, q.get("host").map(String::as_str))
+            .await?;
         serde_json::to_value(cat).map_err(|e| ApiError::internal(e.to_string()))
     };
     respond(r.await)
@@ -869,6 +875,40 @@ async fn quota_refresh(State(core): State<Core>, body: Bytes) -> Response {
     respond(r.await)
 }
 
+#[derive(Deserialize, Default)]
+struct QuotaResetCreditBody {
+    #[serde(default)]
+    host_id: Option<String>,
+    #[serde(default)]
+    host: Option<String>,
+    #[serde(default)]
+    agent: Option<String>,
+    #[serde(default)]
+    credit_id: Option<String>,
+    #[serde(default)]
+    idempotency_key: Option<String>,
+}
+
+async fn quota_reset_credit(State(core): State<Core>, body: Bytes) -> Response {
+    let r = async {
+        let b: QuotaResetCreditBody = parse_body(&body)?;
+        let host = b
+            .host_id
+            .as_deref()
+            .or(b.host.as_deref())
+            .unwrap_or("local");
+        let agent = match b.agent.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(raw) => parse_quota_agent(raw)?,
+            None => starfane_proto::AgentKind::Codex,
+        };
+        let res = core
+            .consume_quota_reset_credit(host, agent, b.credit_id, b.idempotency_key)
+            .await?;
+        serde_json::to_value(res).map_err(|e| ApiError::internal(e.to_string()))
+    };
+    respond(r.await)
+}
+
 fn flag(q: &HashMap<String, String>, key: &str) -> bool {
     q.get(key)
         .is_some_and(|v| matches!(v.as_str(), "1" | "true" | "yes"))
@@ -878,11 +918,57 @@ async fn sessions(State(core): State<Core>, Query(q): Query<HashMap<String, Stri
     respond(
         core.handle(DaemonCommand::ListSessions {
             project: q.get("project").cloned().filter(|s| !s.is_empty()),
+            host_id: q
+                .get("host_id")
+                .or_else(|| q.get("host"))
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .map(HostId::new),
             include_subagents: flag(&q, "subagents"),
             include_ended: flag(&q, "ended") || flag(&q, "include_ended"),
         })
         .await,
     )
+}
+
+fn enforce_peer_hop_guard(
+    core: &Core,
+    headers: &HeaderMap,
+    sid: &SessionId,
+) -> Result<(), ApiError> {
+    if headers.get("x-starfane-peer-hop").is_some() {
+        if let Some(sess) = core.session(sid) {
+            if sess.effective_host_id() != LOCAL_HOST_ID {
+                return Err(ApiError::new(
+                    ErrorCode::Conflict,
+                    format!(
+                        "peer-hop loop guard: session {sid} is hosted on {:?}, not local",
+                        sess.effective_host_id()
+                    ),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn parse_opt_usize_ge(
+    q: &HashMap<String, String>,
+    key: &str,
+    min_val: usize,
+) -> Result<Option<usize>, ApiError> {
+    let Some(raw) = q.get(key).map(|s| s.trim()).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    let val = raw
+        .parse::<usize>()
+        .map_err(|_| ApiError::bad_request(format!("invalid {key}: {raw:?}")))?;
+    if val < min_val {
+        return Err(ApiError::bad_request(format!(
+            "{key} must be >= {min_val}, got {val}"
+        )));
+    }
+    Ok(Some(val))
 }
 
 async fn focus(State(core): State<Core>, Path(id): Path<String>) -> Response {
@@ -913,6 +999,47 @@ async fn resume_session(State(core): State<Core>, Path(id): Path<String>) -> Res
 
 async fn close_session(State(core): State<Core>, Path(id): Path<String>) -> Response {
     respond(core.close_session_window(&SessionId(id)).await)
+}
+
+#[derive(Deserialize)]
+struct BatchSessionsBody {
+    action: String,
+    session_ids: Vec<String>,
+}
+
+async fn batch_sessions(State(core): State<Core>, body: Bytes) -> Response {
+    let r = async {
+        let b: BatchSessionsBody = parse_body(&body)?;
+        let ids: Vec<SessionId> = b
+            .session_ids
+            .into_iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .map(SessionId::new)
+            .collect();
+        core.batch_sessions(&b.action, &ids).await
+    };
+    respond(r.await)
+}
+
+#[derive(Deserialize, Default)]
+struct DiscoveryPolicyBody {
+    #[serde(default)]
+    auto_spawned_idle_suspend_mins: Option<u64>,
+    #[serde(default)]
+    auto_spawned_max_awake_idle_per_host: Option<usize>,
+}
+
+async fn update_discovery_policy(State(core): State<Core>, body: Bytes) -> Response {
+    let r = async {
+        let b: DiscoveryPolicyBody = parse_body(&body)?;
+        core.update_discovery_policy(
+            b.auto_spawned_idle_suspend_mins,
+            b.auto_spawned_max_awake_idle_per_host,
+        )
+        .await
+    };
+    respond(r.await)
 }
 
 fn default_send_key_submit_text() -> bool {
@@ -1041,24 +1168,50 @@ async fn session_transcript(
 
 async fn session_git_diff(
     State(core): State<Core>,
+    headers: HeaderMap,
     Path(id): Path<String>,
     Query(q): Query<HashMap<String, String>>,
 ) -> Response {
-    let context = q
-        .get("context")
-        .and_then(|s| s.parse::<usize>().ok())
-        .unwrap_or(crate::core::git_diff::DEFAULT_DIFF_CONTEXT)
-        .min(crate::core::git_diff::MAX_DIFF_CONTEXT);
-    let file = q
-        .get("file")
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
-    let query = crate::core::git_diff::GitDiffQuery { file, context };
+    let sid = SessionId(id);
+    let r = async {
+        enforce_peer_hop_guard(&core, &headers, &sid)?;
+        let context = q
+            .get("context")
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(crate::core::git_diff::DEFAULT_DIFF_CONTEXT)
+            .min(crate::core::git_diff::MAX_DIFF_CONTEXT);
+        let file = q
+            .get("file")
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let stat_only = flag(&q, "stat_only");
+        let query = crate::core::git_diff::GitDiffQuery {
+            file,
+            context,
+            stat_only,
+            exclude_secrets: false,
+        };
+        let d = core.session_git_diff(&sid, query).await?;
+        serde_json::to_value(d).map_err(|e| ApiError::internal(e.to_string()))
+    };
+    respond(r.await)
+}
+
+async fn session_checkpoints(State(core): State<Core>, Path(id): Path<String>) -> Response {
     let r = core
-        .session_git_diff(&SessionId(id), query)
+        .session_checkpoints(&SessionId(id))
         .await
-        .and_then(|d| serde_json::to_value(d).map_err(|e| ApiError::internal(e.to_string())));
+        .and_then(|c| serde_json::to_value(c).map_err(|e| ApiError::internal(e.to_string())));
     respond(r)
+}
+
+async fn rewind_session(State(core): State<Core>, Path(id): Path<String>, body: Bytes) -> Response {
+    let r = async {
+        let req: crate::core::rewind::RewindSessionRequest = parse_body(&body)?;
+        let res = core.rewind_session(&SessionId(id), req).await?;
+        serde_json::to_value(res).map_err(|e| ApiError::internal(e.to_string()))
+    };
+    respond(r.await)
 }
 
 async fn session_ports(
@@ -1121,20 +1274,49 @@ async fn search_sessions(
 
 async fn session_files(
     State(core): State<Core>,
+    headers: HeaderMap,
     Path(id): Path<String>,
     Query(q): Query<HashMap<String, String>>,
 ) -> Response {
-    let raw_query = q.get("q").map(String::as_str).unwrap_or("");
-    let limit = q
-        .get("limit")
-        .and_then(|s| s.parse::<usize>().ok())
-        .unwrap_or(crate::core::workspace_files::DEFAULT_WORKSPACE_FILES_LIMIT)
-        .clamp(1, crate::core::workspace_files::MAX_WORKSPACE_FILES_LIMIT);
-    let r = core
-        .session_workspace_files(&SessionId(id), raw_query, limit)
-        .await
-        .and_then(|res| serde_json::to_value(res).map_err(|e| ApiError::internal(e.to_string())));
-    respond(r)
+    let sid = SessionId(id);
+    let r = async {
+        enforce_peer_hop_guard(&core, &headers, &sid)?;
+        let raw_query = q.get("query").or_else(|| q.get("q")).map(String::as_str);
+        let grep = q.get("grep").map(String::as_str).filter(|s| !s.is_empty());
+        let regex = flag(&q, "regex");
+        let path_prefix = q.get("path_prefix").map(String::as_str);
+        let limit = parse_opt_usize_ge(&q, "limit", 1)?;
+        let res = core
+            .session_files(&sid, raw_query, grep, regex, path_prefix, limit)
+            .await?;
+        serde_json::to_value(res).map_err(|e| ApiError::internal(e.to_string()))
+    };
+    respond(r.await)
+}
+
+async fn session_file_read(
+    State(core): State<Core>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Response {
+    let sid = SessionId(id);
+    let r = async {
+        enforce_peer_hop_guard(&core, &headers, &sid)?;
+        let path = q
+            .get("path")
+            .map(String::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| ApiError::bad_request("missing required query parameter `path`"))?;
+        let line_start = parse_opt_usize_ge(&q, "line_start", 1)?;
+        let line_end = parse_opt_usize_ge(&q, "line_end", 1)?;
+        let max_bytes = parse_opt_usize_ge(&q, "max_bytes", 1)?;
+        let res = core
+            .read_session_file(&sid, path, line_start, line_end, max_bytes)
+            .await?;
+        serde_json::to_value(res).map_err(|e| ApiError::internal(e.to_string()))
+    };
+    respond(r.await)
 }
 
 async fn pane_preview(
@@ -1296,13 +1478,21 @@ struct SpawnSessionBody {
     #[serde(default)]
     effort: Option<String>,
     #[serde(default)]
+    service_tier: Option<String>,
+    #[serde(default)]
     prompt: Option<String>,
     #[serde(default)]
     name: Option<String>,
     #[serde(default)]
     create_dir: bool,
     #[serde(default)]
+    auto_spawned: bool,
+    #[serde(default)]
     sync_local_dir: Option<String>,
+    #[serde(default)]
+    workspace_host: Option<String>,
+    #[serde(default)]
+    workspace_group: Option<String>,
 }
 
 async fn spawn_session(State(core): State<Core>, body: Bytes) -> Response {
@@ -1328,87 +1518,169 @@ async fn spawn_session(State(core): State<Core>, body: Bytes) -> Response {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string);
+        let workspace_host = b
+            .workspace_host
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| sync_local_dir.as_ref().map(|_| "local".to_string()));
+        let workspace_group = b
+            .workspace_group
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| {
+                sync_local_dir.as_ref().and_then(|_| {
+                    b.tmux_session
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                })
+            });
+        let service_tier = match b
+            .service_tier
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(raw) => Some(
+                starfane_adapters::normalize_codex_service_tier(raw)
+                    .ok_or_else(|| {
+                        ApiError::bad_request(format!(
+                            "invalid service_tier {raw:?}; expected default, fast, priority, or ultrafast"
+                        ))
+                    })?
+                    .to_string(),
+            ),
+            None => None,
+        };
         let explicit_custom = b
             .custom_agent
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty());
-        let mut resp = if let Some(cid) = explicit_custom {
-            core.spawn_custom_session_with_create_dir(
-                cid,
-                host_id,
-                b.project_root,
-                b.tmux_session,
-                b.model,
-                effort,
-                b.prompt,
-                b.name,
-                b.create_dir,
-            )
-            .await?
-        } else if let Some(builtin_agent) = AgentKind::parse(&b.agent) {
-            core.spawn_direct_session_with_create_dir(
-                builtin_agent,
-                host_id,
-                b.project_root,
-                b.tmux_session,
-                b.model,
-                effort,
-                b.prompt,
-                b.name,
-                b.create_dir,
-            )
-            .await?
-        } else if core.config().find_custom_agent(&b.agent).is_some() {
-            core.spawn_custom_session_with_create_dir(
-                b.agent.trim(),
-                host_id,
-                b.project_root,
-                b.tmux_session,
-                b.model,
-                effort,
-                b.prompt,
-                b.name,
-                b.create_dir,
-            )
-            .await?
-        } else {
+        let builtin_agent = AgentKind::parse(&b.agent);
+        let config_custom = explicit_custom.is_none()
+            && builtin_agent.is_none()
+            && core.config().find_custom_agent(&b.agent).is_some();
+        if explicit_custom.is_none() && builtin_agent.is_none() && !config_custom {
             return Err(ApiError::bad_request(format!(
                 "unknown coding agent {:?}",
                 b.agent
             )));
+        }
+        if let Some(st) = service_tier.as_deref() {
+            let is_codex = explicit_custom.is_none() && builtin_agent == Some(AgentKind::Codex);
+            if !is_codex && st != "default" {
+                return Err(ApiError::bad_request(format!(
+                    "service_tier {st:?} is only supported for codex"
+                )));
+            }
+        }
+        let prepared_sync = if let Some(dir) = sync_local_dir.as_deref() {
+            Some(
+                core.prepare_workspace_sync_before_spawn(
+                    host_id.as_ref(),
+                    dir,
+                    project_root_hint.as_deref(),
+                    workspace_host.as_deref(),
+                    workspace_group.as_deref(),
+                )
+                .await?,
+            )
+        } else {
+            None
         };
-        if let Some(dir) = sync_local_dir {
-            if let Some(sid) = resp
+        let eff_project_root = prepared_sync
+            .as_ref()
+            .map(|p| p.resolved_remote_dir.clone())
+            .or(b.project_root);
+        let eff_create_dir = if prepared_sync.is_some() {
+            false
+        } else {
+            b.create_dir
+        };
+        let spawn_res = if let Some(cid) = explicit_custom {
+            core.spawn_custom_session_with_create_dir(
+                cid,
+                host_id,
+                eff_project_root,
+                b.tmux_session,
+                b.model,
+                effort,
+                b.prompt,
+                b.name,
+                eff_create_dir,
+            )
+            .await
+        } else if let Some(builtin) = builtin_agent {
+            core.spawn_direct_session_with_options(
+                builtin,
+                host_id,
+                eff_project_root,
+                b.tmux_session,
+                b.model,
+                effort,
+                service_tier,
+                b.prompt,
+                b.name,
+                eff_create_dir,
+                b.auto_spawned,
+            )
+            .await
+        } else {
+            core.spawn_custom_session_with_create_dir(
+                b.agent.trim(),
+                host_id,
+                eff_project_root,
+                b.tmux_session,
+                b.model,
+                effort,
+                b.prompt,
+                b.name,
+                eff_create_dir,
+            )
+            .await
+        };
+        let mut resp = match spawn_res {
+            Ok(resp) => resp,
+            Err(err) => {
+                if let Some(prep) = prepared_sync {
+                    core.abort_prepared_workspace_sync(&prep.record).await;
+                }
+                return Err(err);
+            }
+        };
+        if let Some(prep) = prepared_sync {
+            let sid = resp
                 .get("session_id")
                 .and_then(|v| v.as_str())
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .map(SessionId::new)
-            {
-                let remote_hint = project_root_hint
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty());
-                match core
-                    .create_sync_for_session(&sid, &dir, remote_hint, Vec::new())
-                    .await
-                {
-                    Ok(snap) => {
-                        if let Some(obj) = resp.as_object_mut() {
-                            obj.insert(
-                                "sync".into(),
-                                serde_json::to_value(snap)
-                                    .map_err(|e| ApiError::internal(e.to_string()))?,
-                            );
-                        }
-                    }
-                    Err(e) => {
-                        if let Some(obj) = resp.as_object_mut() {
-                            obj.insert("sync_error".into(), serde_json::Value::String(e.message));
-                        }
+                .map(SessionId::new);
+            if let Some(sid) = sid {
+                let snap = core
+                    .finalize_prepared_workspace_sync(prep.record, &sid)
+                    .await;
+                if let Some(obj) = resp.as_object_mut() {
+                    obj.insert(
+                        "resolved_project_root".into(),
+                        serde_json::Value::String(prep.resolved_remote_dir),
+                    );
+                    obj.insert(
+                        "sync".into(),
+                        serde_json::to_value(snap)
+                            .map_err(|e| ApiError::internal(e.to_string()))?,
+                    );
+                    if let Some(warn) = prep.sync_warning {
+                        obj.insert("sync_warning".into(), serde_json::Value::String(warn));
                     }
                 }
+            } else {
+                core.abort_prepared_workspace_sync(&prep.record).await;
             }
         }
         Ok(resp)
@@ -1726,6 +1998,20 @@ async fn create_handoff(State(core): State<Core>, body: Bytes) -> Response {
         let b: HandoffBody = parse_body(&body)?;
         core.handle(DaemonCommand::CreateHandoff { draft: b.draft })
             .await
+    };
+    respond(r.await)
+}
+
+async fn peer_handoff_deliver(
+    State(core): State<Core>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let r = async {
+        let req: PeerHandoffDeliverRequest = parse_body(&body)?;
+        enforce_peer_hop_guard(&core, &headers, &req.target_session_id)?;
+        let resp = core.deliver_peer_handoff(req).await?;
+        serde_json::to_value(resp).map_err(|e| ApiError::internal(e.to_string()))
     };
     respond(r.await)
 }
@@ -3447,8 +3733,8 @@ mod tests {
         assert_eq!(agents[1]["status"], "not_implemented");
         assert_eq!(agents[1]["supported"], false);
         assert_eq!(agents[2]["agent"], "codex");
-        assert_eq!(agents[2]["status"], "not_implemented");
-        assert_eq!(agents[2]["supported"], false);
+        assert_eq!(agents[2]["status"], "idle");
+        assert_eq!(agents[2]["supported"], true);
 
         // Input validation on GET
         let (st_bad_ag, bad_ag) =
@@ -3500,6 +3786,41 @@ mod tests {
         )
         .await;
         assert_eq!(st_post_bad_host, 404);
+
+        // Reset-credit endpoint validates agent, host, and control chars before spawning subprocesses.
+        let (st_rc_claude, rc_claude) = send_test_http(
+            addr,
+            &host_hdr,
+            "POST",
+            "/api/quota/reset-credit",
+            Some(r#"{"agent":"claude"}"#),
+        )
+        .await;
+        assert_eq!(st_rc_claude, 400);
+        assert!(rc_claude["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("only supported for codex"));
+
+        let (st_rc_bad_host, _) = send_test_http(
+            addr,
+            &host_hdr,
+            "POST",
+            "/api/quota/reset-credit",
+            Some(r#"{"host_id":"no-such-host","agent":"codex"}"#),
+        )
+        .await;
+        assert_eq!(st_rc_bad_host, 404);
+
+        let (st_rc_ctrl, _) = send_test_http(
+            addr,
+            &host_hdr,
+            "POST",
+            "/api/quota/reset-credit",
+            Some("{\"agent\":\"codex\",\"credit_id\":\"bad\\nid\"}"),
+        )
+        .await;
+        assert_eq!(st_rc_ctrl, 400);
 
         server.abort();
         let _ = tokio::fs::remove_dir_all(&root).await;
@@ -3616,6 +3937,35 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("[agents.claude].allowed_hosts"));
+
+        // POST /api/sessions/spawn validates Codex service_tier values and agent support.
+        let (st_bad_tier, bad_tier_resp) = send_test_http(
+            addr,
+            &host_hdr,
+            "POST",
+            "/api/sessions/spawn",
+            Some(r#"{"agent":"codex","service_tier":"warp"}"#),
+        )
+        .await;
+        assert_eq!(st_bad_tier, 400);
+        assert!(bad_tier_resp["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("invalid service_tier"));
+
+        let (st_non_codex_tier, non_codex_tier_resp) = send_test_http(
+            addr,
+            &host_hdr,
+            "POST",
+            "/api/sessions/spawn",
+            Some(r#"{"agent":"claude","service_tier":"ultrafast"}"#),
+        )
+        .await;
+        assert_eq!(st_non_codex_tier, 400);
+        assert!(non_codex_tier_resp["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("only supported for codex"));
 
         server.abort();
         let _ = tokio::fs::remove_dir_all(&root).await;
@@ -5761,6 +6111,47 @@ exit 1
         assert_eq!(v_ports["data"]["host_id"], "local");
         assert!(v_ports["data"]["ports"].is_array());
 
+        // Capture a pre-prompt checkpoint on `s-diff-http`, mutate file, inspect `/checkpoints`, and rewind code via HTTP.
+        core.capture_pre_prompt_checkpoint(&SessionId::new("s-diff-http"), "refactor hello.txt")
+            .await;
+        std::fs::write(repo_dir.join("hello.txt"), "broken rewrite\n").unwrap();
+        let (st_ck, body_ck) = req_get("/api/sessions/s-diff-http/checkpoints").await;
+        assert_eq!(st_ck, 200, "{body_ck}");
+        let v_ck: serde_json::Value = serde_json::from_str(&body_ck).unwrap();
+        assert_eq!(v_ck["data"]["is_git_repo"], true);
+        let ck_id = v_ck["data"]["checkpoints"][0]["id"]
+            .as_str()
+            .expect("checkpoint id")
+            .to_string();
+        assert_eq!(
+            v_ck["data"]["checkpoints"][0]["diff_from_current"]["files_changed"],
+            1
+        );
+
+        let rw_payload = serde_json::json!({
+            "mode": "code",
+            "checkpoint_id": ck_id,
+            "notify_agent": false,
+        })
+        .to_string();
+        let mut rw_stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let rw_req = format!(
+            "POST /api/sessions/s-diff-http/rewind HTTP/1.1\r\nHost: {host_hdr}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{rw_payload}",
+            rw_payload.len()
+        );
+        rw_stream.write_all(rw_req.as_bytes()).await.unwrap();
+        let mut rw_buf = Vec::new();
+        rw_stream.read_to_end(&mut rw_buf).await.unwrap();
+        let rw_text = String::from_utf8_lossy(&rw_buf);
+        let (_, rw_body) = rw_text.split_once("\r\n\r\n").unwrap();
+        let v_rw: serde_json::Value = serde_json::from_str(rw_body).unwrap();
+        assert_eq!(v_rw["data"]["ok"], true, "{rw_body}");
+        assert!(v_rw["data"]["backup_checkpoint_id"].as_str().is_some());
+        assert_eq!(
+            std::fs::read_to_string(repo_dir.join("hello.txt")).unwrap(),
+            "line 1\nline 2\n"
+        );
+
         server.abort();
         let _ = tokio::fs::remove_dir_all(&root).await;
     }
@@ -5872,7 +6263,7 @@ exit 1
         .await;
         assert_eq!(st_list, 200, "{body_list}");
         let v_list: serde_json::Value = serde_json::from_str(&body_list).unwrap();
-        assert_eq!(v_list["result"]["tools"].as_array().unwrap().len(), 14);
+        assert_eq!(v_list["result"]["tools"].as_array().unwrap().len(), 18);
 
         let (st_call, body_call) = send_raw(
             "POST",
@@ -5885,6 +6276,317 @@ exit 1
         assert_eq!(v_call["result"]["isError"], false, "{v_call}");
         let text = v_call["result"]["content"][0]["text"].as_str().unwrap();
         assert!(text.contains("mac-xiling:s-http-1"), "{text}");
+
+        server.abort();
+        let _ = tokio::fs::remove_dir_all(&root).await;
+    }
+
+    #[tokio::test]
+    async fn discovery_policy_and_batch_sessions_guard_working_sessions() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let root = std::env::temp_dir().join(format!(
+            "starfane-web-batch-policy-{}-{}",
+            std::process::id(),
+            id::now_ms()
+        ));
+        tokio::fs::create_dir_all(&root).await.unwrap();
+
+        let mut cfg = crate::config::StarfaneConfig::default();
+        cfg.paths.tmux = "/usr/bin/false".into();
+        cfg.paths.agy = "/usr/bin/false".into();
+        cfg.zellij.enabled = false;
+        cfg.web.port = addr.port();
+        let core = Core::new(&crate::DaemonConfig {
+            state_dir: root.join("state"),
+            socket: root.join("state/starfaned.sock"),
+            config: cfg,
+            web_dir: None,
+            foreground: true,
+        })
+        .unwrap();
+        {
+            let mut st = core.inner.state.lock().unwrap();
+            let working: SessionRecord = serde_json::from_value(serde_json::json!({
+                "session_id": "s-work",
+                "agent": "agy",
+                "state": "working",
+                "pane": "%10",
+            }))
+            .unwrap();
+            st.sessions.insert(SessionId::new("s-work"), working);
+            st.mark_auto_spawned(&SessionId::new("s-work"), Some(&PaneId::new("%10")));
+        }
+
+        let token = core.web_token().to_string();
+        let srv_core = core.clone();
+        let server = tokio::spawn(async move { serve_with_listener(srv_core, listener).await });
+        let host_hdr = format!("127.0.0.1:{}", addr.port());
+
+        let send_post = |path: &str, body_str: &str| {
+            let host_hdr = host_hdr.clone();
+            let token = token.clone();
+            let path = path.to_string();
+            let body_str = body_str.to_string();
+            async move {
+                let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+                let raw_req = format!(
+                    "POST {path} HTTP/1.1\r\nHost: {host_hdr}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body_str}",
+                    body_str.len()
+                );
+                stream.write_all(raw_req.as_bytes()).await.unwrap();
+                let mut buf = Vec::new();
+                stream.read_to_end(&mut buf).await.unwrap();
+                let text = String::from_utf8_lossy(&buf).into_owned();
+                let (head, body) = text.split_once("\r\n\r\n").unwrap();
+                let code: u16 = head
+                    .lines()
+                    .next()
+                    .unwrap()
+                    .split_whitespace()
+                    .nth(1)
+                    .unwrap()
+                    .parse()
+                    .unwrap();
+                (code, body.to_string())
+            }
+        };
+
+        let (st_pol, body_pol) = send_post(
+            "/api/discovery/policy",
+            r#"{"auto_spawned_idle_suspend_mins":15,"auto_spawned_max_awake_idle_per_host":4}"#,
+        )
+        .await;
+        assert_eq!(st_pol, 200, "{body_pol}");
+        let v_pol: serde_json::Value = serde_json::from_str(&body_pol).unwrap();
+        assert_eq!(v_pol["data"]["auto_spawned_idle_suspend_mins"], 15);
+        assert_eq!(v_pol["data"]["auto_spawned_max_awake_idle_per_host"], 4);
+
+        let st_json = core.state_json().await;
+        assert_eq!(st_json["auto_spawned_ids"], serde_json::json!(["s-work"]));
+        assert_eq!(
+            st_json["discovery_policy"]["auto_spawned_idle_suspend_mins"],
+            15
+        );
+
+        // `close_suspended` must skip awake `working` sessions safely!
+        let (st_b, body_b) = send_post(
+            "/api/sessions/batch",
+            r#"{"action":"close_suspended","session_ids":["s-work","missing"]}"#,
+        )
+        .await;
+        assert_eq!(st_b, 200, "{body_b}");
+        let v_b: serde_json::Value = serde_json::from_str(&body_b).unwrap();
+        assert_eq!(v_b["data"]["ok_ids"], serde_json::json!([]));
+        assert_eq!(
+            v_b["data"]["skipped_ids"],
+            serde_json::json!(["s-work", "missing"])
+        );
+
+        server.abort();
+        let _ = tokio::fs::remove_dir_all(&root).await;
+    }
+
+    #[tokio::test]
+    async fn session_file_read_peer_hop_guard_and_peer_handoff_deliver() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let root = std::env::temp_dir().join(format!(
+            "starfane-web-peer-endpoints-{}-{}",
+            std::process::id(),
+            id::now_ms()
+        ));
+        let repo_dir = root.join("repo");
+        tokio::fs::create_dir_all(&repo_dir).await.unwrap();
+        tokio::fs::write(repo_dir.join("notes.txt"), "alpha\nbeta\ngamma\ndelta\n")
+            .await
+            .unwrap();
+
+        let mut cfg = crate::config::StarfaneConfig::default();
+        cfg.paths.tmux = "/usr/bin/false".into();
+        cfg.paths.agy = "/usr/bin/false".into();
+        cfg.zellij.enabled = false;
+        cfg.web.port = addr.port();
+        let core = Core::new(&crate::DaemonConfig {
+            state_dir: root.join("state"),
+            socket: root.join("state/starfaned.sock"),
+            config: cfg,
+            web_dir: None,
+            foreground: true,
+        })
+        .unwrap();
+        {
+            let mut st = core.inner.state.lock().unwrap();
+            let local_sess: SessionRecord = serde_json::from_value(serde_json::json!({
+                "session_id": "s-local-read",
+                "agent": "codex",
+                "state": "idle",
+                "cwd": repo_dir.display().to_string(),
+                "git_root": repo_dir.display().to_string(),
+            }))
+            .unwrap();
+            st.sessions
+                .insert(SessionId::new("s-local-read"), local_sess);
+
+            let remote_sess: SessionRecord = serde_json::from_value(serde_json::json!({
+                "session_id": "peer-b:s-remote-1",
+                "host_id": "peer-b",
+                "agent": "claude",
+                "state": "idle",
+                "cwd": "/srv/work/repo",
+            }))
+            .unwrap();
+            st.sessions
+                .insert(SessionId::new("peer-b:s-remote-1"), remote_sess);
+        }
+
+        let token = core.web_token().to_string();
+        let srv_core = core.clone();
+        let server = tokio::spawn(async move { serve_with_listener(srv_core, listener).await });
+        let host_hdr = format!("127.0.0.1:{}", addr.port());
+
+        let send_http = |method: &str, path: &str, extra_hdrs: &str, body_str: &str| {
+            let host_hdr = host_hdr.clone();
+            let token = token.clone();
+            let method = method.to_string();
+            let path = path.to_string();
+            let extra_hdrs = extra_hdrs.to_string();
+            let body_str = body_str.to_string();
+            async move {
+                let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+                let mut raw = format!(
+                    "{method} {path} HTTP/1.1\r\nHost: {host_hdr}\r\nAuthorization: Bearer {token}\r\n{extra_hdrs}"
+                );
+                if !body_str.is_empty() {
+                    raw.push_str(&format!(
+                        "Content-Type: application/json\r\nContent-Length: {}\r\n",
+                        body_str.len()
+                    ));
+                }
+                raw.push_str("Connection: close\r\n\r\n");
+                raw.push_str(&body_str);
+                stream.write_all(raw.as_bytes()).await.unwrap();
+                let mut buf = Vec::new();
+                stream.read_to_end(&mut buf).await.unwrap();
+                let text = String::from_utf8_lossy(&buf).into_owned();
+                let (head, body) = text.split_once("\r\n\r\n").unwrap();
+                let code: u16 = head
+                    .lines()
+                    .next()
+                    .unwrap()
+                    .split_whitespace()
+                    .nth(1)
+                    .unwrap()
+                    .parse()
+                    .unwrap();
+                (code, body.to_string())
+            }
+        };
+
+        // 1. GET /api/sessions/{id}/file-read slices lines cleanly on a local session.
+        let (st_read, body_read) = send_http(
+            "GET",
+            "/api/sessions/s-local-read/file-read?path=notes.txt&line_start=2&line_end=3",
+            "",
+            "",
+        )
+        .await;
+        assert_eq!(st_read, 200, "{body_read}");
+        let v_read: serde_json::Value = serde_json::from_str(&body_read).unwrap();
+        assert_eq!(v_read["data"]["line_start"], 2);
+        assert_eq!(v_read["data"]["line_end"], 3);
+        assert_eq!(v_read["data"]["content"], "beta\ngamma\n");
+
+        // 2. GET /api/sessions/{id}/files supports grep + path_prefix.
+        let (st_files, body_files) =
+            send_http("GET", "/api/sessions/s-local-read/files?grep=gamma", "", "").await;
+        assert_eq!(st_files, 200, "{body_files}");
+        let v_files: serde_json::Value = serde_json::from_str(&body_files).unwrap();
+        assert_eq!(v_files["data"]["matches"][0]["path"], "notes.txt");
+        assert_eq!(v_files["data"]["matches"][0]["line"], 3);
+
+        // 3. `x-starfane-peer-hop: 1` on a non-local session MUST return 409 Conflict immediately.
+        for ep in [
+            "/api/sessions/peer-b:s-remote-1/file-read?path=README.md",
+            "/api/sessions/peer-b:s-remote-1/files?grep=foo",
+            "/api/sessions/peer-b:s-remote-1/git-diff?stat_only=true",
+        ] {
+            let (st_hop, body_hop) = send_http("GET", ep, "x-starfane-peer-hop: 1\r\n", "").await;
+            assert_eq!(st_hop, 409, "expected 409 for {ep}: {body_hop}");
+        }
+
+        // 4. POST /api/peer/handoffs/deliver deposits packet + inbox item for local session.
+        let deliver_req = PeerHandoffDeliverRequest {
+            target_session_id: SessionId::new("s-local-read"),
+            packet: HandoffPacket {
+                v: PROTO_VERSION,
+                id: HandoffId::new("H-PEER-HTTP-1"),
+                pipeline_id: None,
+                created_ms: id::now_ms(),
+                from: AuthorRef {
+                    agent: AgentKind::Claude,
+                    session_id: SessionId::new("hub:s-caller"),
+                    model: Some("opus".into()),
+                },
+                to: HandoffTarget {
+                    session_id: Some(SessionId::new("s-local-read")),
+                    pane: None,
+                    agent: Some(AgentKind::Codex),
+                    stage: None,
+                },
+                intent: HandoffIntent::Review,
+                mode: AccessMode::ReadOnly,
+                repo: None,
+                summary: "Review peer handoff deposit".into(),
+                body_md: "Please review notes.txt".into(),
+                self_test: None,
+                todo: vec!["Check notes.txt".into()],
+                refs: vec!["notes.txt#L2-L3".into()],
+                diff: None,
+                status: HandoffStatus::Pending,
+                updated_ms: None,
+            },
+            inbox_item: InboxItem {
+                id: id::new_id("INB"),
+                kind: InboxKind::Handoff,
+                from: Some(AuthorRef {
+                    agent: AgentKind::Claude,
+                    session_id: SessionId::new("hub:s-caller"),
+                    model: Some("opus".into()),
+                }),
+                created_ms: id::now_ms(),
+                title: "Review peer handoff deposit".into(),
+                body_md: "Please review notes.txt".into(),
+                stage: None,
+                artifact: None,
+                handoff_id: Some(HandoffId::new("H-PEER-HTTP-1")),
+                review_id: None,
+            },
+            wake_line: None,
+        };
+        let (st_del, body_del) = send_http(
+            "POST",
+            "/api/peer/handoffs/deliver",
+            "x-starfane-peer-hop: 1\r\n",
+            &serde_json::to_string(&deliver_req).unwrap(),
+        )
+        .await;
+        assert_eq!(st_del, 200, "{body_del}");
+        let v_del: serde_json::Value = serde_json::from_str(&body_del).unwrap();
+        assert_eq!(v_del["data"]["handoff_id"], "H-PEER-HTTP-1");
+
+        let inbox = core
+            .read_inbox(&SessionId::new("s-local-read"), false)
+            .unwrap();
+        assert_eq!(inbox.len(), 1);
+        assert_eq!(
+            inbox[0].handoff_id.as_ref().map(|h| h.as_str()),
+            Some("H-PEER-HTTP-1")
+        );
 
         server.abort();
         let _ = tokio::fs::remove_dir_all(&root).await;

@@ -9,12 +9,14 @@
 //! - Deterministic ranking: filename prefix > path substring > fuzzy subsequence match.
 
 use super::{lock, Core};
-use crate::config::NodeKindConfig;
-use serde::{Deserialize, Serialize};
-use starfane_proto::{id, ApiError, HostId, HostStatus, SessionId, SessionRecord};
-use starfane_tmux::{ssh_universal_quote, ExecTransport, SshExec, REMOTE_SHELL_ENV_BOOTSTRAP};
+use starfane_proto::{
+    id, ApiError, ErrorCode, HostId, HostKind, SessionFileItem, SessionFilesResponse,
+    SessionGrepMatch, SessionId, SessionRecord,
+};
+use starfane_tmux::{ssh_universal_quote, REMOTE_SHELL_ENV_BOOTSTRAP};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
+use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -41,6 +43,12 @@ const INNER_EXEC_TIMEOUT: Duration = Duration::from_millis(3_800);
 const OUTER_EXEC_TIMEOUT: Duration = Duration::from_secs(4);
 /// Maximum query length accepted for `@file` filtering.
 const MAX_FILE_QUERY_CHARS: usize = 200;
+/// Maximum grep pattern length accepted by `session_files`.
+const MAX_GREP_PATTERN_CHARS: usize = 512;
+/// Maximum UTF-8 bytes kept per grep match line.
+const MAX_GREP_LINE_BYTES: usize = 512;
+/// Maximum local file size scanned during in-process literal grep fallback (`2 MiB`).
+const MAX_LOCAL_GREP_FILE_BYTES: u64 = 2 * 1024 * 1024;
 
 const SKIPPED_DIR_NAMES: &[&str] = &[
     ".git",
@@ -59,29 +67,8 @@ const SKIPPED_DIR_NAMES: &[&str] = &[
     "coverage",
 ];
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct WorkspaceFileItem {
-    pub path: String,
-    pub name: String,
-    pub dir: String,
-    /// `"prefix"`, `"substring"`, `"fuzzy"`, or `"top"`.
-    pub match_kind: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct WorkspaceFilesResponse {
-    pub session_id: SessionId,
-    pub host_id: String,
-    pub is_remote: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub root: Option<String>,
-    pub query: String,
-    pub total_indexed: usize,
-    pub truncated: bool,
-    /// `"git"`, `"walk"`, `"remote_git"`, `"remote_walk"`, or `"none"`.
-    pub source: String,
-    pub items: Vec<WorkspaceFileItem>,
-}
+pub type WorkspaceFileItem = SessionFileItem;
+pub type WorkspaceFilesResponse = SessionFilesResponse;
 
 #[derive(Debug, Clone)]
 pub(crate) struct IndexedFileEntry {
@@ -246,7 +233,76 @@ pub fn sanitize_relative_file_path(raw: &str) -> Option<String> {
     if parts.last() == Some(&".DS_Store") {
         return None;
     }
+    if super::local_files::is_sensitive_rel_str(stripped) {
+        return None;
+    }
     Some(parts.join("/"))
+}
+
+/// Validate an optional relative `path_prefix` inside a workspace root for listing or grep.
+pub(crate) fn validate_workspace_path_prefix(raw: &str) -> Result<Option<String>, ApiError> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    if trimmed.is_empty() || trimmed == "." || trimmed == "./" {
+        return Ok(None);
+    }
+    let stripped = trimmed.strip_prefix("./").unwrap_or(trimmed);
+    if stripped.is_empty() || stripped == "." {
+        return Ok(None);
+    }
+    if stripped.starts_with('/')
+        || stripped.starts_with('~')
+        || stripped.starts_with('-')
+        || stripped.starts_with('\\')
+        || stripped.chars().any(|c| c == '\0' || c.is_control())
+    {
+        return Err(ApiError::bad_request(
+            "path_prefix must be a clean relative path inside the workspace",
+        ));
+    }
+    if super::local_files::is_sensitive_rel_str(stripped) {
+        return Err(ApiError::new(
+            ErrorCode::GateRejected,
+            "path_prefix targets a sensitive credential or config path",
+        ));
+    }
+    let mut parts = Vec::new();
+    for seg in stripped.split('/') {
+        if seg.is_empty() || seg == "." || seg == ".." || seg.contains('\\') {
+            return Err(ApiError::bad_request(
+                "path_prefix cannot contain '..' or empty/invalid segments",
+            ));
+        }
+        if SKIPPED_DIR_NAMES.contains(&seg) {
+            return Err(ApiError::new(
+                ErrorCode::GateRejected,
+                format!("path_prefix segment '{seg}' is excluded"),
+            ));
+        }
+        parts.push(seg);
+    }
+    if parts.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(parts.join("/")))
+    }
+}
+
+/// Validate an optional `grep` search pattern (rejecting NUL/newlines/oversized patterns).
+pub(crate) fn validate_grep_pattern(raw: &str) -> Result<Option<String>, ApiError> {
+    if raw.is_empty() {
+        return Ok(None);
+    }
+    if raw.contains(['\0', '\r', '\n']) {
+        return Err(ApiError::bad_request(
+            "grep pattern cannot contain NUL or newline characters",
+        ));
+    }
+    if raw.chars().count() > MAX_GREP_PATTERN_CHARS {
+        return Err(ApiError::bad_request(format!(
+            "grep pattern exceeds {MAX_GREP_PATTERN_CHARS} chars"
+        )));
+    }
+    Ok(Some(raw.to_string()))
 }
 
 fn build_indexed_entry(rel_path: String) -> IndexedFileEntry {
@@ -546,9 +602,29 @@ pub(crate) fn shallow_walk_workspace(
     ws
 }
 
-async fn collect_local_git_ls_files(root: &str, cap: usize) -> Option<IndexedWorkspace> {
-    let mut child = tokio::process::Command::new("git")
-        .args(["-C", root, "ls-files", "-co", "--exclude-standard", "-z"])
+async fn collect_local_git_ls_files(
+    root: &str,
+    path_prefix: Option<&str>,
+    cap: usize,
+) -> Option<IndexedWorkspace> {
+    let mut cmd = tokio::process::Command::new("git");
+    cmd.env("GIT_TERMINAL_PROMPT", "0").args([
+        "-c",
+        "core.fsmonitor=false",
+        "--no-optional-locks",
+        "-c",
+        "core.quotePath=false",
+        "-C",
+        root,
+        "ls-files",
+        "-co",
+        "--exclude-standard",
+        "-z",
+    ]);
+    if let Some(p) = path_prefix {
+        cmd.args(["--", p]);
+    }
+    let mut child = cmd
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -595,7 +671,10 @@ async fn collect_local_git_ls_files(root: &str, cap: usize) -> Option<IndexedWor
     Some(ws)
 }
 
-async fn index_local_workspace(root: String) -> IndexedWorkspace {
+pub(crate) async fn index_local_workspace(
+    root: String,
+    path_prefix: Option<String>,
+) -> IndexedWorkspace {
     let root_path = PathBuf::from(&root);
     let is_dir = tokio::fs::metadata(&root_path)
         .await
@@ -610,7 +689,7 @@ async fn index_local_workspace(root: String) -> IndexedWorkspace {
 
     if let Ok(Some(git_ws)) = tokio::time::timeout(
         INNER_EXEC_TIMEOUT,
-        collect_local_git_ls_files(&root, MAX_INDEXED_PATHS),
+        collect_local_git_ls_files(&root, path_prefix.as_deref(), MAX_INDEXED_PATHS),
     )
     .await
     {
@@ -619,7 +698,40 @@ async fn index_local_workspace(root: String) -> IndexedWorkspace {
 
     let deadline = Instant::now() + Duration::from_millis(3_500);
     tokio::task::spawn_blocking(move || {
-        shallow_walk_workspace(&root_path, MAX_WALK_DEPTH, MAX_INDEXED_PATHS, deadline)
+        let walk_root = match path_prefix.as_deref() {
+            Some(p) => {
+                let candidate = root_path.join(p);
+                if candidate.is_file() {
+                    if let Some(clean) = sanitize_relative_file_path(p) {
+                        return build_indexed_workspace_from_paths(
+                            [clean],
+                            MAX_INDEXED_PATHS,
+                            "walk",
+                        );
+                    }
+                }
+                if !candidate.is_dir() {
+                    return IndexedWorkspace {
+                        entries: Vec::new(),
+                        truncated: false,
+                        source: "walk".to_string(),
+                    };
+                }
+                let ws =
+                    shallow_walk_workspace(&candidate, MAX_WALK_DEPTH, MAX_INDEXED_PATHS, deadline);
+                let prefixed: Vec<String> = ws
+                    .entries
+                    .into_iter()
+                    .map(|e| format!("{p}/{}", e.path))
+                    .collect();
+                let mut out =
+                    build_indexed_workspace_from_paths(prefixed, MAX_INDEXED_PATHS, "walk");
+                out.truncated = ws.truncated;
+                return out;
+            }
+            None => root_path,
+        };
+        shallow_walk_workspace(&walk_root, MAX_WALK_DEPTH, MAX_INDEXED_PATHS, deadline)
     })
     .await
     .unwrap_or_else(|_| IndexedWorkspace {
@@ -629,42 +741,447 @@ async fn index_local_workspace(root: String) -> IndexedWorkspace {
     })
 }
 
-fn sanitize_ssh_sock_name(id: &str) -> String {
-    id.chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
-                c
+fn truncate_grep_text(s: &str, max_bytes: usize) -> String {
+    let clean = s.trim_end_matches(['\r', '\n']);
+    if clean.len() <= max_bytes {
+        return clean.to_string();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !clean.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}...", &clean[..end])
+}
+
+pub(crate) fn parse_grep_lines(
+    raw: &str,
+    limit: usize,
+    base_prefix: Option<&str>,
+) -> (Vec<SessionGrepMatch>, bool) {
+    let eff_limit = limit.clamp(1, MAX_WORKSPACE_FILES_LIMIT);
+    let mut matches = Vec::new();
+    let mut truncated = false;
+    for line in raw.lines() {
+        let Some((raw_path, rest)) = line.split_once(':') else {
+            continue;
+        };
+        let Some((line_str, text)) = rest.split_once(':') else {
+            continue;
+        };
+        let Ok(lineno) = line_str.trim().parse::<usize>() else {
+            continue;
+        };
+        if lineno == 0 {
+            continue;
+        }
+        let stripped = raw_path.strip_prefix("./").unwrap_or(raw_path);
+        let joined = match base_prefix {
+            Some(p) if !stripped.starts_with(p) => format!("{p}/{stripped}"),
+            _ => stripped.to_string(),
+        };
+        let Some(clean_path) = sanitize_relative_file_path(&joined) else {
+            continue;
+        };
+        if matches.len() >= eff_limit {
+            truncated = true;
+            break;
+        }
+        matches.push(SessionGrepMatch {
+            path: clean_path,
+            line: lineno,
+            text: truncate_grep_text(text, MAX_GREP_LINE_BYTES),
+        });
+    }
+    (matches, truncated)
+}
+
+async fn run_capped_search_cmd(
+    mut cmd: tokio::process::Command,
+    max_bytes: u64,
+) -> Result<(Option<i32>, String, String), ApiError> {
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|e| ApiError::internal(format!("spawn search command: {e}")))?;
+
+    let mut stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| ApiError::internal("missing stdout pipe"))?;
+    let mut stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| ApiError::internal("missing stderr pipe"))?;
+
+    let mut out_buf = Vec::with_capacity(64 * 1024);
+    let mut err_buf = Vec::new();
+    let mut out_limited = (&mut stdout).take(max_bytes);
+    let mut err_limited = (&mut stderr).take(8 * 1024);
+    let (r1, r2) = tokio::join!(
+        out_limited.read_to_end(&mut out_buf),
+        err_limited.read_to_end(&mut err_buf),
+    );
+    if r1.is_err() || r2.is_err() {
+        let _ = child.kill().await;
+        return Err(ApiError::internal("failed reading search output"));
+    }
+    let hit_cap = out_buf.len() as u64 >= max_bytes;
+    let code = if hit_cap {
+        let _ = child.kill().await;
+        let _ = child.wait().await;
+        Some(0)
+    } else {
+        child
+            .wait()
+            .await
+            .map_err(|e| ApiError::internal(format!("wait search command: {e}")))?
+            .code()
+    };
+    Ok((
+        code,
+        String::from_utf8_lossy(&out_buf).into_owned(),
+        String::from_utf8_lossy(&err_buf).trim().to_string(),
+    ))
+}
+
+fn grep_local_walk_literal(
+    root: &Path,
+    pattern: &str,
+    path_prefix: Option<&str>,
+    limit: usize,
+) -> (Vec<SessionGrepMatch>, bool) {
+    let eff_limit = limit.clamp(1, MAX_WORKSPACE_FILES_LIMIT);
+    let deadline = Instant::now() + Duration::from_millis(3_500);
+    let ws = match path_prefix {
+        Some(p) => {
+            let cand = root.join(p);
+            if cand.is_file() {
+                if let Some(clean) = sanitize_relative_file_path(p) {
+                    build_indexed_workspace_from_paths([clean], MAX_INDEXED_PATHS, "walk")
+                } else {
+                    IndexedWorkspace {
+                        entries: Vec::new(),
+                        truncated: false,
+                        source: "walk".to_string(),
+                    }
+                }
+            } else if cand.is_dir() {
+                let inner =
+                    shallow_walk_workspace(&cand, MAX_WALK_DEPTH, MAX_INDEXED_PATHS, deadline);
+                let paths: Vec<String> = inner
+                    .entries
+                    .into_iter()
+                    .map(|e| format!("{p}/{}", e.path))
+                    .collect();
+                build_indexed_workspace_from_paths(paths, MAX_INDEXED_PATHS, "walk")
             } else {
-                '_'
+                IndexedWorkspace {
+                    entries: Vec::new(),
+                    truncated: false,
+                    source: "walk".to_string(),
+                }
             }
+        }
+        None => shallow_walk_workspace(root, MAX_WALK_DEPTH, MAX_INDEXED_PATHS, deadline),
+    };
+
+    let mut matches = Vec::new();
+    let mut truncated = false;
+    let Ok(canon_root) = fs::canonicalize(root) else {
+        return (matches, false);
+    };
+
+    for entry in ws.entries {
+        if Instant::now() >= deadline {
+            truncated = true;
+            break;
+        }
+        let full = canon_root.join(&entry.path);
+        let Ok(canon_file) = fs::canonicalize(&full) else {
+            continue;
+        };
+        if !canon_file.starts_with(&canon_root)
+            || super::local_files::is_sensitive_path(&canon_file)
+        {
+            continue;
+        }
+        let Ok((mut file, meta)) = super::local_files::open_regular_file_nofollow(&canon_file)
+        else {
+            continue;
+        };
+        if meta.len() > MAX_LOCAL_GREP_FILE_BYTES {
+            continue;
+        }
+        let mut buf = Vec::new();
+        if file.read_to_end(&mut buf).is_err() || buf.contains(&0) {
+            continue;
+        }
+        let Ok(text) = std::str::from_utf8(&buf) else {
+            continue;
+        };
+        for (idx, line) in text.lines().enumerate() {
+            if line.contains(pattern) {
+                if matches.len() >= eff_limit {
+                    truncated = true;
+                    return (matches, truncated);
+                }
+                matches.push(SessionGrepMatch {
+                    path: entry.path.clone(),
+                    line: idx + 1,
+                    text: truncate_grep_text(line, MAX_GREP_LINE_BYTES),
+                });
+            }
+        }
+    }
+    (matches, truncated)
+}
+
+async fn grep_local_workspace(
+    root: &str,
+    pattern: &str,
+    regex: bool,
+    path_prefix: Option<&str>,
+    limit: usize,
+) -> Result<(Vec<SessionGrepMatch>, bool), ApiError> {
+    let eff_limit = limit.clamp(1, MAX_WORKSPACE_FILES_LIMIT);
+    let root_path = Path::new(root);
+    if !root_path.is_dir() {
+        return Ok((Vec::new(), false));
+    }
+    if let Some(p) = path_prefix {
+        let target = root_path.join(p);
+        if !target.exists() {
+            return Ok((Vec::new(), false));
+        }
+    }
+
+    let is_git = tokio::time::timeout(Duration::from_secs(2), async {
+        let out = tokio::process::Command::new("git")
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .args([
+                "-c",
+                "core.fsmonitor=false",
+                "--no-optional-locks",
+                "-C",
+                root,
+                "rev-parse",
+                "--is-inside-work-tree",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .output()
+            .await
+            .ok()?;
+        Some(out.status.success())
+    })
+    .await
+    .ok()
+    .flatten()
+    .unwrap_or(false);
+
+    if is_git {
+        let mut cmd = tokio::process::Command::new("git");
+        cmd.env("GIT_TERMINAL_PROMPT", "0").args([
+            "-c",
+            "core.fsmonitor=false",
+            "--no-optional-locks",
+            "-c",
+            "core.quotePath=false",
+            "-C",
+            root,
+            "grep",
+            "-n",
+            "-I",
+            "--no-color",
+        ]);
+        if regex {
+            cmd.arg("-E");
+        } else {
+            cmd.arg("-F");
+        }
+        cmd.arg("-e").arg(pattern).arg("--");
+        cmd.arg(path_prefix.unwrap_or("."));
+        let (code, stdout, stderr) = tokio::time::timeout(
+            INNER_EXEC_TIMEOUT,
+            run_capped_search_cmd(cmd, MAX_LISTING_STDOUT_BYTES),
+        )
+        .await
+        .map_err(|_| ApiError::new(ErrorCode::Unavailable, "workspace git grep timed out"))??;
+
+        return match code {
+            Some(0) => Ok(parse_grep_lines(&stdout, eff_limit, None)),
+            Some(1) => Ok((Vec::new(), false)),
+            _ => Err(ApiError::bad_request(if stderr.is_empty() {
+                "git grep failed".to_string()
+            } else {
+                format!("git grep failed: {stderr}")
+            })),
+        };
+    }
+
+    // Non-git directory: try `rg` first (`--no-follow` + `-e <pattern> -- <path>`).
+    let mut rg_cmd = tokio::process::Command::new("rg");
+    rg_cmd.current_dir(root).args([
+        "--no-heading",
+        "--with-filename",
+        "--line-number",
+        "--color=never",
+        "--no-follow",
+    ]);
+    if !regex {
+        rg_cmd.arg("-F");
+    }
+    for dir in SKIPPED_DIR_NAMES {
+        rg_cmd.arg("--glob").arg(format!("!{dir}"));
+    }
+    rg_cmd.arg("-e").arg(pattern).arg("--");
+    rg_cmd.arg(path_prefix.unwrap_or("."));
+
+    if let Ok(res) = tokio::time::timeout(
+        INNER_EXEC_TIMEOUT,
+        run_capped_search_cmd(rg_cmd, MAX_LISTING_STDOUT_BYTES),
+    )
+    .await
+    {
+        match res {
+            Ok((Some(0), stdout, _)) => return Ok(parse_grep_lines(&stdout, eff_limit, None)),
+            Ok((Some(1), _, _)) => return Ok((Vec::new(), false)),
+            Ok((_, _, stderr)) => {
+                return Err(ApiError::bad_request(if stderr.is_empty() {
+                    "grep failed".to_string()
+                } else {
+                    format!("grep failed: {stderr}")
+                }));
+            }
+            Err(_) => {
+                // `rg` not installed; fall through to safe walk/grep fallback.
+            }
+        }
+    }
+
+    if !regex {
+        let root_owned = PathBuf::from(root);
+        let pat_owned = pattern.to_string();
+        let pref_owned = path_prefix.map(str::to_string);
+        return tokio::task::spawn_blocking(move || {
+            grep_local_walk_literal(&root_owned, &pat_owned, pref_owned.as_deref(), eff_limit)
         })
-        .collect()
+        .await
+        .map_err(|e| ApiError::internal(format!("local grep join: {e}")));
+    }
+
+    // Regex fallback via `find -type f -exec grep -HnIE -e <pattern> {} +` (never follows symlinks).
+    let target_arg = path_prefix.unwrap_or(".");
+    let mut find_cmd = tokio::process::Command::new("find");
+    find_cmd
+        .current_dir(root)
+        .arg(target_arg)
+        .arg("-maxdepth")
+        .arg(MAX_WALK_DEPTH.to_string())
+        .args([
+            "(",
+            "-name",
+            ".git",
+            "-o",
+            "-name",
+            "node_modules",
+            "-o",
+            "-name",
+            "target",
+            "-o",
+            "-name",
+            ".venv",
+            "-o",
+            "-name",
+            "venv",
+            "-o",
+            "-name",
+            "__pycache__",
+            "-o",
+            "-name",
+            "dist",
+            "-o",
+            "-name",
+            "build",
+            ")",
+            "-prune",
+            "-o",
+            "-type",
+            "f",
+            "-exec",
+            "grep",
+            "-HnIE",
+            "-e",
+            pattern,
+            "{}",
+            "+",
+        ]);
+    let (code, stdout, stderr) = tokio::time::timeout(
+        INNER_EXEC_TIMEOUT,
+        run_capped_search_cmd(find_cmd, MAX_LISTING_STDOUT_BYTES),
+    )
+    .await
+    .map_err(|_| ApiError::new(ErrorCode::Unavailable, "workspace grep timed out"))??;
+    match code {
+        Some(0) | Some(1) => Ok(parse_grep_lines(&stdout, eff_limit, None)),
+        _ => Err(ApiError::bad_request(if stderr.is_empty() {
+            "grep failed".to_string()
+        } else {
+            format!("grep failed: {stderr}")
+        })),
+    }
 }
 
 pub(crate) fn build_remote_files_script(root: &str, cap: usize) -> String {
+    build_remote_files_script_with_prefix(root, None, cap)
+}
+
+pub(crate) fn build_remote_files_script_with_prefix(
+    root: &str,
+    path_prefix: Option<&str>,
+    cap: usize,
+) -> String {
     let quoted_root = ssh_universal_quote(root);
+    let quoted_prefix = ssh_universal_quote(path_prefix.unwrap_or(""));
     let line_cap = cap.saturating_add(1);
     format!(
         concat!(
             "{bootstrap}\n",
+            "GIT_TERMINAL_PROMPT=0; export GIT_TERMINAL_PROMPT\n",
             "ROOT={quoted_root}\n",
+            "PREF={quoted_prefix}\n",
             "if [ ! -d \"$ROOT\" ]; then\n",
             "  printf '__SF_SRC__:none\\n'\n",
             "  exit 0\n",
             "fi\n",
             "cd \"$ROOT\" || exit 0\n",
-            "if command -v git >/dev/null 2>&1 && git rev-parse --is-inside-work-tree >/dev/null 2>&1; then\n",
+            "if command -v git >/dev/null 2>&1 && git -c core.fsmonitor=false --no-optional-locks rev-parse --is-inside-work-tree >/dev/null 2>&1; then\n",
             "  printf '__SF_SRC__:remote_git\\n'\n",
-            "  git ls-files -co --exclude-standard 2>/dev/null | head -n {line_cap}\n",
+            "  if [ -n \"$PREF\" ]; then\n",
+            "    git -c core.fsmonitor=false --no-optional-locks -c core.quotePath=false ls-files -co --exclude-standard -- \"$PREF\" 2>/dev/null | head -n {line_cap}\n",
+            "  else\n",
+            "    git -c core.fsmonitor=false --no-optional-locks -c core.quotePath=false ls-files -co --exclude-standard 2>/dev/null | head -n {line_cap}\n",
+            "  fi\n",
             "else\n",
             "  printf '__SF_SRC__:remote_walk\\n'\n",
-            "  find . -maxdepth {depth} \\\n",
+            "  TARGET=\".\"\n",
+            "  if [ -n \"$PREF\" ]; then\n",
+            "    if [ ! -e \"$PREF\" ]; then exit 0; fi\n",
+            "    TARGET=\"$PREF\"\n",
+            "  fi\n",
+            "  find \"$TARGET\" -maxdepth {depth} \\\n",
             "    \\( -name .git -o -name node_modules -o -name target -o -name .venv -o -name venv -o -name __pycache__ -o -name dist -o -name build -o -name .next -o -name .turbo -o -name .cache -o -name .idea -o -name vendor -o -name coverage \\) -prune \\\n",
             "    -o -type f -print 2>/dev/null | sed 's|^\\./||' | head -n {line_cap}\n",
             "fi\n",
         ),
         bootstrap = REMOTE_SHELL_ENV_BOOTSTRAP,
         quoted_root = quoted_root,
+        quoted_prefix = quoted_prefix,
         line_cap = line_cap,
         depth = MAX_WALK_DEPTH,
     )
@@ -690,104 +1207,165 @@ pub(crate) fn parse_remote_files_output(stdout: &str, cap: usize) -> IndexedWork
     }
 }
 
-async fn index_remote_ssh_workspace(core: &Core, host_id: &str, root: String) -> IndexedWorkspace {
-    let hid = HostId::new(host_id);
-    let circuit_offline =
-        core.inner.remote_nodes.get(&hid).is_some_and(|p| {
-            p.circuit_status() == HostStatus::Offline && p.next_retry_ms().is_some()
-        });
-    if circuit_offline {
-        return IndexedWorkspace {
-            entries: Vec::new(),
-            truncated: false,
-            source: "none".to_string(),
-        };
-    }
-
-    let Some(node_cfg) = core
-        .inner
-        .cfg
-        .nodes
-        .iter()
-        .find(|n| {
-            n.enabled
-                && n.id.trim() == host_id
-                && (!n.ssh_target.trim().is_empty()
-                    || (n.kind == NodeKindConfig::Bridge && !n.exec_cmd.is_empty()))
-        })
-        .cloned()
-    else {
-        return IndexedWorkspace {
-            entries: Vec::new(),
-            truncated: false,
-            source: "none".to_string(),
-        };
-    };
-
-    let script = build_remote_files_script(&root, MAX_INDEXED_PATHS);
-    let join_res = if node_cfg.kind == NodeKindConfig::Bridge && !node_cfg.exec_cmd.is_empty() {
-        let provider = node_cfg
-            .normalized_bridge_provider()
-            .unwrap_or("custom")
-            .to_string();
-        let bridge_exec = crate::bridge_node::BridgeExec::new(
-            &provider,
-            node_cfg.exec_cmd.clone(),
-            node_cfg.effective_connect_timeout_secs().min(3),
-        );
-        tokio::time::timeout(
-            OUTER_EXEC_TIMEOUT,
-            tokio::task::spawn_blocking(move || {
-                bridge_exec.run_shell_bytes(&script, None, INNER_EXEC_TIMEOUT)
-            }),
-        )
-        .await
-    } else {
-        let control_path = core
-            .inner
-            .state_dir
-            .join("ssh-cm")
-            .join(format!("cm-{}.sock", sanitize_ssh_sock_name(host_id)));
-        let ssh_exec = SshExec::new(node_cfg.ssh_target.trim(), control_path)
-            .with_ssh_bin(node_cfg.ssh_bin_override())
-            .with_connect_timeout_secs(node_cfg.effective_connect_timeout_secs().min(3))
-            .with_compression(node_cfg.compression)
-            .with_extra_args(node_cfg.ssh_args.clone())
-            .with_timeout(INNER_EXEC_TIMEOUT);
-        tokio::time::timeout(
-            OUTER_EXEC_TIMEOUT,
-            tokio::task::spawn_blocking(move || {
-                ssh_exec.run_idempotent_shell_bytes(&script, None, INNER_EXEC_TIMEOUT)
-            }),
-        )
-        .await
-    };
-
-    let Ok(Ok(Ok(out))) = join_res else {
-        return IndexedWorkspace {
-            entries: Vec::new(),
-            truncated: false,
-            source: "none".to_string(),
-        };
-    };
-    if !out.success() && out.stdout.is_empty() {
-        return IndexedWorkspace {
-            entries: Vec::new(),
-            truncated: false,
-            source: "none".to_string(),
-        };
-    }
-    let stdout_capped = &out.stdout[..out.stdout.len().min(MAX_LISTING_STDOUT_BYTES as usize)];
-    let text = String::from_utf8_lossy(stdout_capped);
-    parse_remote_files_output(&text, MAX_INDEXED_PATHS)
+pub(crate) fn build_remote_grep_script(
+    root: &str,
+    pattern: &str,
+    regex: bool,
+    path_prefix: Option<&str>,
+    limit: usize,
+    deny_home_root: bool,
+) -> String {
+    let quoted_root = ssh_universal_quote(root);
+    let quoted_pat = ssh_universal_quote(pattern);
+    let quoted_target = ssh_universal_quote(path_prefix.unwrap_or("."));
+    let line_cap = limit.clamp(1, MAX_WORKSPACE_FILES_LIMIT).saturating_add(1);
+    let git_fixed = if regex { " -E" } else { " -F" };
+    let rg_fixed = if regex { "" } else { " -F" };
+    let grep_mode = if regex { "-HnIE" } else { "-HnIF" };
+    let home_guard = if deny_home_root { "1" } else { "0" };
+    format!(
+        concat!(
+            "{bootstrap}\n",
+            "GIT_TERMINAL_PROMPT=0; export GIT_TERMINAL_PROMPT\n",
+            "ROOT={quoted_root}\n",
+            "PAT={quoted_pat}\n",
+            "TARGET={quoted_target}\n",
+            "if [ ! -d \"$ROOT\" ]; then\n",
+            "  printf '__SF_GREP_NONE__\\n'\n",
+            "  exit 0\n",
+            "fi\n",
+            "if [ \"{home_guard}\" = \"1\" ] && [ -n \"${{HOME:-}}\" ]; then\n",
+            "  _cr=$(cd -P -- \"$ROOT\" 2>/dev/null && pwd -P)\n",
+            "  _ch=$(cd -P -- \"$HOME\" 2>/dev/null && pwd -P)\n",
+            "  if [ -n \"$_cr\" ] && [ \"$_cr\" = \"$_ch\" ]; then\n",
+            "    printf '__SF_ERR__:gate_rejected:refusing workspace-wide grep in home directory without a git repository; specify path_prefix\\n'\n",
+            "    exit 0\n",
+            "  fi\n",
+            "fi\n",
+            "cd \"$ROOT\" || exit 0\n",
+            "if [ ! -e \"$TARGET\" ]; then\n",
+            "  printf '__SF_GREP_OK__\\n'\n",
+            "  exit 0\n",
+            "fi\n",
+            "ERRF=$(mktemp \"${{TMPDIR:-/tmp}}/sf-grep-err.XXXXXX\" 2>/dev/null || printf '/tmp/sf-grep-err.$$')\n",
+            "if command -v git >/dev/null 2>&1 && git -c core.fsmonitor=false --no-optional-locks rev-parse --is-inside-work-tree >/dev/null 2>&1; then\n",
+            "  printf '__SF_GREP_OK__\\n'\n",
+            "  git -c core.fsmonitor=false --no-optional-locks -c core.quotePath=false grep -n -I --no-color{git_fixed} -e \"$PAT\" -- \"$TARGET\" 2>\"$ERRF\" | head -n {line_cap}\n",
+            "elif command -v rg >/dev/null 2>&1; then\n",
+            "  printf '__SF_GREP_OK__\\n'\n",
+            "  rg --no-heading --with-filename --line-number --color=never --no-follow{rg_fixed} --glob '!.git' --glob '!node_modules' --glob '!target' --glob '!.venv' --glob '!venv' --glob '!__pycache__' --glob '!dist' --glob '!build' -e \"$PAT\" -- \"$TARGET\" 2>\"$ERRF\" | head -n {line_cap}\n",
+            "else\n",
+            "  printf '__SF_GREP_OK__\\n'\n",
+            "  find \"$TARGET\" -maxdepth {depth} \\\n",
+            "    \\( -name .git -o -name node_modules -o -name target -o -name .venv -o -name venv -o -name __pycache__ -o -name dist -o -name build -o -name .next -o -name .turbo -o -name .cache -o -name .idea -o -name vendor -o -name coverage \\) -prune \\\n",
+            "    -o -type f -exec grep {grep_mode} -e \"$PAT\" {{}} + 2>\"$ERRF\" | sed 's|^\\./||' | head -n {line_cap}\n",
+            "fi\n",
+            "if [ -s \"$ERRF\" ]; then\n",
+            "  _msg=$(head -n 1 \"$ERRF\" | tr '\\r\\n' '  ')\n",
+            "  printf '__SF_GREP_WARN__:%s\\n' \"$_msg\"\n",
+            "fi\n",
+            "rm -f \"$ERRF\" 2>/dev/null || true\n",
+        ),
+        bootstrap = REMOTE_SHELL_ENV_BOOTSTRAP,
+        quoted_root = quoted_root,
+        quoted_pat = quoted_pat,
+        quoted_target = quoted_target,
+        home_guard = home_guard,
+        git_fixed = git_fixed,
+        rg_fixed = rg_fixed,
+        grep_mode = grep_mode,
+        line_cap = line_cap,
+        depth = MAX_WALK_DEPTH,
+    )
 }
 
-fn resolve_session_workspace_root(session: &SessionRecord) -> Option<String> {
+/// Parse stdout of `build_remote_grep_script`. Returns `(matches, truncated, is_none)`.
+pub(crate) fn parse_remote_grep_output(
+    stdout: &str,
+    limit: usize,
+) -> Result<(Vec<SessionGrepMatch>, bool, bool), ApiError> {
+    let mut lines = stdout.lines();
+    let first = lines.next().unwrap_or("").trim();
+    if first == "__SF_GREP_NONE__" {
+        return Ok((Vec::new(), false, true));
+    }
+    if let Some(rest) = first.strip_prefix("__SF_ERR__:") {
+        let (code, msg) = rest.split_once(':').unwrap_or(("bad_request", rest));
+        return Err(match code {
+            "gate_rejected" => ApiError::new(ErrorCode::GateRejected, msg),
+            "unavailable" => ApiError::new(ErrorCode::Unavailable, msg),
+            _ => ApiError::bad_request(msg),
+        });
+    }
+    let body_lines: Vec<&str> = if first == "__SF_GREP_OK__" {
+        lines.collect()
+    } else {
+        std::iter::once(first).chain(lines).collect()
+    };
+    let mut warn: Option<&str> = None;
+    let mut match_buf = String::new();
+    for line in body_lines {
+        if let Some(err) = line.strip_prefix("__SF_ERR__:") {
+            let (code, msg) = err.split_once(':').unwrap_or(("bad_request", err));
+            return Err(match code {
+                "gate_rejected" => ApiError::new(ErrorCode::GateRejected, msg),
+                "unavailable" => ApiError::new(ErrorCode::Unavailable, msg),
+                _ => ApiError::bad_request(msg),
+            });
+        }
+        if let Some(w) = line.strip_prefix("__SF_GREP_WARN__:") {
+            warn = Some(w.trim());
+            continue;
+        }
+        match_buf.push_str(line);
+        match_buf.push('\n');
+    }
+    let (matches, truncated) = parse_grep_lines(&match_buf, limit, None);
+    if matches.is_empty() {
+        if let Some(w) = warn.filter(|s| !s.is_empty()) {
+            return Err(ApiError::bad_request(format!("grep failed: {w}")));
+        }
+    }
+    Ok((matches, truncated, false))
+}
+
+pub(crate) fn resolve_session_workspace_root(session: &SessionRecord) -> Option<String> {
     session
         .git_root
         .as_deref()
         .and_then(validate_workspace_root)
         .or_else(|| session.cwd.as_deref().and_then(validate_workspace_root))
+}
+
+fn empty_files_response(
+    sid: &SessionId,
+    host_id: String,
+    is_remote: bool,
+    query: String,
+    grep: Option<String>,
+) -> SessionFilesResponse {
+    SessionFilesResponse {
+        session_id: sid.clone(),
+        host_id,
+        is_remote,
+        root: None,
+        query,
+        grep,
+        total_indexed: 0,
+        truncated: false,
+        source: "none".to_string(),
+        items: Vec::new(),
+        matches: Vec::new(),
+    }
+}
+
+fn filter_entries_by_prefix(entries: &[IndexedFileEntry], prefix: &str) -> Vec<IndexedFileEntry> {
+    let sub_prefix = format!("{prefix}/");
+    entries
+        .iter()
+        .filter(|e| e.path == prefix || e.path.starts_with(&sub_prefix))
+        .cloned()
+        .collect()
 }
 
 impl Core {
@@ -798,22 +1376,52 @@ impl Core {
         raw_query: &str,
         limit: usize,
     ) -> Result<WorkspaceFilesResponse, ApiError> {
-        self.session_workspace_files_with_cache(
+        let opt_limit = (limit > 0).then_some(limit);
+        self.session_files_with_cache(
             sid,
-            raw_query,
+            Some(raw_query),
+            None,
+            false,
+            None,
+            opt_limit,
+            global_workspace_files_cache(),
+        )
+        .await
+    }
+
+    /// Search or list workspace files for `DaemonCommand::SessionFiles` & `GET /api/sessions/{id}/files`.
+    pub async fn session_files(
+        &self,
+        sid: &SessionId,
+        query: Option<&str>,
+        grep: Option<&str>,
+        regex: bool,
+        path_prefix: Option<&str>,
+        limit: Option<usize>,
+    ) -> Result<SessionFilesResponse, ApiError> {
+        self.session_files_with_cache(
+            sid,
+            query,
+            grep,
+            regex,
+            path_prefix,
             limit,
             global_workspace_files_cache(),
         )
         .await
     }
 
-    pub(crate) async fn session_workspace_files_with_cache(
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn session_files_with_cache(
         &self,
         sid: &SessionId,
-        raw_query: &str,
-        limit: usize,
+        raw_query: Option<&str>,
+        raw_grep: Option<&str>,
+        regex: bool,
+        raw_path_prefix: Option<&str>,
+        limit: Option<usize>,
         cache: &'static Mutex<WorkspaceFilesCache>,
-    ) -> Result<WorkspaceFilesResponse, ApiError> {
+    ) -> Result<SessionFilesResponse, ApiError> {
         let session = {
             let st = lock(&self.inner.state);
             st.sessions
@@ -824,63 +1432,242 @@ impl Core {
 
         let host_id = session.effective_host_id().to_string();
         let is_remote = !session.is_local_host();
-        let clean_query = normalize_file_query(raw_query);
+        let clean_query = normalize_file_query(raw_query.unwrap_or(""));
+        let clean_grep = match raw_grep {
+            Some(g) => validate_grep_pattern(g)?,
+            None => None,
+        };
+        let clean_prefix = match raw_path_prefix {
+            Some(p) => validate_workspace_path_prefix(p)?,
+            None => None,
+        };
+        let eff_limit = limit
+            .unwrap_or(DEFAULT_WORKSPACE_FILES_LIMIT)
+            .clamp(1, MAX_WORKSPACE_FILES_LIMIT);
 
         let Some(root) = resolve_session_workspace_root(&session) else {
-            return Ok(WorkspaceFilesResponse {
-                session_id: sid.clone(),
+            return Ok(empty_files_response(
+                sid,
                 host_id,
                 is_remote,
-                root: None,
-                query: clean_query,
-                total_indexed: 0,
-                truncated: false,
-                source: "none".to_string(),
+                clean_query,
+                clean_grep,
+            ));
+        };
+
+        // Grep mode: never cached, enforces home-dir fallback guard & `-e <pattern> -- <path>`.
+        if let Some(ref pattern) = clean_grep {
+            if is_remote {
+                let hid = HostId::new(&host_id);
+                let provider =
+                    self.inner.remote_nodes.get(&hid).cloned().ok_or_else(|| {
+                        ApiError::not_found(format!("unknown remote host {host_id}"))
+                    })?;
+                return provider
+                    .session_files(
+                        &session,
+                        raw_query,
+                        Some(pattern.as_str()),
+                        regex,
+                        clean_prefix.as_deref(),
+                        eff_limit,
+                    )
+                    .await;
+            }
+
+            if session.git_root.is_none() && clean_prefix.is_none() {
+                if let (Ok(canon_root), Some(home)) =
+                    (fs::canonicalize(&root), std::env::var_os("HOME"))
+                {
+                    if let Ok(canon_home) = fs::canonicalize(home) {
+                        if canon_root == canon_home {
+                            return Err(ApiError::new(
+                                ErrorCode::GateRejected,
+                                "refusing workspace-wide grep in home directory without a git repository; specify path_prefix",
+                            ));
+                        }
+                    }
+                }
+            }
+
+            let (matches, truncated) =
+                grep_local_workspace(&root, pattern, regex, clean_prefix.as_deref(), eff_limit)
+                    .await?;
+
+            return Ok(SessionFilesResponse {
+                session_id: sid.clone(),
+                host_id,
+                is_remote: false,
+                root: Some(root),
+                query: String::new(),
+                grep: Some(pattern.clone()),
+                total_indexed: matches.len(),
+                truncated,
+                source: "grep".to_string(),
                 items: Vec::new(),
+                matches,
             });
-        };
+        }
 
-        let core_id = Arc::as_ptr(&self.inner) as usize;
-        let cache_key = RootCacheKey {
-            core_id,
-            host_id: host_id.clone(),
-            root: root.clone(),
-        };
-        let now_ms = id::now_ms();
-        let cached = lock(cache).get_fresh(&cache_key, now_ms);
+        // File-listing mode:
+        // - For `Peer` hosts, delegate directly through `NodeProvider::session_files`.
+        // - For `Ssh`/`Bridge` hosts, use TTL cache backed by `NodeProvider::run_shell_cmd`
+        //   (or `NodeProvider::session_files` when a custom/mock provider doesn't expose shell).
+        if is_remote {
+            let hid = HostId::new(&host_id);
+            let Some(provider) = self.inner.remote_nodes.get(&hid).cloned() else {
+                return Ok(empty_files_response(sid, host_id, true, clean_query, None));
+            };
 
-        let indexed = if let Some(hit) = cached {
-            hit
-        } else {
-            let built = if is_remote {
-                index_remote_ssh_workspace(self, &host_id, root.clone()).await
+            if provider.kind() == HostKind::Peer || clean_prefix.is_some() {
+                return provider
+                    .session_files(
+                        &session,
+                        Some(clean_query.as_str()),
+                        None,
+                        false,
+                        clean_prefix.as_deref(),
+                        eff_limit,
+                    )
+                    .await;
+            }
+
+            let core_id = Arc::as_ptr(&self.inner) as usize;
+            let cache_key = RootCacheKey {
+                core_id,
+                host_id: host_id.clone(),
+                root: root.clone(),
+            };
+            let now_ms = id::now_ms();
+            let cached = lock(cache).get_fresh(&cache_key, now_ms);
+            let indexed = if let Some(hit) = cached {
+                hit
             } else {
-                tokio::time::timeout(OUTER_EXEC_TIMEOUT, index_local_workspace(root.clone()))
-                    .await
-                    .unwrap_or_else(|_| IndexedWorkspace {
+                let script = build_remote_files_script(&root, MAX_INDEXED_PATHS);
+                let built = match tokio::time::timeout(
+                    OUTER_EXEC_TIMEOUT,
+                    provider.run_shell_cmd(&script, INNER_EXEC_TIMEOUT, false),
+                )
+                .await
+                {
+                    Ok(Ok(Some(out))) => {
+                        if !out.success() && out.stdout.is_empty() {
+                            IndexedWorkspace {
+                                entries: Vec::new(),
+                                truncated: false,
+                                source: "none".to_string(),
+                            }
+                        } else {
+                            let stdout_capped = &out.stdout
+                                [..out.stdout.len().min(MAX_LISTING_STDOUT_BYTES as usize)];
+                            let text = String::from_utf8_lossy(stdout_capped);
+                            parse_remote_files_output(&text, MAX_INDEXED_PATHS)
+                        }
+                    }
+                    Ok(Ok(None)) => {
+                        // Mock / non-shell provider: delegate directly to `NodeProvider::session_files`.
+                        return provider
+                            .session_files(
+                                &session,
+                                Some(clean_query.as_str()),
+                                None,
+                                false,
+                                None,
+                                eff_limit,
+                            )
+                            .await;
+                    }
+                    _ => IndexedWorkspace {
                         entries: Vec::new(),
                         truncated: false,
                         source: "none".to_string(),
-                    })
+                    },
+                };
+                let arc = Arc::new(built);
+                if arc.source != "none" {
+                    lock(cache).insert(cache_key, Arc::clone(&arc), id::now_ms());
+                }
+                arc
             };
-            let arc = Arc::new(built);
-            if arc.source != "none" {
-                lock(cache).insert(cache_key, Arc::clone(&arc), id::now_ms());
+
+            let items = rank_workspace_files(&indexed.entries, &clean_query, eff_limit);
+            return Ok(SessionFilesResponse {
+                session_id: sid.clone(),
+                host_id,
+                is_remote: true,
+                root: Some(root),
+                query: clean_query,
+                grep: None,
+                total_indexed: indexed.entries.len(),
+                truncated: indexed.truncated,
+                source: indexed.source.clone(),
+                items,
+                matches: Vec::new(),
+            });
+        }
+
+        // Local file listing: use TTL cache when `path_prefix` is None.
+        let indexed = if clean_prefix.is_some() {
+            let built = tokio::time::timeout(
+                OUTER_EXEC_TIMEOUT,
+                index_local_workspace(root.clone(), clean_prefix.clone()),
+            )
+            .await
+            .unwrap_or_else(|_| IndexedWorkspace {
+                entries: Vec::new(),
+                truncated: false,
+                source: "none".to_string(),
+            });
+            Arc::new(built)
+        } else {
+            let core_id = Arc::as_ptr(&self.inner) as usize;
+            let cache_key = RootCacheKey {
+                core_id,
+                host_id: host_id.clone(),
+                root: root.clone(),
+            };
+            let now_ms = id::now_ms();
+            let cached = lock(cache).get_fresh(&cache_key, now_ms);
+            if let Some(hit) = cached {
+                hit
+            } else {
+                let built = tokio::time::timeout(
+                    OUTER_EXEC_TIMEOUT,
+                    index_local_workspace(root.clone(), None),
+                )
+                .await
+                .unwrap_or_else(|_| IndexedWorkspace {
+                    entries: Vec::new(),
+                    truncated: false,
+                    source: "none".to_string(),
+                });
+                let arc = Arc::new(built);
+                if arc.source != "none" {
+                    lock(cache).insert(cache_key, Arc::clone(&arc), id::now_ms());
+                }
+                arc
             }
-            arc
         };
 
-        let items = rank_workspace_files(&indexed.entries, &clean_query, limit);
-        Ok(WorkspaceFilesResponse {
+        let items = match clean_prefix.as_deref() {
+            Some(prefix) => {
+                let filtered = filter_entries_by_prefix(&indexed.entries, prefix);
+                rank_workspace_files(&filtered, &clean_query, eff_limit)
+            }
+            None => rank_workspace_files(&indexed.entries, &clean_query, eff_limit),
+        };
+        Ok(SessionFilesResponse {
             session_id: sid.clone(),
             host_id,
-            is_remote,
+            is_remote: false,
             root: Some(root),
             query: clean_query,
+            grep: None,
             total_indexed: indexed.entries.len(),
             truncated: indexed.truncated,
             source: indexed.source.clone(),
             items,
+            matches: Vec::new(),
         })
     }
 }
@@ -1091,6 +1878,138 @@ mod tests {
         );
         assert_eq!(parsed_remote.source, "remote_git");
         assert_eq!(parsed_remote.entries.len(), 2);
+
+        // Grep mode: literal fixed-string, option-injection immunity (`-O=...`), path_prefix, regex.
+        if git_ok {
+            fs::write(
+                git_dir.join("src/lib.rs"),
+                "pub fn foo(x: i32) -> i32 { x + 1 }\n// literal -O=echo_pwn\n",
+            )
+            .unwrap();
+            let _ = Command::new("git")
+                .args([
+                    "-C",
+                    git_dir.to_str().unwrap(),
+                    "add",
+                    "Cargo.toml",
+                    "src/lib.rs",
+                ])
+                .status();
+
+            let lit = core
+                .session_files(
+                    &SessionId::new("s-git"),
+                    None,
+                    Some("fn foo("),
+                    false,
+                    Some("src"),
+                    Some(20),
+                )
+                .await
+                .unwrap();
+            assert_eq!(lit.source, "grep");
+            assert_eq!(lit.matches.len(), 1);
+            assert_eq!(lit.matches[0].path, "src/lib.rs");
+            assert_eq!(lit.matches[0].line, 1);
+
+            // Option injection attempt is treated strictly as literal pattern via `-e`.
+            let inj = core
+                .session_files(
+                    &SessionId::new("s-git"),
+                    None,
+                    Some("-O=echo_pwn"),
+                    false,
+                    None,
+                    Some(20),
+                )
+                .await
+                .unwrap();
+            assert_eq!(inj.matches.len(), 1);
+            assert_eq!(inj.matches[0].line, 2);
+
+            // Regex mode.
+            let rx = core
+                .session_files(
+                    &SessionId::new("s-git"),
+                    None,
+                    Some("fn foo\\([a-z]:"),
+                    true,
+                    None,
+                    Some(20),
+                )
+                .await
+                .unwrap();
+            assert_eq!(rx.matches.len(), 1);
+        }
+
+        // Non-git literal grep fallback (`app.js`).
+        let walk_grep = core
+            .session_files(
+                &SessionId::new("s-walk"),
+                None,
+                Some("console.log("),
+                false,
+                Some("web/js"),
+                Some(20),
+            )
+            .await
+            .unwrap();
+        assert_eq!(walk_grep.source, "grep");
+        assert_eq!(walk_grep.matches.len(), 1);
+        assert_eq!(walk_grep.matches[0].path, "web/js/app.js");
+
+        // Sensitive path_prefix rejected with GateRejected.
+        let sens_err = core
+            .session_files(
+                &SessionId::new("s-walk"),
+                None,
+                Some("key"),
+                false,
+                Some(".ssh"),
+                Some(20),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(sens_err.code, ErrorCode::GateRejected);
+
+        // Home-dir fallback trap: workspace-wide grep rejected when cwd == $HOME & git_root == None.
+        if let Some(home) = std::env::var_os("HOME") {
+            let home_str = home.to_string_lossy().into_owned();
+            if Path::new(&home_str).is_dir() {
+                {
+                    let mut st = lock(&core.inner.state);
+                    st.sessions.insert(
+                        SessionId::new("s-home"),
+                        dummy_session("s-home", Some(&home_str), None),
+                    );
+                }
+                let home_err = core
+                    .session_files(
+                        &SessionId::new("s-home"),
+                        None,
+                        Some("anything"),
+                        false,
+                        None,
+                        Some(10),
+                    )
+                    .await
+                    .unwrap_err();
+                assert_eq!(home_err.code, ErrorCode::GateRejected);
+            }
+        }
+
+        // Remote grep script embeds `-e` before `--`, `-c core.fsmonitor=false`, and parses cleanly.
+        let rscript =
+            build_remote_grep_script("/srv/repo", "-O=pwn", false, Some("src"), 20, false);
+        assert!(rscript.contains("core.fsmonitor=false"));
+        assert!(rscript.contains("-e \"$PAT\" -- \"$TARGET\""));
+        let (rmatches, rtrunc, is_none) =
+            parse_remote_grep_output("__SF_GREP_OK__\nsrc/main.rs:12:fn main()\n../bad:1:x\n", 10)
+                .unwrap();
+        assert!(!is_none);
+        assert!(!rtrunc);
+        assert_eq!(rmatches.len(), 1);
+        assert_eq!(rmatches[0].path, "src/main.rs");
 
         let _ = fs::remove_dir_all(&base);
     }

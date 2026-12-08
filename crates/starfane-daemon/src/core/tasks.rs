@@ -26,12 +26,15 @@ pub(crate) fn role_name(stage: StageKind) -> &'static str {
     }
 }
 
-pub(crate) fn pointer(pipeline: &PipelineId, stage: StageKind) -> String {
-    format!(
-        "starfane: 你是 {} 的 {}（{}）。请先调用 starfane 的 read_inbox 工具获取任务与上下文。",
-        util::short_id(pipeline.as_str()),
-        role_name(stage),
-        stage.as_str()
+pub(crate) fn pointer(pipeline: &PipelineId, stage: StageKind, goal: &str) -> String {
+    super::delivery::format_wake_pointer(
+        goal,
+        &format!(
+            "你是 {} 的 {}（{}），请先调用 read_inbox 获取任务与上下文",
+            util::short_id(pipeline.as_str()),
+            role_name(stage),
+            stage.as_str()
+        ),
     )
 }
 

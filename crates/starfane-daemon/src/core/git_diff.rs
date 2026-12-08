@@ -12,11 +12,11 @@
 
 use super::{lock, strip_host_colon_prefix, Core};
 use crate::config::NodeKindConfig;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use starfane_proto::*;
 use starfane_tmux::{ExecTransport, SshExec, REMOTE_SHELL_ENV_BOOTSTRAP};
 use std::collections::{BTreeMap, HashSet};
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
@@ -41,12 +41,14 @@ const MAX_LINE_BYTES: usize = 4_096;
 /// Hard timeout per local git command.
 const LOCAL_GIT_TIMEOUT: Duration = Duration::from_secs(5);
 /// Hard timeout for single-round-trip remote SSH git diff collection.
-const REMOTE_GIT_TIMEOUT: Duration = Duration::from_secs(6);
+pub(crate) const REMOTE_GIT_TIMEOUT: Duration = Duration::from_secs(6);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GitDiffQuery {
     pub file: Option<String>,
     pub context: usize,
+    pub stat_only: bool,
+    pub exclude_secrets: bool,
 }
 
 impl Default for GitDiffQuery {
@@ -54,71 +56,148 @@ impl Default for GitDiffQuery {
         Self {
             file: None,
             context: DEFAULT_DIFF_CONTEXT,
+            stat_only: false,
+            exclude_secrets: false,
         }
     }
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct GitDiffSummary {
-    pub files_changed: usize,
-    pub insertions: usize,
-    pub deletions: usize,
+pub type GitDiffSummary = SessionGitDiffSummary;
+pub type GitDiffLine = SessionGitDiffLine;
+pub type GitDiffHunk = SessionGitDiffHunk;
+pub type GitDiffFile = SessionGitDiffFile;
+pub type GitDiffResponse = SessionGitDiffResponse;
+
+pub fn not_git_repo_response(
+    session_id: impl Into<String>,
+    host_id: impl Into<String>,
+) -> SessionGitDiffResponse {
+    SessionGitDiffResponse {
+        session_id: session_id.into(),
+        host_id: host_id.into(),
+        is_git_repo: false,
+        repo_root: None,
+        branch: None,
+        summary: SessionGitDiffSummary::default(),
+        files: Vec::new(),
+        truncated: false,
+    }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct GitDiffLine {
-    /// `"ctx"`, `"add"`, or `"del"`.
-    pub kind: String,
-    pub old_lineno: Option<u32>,
-    pub new_lineno: Option<u32>,
-    pub content: String,
+/// Returns true for untracked/diff paths that likely contain `.env*` secrets or key material
+/// and must be excluded from handoff diff attachments (`#466 B.10`).
+pub fn is_secret_untracked_path(rel_path: &str) -> bool {
+    if super::local_files::is_sensitive_rel_str(rel_path) {
+        return true;
+    }
+    let clean = rel_path.trim();
+    let name = clean
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(clean)
+        .to_ascii_lowercase();
+    if name.starts_with(".env") {
+        return true;
+    }
+    if name.ends_with(".pem")
+        || name.ends_with(".key")
+        || name.ends_with(".p12")
+        || name.ends_with(".pfx")
+        || name.starts_with("id_rsa")
+        || name.starts_with("id_ed25519")
+        || name.starts_with("id_ecdsa")
+        || name.starts_with("credentials")
+        || name.starts_with("secrets.")
+        || matches!(
+            name.as_str(),
+            ".pypirc" | ".npmrc" | ".netrc" | ".git-credentials"
+        )
+    {
+        return true;
+    }
+    false
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct GitDiffHunk {
-    pub header: String,
-    pub old_start: u32,
-    pub new_start: u32,
-    pub lines: Vec<GitDiffLine>,
-}
+/// Build a bounded `HandoffDiffAttachment` (`<= 16 KiB`) from a `SessionGitDiffResponse`,
+/// excluding any `.env*` or secret paths.
+pub fn build_handoff_diff_attachment(
+    resp: &SessionGitDiffResponse,
+    max_bytes: usize,
+) -> HandoffDiffAttachment {
+    if !resp.is_git_repo || resp.files.is_empty() {
+        return HandoffDiffAttachment::default();
+    }
+    let patch_cap = max_bytes.min(16 * 1024);
+    let mut stat_buf = format!(
+        "{} file(s) changed (+{}/-{})\n",
+        resp.summary.files_changed, resp.summary.insertions, resp.summary.deletions
+    );
+    let mut patch_buf = String::new();
+    let mut skipped_secret = false;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct GitDiffFile {
-    pub path: String,
-    pub old_path: Option<String>,
-    /// `"modified" | "added" | "deleted" | "renamed" | "copied" | "untracked"`
-    pub status: String,
-    pub insertions: usize,
-    pub deletions: usize,
-    pub binary: bool,
-    pub truncated: bool,
-    pub hunks: Vec<GitDiffHunk>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct GitDiffResponse {
-    pub session_id: String,
-    pub host_id: String,
-    pub is_git_repo: bool,
-    pub repo_root: Option<String>,
-    pub branch: Option<String>,
-    pub summary: GitDiffSummary,
-    pub files: Vec<GitDiffFile>,
-    pub truncated: bool,
-}
-
-impl GitDiffResponse {
-    pub fn not_git_repo(session_id: impl Into<String>, host_id: impl Into<String>) -> Self {
-        Self {
-            session_id: session_id.into(),
-            host_id: host_id.into(),
-            is_git_repo: false,
-            repo_root: None,
-            branch: None,
-            summary: GitDiffSummary::default(),
-            files: Vec::new(),
-            truncated: false,
+    for f in &resp.files {
+        let is_secret = is_secret_untracked_path(&f.path);
+        let tag = match f.status.as_str() {
+            "added" => "A",
+            "deleted" => "D",
+            "renamed" => "R",
+            "copied" => "C",
+            "untracked" => "?",
+            _ => "M",
+        };
+        stat_buf.push_str(&format!(
+            "{tag} {} (+{}/-{})\n",
+            f.path, f.insertions, f.deletions
+        ));
+        if is_secret {
+            skipped_secret = true;
+            continue;
         }
+        if f.hunks.is_empty() {
+            continue;
+        }
+        if patch_buf.len() < patch_cap {
+            if f.status == "added" || f.status == "untracked" {
+                patch_buf.push_str(&format!("--- /dev/null\n+++ b/{}\n", f.path));
+            } else if f.status == "deleted" {
+                patch_buf.push_str(&format!("--- a/{}\n+++ /dev/null\n", f.path));
+            } else {
+                let old_p = f.old_path.as_deref().unwrap_or(&f.path);
+                patch_buf.push_str(&format!("--- a/{old_p}\n+++ b/{}\n", f.path));
+            }
+            for h in &f.hunks {
+                if patch_buf.len() >= patch_cap {
+                    break;
+                }
+                patch_buf.push_str(&h.header);
+                patch_buf.push('\n');
+                for ln in &h.lines {
+                    if patch_buf.len() >= patch_cap {
+                        break;
+                    }
+                    let prefix = match ln.kind.as_str() {
+                        "add" => '+',
+                        "del" => '-',
+                        _ => ' ',
+                    };
+                    patch_buf.push(prefix);
+                    patch_buf.push_str(&ln.content);
+                    patch_buf.push('\n');
+                }
+            }
+        }
+    }
+
+    if skipped_secret {
+        stat_buf.push_str("[secret/.env* file previews omitted]\n");
+    }
+
+    let (stat_capped, stat_trunc) = truncate_utf8_bytes(stat_buf.trim_end(), 4096);
+    let (patch_capped, patch_trunc) = truncate_utf8_bytes(patch_buf.trim_end(), patch_cap);
+    HandoffDiffAttachment {
+        stat: (!stat_capped.is_empty()).then(|| stat_capped.to_string()),
+        patch: (!patch_capped.is_empty()).then(|| patch_capped.to_string()),
+        truncated: resp.truncated || stat_trunc || patch_trunc,
     }
 }
 
@@ -128,6 +207,8 @@ pub(crate) struct UntrackedSample {
     pub bytes: Vec<u8>,
     pub total_size: u64,
     pub skipped_over_budget: bool,
+    #[allow(dead_code)]
+    pub stat_only_lines: Option<usize>,
 }
 
 #[derive(Debug, Clone)]
@@ -137,8 +218,18 @@ pub(crate) struct RawGitSnapshot {
     pub porcelain_status: String,
     pub diff_text: String,
     pub diff_truncated: bool,
+    pub numstat_records: Vec<NumstatEntry>,
     pub untracked: Vec<UntrackedSample>,
     pub untracked_list_truncated: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct NumstatEntry {
+    pub path: String,
+    pub old_path: Option<String>,
+    pub insertions: usize,
+    pub deletions: usize,
+    pub binary: bool,
 }
 
 /// Truncate `s` to at most `max_bytes` UTF-8 bytes without splitting multi-byte codepoints.
@@ -324,7 +415,7 @@ pub(crate) fn build_ssh_exec_for_host(
     Ok((exec, ssh_target))
 }
 
-fn is_allowed_local_workspace_dir(canon_dir: &Path, session: &SessionRecord) -> bool {
+pub(super) fn is_allowed_local_workspace_dir(canon_dir: &Path, session: &SessionRecord) -> bool {
     if canon_dir == Path::new("/") {
         return false;
     }
@@ -365,31 +456,61 @@ fn is_allowed_local_workspace_dir(canon_dir: &Path, session: &SessionRecord) -> 
     roots.iter().any(|r| canon_dir.starts_with(r))
 }
 
-struct CappedCmdOut {
-    stdout: Vec<u8>,
-    exit_code: Option<i32>,
-    truncated: bool,
+pub(super) struct CappedCmdOut {
+    pub(super) stdout: Vec<u8>,
+    pub(super) exit_code: Option<i32>,
+    pub(super) truncated: bool,
 }
 
-fn run_local_git_capped(
+pub(super) fn run_local_git_capped(
     dir: &Path,
     args: &[&str],
     max_stdout: usize,
     timeout: Duration,
 ) -> Result<CappedCmdOut, String> {
-    let mut child = Command::new("git")
-        .arg("--no-optional-locks")
+    run_local_git_with_env_and_stdin(dir, args, &[], None, max_stdout, timeout)
+}
+
+pub(super) fn run_local_git_with_env_and_stdin(
+    dir: &Path,
+    args: &[&str],
+    envs: &[(&str, &str)],
+    stdin_bytes: Option<&[u8]>,
+    max_stdout: usize,
+    timeout: Duration,
+) -> Result<CappedCmdOut, String> {
+    let mut cmd = Command::new("git");
+    cmd.arg("--no-optional-locks")
+        .arg("-c")
+        .arg("core.fsmonitor=false")
         .arg("-c")
         .arg("core.quotePath=false")
         .arg("-C")
         .arg(dir)
         .args(args)
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .stdin(Stdio::null())
+        .env("GIT_TERMINAL_PROMPT", "0");
+    for (k, v) in envs {
+        cmd.env(k, v);
+    }
+    let mut child = cmd
+        .stdin(if stdin_bytes.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| format!("spawn git: {e}"))?;
+
+    if let Some(input) = stdin_bytes {
+        if let Some(mut stdin_pipe) = child.stdin.take() {
+            let owned = input.to_vec();
+            std::thread::spawn(move || {
+                let _ = stdin_pipe.write_all(&owned);
+            });
+        }
+    }
 
     let mut stdout_pipe = child.stdout.take().ok_or("missing git stdout pipe")?;
     let stderr_pipe = child.stderr.take().ok_or("missing git stderr pipe")?;
@@ -463,11 +584,73 @@ fn run_local_git_capped(
     })
 }
 
+fn parse_numstat_z(raw: &[u8]) -> Vec<NumstatEntry> {
+    let parts: Vec<&[u8]> = raw.split(|&b| b == 0).collect();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < parts.len() {
+        let p = parts[i];
+        if p.is_empty() {
+            i += 1;
+            continue;
+        }
+        let line = String::from_utf8_lossy(p);
+        let mut fields = line.splitn(3, '\t');
+        let Some(ins_s) = fields.next() else {
+            i += 1;
+            continue;
+        };
+        let Some(del_s) = fields.next() else {
+            i += 1;
+            continue;
+        };
+        let Some(path_s) = fields.next() else {
+            i += 1;
+            continue;
+        };
+        let binary = ins_s == "-" || del_s == "-";
+        let insertions = ins_s.parse::<usize>().unwrap_or(0);
+        let deletions = del_s.parse::<usize>().unwrap_or(0);
+        if path_s.is_empty() {
+            let old_p = parts
+                .get(i + 1)
+                .map(|b| String::from_utf8_lossy(b).into_owned())
+                .filter(|s| !s.is_empty());
+            let new_p = parts
+                .get(i + 2)
+                .map(|b| String::from_utf8_lossy(b).into_owned())
+                .unwrap_or_default();
+            if !new_p.is_empty() {
+                out.push(NumstatEntry {
+                    path: new_p,
+                    old_path: old_p,
+                    insertions,
+                    deletions,
+                    binary,
+                });
+            }
+            i += 3;
+        } else {
+            out.push(NumstatEntry {
+                path: path_s.to_string(),
+                old_path: None,
+                insertions,
+                deletions,
+                binary,
+            });
+            i += 1;
+        }
+    }
+    out
+}
+
 fn collect_local_git_snapshot(
     session: &SessionRecord,
     workdir: &str,
     file_filter: Option<&str>,
     context: usize,
+    stat_only: bool,
+    exclude_secrets: bool,
 ) -> Result<Option<RawGitSnapshot>, ApiError> {
     let candidate = Path::new(workdir);
     if !candidate.exists() || !candidate.is_dir() {
@@ -565,7 +748,49 @@ fn collect_local_git_snapshot(
     .is_ok_and(|o| o.exit_code == Some(0));
 
     let unified_arg = format!("--unified={context}");
-    let (diff_text, diff_truncated) = if head_exists {
+    let (diff_text, diff_truncated, numstat_records) = if stat_only {
+        if head_exists {
+            let mut ns_args = vec!["diff", "HEAD", "--numstat", "-z"];
+            if let Some(f) = file_filter {
+                ns_args.push("--");
+                ns_args.push(f);
+            }
+            let d = run_local_git_capped(
+                &canon_repo,
+                &ns_args,
+                MAX_DIFF_STDOUT_BYTES,
+                LOCAL_GIT_TIMEOUT,
+            )
+            .map_err(ApiError::internal)?;
+            (String::new(), d.truncated, parse_numstat_z(&d.stdout))
+        } else {
+            let mut cached_args = vec!["diff", "--cached", "--numstat", "-z"];
+            let mut wt_args = vec!["diff", "--numstat", "-z"];
+            if let Some(f) = file_filter {
+                cached_args.push("--");
+                cached_args.push(f);
+                wt_args.push("--");
+                wt_args.push(f);
+            }
+            let c_out = run_local_git_capped(
+                &canon_repo,
+                &cached_args,
+                MAX_DIFF_STDOUT_BYTES / 2,
+                LOCAL_GIT_TIMEOUT,
+            )
+            .map_err(ApiError::internal)?;
+            let w_out = run_local_git_capped(
+                &canon_repo,
+                &wt_args,
+                MAX_DIFF_STDOUT_BYTES / 2,
+                LOCAL_GIT_TIMEOUT,
+            )
+            .map_err(ApiError::internal)?;
+            let mut records = parse_numstat_z(&c_out.stdout);
+            records.extend(parse_numstat_z(&w_out.stdout));
+            (String::new(), c_out.truncated || w_out.truncated, records)
+        }
+    } else if head_exists {
         let mut diff_args = vec!["diff", "HEAD", "--no-color", "--no-ext-diff", &unified_arg];
         if let Some(f) = file_filter {
             diff_args.push("--");
@@ -578,7 +803,11 @@ fn collect_local_git_snapshot(
             LOCAL_GIT_TIMEOUT,
         )
         .map_err(ApiError::internal)?;
-        (String::from_utf8_lossy(&d.stdout).into_owned(), d.truncated)
+        (
+            String::from_utf8_lossy(&d.stdout).into_owned(),
+            d.truncated,
+            Vec::new(),
+        )
     } else {
         // Unborn HEAD: combine staged (`--cached`) and unstaged working-tree diffs.
         let mut cached_args = vec![
@@ -616,7 +845,7 @@ fn collect_local_git_snapshot(
             }
             combined.push_str(&String::from_utf8_lossy(&w_out.stdout));
         }
-        (combined, c_out.truncated || w_out.truncated)
+        (combined, c_out.truncated || w_out.truncated, Vec::new())
     };
 
     let untracked_paths = extract_untracked_paths(&porcelain_status, file_filter);
@@ -632,10 +861,16 @@ fn collect_local_git_snapshot(
         let Some(clean_rel) = validate_rel_repo_path(&rel).ok().flatten() else {
             continue;
         };
+        if exclude_secrets && is_secret_untracked_path(&clean_rel) {
+            continue;
+        }
         let full = canon_repo.join(&clean_rel);
         let Ok(sym_meta) = std::fs::symlink_metadata(&full) else {
             continue;
         };
+        if sym_meta.file_type().is_symlink() || !sym_meta.is_file() {
+            continue;
+        }
         // Reject symlinks escaping outside `canon_repo` and special files (FIFOs/sockets/dirs).
         let Ok(canon_file) = std::fs::canonicalize(&full) else {
             continue;
@@ -643,12 +878,9 @@ fn collect_local_git_snapshot(
         if !canon_file.starts_with(&canon_repo) {
             continue;
         }
-        let Ok(meta) = std::fs::metadata(&canon_file) else {
+        let Ok((f, meta)) = super::local_files::open_regular_file_nofollow(&canon_file) else {
             continue;
         };
-        if !meta.is_file() || sym_meta.file_type().is_dir() {
-            continue;
-        }
         let total_size = meta.len();
         if total_untracked_bytes >= MAX_UNTRACKED_TOTAL_BYTES {
             untracked.push(UntrackedSample {
@@ -656,22 +888,28 @@ fn collect_local_git_snapshot(
                 bytes: Vec::new(),
                 total_size,
                 skipped_over_budget: true,
+                stat_only_lines: None,
             });
             continue;
         }
         let remaining_budget = MAX_UNTRACKED_TOTAL_BYTES - total_untracked_bytes;
         let read_cap = MAX_UNTRACKED_FILE_BYTES.min(remaining_budget);
         let mut buf = Vec::new();
-        if let Ok(f) = std::fs::File::open(&canon_file) {
-            let _ = f.take((read_cap + 1) as u64).read_to_end(&mut buf);
-        }
+        let _ = f.take((read_cap + 1) as u64).read_to_end(&mut buf);
         let kept = buf.len().min(read_cap);
         total_untracked_bytes += kept;
+        let stat_only_lines = if stat_only && !is_binary_sample(&buf) {
+            let capped = &buf[..kept];
+            Some(String::from_utf8_lossy(capped).lines().count())
+        } else {
+            None
+        };
         untracked.push(UntrackedSample {
             path: clean_rel,
-            bytes: buf,
+            bytes: if stat_only { Vec::new() } else { buf },
             total_size,
             skipped_over_budget: false,
+            stat_only_lines,
         });
     }
 
@@ -681,18 +919,21 @@ fn collect_local_git_snapshot(
         porcelain_status,
         diff_text,
         diff_truncated,
+        numstat_records,
         untracked,
         untracked_list_truncated,
     }))
 }
 
-const REMOTE_GIT_DIFF_PY: &str = r#"import base64, json, os, subprocess, sys
+const REMOTE_GIT_DIFF_PY: &str = r#"import base64, json, os, stat, subprocess, sys
 
 raw_in = sys.stdin.buffer.read()
 req = json.loads(raw_in.decode("utf-8"))
 workdir = (req.get("workdir") or "").strip()
 file_filter = req.get("file")
 context = max(0, min(20, int(req.get("context") or 3)))
+stat_only = bool(req.get("stat_only"))
+exclude_secrets = bool(req.get("exclude_secrets"))
 
 MAX_DIFF = 1572864
 MAX_UNTRACKED_FILE = 16384
@@ -702,6 +943,18 @@ MAX_UNTRACKED_COUNT = 200
 def emit(obj):
     sys.stdout.buffer.write((json.dumps(obj, ensure_ascii=True) + "\n").encode("utf-8"))
     sys.exit(0)
+
+def is_secret_path(rel):
+    low = rel.replace("\\", "/").lower()
+    parts = [p for p in low.split("/") if p and p != "."]
+    if any(p in (".ssh", ".gnupg", ".aws", ".kube", ".docker", ".netrc", ".npmrc", ".git-credentials", "web.token", "starfane.toml") for p in parts):
+        return True
+    name = parts[-1] if parts else ""
+    if name.startswith(".env") or name.endswith(".pem") or name.endswith(".key") or name.endswith(".p12") or name.endswith(".pfx"):
+        return True
+    if name.startswith("id_rsa") or name.startswith("id_ed25519") or name.startswith("id_ecdsa") or name.startswith("credentials") or name.startswith("secrets.") or name == ".pypirc":
+        return True
+    return False
 
 if not workdir or "\x00" in workdir:
     emit({"ok": True, "is_git": False})
@@ -721,7 +974,7 @@ env["GIT_TERMINAL_PROMPT"] = "0"
 
 def run_git(cwd, args, cap):
     p = subprocess.Popen(
-        ["git", "--no-optional-locks", "-c", "core.quotePath=false", "-C", cwd] + args,
+        ["git", "--no-optional-locks", "-c", "core.fsmonitor=false", "-c", "core.quotePath=false", "-C", cwd] + args,
         stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
@@ -772,7 +1025,28 @@ porcelain = st_out.decode("utf-8", "replace")
 
 rc_head, _, _, _ = run_git(canon_repo, ["rev-parse", "--verify", "--quiet", "HEAD"], 256)
 u_arg = f"--unified={context}"
-if rc_head == 0:
+numstat_b64 = ""
+diff_text = ""
+d_trunc = False
+
+if stat_only:
+    if rc_head == 0:
+        ns_args = ["diff", "HEAD", "--numstat", "-z"]
+        if file_filter:
+            ns_args += ["--", file_filter]
+        _, ns_out, _, d_trunc = run_git(canon_repo, ns_args, MAX_DIFF)
+        numstat_b64 = base64.b64encode(ns_out).decode("ascii")
+    else:
+        c_args = ["diff", "--cached", "--numstat", "-z"]
+        w_args = ["diff", "--numstat", "-z"]
+        if file_filter:
+            c_args += ["--", file_filter]
+            w_args += ["--", file_filter]
+        _, c_out, _, c_trunc = run_git(canon_repo, c_args, MAX_DIFF // 2)
+        _, w_out, _, w_trunc = run_git(canon_repo, w_args, MAX_DIFF // 2)
+        numstat_b64 = base64.b64encode(c_out + w_out).decode("ascii")
+        d_trunc = c_trunc or w_trunc
+elif rc_head == 0:
     d_args = ["diff", "HEAD", "--no-color", "--no-ext-diff", u_arg]
     if file_filter:
         d_args += ["--", file_filter]
@@ -810,25 +1084,45 @@ for idx, rel in enumerate(u_paths):
         break
     if rel.startswith("/") or ".." in rel.split("/") or "\x00" in rel:
         continue
+    if exclude_secrets and is_secret_path(rel):
+        continue
     full = os.path.join(canon_repo, rel)
     try:
-        cf = os.path.realpath(full)
-        if not cf.startswith(prefix) or not os.path.isfile(cf):
+        lmeta = os.lstat(full)
+        if stat.S_ISLNK(lmeta.st_mode) or not stat.S_ISREG(lmeta.st_mode):
             continue
-        sz = int(os.path.getsize(cf))
+        cf = os.path.realpath(full)
+        if not cf.startswith(prefix):
+            continue
+        cmeta = os.lstat(cf)
+        if not stat.S_ISREG(cmeta.st_mode):
+            continue
+        sz = int(cmeta.st_size)
         if total_u >= MAX_UNTRACKED_TOTAL:
             untracked.append({"path": rel, "b64": "", "size": sz, "over_budget": True})
             continue
         cap = min(MAX_UNTRACKED_FILE, MAX_UNTRACKED_TOTAL - total_u)
-        with open(cf, "rb") as f:
-            chunk = f.read(cap + 1)
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+        fd = os.open(cf, flags)
+        try:
+            fmeta = os.fstat(fd)
+            if not stat.S_ISREG(fmeta.st_mode):
+                continue
+            chunk = os.read(fd, cap + 1)
+        finally:
+            os.close(fd)
         total_u += min(len(chunk), cap)
-        untracked.append({
-            "path": rel,
-            "b64": base64.b64encode(chunk).decode("ascii"),
-            "size": sz,
-            "over_budget": False,
-        })
+        if stat_only:
+            is_bin = b"\x00" in chunk[:8192]
+            lc = 0 if is_bin else len(chunk[:cap].decode("utf-8", "replace").splitlines())
+            untracked.append({"path": rel, "b64": "", "size": sz, "over_budget": False, "lines": lc, "bin": is_bin})
+        else:
+            untracked.append({
+                "path": rel,
+                "b64": base64.b64encode(chunk).decode("ascii"),
+                "size": sz,
+                "over_budget": False,
+            })
     except Exception:
         continue
 
@@ -840,6 +1134,7 @@ emit({
     "porcelain": porcelain,
     "diff": diff_text,
     "diff_truncated": d_trunc,
+    "numstat_b64": numstat_b64,
     "untracked": untracked,
     "untracked_list_truncated": list_trunc,
 })
@@ -865,6 +1160,8 @@ struct RemotePyGitResp {
     #[serde(default)]
     diff_truncated: bool,
     #[serde(default)]
+    numstat_b64: String,
+    #[serde(default)]
     untracked: Vec<RemotePyUntracked>,
     #[serde(default)]
     untracked_list_truncated: bool,
@@ -879,6 +1176,10 @@ struct RemotePyUntracked {
     size: u64,
     #[serde(default)]
     over_budget: bool,
+    #[serde(default)]
+    lines: Option<usize>,
+    #[serde(default)]
+    bin: bool,
 }
 
 pub(crate) fn decode_base64_std(input: &str) -> Option<Vec<u8>> {
@@ -920,11 +1221,17 @@ fn build_posix_sh_fallback_script(
     workdir: &str,
     file_filter: Option<&str>,
     context: usize,
+    stat_only: bool,
 ) -> String {
     let wd_q = shell_single_quote(workdir);
     let pathspec = match file_filter {
         Some(f) => format!(" -- {}", shell_single_quote(f)),
         None => String::new(),
+    };
+    let diff_flags = if stat_only {
+        "--numstat".to_string()
+    } else {
+        format!("--no-color --no-ext-diff --unified={context}")
     };
     format!(
         concat!(
@@ -932,27 +1239,56 @@ fn build_posix_sh_fallback_script(
             "_wd={wd_q}\n",
             "case \"$_wd\" in '~/'*) _wd=\"$HOME/${{_wd#~/}}\" ;; '~') _wd=\"$HOME\" ;; esac\n",
             "if [ ! -d \"$_wd\" ]; then printf '__SF_NOT_GIT__\\n'; exit 0; fi\n",
-            "_top=$(git --no-optional-locks -C \"$_wd\" rev-parse --show-toplevel 2>/dev/null) || {{ printf '__SF_NOT_GIT__\\n'; exit 0; }}\n",
+            "_top=$(git -c core.fsmonitor=false --no-optional-locks -C \"$_wd\" rev-parse --show-toplevel 2>/dev/null) || {{ printf '__SF_NOT_GIT__\\n'; exit 0; }}\n",
             "if [ -z \"$_top\" ] || [ \"$_top\" = '/' ]; then printf '__SF_NOT_GIT__\\n'; exit 0; fi\n",
-            "_br=$(git --no-optional-locks -C \"$_top\" symbolic-ref --quiet --short HEAD 2>/dev/null || git --no-optional-locks -C \"$_top\" rev-parse --short HEAD 2>/dev/null || printf 'HEAD')\n",
+            "_br=$(git -c core.fsmonitor=false --no-optional-locks -C \"$_top\" symbolic-ref --quiet --short HEAD 2>/dev/null || git -c core.fsmonitor=false --no-optional-locks -C \"$_top\" rev-parse --short HEAD 2>/dev/null || printf 'HEAD')\n",
             "printf '__SF_ROOT__\\t%s\\n__SF_BRANCH__\\t%s\\n__SF_STATUS_BEGIN__\\n' \"$_top\" \"$_br\"\n",
-            "git --no-optional-locks -c core.quotePath=false -C \"$_top\" status --porcelain=v1 -uall{pathspec} 2>/dev/null | head -c 524288\n",
+            "git -c core.fsmonitor=false --no-optional-locks -c core.quotePath=false -C \"$_top\" status --porcelain=v1 -uall{pathspec} 2>/dev/null | head -c 524288\n",
             "printf '\\n__SF_DIFF_BEGIN__\\n'\n",
-            "if git --no-optional-locks -C \"$_top\" rev-parse --verify --quiet HEAD >/dev/null 2>&1; then\n",
-            "  git --no-optional-locks -c core.quotePath=false -C \"$_top\" diff HEAD --no-color --no-ext-diff --unified={context}{pathspec} 2>/dev/null | head -c 1572864\n",
+            "if git -c core.fsmonitor=false --no-optional-locks -C \"$_top\" rev-parse --verify --quiet HEAD >/dev/null 2>&1; then\n",
+            "  git -c core.fsmonitor=false --no-optional-locks -c core.quotePath=false -C \"$_top\" diff HEAD {diff_flags}{pathspec} 2>/dev/null | head -c 1572864\n",
             "else\n",
-            "  git --no-optional-locks -c core.quotePath=false -C \"$_top\" diff --cached --no-color --no-ext-diff --unified={context}{pathspec} 2>/dev/null | head -c 786432\n",
-            "  git --no-optional-locks -c core.quotePath=false -C \"$_top\" diff --no-color --no-ext-diff --unified={context}{pathspec} 2>/dev/null | head -c 786432\n",
+            "  git -c core.fsmonitor=false --no-optional-locks -c core.quotePath=false -C \"$_top\" diff --cached {diff_flags}{pathspec} 2>/dev/null | head -c 786432\n",
+            "  git -c core.fsmonitor=false --no-optional-locks -c core.quotePath=false -C \"$_top\" diff {diff_flags}{pathspec} 2>/dev/null | head -c 786432\n",
             "fi\n",
             "printf '\\n__SF_END__\\n'\n",
         ),
         wd_q = wd_q,
         pathspec = pathspec,
-        context = context,
+        diff_flags = diff_flags,
     )
 }
 
-fn parse_posix_sh_fallback_output(stdout: &str) -> Option<RawGitSnapshot> {
+fn parse_posix_numstat_lines(raw: &str) -> Vec<NumstatEntry> {
+    let mut out = Vec::new();
+    for line in raw.lines() {
+        let mut fields = line.splitn(3, '\t');
+        let (Some(ins_s), Some(del_s), Some(path_s)) =
+            (fields.next(), fields.next(), fields.next())
+        else {
+            continue;
+        };
+        let clean = unquote_git_path(path_s.trim());
+        if clean.is_empty() {
+            continue;
+        }
+        let binary = ins_s == "-" || del_s == "-";
+        out.push(NumstatEntry {
+            path: clean,
+            old_path: None,
+            insertions: ins_s.parse::<usize>().unwrap_or(0),
+            deletions: del_s.parse::<usize>().unwrap_or(0),
+            binary,
+        });
+    }
+    out
+}
+
+fn parse_posix_sh_fallback_output(
+    stdout: &str,
+    stat_only: bool,
+    exclude_secrets: bool,
+) -> Option<RawGitSnapshot> {
     if stdout.contains("__SF_NOT_GIT__") {
         return None;
     }
@@ -982,15 +1318,22 @@ fn parse_posix_sh_fallback_output(stdout: &str) -> Option<RawGitSnapshot> {
         .rfind("__SF_END__")
         .map(|i| d_start + i)
         .unwrap_or(stdout.len());
-    let diff_text = stdout[d_start..d_end].trim_end_matches('\n').to_string();
+    let raw_diff = stdout[d_start..d_end].trim_end_matches('\n');
+    let (diff_text, numstat_records) = if stat_only {
+        (String::new(), parse_posix_numstat_lines(raw_diff))
+    } else {
+        (raw_diff.to_string(), Vec::new())
+    };
     let untracked = extract_untracked_paths(&porcelain_status, None)
         .into_iter()
+        .filter(|p| !(exclude_secrets && is_secret_untracked_path(p)))
         .take(MAX_UNTRACKED_FILES)
         .map(|path| UntrackedSample {
             path,
             bytes: Vec::new(),
             total_size: 1,
             skipped_over_budget: true,
+            stat_only_lines: None,
         })
         .collect();
     Some(RawGitSnapshot {
@@ -999,29 +1342,31 @@ fn parse_posix_sh_fallback_output(stdout: &str) -> Option<RawGitSnapshot> {
         porcelain_status,
         diff_text,
         diff_truncated: d_end.saturating_sub(d_start) >= MAX_DIFF_STDOUT_BYTES,
+        numstat_records,
         untracked,
         untracked_list_truncated: false,
     })
 }
 
-async fn collect_remote_git_snapshot(
-    core: &Core,
-    host_id: &str,
+pub(crate) fn build_remote_git_diff_script(
     workdir: &str,
     file_filter: Option<&str>,
     context: usize,
-) -> Result<Option<RawGitSnapshot>, ApiError> {
-    let (remote_exec, _) = build_remote_exec_for_host(core, host_id, REMOTE_GIT_TIMEOUT)?;
+    stat_only: bool,
+    exclude_secrets: bool,
+) -> String {
     let req_json = serde_json::json!({
         "workdir": workdir,
         "file": file_filter,
         "context": context,
+        "stat_only": stat_only,
+        "exclude_secrets": exclude_secrets,
     });
     let req_str = serde_json::to_string(&req_json).unwrap_or_else(|_| "{}".to_string());
     let req_q = shell_single_quote(&req_str);
     let py_q = shell_single_quote(REMOTE_GIT_DIFF_PY);
-    let sh_fallback = build_posix_sh_fallback_script(workdir, file_filter, context);
-    let script = format!(
+    let sh_fallback = build_posix_sh_fallback_script(workdir, file_filter, context, stat_only);
+    format!(
         concat!(
             "{bootstrap}\n",
             "if command -v python3 >/dev/null 2>&1; then\n",
@@ -1036,28 +1381,15 @@ async fn collect_remote_git_snapshot(
         req_q = req_q,
         py_q = py_q,
         sh_fallback = sh_fallback,
-    );
+    )
+}
 
-    let out = tokio::task::spawn_blocking(move || {
-        remote_exec.run_shell_bytes(&script, None, REMOTE_GIT_TIMEOUT)
-    })
-    .await
-    .map_err(|e| ApiError::internal(format!("ssh git-diff join: {e}")))?
-    .map_err(|e| {
-        ApiError::new(
-            ErrorCode::Unavailable,
-            format!("ssh {host_id} git-diff failed: {e}"),
-        )
-    })?;
-
-    if out.exit_code == Some(255) {
-        return Err(ApiError::new(
-            ErrorCode::Unavailable,
-            format!("ssh {host_id} connection failed: {}", out.stderr.trim()),
-        ));
-    }
-
-    let stdout_str = String::from_utf8_lossy(&out.stdout);
+pub(crate) fn parse_remote_git_diff_output(
+    stdout: &[u8],
+    stat_only: bool,
+    exclude_secrets: bool,
+) -> Result<Option<RawGitSnapshot>, ApiError> {
+    let stdout_str = String::from_utf8_lossy(stdout);
     let trimmed = stdout_str.trim();
     if trimmed.starts_with('{') {
         let parsed: RemotePyGitResp = serde_json::from_str(trimmed)
@@ -1073,14 +1405,27 @@ async fn collect_remote_git_snapshot(
         if !parsed.is_git {
             return Ok(None);
         }
+        let numstat_records = if !parsed.numstat_b64.is_empty() {
+            decode_base64_std(&parsed.numstat_b64)
+                .map(|b| parse_numstat_z(&b))
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
         let untracked = parsed
             .untracked
             .into_iter()
+            .filter(|u| !(exclude_secrets && is_secret_untracked_path(&u.path)))
             .map(|u| UntrackedSample {
                 path: u.path,
-                bytes: decode_base64_std(&u.b64).unwrap_or_default(),
+                bytes: if stat_only {
+                    Vec::new()
+                } else {
+                    decode_base64_std(&u.b64).unwrap_or_default()
+                },
                 total_size: u.size,
                 skipped_over_budget: u.over_budget,
+                stat_only_lines: if stat_only && !u.bin { u.lines } else { None },
             })
             .collect();
         return Ok(Some(RawGitSnapshot {
@@ -1089,12 +1434,17 @@ async fn collect_remote_git_snapshot(
             porcelain_status: parsed.porcelain,
             diff_text: parsed.diff,
             diff_truncated: parsed.diff_truncated,
+            numstat_records,
             untracked,
             untracked_list_truncated: parsed.untracked_list_truncated,
         }));
     }
 
-    Ok(parse_posix_sh_fallback_output(&stdout_str))
+    Ok(parse_posix_sh_fallback_output(
+        &stdout_str,
+        stat_only,
+        exclude_secrets,
+    ))
 }
 
 /// Extract untracked (`?? <path>`) relative paths from `git status --porcelain=v1 -uall`.
@@ -1490,6 +1840,18 @@ fn is_binary_sample(bytes: &[u8]) -> bool {
 
 /// Convert an `UntrackedSample` into a `GitDiffFile` with bounded preview lines.
 pub(crate) fn build_untracked_diff_file(sample: UntrackedSample) -> GitDiffFile {
+    if let Some(lc) = sample.stat_only_lines {
+        return GitDiffFile {
+            path: sample.path,
+            old_path: None,
+            status: "untracked".to_string(),
+            insertions: lc,
+            deletions: 0,
+            binary: false,
+            truncated: sample.total_size > MAX_UNTRACKED_FILE_BYTES as u64,
+            hunks: Vec::new(),
+        };
+    }
     if sample.skipped_over_budget {
         return GitDiffFile {
             path: sample.path,
@@ -1582,9 +1944,26 @@ pub(crate) fn assemble_git_diff_response(
     session_id: String,
     host_id: String,
     raw: RawGitSnapshot,
-) -> GitDiffResponse {
+    stat_only: bool,
+) -> SessionGitDiffResponse {
     let tracked_status = parse_porcelain_tracked_status(&raw.porcelain_status);
-    let parsed_files = parse_unified_diff(&raw.diff_text);
+    let parsed_files: Vec<GitDiffFile> = if stat_only && !raw.numstat_records.is_empty() {
+        raw.numstat_records
+            .into_iter()
+            .map(|ns| GitDiffFile {
+                path: ns.path,
+                old_path: ns.old_path,
+                status: "modified".to_string(),
+                insertions: ns.insertions,
+                deletions: ns.deletions,
+                binary: ns.binary,
+                truncated: false,
+                hunks: Vec::new(),
+            })
+            .collect()
+    } else {
+        parse_unified_diff(&raw.diff_text)
+    };
 
     // Deduplicate/merge files (e.g. unborn HEAD where `--cached` + worktree diff both touch a file).
     let mut by_path: BTreeMap<String, GitDiffFile> = BTreeMap::new();
@@ -1598,12 +1977,17 @@ pub(crate) fn assemble_git_diff_response(
                 f.old_path = op.clone();
             }
         }
+        if stat_only {
+            f.hunks.clear();
+        }
         if let Some(existing) = by_path.get_mut(&f.path) {
             existing.insertions += f.insertions;
             existing.deletions += f.deletions;
             existing.binary |= f.binary;
             existing.truncated |= f.truncated;
-            existing.hunks.extend(f.hunks);
+            if !stat_only {
+                existing.hunks.extend(f.hunks);
+            }
         } else {
             order.push(f.path.clone());
             by_path.insert(f.path.clone(), f);
@@ -1638,7 +2022,11 @@ pub(crate) fn assemble_git_diff_response(
 
     for sample in raw.untracked {
         if seen_paths.insert(sample.path.clone()) {
-            files.push(build_untracked_diff_file(sample));
+            let mut uf = build_untracked_diff_file(sample);
+            if stat_only {
+                uf.hunks.clear();
+            }
+            files.push(uf);
         }
     }
 
@@ -1654,7 +2042,7 @@ pub(crate) fn assemble_git_diff_response(
         any_file_truncated |= f.truncated;
     }
 
-    GitDiffResponse {
+    SessionGitDiffResponse {
         session_id,
         host_id,
         is_git_repo: true,
@@ -1667,17 +2055,25 @@ pub(crate) fn assemble_git_diff_response(
 }
 
 impl Core {
-    /// Inspect working-tree + staged + untracked Git diff for `session_id` (local or SSH remote).
+    /// Inspect working-tree + staged + untracked Git diff for `session_id` (local, SSH, Bridge, or Peer).
     pub async fn session_git_diff(
         &self,
         session_id: &SessionId,
         query: GitDiffQuery,
-    ) -> Result<GitDiffResponse, ApiError> {
+    ) -> Result<SessionGitDiffResponse, ApiError> {
         let context = query.context.min(MAX_DIFF_CONTEXT);
         let file_filter = match query.file.as_deref() {
             Some(raw) => validate_rel_repo_path(raw)?,
             None => None,
         };
+        if let Some(ref f) = file_filter {
+            if super::local_files::is_sensitive_rel_str(f) {
+                return Err(ApiError::new(
+                    ErrorCode::GateRejected,
+                    "access to sensitive credential or config path is denied",
+                ));
+            }
+        }
 
         let session = {
             let st = lock(&self.inner.state);
@@ -1700,35 +2096,57 @@ impl Core {
             });
 
         let Some(workdir_raw) = raw_workdir else {
-            return Ok(GitDiffResponse::not_git_repo(session_id.as_str(), &host_id));
+            return Ok(not_git_repo_response(session_id.as_str(), &host_id));
         };
         let workdir = strip_host_colon_prefix(workdir_raw, &host_id).to_string();
         if workdir.is_empty() || workdir.contains('\0') {
-            return Ok(GitDiffResponse::not_git_repo(session_id.as_str(), &host_id));
+            return Ok(not_git_repo_response(session_id.as_str(), &host_id));
         }
 
-        let snapshot_opt = if session.is_local_host() {
-            let sess_clone = session.clone();
-            let wd = workdir.clone();
-            let ff = file_filter.clone();
-            tokio::task::spawn_blocking(move || {
-                collect_local_git_snapshot(&sess_clone, &wd, ff.as_deref(), context)
-            })
-            .await
-            .map_err(|e| ApiError::internal(format!("local git-diff join: {e}")))??
-        } else {
-            collect_remote_git_snapshot(self, &host_id, &workdir, file_filter.as_deref(), context)
-                .await?
-        };
+        if !session.is_local_host() {
+            let hid = HostId::new(&host_id);
+            let provider = self
+                .inner
+                .remote_nodes
+                .get(&hid)
+                .cloned()
+                .ok_or_else(|| ApiError::not_found(format!("unknown remote host {host_id}")))?;
+            return provider
+                .session_git_diff(
+                    &session,
+                    file_filter.as_deref(),
+                    context,
+                    query.stat_only,
+                    query.exclude_secrets,
+                )
+                .await;
+        }
+
+        let sess_clone = session.clone();
+        let wd = workdir.clone();
+        let ff = file_filter.clone();
+        let snapshot_opt = tokio::task::spawn_blocking(move || {
+            collect_local_git_snapshot(
+                &sess_clone,
+                &wd,
+                ff.as_deref(),
+                context,
+                query.stat_only,
+                query.exclude_secrets,
+            )
+        })
+        .await
+        .map_err(|e| ApiError::internal(format!("local git-diff join: {e}")))??;
 
         let Some(snapshot) = snapshot_opt else {
-            return Ok(GitDiffResponse::not_git_repo(session_id.as_str(), &host_id));
+            return Ok(not_git_repo_response(session_id.as_str(), &host_id));
         };
 
         Ok(assemble_git_diff_response(
             session_id.as_str().to_string(),
             host_id,
             snapshot,
+            query.stat_only,
         ))
     }
 }
@@ -1854,6 +2272,7 @@ mod tests {
             bytes: vec![0x89, b'P', b'N', b'G', 0x00, 0x01],
             total_size: 6,
             skipped_over_budget: false,
+            stat_only_lines: None,
         });
         assert!(bin.binary);
         assert!(bin.hunks.is_empty());
@@ -1869,6 +2288,7 @@ mod tests {
             bytes: sample_bytes,
             total_size: big.len() as u64,
             skipped_over_budget: false,
+            stat_only_lines: None,
         });
         assert!(!text_file.binary);
         assert!(text_file.truncated);
@@ -1903,6 +2323,8 @@ mod tests {
             non_git.to_str().unwrap(),
             None,
             DEFAULT_DIFF_CONTEXT,
+            false,
+            false,
         )
         .unwrap();
         assert!(snap.is_none());
@@ -1921,6 +2343,7 @@ mod tests {
 
         std::fs::write(repo.join("staged.rs"), "pub fn staged() -> i32 { 42 }\n").unwrap();
         std::fs::write(repo.join("untracked.txt"), "first line\nsecond line\n").unwrap();
+        std::fs::write(repo.join(".env.local"), "API_KEY=supersecret\n").unwrap();
         let add_st = Command::new("git")
             .arg("-C")
             .arg(&repo)
@@ -1936,10 +2359,12 @@ mod tests {
             repo.to_str().unwrap(),
             None,
             DEFAULT_DIFF_CONTEXT,
+            false,
+            true,
         )
         .unwrap()
         .expect("git snapshot");
-        let resp = assemble_git_diff_response("s-test".into(), "local".into(), raw);
+        let resp = assemble_git_diff_response("s-test".into(), "local".into(), raw, false);
         assert!(resp.is_git_repo);
         assert_eq!(resp.summary.files_changed, 2);
         assert_eq!(resp.summary.insertions, 3);
@@ -1952,6 +2377,34 @@ mod tests {
             .files
             .iter()
             .any(|f| f.path == "untracked.txt" && f.status == "untracked" && f.insertions == 2));
+        assert!(!resp.files.iter().any(|f| f.path == ".env.local"));
+
+        // 3. `stat_only: true` returns accurate counts with empty hunks.
+        let stat_raw = collect_local_git_snapshot(
+            &repo_session,
+            repo.to_str().unwrap(),
+            None,
+            DEFAULT_DIFF_CONTEXT,
+            true,
+            true,
+        )
+        .unwrap()
+        .expect("stat_only snapshot");
+        let stat_resp = assemble_git_diff_response("s-test".into(), "local".into(), stat_raw, true);
+        assert!(stat_resp.is_git_repo);
+        assert_eq!(stat_resp.summary.files_changed, 2);
+        assert_eq!(stat_resp.summary.insertions, 3);
+        assert!(stat_resp.files.iter().all(|f| f.hunks.is_empty()));
+
+        // 4. `build_handoff_diff_attachment` caps <= 16 KiB and omits secrets.
+        let att = build_handoff_diff_attachment(&resp, 16 * 1024);
+        assert!(att.stat.as_deref().unwrap_or("").contains("staged.rs"));
+        assert!(att
+            .patch
+            .as_deref()
+            .unwrap_or("")
+            .contains("pub fn staged()"));
+        assert!(!att.patch.as_deref().unwrap_or("").contains("API_KEY"));
 
         let _ = std::fs::remove_dir_all(&base);
     }

@@ -291,6 +291,7 @@ impl Core {
             return;
         };
         let (title, body) = tasks::render_falsify_request(&rev.record, ids, &rev.repo_dir);
+        let wake_title = title.clone();
         let item = InboxItem {
             id: id::new_id("Q"),
             kind: InboxKind::FalsifyRequest,
@@ -327,9 +328,12 @@ impl Core {
             });
             c.first().map(|s| s.session_id.clone())
         };
-        let line = format!(
-            "starfane: 你收到一个证伪请求（Review {}），请调用 starfane 的 read_inbox 工具获取",
-            util::short_id(rid.as_str())
+        let line = super::delivery::format_wake_pointer(
+            &wake_title,
+            &format!(
+                "收到证伪请求（Review {}），请调用 read_inbox 获取",
+                util::short_id(rid.as_str())
+            ),
         );
         match candidate {
             Some(sid) => {

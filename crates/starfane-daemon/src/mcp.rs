@@ -13,10 +13,10 @@ use starfane_proto::mcp::{negotiate_protocol_version, MCP_TOOL_NAMES};
 use starfane_proto::{
     mcp_tool_schemas, AgentKind, ApiError, ArtifactPayload, AuthorRef, BindToken,
     CreatePipelineReq, DaemonCommand, Effort, EvidenceQuote, FalsifierSubmission, FalsifierVerdict,
-    FinalReport, FindingId, HandoffDraft, HandoffId, HandoffStatus, HostId, IdentityResolution,
-    MemoryScope, PaneId, PipelineSource, PlanDoc, PlaybookKind, RcaReport, ReviewId, ReviewReport,
-    SessionId, SessionRecord, SessionState, Severity, StageBinding, StageKind, TriageReport, Via,
-    LOCAL_HOST_ID,
+    FinalReport, FindingId, HandoffDraft, HandoffId, HandoffStatus, HostId, HostSyncSummary,
+    IdentityResolution, ListHostsResponse, MemoryScope, PaneId, PipelineSource, PlanDoc,
+    PlaybookKind, RcaReport, ReviewId, ReviewReport, SessionId, SessionRecord, SessionState,
+    Severity, StageBinding, StageKind, TriageReport, Via, LOCAL_HOST_ID,
 };
 use std::collections::BTreeMap;
 use std::fmt;
@@ -35,12 +35,15 @@ const SERVER_INSTRUCTIONS: &str = "\
 Starfane connects live coding-agent sessions (claude, codex, agy) across tmux/zellij panes and remote hosts.\n\
 \n\
 Sending work / handoffs / review requests:\n\
-- When the user asks to hand off, forward context/incidents to, consult, or have another agent or model (e.g. carbon, neon, claude, opus, codex, agy, or another pane/window) review or continue work, NEVER ask the user to copy-paste.\n\
+- When the user asks to hand off, forward context/incidents to, consult, or have another agent or model (e.g. claude, opus, sonnet, codex, gpt-5, agy, or another pane/window/host) review or continue work, NEVER ask the user to copy-paste.\n\
 - Follow this sequence directly:\n\
-  1. Call `list_sessions` to find a live target session (prefer non-ended, non-suspended) matching the requested agent, `model` substring (e.g. `carbon`, `opus`, `gpt`), or project.\n\
-  2. If no suitable live session exists, launch one with `spawn_session` (`agent`, `model`, `effort`, `project_root`).\n\
-  3. Call `create_handoff` with `to: { session_id }`, structured full context in `body_md`, a concise `summary`, `intent` (`review` | `ask` | `continue` | `implement` | `fyi`), and `mode` (`read_only` | `write`). Note: ad-hoc cross-agent reviews (outside a formal pipeline) do NOT require `self_test`.\n\
+  1. Call `list_sessions` (optionally filtered by `project` or `host_id`) to find a live target session (prefer non-ended, non-suspended, and prefer reusing an already-idle peer in the same project/host before spawning new windows). Call `list_hosts` to inspect configured hosts, `[agents]` routing policies, known project roots, and active Mutagen sync mappings.\n\
+  2. Only if no suitable awake idle session exists (or parallel isolation is required), call `spawn_session` (`agent`, `host_id`, `model`, `effort`, `project_root`; pass `reuse_idle=true` when unsure). Remote hosts have isolated filesystems: pass `project_root` on the target host (local synced paths are mapped automatically via active Mutagen syncs).\n\
+  3. Call `create_handoff` with `to: { session_id }`, structured full context in `body_md`, a concise `summary`, `intent` (`review` | `ask` | `continue` | `implement` | `fyi`), `mode` (`read_only` | `write`), and `include_diff: true` when sharing local uncommitted changes. Note: ad-hoc cross-agent reviews (outside a formal pipeline) do NOT require `self_test`.\n\
   4. Report the `handoff_id`, target (`tmux_target` / `model`), and `delivery.status` to the user.\n\
+\n\
+Inspecting cross-host workspaces:\n\
+- Cross-host sessions do not share your local filesystem. Use `session_files` (listing or `grep`), `read_session_file` (bounded line-range reads confined to the session workspace), and `session_git_diff` (with `stat_only: true` first for large diffs) instead of asking the user to SSH or paste files.\n\
 \n\
 Receiving handoffs:\n\
 - Whenever you are woken with a `starfane:` handoff pointer, immediately call `read_inbox`, call `ack_handoff(status=\"acked\")` before starting work, and call `ack_handoff(status=\"done\")` when finished.";
@@ -99,6 +102,10 @@ fn is_idempotent_read(cmd: &DaemonCommand) -> bool {
         DaemonCommand::Ping
             | DaemonCommand::GetState
             | DaemonCommand::ListSessions { .. }
+            | DaemonCommand::ListHosts { .. }
+            | DaemonCommand::SessionFiles { .. }
+            | DaemonCommand::ReadSessionFile { .. }
+            | DaemonCommand::SessionGitDiff { .. }
             | DaemonCommand::ResolveIdentity { .. }
             | DaemonCommand::ReadInbox {
                 mark_delivered: false,
@@ -648,6 +655,7 @@ impl<T: Transport> McpServer<T> {
 
         let sessions_val = self.call(DaemonCommand::ListSessions {
             project: None,
+            host_id: None,
             include_subagents: false,
             include_ended: false,
         })?;
@@ -728,15 +736,22 @@ impl<T: Transport> McpServer<T> {
         let res = self.call_tool_inner(name, args);
         if had_cached {
             if let Err(ref e) = res {
-                if e.data
+                let err_code = e
+                    .data
                     .as_ref()
                     .and_then(|d| d.get("code"))
-                    .and_then(Value::as_str)
-                    == Some("not_found")
+                    .and_then(Value::as_str);
+                if matches!(err_code, Some("not_found") | Some("conflict"))
                     && e.message.contains("session")
                 {
                     log::info!(
-                        "starfane mcp: cached session expired, clearing identity and retrying"
+                        "starfane mcp: cached session {} ({}), clearing identity and retrying",
+                        if err_code == Some("conflict") {
+                            "reassigned"
+                        } else {
+                            "expired"
+                        },
+                        err_code.unwrap_or("unknown")
                     );
                     self.identity = None;
                     return self.call_tool_inner(name, args);
@@ -749,6 +764,10 @@ impl<T: Transport> McpServer<T> {
     fn call_tool_inner(&mut self, name: &str, args: &Args) -> Result<Value, ToolError> {
         match name {
             "list_sessions" => self.tool_list_sessions(args),
+            "list_hosts" => self.tool_list_hosts(args),
+            "session_files" => self.tool_session_files(args),
+            "read_session_file" => self.tool_read_session_file(args),
+            "session_git_diff" => self.tool_session_git_diff(args),
             "create_handoff" => self.tool_create_handoff(args),
             "read_inbox" => self.tool_read_inbox(args),
             "ack_handoff" => self.tool_ack_handoff(args),
@@ -779,14 +798,102 @@ impl<T: Transport> McpServer<T> {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string);
+        let host_id = opt_str(args, "host_id")?
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(HostId::new);
         let include_subagents = opt_bool(args, "include_subagents")?.unwrap_or(false);
         let include_ended = opt_bool(args, "include_ended")?.unwrap_or(false);
         let sessions = self.call(DaemonCommand::ListSessions {
             project,
+            host_id,
             include_subagents,
             include_ended,
         })?;
         Ok(json!({ "sessions": sessions }))
+    }
+
+    fn tool_list_hosts(&mut self, args: &Args) -> Result<Value, ToolError> {
+        let include_policies = opt_bool(args, "include_policies")?.unwrap_or(true);
+        let include_syncs = opt_bool(args, "include_syncs")?.unwrap_or(true);
+        self.call(DaemonCommand::ListHosts {
+            include_policies,
+            include_syncs,
+        })
+    }
+
+    fn tool_session_files(&mut self, args: &Args) -> Result<Value, ToolError> {
+        let session_id = SessionId::new(req_str(args, "session_id", "")?.trim());
+        let query = opt_str(args, "query")?
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let grep = opt_str(args, "grep")?
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let regex = opt_bool(args, "regex")?.unwrap_or(false);
+        let path_prefix = opt_str(args, "path_prefix")?
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let limit = Self::opt_usize_range(
+            args,
+            "limit",
+            1,
+            crate::core::workspace_files::MAX_WORKSPACE_FILES_LIMIT,
+        )?;
+        self.call(DaemonCommand::SessionFiles {
+            session_id,
+            query,
+            grep,
+            regex,
+            path_prefix,
+            limit,
+        })
+    }
+
+    fn tool_read_session_file(&mut self, args: &Args) -> Result<Value, ToolError> {
+        let session_id = SessionId::new(req_str(args, "session_id", "")?.trim());
+        let path = req_str(args, "path", "")?.to_string();
+        let line_start = Self::opt_usize_range(args, "line_start", 1, usize::MAX)?;
+        let line_end = Self::opt_usize_range(args, "line_end", 1, usize::MAX)?;
+        if let (Some(s), Some(e)) = (line_start, line_end) {
+            if e < s {
+                return Err(ToolError::new(
+                    "argument `line_end` must be >= `line_start`",
+                ));
+            }
+        }
+        let max_bytes = Self::opt_usize_range(
+            args,
+            "max_bytes",
+            1,
+            crate::core::local_files::MAX_SESSION_FILE_READ_BYTES,
+        )?;
+        self.call(DaemonCommand::ReadSessionFile {
+            session_id,
+            path,
+            line_start,
+            line_end,
+            max_bytes,
+        })
+    }
+
+    fn tool_session_git_diff(&mut self, args: &Args) -> Result<Value, ToolError> {
+        let session_id = SessionId::new(req_str(args, "session_id", "")?.trim());
+        let file = opt_str(args, "file")?
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let context =
+            Self::opt_usize_range(args, "context", 0, crate::core::git_diff::MAX_DIFF_CONTEXT)?;
+        let stat_only = opt_bool(args, "stat_only")?.unwrap_or(false);
+        self.call(DaemonCommand::SessionGitDiff {
+            session_id,
+            file,
+            context,
+            stat_only,
+        })
     }
 
     fn tool_create_handoff(&mut self, args: &Args) -> Result<Value, ToolError> {
@@ -1019,36 +1126,38 @@ impl<T: Transport> McpServer<T> {
         {
             Some(s) => Some(Effort::parse(s).ok_or_else(|| {
                 ToolError::new(format!(
-                    "argument `effort` must be one of low|medium|high|xhigh|max, got {s:?}"
+                    "argument `effort` must be one of low|medium|high|xhigh|max|ultra, got {s:?}"
                 ))
             })?),
+            None => None,
+        };
+        let service_tier = match opt_str(args, "service_tier")?
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(s) => {
+                let norm = starfane_adapters::normalize_codex_service_tier(s).ok_or_else(|| {
+                    ToolError::new(format!(
+                        "argument `service_tier` must be one of default|standard|priority|fast|ultrafast, got {s:?}"
+                    ))
+                })?;
+                if agent != AgentKind::Codex && norm != "default" {
+                    return Err(ToolError::new(format!(
+                        "argument `service_tier` ({norm:?}) is only supported for codex"
+                    )));
+                }
+                Some(norm.to_string())
+            }
             None => None,
         };
         let host_id = opt_str(args, "host_id")?
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(HostId::new);
-        let targets_remote = host_id
-            .as_ref()
-            .is_some_and(|h| h.as_str() != LOCAL_HOST_ID);
         let explicit_project_root = opt_str(args, "project_root")?
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string);
-        let project_root = if targets_remote {
-            // Never leak the local MCP subprocess `CallerEnv.cwd` onto a remote host;
-            // when omitted, pass `None` so the remote host expands its own `$HOME/.agent_session`.
-            explicit_project_root
-        } else {
-            explicit_project_root.or_else(|| {
-                self.env
-                    .cwd
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_string)
-            })
-        };
         let tmux_session = opt_str(args, "tmux_session")?
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -1061,13 +1170,151 @@ impl<T: Transport> McpServer<T> {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string);
+        let reuse_idle = opt_bool(args, "reuse_idle")?.unwrap_or(false);
         let from_session = self.known_caller(args)?;
+
+        let hosts_val = self.call(DaemonCommand::ListHosts {
+            include_policies: true,
+            include_syncs: true,
+        })?;
+        let hosts_resp: ListHostsResponse = parse_as(hosts_val, "hosts")?;
+        let policies = agents_config_from_policy_map(&hosts_resp.agent_policies);
+        let effective_host = policies.resolve_target_host(agent, host_id.as_ref());
+        if !policies.is_host_allowed(agent, &effective_host) {
+            return Err(ToolError::new(format!(
+                "spawning {agent} on host {effective_host:?} is disabled by [agents.{agent}].allowed_hosts"
+            )));
+        }
+        let targets_remote = effective_host != LOCAL_HOST_ID;
+        let known_host_projects: Vec<String> = hosts_resp
+            .hosts
+            .iter()
+            .find(|h| h.host.id.as_str() == effective_host)
+            .map(|h| h.known_projects.clone())
+            .unwrap_or_default();
+
+        let (project_root, reuse_proj_filter) = if targets_remote {
+            if let Some(ref p) = explicit_project_root {
+                if let Some(mapped) = map_path_via_syncs(&hosts_resp.syncs, &effective_host, p) {
+                    (Some(mapped.clone()), Some(mapped))
+                } else {
+                    validate_unmapped_remote_project(
+                        p,
+                        &effective_host,
+                        &known_host_projects,
+                        self.env.cwd.as_deref(),
+                    )?;
+                    (Some(p.clone()), Some(p.clone()))
+                }
+            } else if let Some(mapped) = self
+                .env
+                .cwd
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .and_then(|cwd| map_path_via_syncs(&hosts_resp.syncs, &effective_host, cwd))
+            {
+                (Some(mapped.clone()), Some(mapped))
+            } else {
+                // Never leak an unmapped local `CallerEnv.cwd` onto a remote host;
+                // when omitted, pass `None` so the remote host expands its own `$HOME/.agent_session`.
+                (None, None)
+            }
+        } else {
+            let resolved = explicit_project_root.clone().or_else(|| {
+                self.env
+                    .cwd
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+            });
+            (resolved, explicit_project_root.clone())
+        };
+
+        if reuse_idle && prompt.is_none() {
+            let sessions_val = self.call(DaemonCommand::ListSessions {
+                project: None,
+                host_id: Some(HostId::new(&effective_host)),
+                include_subagents: false,
+                include_ended: false,
+            })?;
+            let sessions: Vec<SessionRecord> = parse_as(sessions_val, "sessions")?;
+            let proj_filter = reuse_proj_filter.as_deref();
+            let explicit_filter = explicit_project_root.as_deref();
+            let model_filter = model.as_deref().map(|m| m.to_ascii_lowercase());
+            if let Some(matched) = sessions
+                .into_iter()
+                .filter(|s| {
+                    !s.is_subagent
+                        && s.agent == agent
+                        && s.state == SessionState::Idle
+                        && s.pane.is_some()
+                        && s.effective_host_id() == effective_host.as_str()
+                        && Some(&s.session_id) != from_session.as_ref()
+                })
+                .filter(|s| {
+                    proj_filter.is_none_or(|p| {
+                        [Some(p), explicit_filter]
+                            .into_iter()
+                            .flatten()
+                            .any(|target_p| {
+                                let p_base =
+                                    Path::new(target_p).file_name().and_then(|n| n.to_str());
+                                [s.git_root.as_deref(), s.cwd.as_deref()]
+                                    .into_iter()
+                                    .flatten()
+                                    .any(|cand| {
+                                        cand == target_p
+                                            || p_base.is_some_and(|b| {
+                                                Path::new(cand)
+                                                    .file_name()
+                                                    .and_then(|n| n.to_str())
+                                                    .is_some_and(|cb| cb.eq_ignore_ascii_case(b))
+                                            })
+                                    })
+                            })
+                    })
+                })
+                .filter(|s| {
+                    model_filter.as_deref().is_none_or(|m| {
+                        s.model
+                            .as_deref()
+                            .is_some_and(|sm| sm.to_ascii_lowercase().contains(m))
+                    })
+                })
+                .filter(|s| {
+                    effort.is_none_or(|want| {
+                        let want_norm = want.for_agent(agent);
+                        s.effort.as_deref().is_some_and(|se| {
+                            se.eq_ignore_ascii_case(want.as_str())
+                                || se.eq_ignore_ascii_case(want_norm)
+                        })
+                    })
+                })
+                .max_by_key(|s| s.last_event_ms)
+            {
+                return Ok(json!({
+                    "reused": true,
+                    "session_id": matched.session_id,
+                    "pane_id": matched.pane,
+                    "host_id": matched.effective_host_id(),
+                    "tmux_target": matched.tmux_target,
+                    "tmux_label": matched.tmux_label,
+                    "agent": matched.agent,
+                    "model": matched.model,
+                    "effort": matched.effort,
+                    "cwd": matched.cwd,
+                }));
+            }
+        }
 
         self.call(DaemonCommand::SpawnSession {
             agent,
             host_id,
             model,
             effort,
+            service_tier,
             project_root,
             tmux_session,
             name,
@@ -1113,25 +1360,42 @@ impl<T: Transport> McpServer<T> {
         }
     }
 
-    fn opt_limit_clamped(args: &Args) -> Result<Option<usize>, ToolError> {
-        match args.get("limit") {
+    fn opt_usize_range(
+        args: &Args,
+        key: &str,
+        min: usize,
+        max: usize,
+    ) -> Result<Option<usize>, ToolError> {
+        match args.get(key) {
             None | Some(Value::Null) => Ok(None),
             Some(Value::Number(n)) => {
                 let Some(u) = n.as_u64() else {
-                    return Err(ToolError::new(
-                        "argument `limit` must be a positive integer",
-                    ));
+                    return Err(ToolError::new(format!(
+                        "argument `{key}` must be a non-negative integer"
+                    )));
                 };
-                if u == 0 || u > 50 {
-                    return Err(ToolError::new("argument `limit` must be between 1 and 50"));
+                let Ok(v) = usize::try_from(u) else {
+                    return Err(ToolError::new(format!("argument `{key}` is out of range")));
+                };
+                if v < min || v > max {
+                    if max == usize::MAX {
+                        return Err(ToolError::new(format!("argument `{key}` must be >= {min}")));
+                    }
+                    return Err(ToolError::new(format!(
+                        "argument `{key}` must be between {min} and {max}"
+                    )));
                 }
-                Ok(Some(u as usize))
+                Ok(Some(v))
             }
             Some(other) => Err(ToolError::new(format!(
-                "argument `limit` must be an integer, got {}",
+                "argument `{key}` must be an integer, got {}",
                 type_name(other)
             ))),
         }
+    }
+
+    fn opt_limit_clamped(args: &Args) -> Result<Option<usize>, ToolError> {
+        Self::opt_usize_range(args, "limit", 1, 50)
     }
 
     fn infer_project_from_env_cwd(&self) -> Option<String> {
@@ -1249,6 +1513,137 @@ impl<T: Transport> McpServer<T> {
     }
 }
 
+fn agents_config_from_policy_map(
+    map: &BTreeMap<String, starfane_proto::AgentHostPolicyInfo>,
+) -> crate::config::AgentsConfig {
+    let to_policy = |key: &str| {
+        map.get(key)
+            .map(|p| crate::config::AgentHostPolicy {
+                default_host: p.default_host.clone(),
+                allowed_hosts: p.allowed_hosts.clone(),
+            })
+            .unwrap_or_default()
+    };
+    crate::config::AgentsConfig {
+        claude: to_policy("claude"),
+        codex: to_policy("codex"),
+        agy: to_policy("agy"),
+    }
+}
+
+fn trim_trailing_slash(p: &str) -> &str {
+    if p == "/" {
+        p
+    } else {
+        p.trim_end_matches('/')
+    }
+}
+
+fn map_path_via_syncs(syncs: &[HostSyncSummary], host_id: &str, raw_path: &str) -> Option<String> {
+    let clean = trim_trailing_slash(raw_path.trim());
+    if clean.is_empty() {
+        return None;
+    }
+    let candidate = Path::new(clean);
+    let mut best: Option<(usize, String)> = None;
+    for sync in syncs {
+        if sync.host_id.as_str() != host_id {
+            continue;
+        }
+        let local_root = trim_trailing_slash(sync.local_path.trim());
+        let remote_root = trim_trailing_slash(sync.remote_path.trim());
+        if local_root.is_empty() || remote_root.is_empty() {
+            continue;
+        }
+        if let Ok(rel) = candidate.strip_prefix(Path::new(local_root)) {
+            let mapped = if rel.as_os_str().is_empty() {
+                remote_root.to_string()
+            } else {
+                let rel_str = rel.to_string_lossy();
+                let rel_clean = rel_str.trim_start_matches('/');
+                if remote_root == "/" {
+                    format!("/{rel_clean}")
+                } else {
+                    format!("{remote_root}/{rel_clean}")
+                }
+            };
+            let score = local_root.len();
+            if best.as_ref().is_none_or(|(best_len, _)| score > *best_len) {
+                best = Some((score, mapped));
+            }
+        }
+    }
+    best.map(|(_, mapped)| mapped)
+}
+
+fn validate_unmapped_remote_project(
+    explicit: &str,
+    effective_host: &str,
+    known_host_projects: &[String],
+    caller_cwd: Option<&str>,
+) -> Result<(), ToolError> {
+    let trimmed = explicit.trim();
+    if !trimmed.starts_with("/Users/") {
+        return Ok(());
+    }
+    if known_host_projects.iter().any(|kp| kp == trimmed) {
+        return Ok(());
+    }
+    let base = Path::new(trimmed).file_name().and_then(|n| n.to_str());
+    let matching_basename: Vec<String> = base
+        .map(|b| {
+            known_host_projects
+                .iter()
+                .filter(|kp| {
+                    Path::new(kp)
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|kb| kb.eq_ignore_ascii_case(b))
+                })
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default();
+    if !matching_basename.is_empty() {
+        return Err(ToolError::with_data(
+            format!(
+                "project_root {trimmed:?} is a local path with no active sync to host {effective_host:?}; matching remote project(s): {}. Pass the remote path or basename, or configure a Mutagen sync.",
+                matching_basename.join(", ")
+            ),
+            json!({
+                "host_id": effective_host,
+                "suggested_projects": matching_basename,
+                "known_projects": known_host_projects,
+            }),
+        ));
+    }
+    let looks_local_home = std::env::var_os("HOME")
+        .and_then(|h| h.into_string().ok())
+        .is_some_and(|h| !h.is_empty() && Path::new(trimmed).starts_with(Path::new(&h)))
+        || caller_cwd.is_some_and(|c| {
+            let ct = trim_trailing_slash(c.trim());
+            !ct.is_empty() && Path::new(trimmed).starts_with(Path::new(ct))
+        });
+    let remote_has_non_macos_roots = !known_host_projects.is_empty()
+        && known_host_projects
+            .iter()
+            .all(|kp| !kp.starts_with("/Users/"));
+    if looks_local_home || remote_has_non_macos_roots {
+        return Err(ToolError::with_data(
+            format!(
+                "project_root {trimmed:?} appears to be a local /Users/... path with no active sync to host {effective_host:?}; known remote projects: {:?}. Pass a remote path or omit project_root.",
+                known_host_projects
+            ),
+            json!({
+                "host_id": effective_host,
+                "suggested_projects": known_host_projects,
+                "known_projects": known_host_projects,
+            }),
+        ));
+    }
+    Ok(())
+}
+
 fn req_value_of(obj: &Value, key: &str, what: &str) -> Result<Value, ToolError> {
     match obj.get(key) {
         None | Some(Value::Null) => Err(ToolError::new(format!("{what} is missing `{key}`"))),
@@ -1308,6 +1703,11 @@ mod tests {
         Box::new(|cmd| match cmd {
             DaemonCommand::ResolveIdentity { .. } => Ok(resolved("s-cached")),
             DaemonCommand::ListSessions { .. } | DaemonCommand::ReadInbox { .. } => Ok(json!([])),
+            DaemonCommand::ListHosts { .. } => Ok(json!({
+                "hosts": [],
+                "agent_policies": {},
+                "syncs": []
+            })),
             _ => Ok(json!({})),
         })
     }
@@ -1409,13 +1809,13 @@ mod tests {
     }
 
     #[test]
-    fn tools_list_has_fourteen_tools() {
+    fn tools_list_has_eighteen_tools() {
         let mut s = server(default_responder());
         let r = s
             .handle_line(r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#)
             .unwrap();
         let tools = r["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 14);
+        assert_eq!(tools.len(), 18);
         let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
         assert_eq!(names, MCP_TOOL_NAMES);
         assert!(tools.iter().all(|t| t["inputSchema"]["type"] == "object"));
@@ -1452,6 +1852,7 @@ mod tests {
             [DaemonCommand::ListSessions {
                 include_subagents: false,
                 project: None,
+                host_id: None,
                 include_ended: false,
             }]
         ));
@@ -1500,8 +1901,8 @@ mod tests {
             ("spawn_session", json!({"agent": "gpt"}), "claude|codex|agy"),
             (
                 "spawn_session",
-                json!({"agent": "codex", "effort": "ultra"}),
-                "low|medium|high|xhigh|max",
+                json!({"agent": "codex", "effort": "extreme"}),
+                "low|medium|high|xhigh|max|ultra",
             ),
             (
                 "spawn_session",
@@ -1780,7 +2181,7 @@ mod tests {
                 "tmux_target": "agent-session:1.0",
                 "tmux_label": "agent-session-codex-audit",
                 "agent": "codex",
-                "model": "gpt-6.2-astra",
+                "model": "gpt-5",
                 "effort": "xhigh",
                 "cwd": "/Users/wujie/Work/workflow"
             })),
@@ -1791,7 +2192,7 @@ mod tests {
             "spawn_session",
             json!({
                 "agent": "codex",
-                "model": "gpt-6.2-astra",
+                "model": "gpt-5",
                 "effort": "xhigh",
                 "project_root": "/Users/wujie/Work/workflow",
                 "tmux_session": "agent-session",
@@ -1809,16 +2210,20 @@ mod tests {
             "agent-session-codex-audit"
         );
         assert_eq!(r["structuredContent"]["agent"], "codex");
-        assert_eq!(r["structuredContent"]["model"], "gpt-6.2-astra");
+        assert_eq!(r["structuredContent"]["model"], "gpt-5");
         assert_eq!(r["structuredContent"]["effort"], "xhigh");
         assert_eq!(r["structuredContent"]["cwd"], "/Users/wujie/Work/workflow");
 
         match &s.transport.calls[..] {
-            [DaemonCommand::SpawnSession {
+            [DaemonCommand::ListHosts {
+                include_policies: true,
+                include_syncs: true,
+            }, DaemonCommand::SpawnSession {
                 agent,
                 host_id: _,
                 model,
                 effort,
+                service_tier: _,
                 project_root,
                 tmux_session,
                 name,
@@ -1826,7 +2231,7 @@ mod tests {
                 from_session,
             }] => {
                 assert_eq!(*agent, AgentKind::Codex);
-                assert_eq!(model.as_deref(), Some("gpt-6.2-astra"));
+                assert_eq!(model.as_deref(), Some("gpt-5"));
                 assert_eq!(*effort, Some(Effort::Xhigh));
                 assert_eq!(project_root.as_deref(), Some("/Users/wujie/Work/workflow"));
                 assert_eq!(tmux_session.as_deref(), Some("agent-session"));
@@ -1846,7 +2251,7 @@ mod tests {
         assert_eq!(r["isError"], false, "{r}");
         assert!(matches!(
             &s.transport.calls[..],
-            [DaemonCommand::SpawnSession {
+            [DaemonCommand::ListHosts { .. }, DaemonCommand::SpawnSession {
                 agent: AgentKind::Agy,
                 project_root: Some(p),
                 ..
@@ -1875,7 +2280,7 @@ mod tests {
         assert_eq!(r3["isError"], false, "{r3}");
         assert!(matches!(
             &s_remote.transport.calls[..],
-            [DaemonCommand::SpawnSession {
+            [DaemonCommand::ListHosts { .. }, DaemonCommand::SpawnSession {
                 agent: AgentKind::Claude,
                 host_id: Some(h),
                 project_root: None,
@@ -1892,7 +2297,7 @@ mod tests {
         assert_eq!(r4["isError"], false, "{r4}");
         assert!(matches!(
             &s_remote_explicit.transport.calls[..],
-            [DaemonCommand::SpawnSession {
+            [DaemonCommand::ListHosts { .. }, DaemonCommand::SpawnSession {
                 agent: AgentKind::Codex,
                 host_id: Some(h),
                 project_root: Some(p),
@@ -1909,12 +2314,57 @@ mod tests {
         assert_eq!(r5["isError"], false, "{r5}");
         assert!(matches!(
             &s_explicit_local.transport.calls[..],
-            [DaemonCommand::SpawnSession {
+            [DaemonCommand::ListHosts { .. }, DaemonCommand::SpawnSession {
                 agent: AgentKind::Agy,
                 host_id: Some(h),
                 project_root: Some(p),
                 ..
             }] if h.as_str() == "local" && p == "/tmp/proj"
+        ));
+
+        // 4. Omitted `host_id` when `[agents.<agent>].default_host` is remote MUST treat target as
+        //    remote BEFORE falling back to `CallerEnv.cwd` (never leak local `/tmp/proj` onto remote).
+        let mut s_policy_remote = McpServer::new(
+            AgentKind::Codex,
+            CallerEnv {
+                cwd: Some("/tmp/local-only".into()),
+                ..CallerEnv::default()
+            },
+            StubTransport {
+                calls: Vec::new(),
+                responder: Box::new(|cmd| match cmd {
+                    DaemonCommand::ListHosts { .. } => Ok(json!({
+                        "hosts": [],
+                        "agent_policies": {
+                            "codex": {
+                                "default_host": "mac-xiling",
+                                "allowed_hosts": ["mac-xiling"]
+                            }
+                        },
+                        "syncs": []
+                    })),
+                    DaemonCommand::SpawnSession { .. } => Ok(json!({"session_id": "mx-1"})),
+                    _ => Ok(json!({})),
+                }),
+            },
+        );
+        let r6 = call_tool(
+            &mut s_policy_remote,
+            "spawn_session",
+            json!({"agent": "codex"}),
+        );
+        assert_eq!(r6["isError"], false, "{r6}");
+        assert!(matches!(
+            &s_policy_remote.transport.calls[..],
+            [
+                DaemonCommand::ListHosts { .. },
+                DaemonCommand::SpawnSession {
+                    agent: AgentKind::Codex,
+                    host_id: None,
+                    project_root: None,
+                    ..
+                }
+            ]
         ));
     }
 
@@ -2161,5 +2611,419 @@ mod tests {
         assert!(text.contains("mac-xiling"), "{text}");
         assert!(text.contains("mx-1") && text.contains("mx-2"), "{text}");
         assert!(!text.contains("local-1"), "{text}");
+    }
+
+    #[test]
+    fn spawn_session_reuse_idle_returns_existing_matching_session() {
+        let mut s = McpServer::new(
+            AgentKind::Codex,
+            CallerEnv {
+                cwd: Some("/tmp/proj".into()),
+                pane: Some(PaneId::new("%1")),
+                ..CallerEnv::default()
+            },
+            StubTransport {
+                calls: Vec::new(),
+                responder: Box::new(|cmd| match cmd {
+                    DaemonCommand::ListHosts { .. } => Ok(json!({
+                        "hosts": [],
+                        "agent_policies": {},
+                        "syncs": []
+                    })),
+                    DaemonCommand::ListSessions { .. } => Ok(json!([
+                        {
+                            "session_id": "idle-agy",
+                            "agent": "agy",
+                            "host_id": "mac-xiling",
+                            "pane": "mac-xiling:%9",
+                            "state": "idle",
+                            "model": "gemini-2.5-pro",
+                            "effort": "high",
+                            "cwd": "/Users/xiling/Work/app",
+                            "last_event_ms": 9000
+                        }
+                    ])),
+                    DaemonCommand::SpawnSession { .. } => {
+                        panic!("SpawnSession must not run when reuse_idle finds a match")
+                    }
+                    _ => Ok(json!({})),
+                }),
+            },
+        );
+        let r = call_tool(
+            &mut s,
+            "spawn_session",
+            json!({
+                "agent": "agy",
+                "host_id": "mac-xiling",
+                "model": "gemini-2.5",
+                "effort": "high",
+                "project_root": "app",
+                "reuse_idle": true,
+                "from_session": "caller-1"
+            }),
+        );
+        assert_eq!(r["isError"], false, "{r}");
+        let parsed: Value =
+            serde_json::from_str(r["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(parsed["reused"], true);
+        assert_eq!(parsed["session_id"], "idle-agy");
+        assert!(matches!(
+            s.transport.calls.as_slice(),
+            [
+                DaemonCommand::ListHosts { .. },
+                DaemonCommand::ListSessions { .. }
+            ]
+        ));
+
+        // Disallowed host must still be rejected on `reuse_idle=true` even when an idle session exists.
+        let mut s_blocked = McpServer::new(
+            AgentKind::Codex,
+            CallerEnv::default(),
+            StubTransport {
+                calls: Vec::new(),
+                responder: Box::new(|cmd| match cmd {
+                    DaemonCommand::ListHosts { .. } => Ok(json!({
+                        "hosts": [],
+                        "agent_policies": {
+                            "agy": {
+                                "allowed_hosts": ["local"]
+                            }
+                        },
+                        "syncs": []
+                    })),
+                    _ => panic!("ListSessions/SpawnSession must not run for disallowed host"),
+                }),
+            },
+        );
+        let r_blocked = call_tool(
+            &mut s_blocked,
+            "spawn_session",
+            json!({
+                "agent": "agy",
+                "host_id": "mac-xiling",
+                "reuse_idle": true
+            }),
+        );
+        assert_eq!(r_blocked["isError"], true, "{r_blocked}");
+        assert!(
+            r_blocked["content"][0]["text"]
+                .as_str()
+                .unwrap_or("")
+                .contains("allowed_hosts"),
+            "{r_blocked}"
+        );
+    }
+
+    #[test]
+    fn new_tools_jsonrpc_and_core_integration() {
+        let dir = std::env::temp_dir().join(format!(
+            "starfane-mcp-tools-core-{}-{}",
+            std::process::id(),
+            starfane_proto::id::now_ms()
+        ));
+        let repo_dir = dir.join("repo");
+        std::fs::create_dir_all(repo_dir.join(".git")).unwrap();
+        std::fs::create_dir_all(repo_dir.join(".ssh")).unwrap();
+        std::fs::write(repo_dir.join(".gitignore"), ".ssh/\n").unwrap();
+        std::fs::write(repo_dir.join(".ssh/id_ed25519"), "SECRET_KEY\n").unwrap();
+        std::fs::write(
+            repo_dir.join("lib.rs"),
+            "pub fn alpha() {}\npub fn beta() {}\n",
+        )
+        .unwrap();
+        let git_ok = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&repo_dir)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{args:?}: {:?}", out);
+        };
+        git_ok(&["init"]);
+        git_ok(&["config", "user.email", "test@example.com"]);
+        git_ok(&["config", "user.name", "Tester"]);
+        git_ok(&["add", ".gitignore", "lib.rs"]);
+        git_ok(&["commit", "-m", "init"]);
+        std::fs::write(
+            repo_dir.join("lib.rs"),
+            "pub fn alpha() {}\npub fn beta() {}\npub fn gamma() {}\n",
+        )
+        .unwrap();
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let mut cfg = crate::config::StarfaneConfig::default();
+        cfg.paths.tmux = "/usr/bin/false".into();
+        cfg.paths.agy = "/usr/bin/false".into();
+        cfg.zellij.enabled = false;
+        let core = crate::core::Core::new(&crate::DaemonConfig {
+            state_dir: dir.join("state"),
+            socket: dir.join("state/starfaned.sock"),
+            config: cfg,
+            web_dir: None,
+            foreground: true,
+        })
+        .unwrap();
+        {
+            let mut st = core.inner.state.lock().unwrap();
+            let sess: SessionRecord = serde_json::from_value(json!({
+                "session_id": "s-mcp-local",
+                "agent": "codex",
+                "state": "idle",
+                "cwd": repo_dir.display().to_string(),
+                "git_root": repo_dir.display().to_string(),
+            }))
+            .unwrap();
+            st.sessions.insert(SessionId::new("s-mcp-local"), sess);
+        }
+
+        // Verify CoreTransport (no CallerEnv identity needed — B.9 caller-free queries).
+        let mut srv = McpServer::new(
+            AgentKind::Claude,
+            CallerEnv::default(),
+            CoreTransport::new(core.clone(), rt.handle().clone()),
+        );
+        let call_live = |srv: &mut McpServer<CoreTransport>, name: &str, args: Value| -> Value {
+            let req = json!({"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":name,"arguments":args}});
+            let resp = srv.handle_line(&req.to_string()).unwrap();
+            resp["result"].clone()
+        };
+
+        // 1. list_hosts
+        let r_hosts = call_live(&mut srv, "list_hosts", json!({}));
+        assert_eq!(r_hosts["isError"], false, "{r_hosts}");
+        assert!(
+            r_hosts["structuredContent"]["hosts"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|h| h["id"] == "local"),
+            "{r_hosts}"
+        );
+
+        // 2. session_files grep
+        let r_grep = call_live(
+            &mut srv,
+            "session_files",
+            json!({ "session_id": "s-mcp-local", "grep": "pub fn gamma" }),
+        );
+        assert_eq!(r_grep["isError"], false, "{r_grep}");
+        assert_eq!(r_grep["structuredContent"]["matches"][0]["path"], "lib.rs");
+        assert_eq!(r_grep["structuredContent"]["matches"][0]["line"], 3);
+
+        // 3. read_session_file rejects `.ssh` sensitive path
+        let r_ssh = call_live(
+            &mut srv,
+            "read_session_file",
+            json!({ "session_id": "s-mcp-local", "path": ".ssh/id_ed25519" }),
+        );
+        assert_eq!(r_ssh["isError"], true, "{r_ssh}");
+
+        // 4. session_git_diff with stat_only=true omits hunks
+        let r_diff = call_live(
+            &mut srv,
+            "session_git_diff",
+            json!({ "session_id": "s-mcp-local", "stat_only": true }),
+        );
+        assert_eq!(r_diff["isError"], false, "{r_diff}");
+        assert_eq!(r_diff["structuredContent"]["summary"]["files_changed"], 1);
+        assert_eq!(r_diff["structuredContent"]["files"][0]["path"], "lib.rs");
+        assert!(
+            r_diff["structuredContent"]["files"][0]["hunks"]
+                .as_array()
+                .unwrap()
+                .is_empty(),
+            "{r_diff}"
+        );
+
+        // Verify idempotency classification and SERVER_INSTRUCTIONS hygiene.
+        assert!(is_idempotent_read(&DaemonCommand::ListHosts {
+            include_policies: true,
+            include_syncs: true,
+        }));
+        assert!(is_idempotent_read(&DaemonCommand::SessionFiles {
+            session_id: SessionId::new("s1"),
+            query: None,
+            grep: None,
+            regex: false,
+            path_prefix: None,
+            limit: None,
+        }));
+        assert!(is_idempotent_read(&DaemonCommand::ReadSessionFile {
+            session_id: SessionId::new("s1"),
+            path: "a".into(),
+            line_start: None,
+            line_end: None,
+            max_bytes: None,
+        }));
+        assert!(is_idempotent_read(&DaemonCommand::SessionGitDiff {
+            session_id: SessionId::new("s1"),
+            file: None,
+            context: None,
+            stat_only: true,
+        }));
+        let lower_instr = SERVER_INSTRUCTIONS.to_ascii_lowercase();
+        assert!(!lower_instr.contains("carbon"));
+        assert!(!lower_instr.contains("neon"));
+        assert!(!lower_instr.contains("gpt-6.2-astra"));
+        assert!(SERVER_INSTRUCTIONS.contains("list_hosts"));
+        assert!(SERVER_INSTRUCTIONS.contains("session_files"));
+        assert!(SERVER_INSTRUCTIONS.contains("read_session_file"));
+        assert!(SERVER_INSTRUCTIONS.contains("session_git_diff"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn spawn_session_reuse_idle_effort_and_sync_mapping() {
+        // 1. `effort` mismatch must NOT reuse idle session; matching `effort` DOES reuse.
+        let mk_effort_server = || {
+            McpServer::new(
+                AgentKind::Codex,
+                CallerEnv::default(),
+                StubTransport {
+                    calls: Vec::new(),
+                    responder: Box::new(|cmd| match cmd {
+                        DaemonCommand::ListHosts { .. } => Ok(json!({
+                            "hosts": [{
+                                "id": "local",
+                                "display_name": "Local",
+                                "kind": "local",
+                                "status": "online",
+                                "known_projects": ["/Users/alice/Work/app"]
+                            }],
+                            "agent_policies": {},
+                            "syncs": []
+                        })),
+                        DaemonCommand::ListSessions { .. } => Ok(json!([{
+                            "session_id": "s-low",
+                            "agent": "codex",
+                            "host_id": "local",
+                            "pane": "%5",
+                            "state": "idle",
+                            "effort": "low",
+                            "cwd": "/Users/alice/Work/app",
+                            "last_event_ms": 5000
+                        }])),
+                        DaemonCommand::SpawnSession { .. } => {
+                            Ok(json!({ "session_id": "s-new-high" }))
+                        }
+                        _ => Ok(json!({})),
+                    }),
+                },
+            )
+        };
+
+        let mut s_miss = mk_effort_server();
+        let r_miss = call_tool(
+            &mut s_miss,
+            "spawn_session",
+            json!({ "agent": "codex", "effort": "high", "reuse_idle": true }),
+        );
+        assert_eq!(r_miss["isError"], false, "{r_miss}");
+        assert_eq!(r_miss["structuredContent"]["session_id"], "s-new-high");
+        assert!(matches!(
+            s_miss.transport.calls.last(),
+            Some(DaemonCommand::SpawnSession { .. })
+        ));
+
+        let mut s_hit = mk_effort_server();
+        let r_hit = call_tool(
+            &mut s_hit,
+            "spawn_session",
+            json!({ "agent": "codex", "effort": "low", "reuse_idle": true }),
+        );
+        assert_eq!(r_hit["isError"], false, "{r_hit}");
+        let hit_parsed: Value =
+            serde_json::from_str(r_hit["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(hit_parsed["reused"], true);
+        assert_eq!(hit_parsed["session_id"], "s-low");
+
+        // 2. Active sync maps BOTH explicit `project_root` and omitted `CallerEnv.cwd` (`local_path -> remote_path + rel_subpath`).
+        let mk_sync_server = |cwd: Option<&str>| {
+            McpServer::new(
+                AgentKind::Claude,
+                CallerEnv {
+                    cwd: cwd.map(str::to_string),
+                    ..CallerEnv::default()
+                },
+                StubTransport {
+                    calls: Vec::new(),
+                    responder: Box::new(|cmd| match cmd {
+                        DaemonCommand::ListHosts { .. } => Ok(json!({
+                            "hosts": [{
+                                "id": "gpu-box",
+                                "display_name": "GPU Box",
+                                "kind": "ssh",
+                                "status": "online",
+                                "known_projects": ["/srv/work/workflow", "/srv/work/other"]
+                            }],
+                            "agent_policies": {},
+                            "syncs": [{
+                                "id": "sync-wf",
+                                "session_id": "gpu-box:s1",
+                                "host_id": "gpu-box",
+                                "local_path": "/Users/alice/Work/workflow",
+                                "remote_path": "/srv/work/workflow",
+                                "paused_by_suspend": false
+                            }]
+                        })),
+                        DaemonCommand::SpawnSession { project_root, .. } => {
+                            Ok(json!({ "session_id": "gpu-box:new", "cwd": project_root }))
+                        }
+                        _ => Ok(json!({})),
+                    }),
+                },
+            )
+        };
+
+        let mut s_cwd_map = mk_sync_server(Some("/Users/alice/Work/workflow/crates/daemon"));
+        let r_cwd = call_tool(
+            &mut s_cwd_map,
+            "spawn_session",
+            json!({ "agent": "claude", "host_id": "gpu-box" }),
+        );
+        assert_eq!(r_cwd["isError"], false, "{r_cwd}");
+        assert!(matches!(
+            s_cwd_map.transport.calls.last(),
+            Some(DaemonCommand::SpawnSession {
+                project_root: Some(p),
+                ..
+            }) if p == "/srv/work/workflow/crates/daemon"
+        ));
+
+        let mut s_explicit_map = mk_sync_server(None);
+        let r_exp = call_tool(
+            &mut s_explicit_map,
+            "spawn_session",
+            json!({
+                "agent": "claude",
+                "host_id": "gpu-box",
+                "project_root": "/Users/alice/Work/workflow"
+            }),
+        );
+        assert_eq!(r_exp["isError"], false, "{r_exp}");
+        assert!(matches!(
+            s_explicit_map.transport.calls.last(),
+            Some(DaemonCommand::SpawnSession {
+                project_root: Some(p),
+                ..
+            }) if p == "/srv/work/workflow"
+        ));
+
+        // 3. Unmapped local `/Users/...` path targeting a remote host suggests matching `known_host_projects` basename.
+        let mut s_unmapped = mk_sync_server(None);
+        let r_unmapped = call_tool(
+            &mut s_unmapped,
+            "spawn_session",
+            json!({
+                "agent": "claude",
+                "host_id": "gpu-box",
+                "project_root": "/Users/alice/Projects/other"
+            }),
+        );
+        assert_eq!(r_unmapped["isError"], true, "{r_unmapped}");
+        let err_txt = r_unmapped["content"][0]["text"].as_str().unwrap_or("");
+        assert!(err_txt.contains("/srv/work/other"), "{err_txt}");
     }
 }

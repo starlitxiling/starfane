@@ -3,15 +3,33 @@
 
 use super::{lock, Core};
 use serde::Serialize;
-use starfane_proto::{ApiError, ErrorCode, SessionId, SessionRecord};
+use starfane_proto::{ApiError, ErrorCode, SessionFileReadResponse, SessionId, SessionRecord};
 use std::io::{Read, Seek, SeekFrom};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 
 pub const MAX_PREVIEW_TEXT_BYTES: usize = 2 * 1024 * 1024;
 pub const MAX_DIRECT_MEDIA_BYTES: u64 = 64 * 1024 * 1024;
 pub const MAX_REMOTE_TRANSFER_BYTES: u64 = 16 * 1024 * 1024;
 pub const MAX_RANGE_SLICE_BYTES: u64 = 4 * 1024 * 1024;
+pub const MAX_SESSION_FILE_READ_BYTES: usize = 131_072;
+pub const MAX_SESSION_FILE_SCAN_BYTES: usize = 16 * 1024 * 1024;
+
+pub(crate) const SENSITIVE_PATH_COMPONENTS: &[&str] = &[
+    ".ssh",
+    ".gnupg",
+    ".aws",
+    ".kube",
+    ".docker",
+    ".netrc",
+    ".npmrc",
+    ".git-credentials",
+    "web.token",
+    "starfane.toml",
+];
+
+pub(crate) const SENSITIVE_PATH_SEQUENCES: &[&[&str]] =
+    &[&[".config", "starfane"], &[".local", "share", "starfane"]];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParsedLocalFileRef {
@@ -267,6 +285,498 @@ pub fn resolve_allowed_local_path(
     }
 
     Ok((canon, parsed.line_start, parsed.line_end))
+}
+
+/// Check if a list of normalized lowercase path segments hits any entry in the hard denylist.
+fn segments_hit_sensitive_denylist(segments: &[String]) -> bool {
+    if segments
+        .iter()
+        .any(|s| SENSITIVE_PATH_COMPONENTS.contains(&s.as_str()))
+    {
+        return true;
+    }
+    for seq in SENSITIVE_PATH_SEQUENCES {
+        if seq.len() <= segments.len()
+            && segments
+                .windows(seq.len())
+                .any(|w| w.iter().zip(seq.iter()).all(|(a, b)| a == b))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Returns true if any component (or subpath sequence) of `path` matches the hard denylist.
+pub(crate) fn is_sensitive_path(path: &Path) -> bool {
+    let mut segs: Vec<String> = Vec::new();
+    for comp in path.components() {
+        if let Component::Normal(os) = comp {
+            let s = os.to_string_lossy().to_ascii_lowercase();
+            if !s.is_empty() {
+                segs.push(s);
+            }
+        }
+    }
+    segments_hit_sensitive_denylist(&segs)
+}
+
+/// Returns true if a relative/raw string path hits the hard sensitive denylist.
+pub(crate) fn is_sensitive_rel_str(raw: &str) -> bool {
+    let segs: Vec<String> = raw
+        .split(['/', '\\'])
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != ".")
+        .map(str::to_ascii_lowercase)
+        .collect();
+    segments_hit_sensitive_denylist(&segs)
+}
+
+/// Parse an MCP `read_session_file` path (relative or absolute inside workspace) plus optional `#L10-L20`.
+pub(crate) fn parse_session_file_path_and_fragment(
+    raw: &str,
+) -> Result<(String, Option<usize>, Option<usize>), ApiError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(ApiError::bad_request("path is empty"));
+    }
+    if trimmed.chars().any(|c| c == '\0' || c.is_control()) {
+        return Err(ApiError::bad_request("path contains control characters"));
+    }
+    if trimmed.contains("://") {
+        return Err(ApiError::bad_request(
+            "URLs are not allowed; pass a path inside the session workspace",
+        ));
+    }
+    if trimmed.starts_with('~') {
+        return Err(ApiError::new(
+            ErrorCode::GateRejected,
+            "tilde expansion is not allowed; pass a path inside the session workspace",
+        ));
+    }
+
+    let (path_part, frag_s, frag_e) = if let Some((left, frag)) = trimmed.split_once('#') {
+        let parsed = parse_line_fragment(Some(frag));
+        if let (Some(s), e) = parsed {
+            (left, Some(s as usize), e.map(|v| v as usize))
+        } else if !frag.trim().is_empty()
+            && (frag.trim().starts_with(['L', 'l'])
+                || frag.trim().chars().all(|c| c.is_ascii_digit() || c == '-'))
+        {
+            return Err(ApiError::bad_request("invalid line range fragment"));
+        } else {
+            (trimmed, None, None)
+        }
+    } else {
+        (trimmed, None, None)
+    };
+
+    let clean = path_part.trim();
+    if clean.is_empty() {
+        return Err(ApiError::bad_request("path is empty"));
+    }
+    Ok((clean.to_string(), frag_s, frag_e))
+}
+
+/// Resolve canonical strict workspace roots (`git_root` and/or `cwd`) for a local session.
+/// Never falls back to `$HOME`, `/tmp`, `/private/tmp`, or `/Volumes`.
+pub(crate) fn resolve_strict_session_workspace_roots(
+    session: &SessionRecord,
+) -> Result<(PathBuf, Option<PathBuf>), ApiError> {
+    let mut roots: Vec<PathBuf> = Vec::new();
+    for raw_opt in [session.git_root.as_deref(), session.cwd.as_deref()] {
+        let Some(raw) = raw_opt.and_then(super::workspace_files::validate_workspace_root) else {
+            continue;
+        };
+        if let Ok(canon) = std::fs::canonicalize(&raw) {
+            if canon != Path::new("/") && !roots.iter().any(|r| r == &canon) {
+                roots.push(canon);
+            }
+        }
+    }
+    let Some(primary) = roots.first().cloned() else {
+        return Err(ApiError::new(
+            ErrorCode::GateRejected,
+            "session has no valid local workspace root (git_root/cwd)",
+        ));
+    };
+    let alt = roots.get(1).cloned();
+    Ok((primary, alt))
+}
+
+/// Strictly resolve `raw_path` inside canonical `session.git_root` or `session.cwd`
+/// while enforcing the sensitive-path denylist both before and after `canonicalize`.
+pub(crate) fn resolve_strict_session_file_path(
+    raw_path: &str,
+    session: &SessionRecord,
+) -> Result<(PathBuf, Option<usize>, Option<usize>), ApiError> {
+    let (clean_path, frag_s, frag_e) = parse_session_file_path_and_fragment(raw_path)?;
+    if is_sensitive_rel_str(&clean_path) || is_sensitive_path(Path::new(&clean_path)) {
+        return Err(ApiError::new(
+            ErrorCode::GateRejected,
+            "access to sensitive credential or config path is denied",
+        ));
+    }
+
+    let (primary_root, alt_root) = resolve_strict_session_workspace_roots(session)?;
+    let candidate = if clean_path.starts_with('/') {
+        PathBuf::from(&clean_path)
+    } else {
+        let p1 = primary_root.join(&clean_path);
+        if std::fs::symlink_metadata(&p1).is_ok() {
+            p1
+        } else if let Some(ref alt) = alt_root {
+            let p2 = alt.join(&clean_path);
+            if std::fs::symlink_metadata(&p2).is_ok() {
+                p2
+            } else {
+                p1
+            }
+        } else {
+            p1
+        }
+    };
+
+    if is_sensitive_path(&candidate) {
+        return Err(ApiError::new(
+            ErrorCode::GateRejected,
+            "access to sensitive credential or config path is denied",
+        ));
+    }
+
+    let canon = std::fs::canonicalize(&candidate).map_err(|e| match e.kind() {
+        std::io::ErrorKind::NotFound => {
+            ApiError::not_found(format!("session file not found: {clean_path}"))
+        }
+        std::io::ErrorKind::PermissionDenied => ApiError::new(
+            ErrorCode::GateRejected,
+            format!("permission denied: {clean_path}"),
+        ),
+        _ => ApiError::internal(format!("resolve session file {clean_path}: {e}")),
+    })?;
+
+    let within = canon.starts_with(&primary_root)
+        || alt_root.as_ref().is_some_and(|alt| canon.starts_with(alt));
+    if !within {
+        return Err(ApiError::new(
+            ErrorCode::GateRejected,
+            format!("path {} is outside session workspace root", canon.display()),
+        ));
+    }
+
+    if is_sensitive_path(&canon) {
+        return Err(ApiError::new(
+            ErrorCode::GateRejected,
+            "access to sensitive credential or config path is denied",
+        ));
+    }
+
+    Ok((canon, frag_s, frag_e))
+}
+
+#[cfg(unix)]
+fn unix_nofollow_nonblock_flags() -> i32 {
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))]
+    {
+        0x0100 | 0x0004
+    }
+    #[cfg(all(
+        target_os = "linux",
+        any(
+            target_arch = "aarch64",
+            target_arch = "arm",
+            target_arch = "powerpc",
+            target_arch = "powerpc64"
+        )
+    ))]
+    {
+        0o100_000 | 0o4_000
+    }
+    #[cfg(all(
+        target_os = "linux",
+        not(any(
+            target_arch = "aarch64",
+            target_arch = "arm",
+            target_arch = "powerpc",
+            target_arch = "powerpc64"
+        ))
+    ))]
+    {
+        0o400_000 | 0o4_000
+    }
+    #[cfg(not(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly",
+        target_os = "linux"
+    )))]
+    {
+        0
+    }
+}
+
+/// Stat before open (`meta.is_file()`), open with `O_NOFOLLOW | O_NONBLOCK`, and re-verify `fstat`
+/// `dev`/`ino` so FIFOs, device nodes, and symlink swaps cannot hang or escape.
+pub(crate) fn open_regular_file_nofollow(
+    canon: &Path,
+) -> Result<(std::fs::File, std::fs::Metadata), ApiError> {
+    let sym_meta = std::fs::symlink_metadata(canon).map_err(|e| match e.kind() {
+        std::io::ErrorKind::NotFound => {
+            ApiError::not_found(format!("file not found: {}", canon.display()))
+        }
+        std::io::ErrorKind::PermissionDenied => ApiError::new(
+            ErrorCode::GateRejected,
+            format!("permission denied: {}", canon.display()),
+        ),
+        _ => ApiError::internal(format!("stat {}: {e}", canon.display())),
+    })?;
+    if sym_meta.file_type().is_symlink() {
+        return Err(ApiError::new(
+            ErrorCode::GateRejected,
+            "refusing symlink after canonicalization",
+        ));
+    }
+    if sym_meta.is_dir() {
+        return Err(ApiError::bad_request(
+            "path is a directory; use session_files to list files",
+        ));
+    }
+    if !sym_meta.is_file() {
+        return Err(ApiError::bad_request(
+            "refusing special file (FIFO, socket, or device node)",
+        ));
+    }
+
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(unix_nofollow_nonblock_flags());
+    }
+    let file = opts.open(canon).map_err(|e| match e.kind() {
+        std::io::ErrorKind::NotFound => {
+            ApiError::not_found(format!("file not found: {}", canon.display()))
+        }
+        std::io::ErrorKind::PermissionDenied => ApiError::new(
+            ErrorCode::GateRejected,
+            format!("permission denied: {}", canon.display()),
+        ),
+        _ => ApiError::new(
+            ErrorCode::GateRejected,
+            format!("open {}: {e}", canon.display()),
+        ),
+    })?;
+
+    let fmeta = file
+        .metadata()
+        .map_err(|e| ApiError::internal(format!("fstat {}: {e}", canon.display())))?;
+    if !fmeta.is_file() {
+        return Err(ApiError::bad_request(
+            "refusing special file (FIFO, socket, or device node)",
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if fmeta.dev() != sym_meta.dev() || fmeta.ino() != sym_meta.ino() {
+            return Err(ApiError::new(
+                ErrorCode::GateRejected,
+                "file changed concurrently during open",
+            ));
+        }
+    }
+
+    Ok((file, fmeta))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SlicedFileLines {
+    pub line_start: usize,
+    pub line_end: usize,
+    pub total_lines: Option<usize>,
+    pub truncated: bool,
+    pub content: String,
+}
+
+/// Stream `reader` up to `max_scan_bytes`, reject binary NUL bytes, and slice `[line_start..=line_end]`
+/// at the source while capping `content` to `<= max_bytes` on a UTF-8 char boundary.
+pub(crate) fn slice_reader_lines<R: Read>(
+    mut reader: R,
+    total_bytes: u64,
+    line_start: Option<usize>,
+    line_end: Option<usize>,
+    max_bytes: usize,
+    max_scan_bytes: usize,
+) -> Result<SlicedFileLines, ApiError> {
+    let eff_start = line_start.unwrap_or(1).max(1);
+    if let Some(le) = line_end {
+        if le < eff_start {
+            return Err(ApiError::bad_request("line_end must be >= line_start"));
+        }
+    }
+    let eff_max_bytes = max_bytes.clamp(1, MAX_SESSION_FILE_READ_BYTES);
+    let scan_cap = max_scan_bytes.max(1);
+
+    if total_bytes == 0 {
+        return Ok(SlicedFileLines {
+            line_start: eff_start,
+            line_end: eff_start.saturating_sub(1),
+            total_lines: Some(0),
+            truncated: false,
+            content: String::new(),
+        });
+    }
+
+    let mut chunk = [0u8; 64 * 1024];
+    let mut scanned_bytes: usize = 0;
+    let mut cur_line: usize = 1;
+    let mut prev_ended_with_nl = false;
+    let mut saw_any_byte = false;
+    let mut selected_buf: Vec<u8> = Vec::new();
+    let mut hit_byte_cap = false;
+    let mut hit_scan_cap = false;
+    let mut last_included_line: Option<usize> = None;
+    let mut more_lines_in_range = false;
+
+    loop {
+        let remaining_scan = scan_cap.saturating_sub(scanned_bytes);
+        if remaining_scan == 0 {
+            hit_scan_cap = true;
+            break;
+        }
+        let to_read = chunk.len().min(remaining_scan);
+        let n = match reader.read(&mut chunk[..to_read]) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                return Err(ApiError::bad_request("non-regular file read would block"));
+            }
+            Err(e) => return Err(ApiError::internal(format!("read session file: {e}"))),
+        };
+
+        let slice = &chunk[..n];
+        if slice.contains(&0) {
+            return Err(ApiError::bad_request(
+                "cannot read binary file containing NUL bytes",
+            ));
+        }
+
+        scanned_bytes += n;
+        let mut pos = 0usize;
+        while pos < slice.len() {
+            saw_any_byte = true;
+            if prev_ended_with_nl {
+                cur_line += 1;
+                prev_ended_with_nl = false;
+            }
+            let rel_nl = slice[pos..].iter().position(|&b| b == b'\n');
+            let seg_end = match rel_nl {
+                Some(nl_idx) => {
+                    prev_ended_with_nl = true;
+                    pos + nl_idx + 1
+                }
+                None => slice.len(),
+            };
+
+            let in_range = cur_line >= eff_start && line_end.is_none_or(|le| cur_line <= le);
+            if in_range {
+                if hit_byte_cap {
+                    more_lines_in_range = true;
+                } else {
+                    last_included_line = Some(cur_line);
+                    let cap_with_slack = eff_max_bytes.saturating_add(4);
+                    let rem = cap_with_slack.saturating_sub(selected_buf.len());
+                    let seg = &slice[pos..seg_end];
+                    if seg.len() <= rem {
+                        selected_buf.extend_from_slice(seg);
+                    } else {
+                        selected_buf.extend_from_slice(&seg[..rem]);
+                        hit_byte_cap = true;
+                        more_lines_in_range = true;
+                    }
+                    if selected_buf.len() > eff_max_bytes {
+                        hit_byte_cap = true;
+                        more_lines_in_range = true;
+                    }
+                }
+            }
+            pos = seg_end;
+        }
+
+        // If we are already past `line_end` AND the file itself is larger than `scan_cap`,
+        // we don't need to keep scanning just to count lines past the cap.
+        if line_end.is_some_and(|le| cur_line > le || (cur_line == le && prev_ended_with_nl))
+            && total_bytes > scan_cap as u64
+        {
+            hit_scan_cap = true;
+            break;
+        }
+    }
+
+    if !saw_any_byte {
+        return Ok(SlicedFileLines {
+            line_start: eff_start,
+            line_end: eff_start.saturating_sub(1),
+            total_lines: Some(0),
+            truncated: false,
+            content: String::new(),
+        });
+    }
+
+    let total_lines = if hit_scan_cap || total_bytes > scanned_bytes as u64 {
+        None
+    } else {
+        Some(cur_line)
+    };
+
+    if cur_line < eff_start && hit_scan_cap {
+        return Err(ApiError::bad_request(format!(
+            "line_start {eff_start} exceeds {} MiB scan limit",
+            scan_cap / (1024 * 1024)
+        )));
+    }
+
+    let (content, truncated) = if selected_buf.is_empty() {
+        (String::new(), false)
+    } else if hit_byte_cap || selected_buf.len() > eff_max_bytes {
+        let cap = selected_buf.len().min(eff_max_bytes);
+        let valid_len = match std::str::from_utf8(&selected_buf[..cap]) {
+            Ok(_) => cap,
+            Err(e) if e.error_len().is_none() => e.valid_up_to(),
+            Err(_) => {
+                return Err(ApiError::bad_request("file is not valid UTF-8 text"));
+            }
+        };
+        let s = std::str::from_utf8(&selected_buf[..valid_len])
+            .map_err(|_| ApiError::bad_request("file is not valid UTF-8 text"))?
+            .to_string();
+        (s, true)
+    } else {
+        let s = String::from_utf8(selected_buf)
+            .map_err(|_| ApiError::bad_request("file is not valid UTF-8 text"))?;
+        (s, more_lines_in_range)
+    };
+
+    let actual_end = last_included_line.unwrap_or_else(|| eff_start.saturating_sub(1));
+    Ok(SlicedFileLines {
+        line_start: eff_start,
+        line_end: actual_end,
+        total_lines,
+        truncated,
+        content,
+    })
 }
 
 pub fn classify_path(path: &Path, is_dir: bool) -> (FileCategory, &'static str) {
@@ -1311,6 +1821,74 @@ impl Core {
         .map_err(|e| ApiError::internal(format!("file preview task join: {e}")))?
     }
 
+    /// Strict MCP workspace file reader (`read_session_file`) confined to `session.git_root` / `session.cwd`.
+    pub async fn read_session_file(
+        &self,
+        sid: &SessionId,
+        raw_path: &str,
+        line_start: Option<usize>,
+        line_end: Option<usize>,
+        max_bytes: Option<usize>,
+    ) -> Result<SessionFileReadResponse, ApiError> {
+        let session = {
+            let st = lock(&self.inner.state);
+            st.sessions
+                .get(sid)
+                .cloned()
+                .ok_or_else(|| ApiError::not_found(format!("session {sid}")))?
+        };
+        let eff_max_bytes = max_bytes
+            .unwrap_or(MAX_SESSION_FILE_READ_BYTES)
+            .clamp(1, MAX_SESSION_FILE_READ_BYTES);
+        let host_id = session.effective_host_id().to_string();
+
+        if session.is_local_host() {
+            let sid_owned = sid.clone();
+            let raw_owned = raw_path.to_string();
+            return tokio::task::spawn_blocking(move || {
+                let (canon, frag_s, frag_e) =
+                    resolve_strict_session_file_path(&raw_owned, &session)?;
+                let eff_start = line_start.or(frag_s);
+                let eff_end = line_end.or(frag_e);
+                let (file, fmeta) = open_regular_file_nofollow(&canon)?;
+                let total_bytes = fmeta.len();
+                let sliced = slice_reader_lines(
+                    file,
+                    total_bytes,
+                    eff_start,
+                    eff_end,
+                    eff_max_bytes,
+                    MAX_SESSION_FILE_SCAN_BYTES,
+                )?;
+                Ok(SessionFileReadResponse {
+                    session_id: sid_owned,
+                    host_id,
+                    path: raw_owned,
+                    canonical_path: canon.display().to_string(),
+                    line_start: sliced.line_start,
+                    line_end: sliced.line_end,
+                    total_lines: sliced.total_lines,
+                    total_bytes: Some(total_bytes),
+                    truncated: sliced.truncated,
+                    content: sliced.content,
+                })
+            })
+            .await
+            .map_err(|e| ApiError::internal(format!("session file read task join: {e}")))?;
+        }
+
+        let hid = starfane_proto::HostId::new(&host_id);
+        let provider = self
+            .inner
+            .remote_nodes
+            .get(&hid)
+            .cloned()
+            .ok_or_else(|| ApiError::not_found(format!("unknown remote host {host_id}")))?;
+        provider
+            .read_session_file(&session, raw_path, line_start, line_end, eff_max_bytes)
+            .await
+    }
+
     fn remote_extra_roots(s: &SessionRecord) -> Vec<String> {
         let mut roots = Vec::new();
         if let Some(ref cwd) = s.cwd {
@@ -1848,6 +2426,8 @@ mod tests {
             remote_path: "/Users/xiling/Work/IELTS".into(),
             created_ms: 1,
             paused_by_suspend: false,
+            workspace_host: None,
+            workspace_group: None,
         };
         let (cand, roots) = find_synced_local_candidate(
             std::slice::from_ref(&sync_rec),
@@ -1868,5 +2448,186 @@ mod tests {
             "/Users/xiling/Work/IELTS_other/a.txt",
         )
         .is_none());
+    }
+
+    #[test]
+    fn strict_session_file_reader_enforces_confinement_denylist_fifo_binary_and_slicing() {
+        use starfane_proto::{AgentKind, Confidence, PaneResolution, SessionState};
+        use std::os::unix::fs::symlink;
+
+        let base = std::env::temp_dir().join(format!(
+            "starfane-strict-read-{}-{}",
+            std::process::id(),
+            starfane_proto::id::now_ms()
+        ));
+        let ws = base.join("repo");
+        let outside = base.join("outside");
+        std::fs::create_dir_all(ws.join("src")).unwrap();
+        std::fs::create_dir_all(ws.join(".ssh")).unwrap();
+        std::fs::create_dir_all(ws.join(".config/starfane")).unwrap();
+        std::fs::create_dir_all(ws.join(".local/share/starfane")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+
+        std::fs::write(ws.join("src/lib.rs"), "line1\nline2\nline3\n").unwrap();
+        std::fs::write(ws.join(".ssh/id_ed25519"), "SECRET_KEY\n").unwrap();
+        std::fs::write(ws.join(".config/starfane/auth.json"), "{}\n").unwrap();
+        std::fs::write(ws.join(".local/share/starfane/state.json"), "{}\n").unwrap();
+        std::fs::write(ws.join("web.token"), "tok\n").unwrap();
+        std::fs::write(ws.join("starfane.toml"), "secret=1\n").unwrap();
+        std::fs::write(outside.join("secret.txt"), "outside\n").unwrap();
+        std::fs::write(ws.join("bin.dat"), b"hello\x00world").unwrap();
+        symlink(outside.join("secret.txt"), ws.join("escape_link.txt")).unwrap();
+
+        // > 200 KiB file so we verify line-range slicing works past 128 KiB.
+        let mut big = String::new();
+        for i in 1..=5000 {
+            big.push_str(&format!(
+                "row-{i:05}-padding-for-over-128kb-offset-testing\n"
+            ));
+        }
+        assert!(big.len() > 200 * 1024);
+        std::fs::write(ws.join("src/big.log"), &big).unwrap();
+
+        let session = SessionRecord {
+            session_id: SessionId::new("s-strict"),
+            agent: AgentKind::Claude,
+            custom_agent: None,
+            pane: None,
+            pane_resolution: PaneResolution::Unknown,
+            cwd: Some(ws.to_string_lossy().into_owned()),
+            git_root: Some(ws.to_string_lossy().into_owned()),
+            model: None,
+            effort: None,
+            state: SessionState::Idle,
+            state_since_ms: 1,
+            last_event_id: None,
+            last_event_ms: 1,
+            last_message: None,
+            last_error: None,
+            parent_session_id: None,
+            is_subagent: false,
+            subagent_count: 0,
+            active_subagents: 0,
+            stage: None,
+            unread_inbox: 0,
+            confidence: Confidence::Exact,
+            tmux_target: None,
+            tmux_label: None,
+            discovered_only: false,
+            transcript_path: None,
+            metrics: None,
+            host_id: None,
+            host_display_name: None,
+            mux_kind: None,
+            resume_id: None,
+            suspended_at_ms: None,
+            recovery: None,
+        };
+
+        // 1. Relative path + #L2-L3 fragment works.
+        let (canon, fs, fe) =
+            resolve_strict_session_file_path("src/lib.rs#L2-L3", &session).unwrap();
+        let (f, meta) = open_regular_file_nofollow(&canon).unwrap();
+        let sliced = slice_reader_lines(
+            f,
+            meta.len(),
+            fs,
+            fe,
+            MAX_SESSION_FILE_READ_BYTES,
+            MAX_SESSION_FILE_SCAN_BYTES,
+        )
+        .unwrap();
+        assert_eq!(sliced.line_start, 2);
+        assert_eq!(sliced.line_end, 3);
+        assert_eq!(sliced.total_lines, Some(3));
+        assert!(!sliced.truncated);
+        assert_eq!(sliced.content, "line2\nline3\n");
+
+        // 2. Absolute path inside workspace works.
+        assert!(resolve_strict_session_file_path(
+            ws.join("src/lib.rs").to_str().unwrap(),
+            &session
+        )
+        .is_ok());
+
+        // 3. Path traversal & symlink escape blocked (`GateRejected`).
+        for bad in [
+            "../outside/secret.txt",
+            "../../.ssh/id_ed25519",
+            outside.join("secret.txt").to_str().unwrap(),
+            "escape_link.txt",
+            "~/secret.txt",
+        ] {
+            let err = resolve_strict_session_file_path(bad, &session).unwrap_err();
+            assert_eq!(
+                err.code,
+                ErrorCode::GateRejected,
+                "expected GateRejected for {bad}"
+            );
+        }
+
+        // 4. Hard denylist blocks sensitive paths even inside workspace root.
+        for denied in [
+            ".ssh/id_ed25519",
+            ".config/starfane/auth.json",
+            ".local/share/starfane/state.json",
+            "web.token",
+            "starfane.toml",
+            ".AWS/credentials",
+        ] {
+            let err = resolve_strict_session_file_path(denied, &session).unwrap_err();
+            assert_eq!(
+                err.code,
+                ErrorCode::GateRejected,
+                "expected GateRejected for {denied}"
+            );
+        }
+
+        // 5. Binary NUL rejection.
+        let (bin_canon, _, _) = resolve_strict_session_file_path("bin.dat", &session).unwrap();
+        let (bf, bmeta) = open_regular_file_nofollow(&bin_canon).unwrap();
+        let bin_err = slice_reader_lines(
+            bf,
+            bmeta.len(),
+            Some(1),
+            None,
+            MAX_SESSION_FILE_READ_BYTES,
+            MAX_SESSION_FILE_SCAN_BYTES,
+        )
+        .unwrap_err();
+        assert_eq!(bin_err.code, ErrorCode::BadRequest);
+
+        // 6. FIFO hang prevention (stat before open).
+        let fifo = ws.join("pipe.fifo");
+        let fifo_ok = Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .is_ok_and(|s| s.success());
+        if fifo_ok {
+            let (fc, _, _) = resolve_strict_session_file_path("pipe.fifo", &session).unwrap();
+            let fifo_err = open_regular_file_nofollow(&fc).unwrap_err();
+            assert_eq!(fifo_err.code, ErrorCode::BadRequest);
+        }
+
+        // 7. Line-range slicing past 128 KiB (`rows 4500..=4502`).
+        let (big_canon, _, _) = resolve_strict_session_file_path("src/big.log", &session).unwrap();
+        let (big_f, big_meta) = open_regular_file_nofollow(&big_canon).unwrap();
+        let big_slice = slice_reader_lines(
+            big_f,
+            big_meta.len(),
+            Some(4500),
+            Some(4502),
+            MAX_SESSION_FILE_READ_BYTES,
+            MAX_SESSION_FILE_SCAN_BYTES,
+        )
+        .unwrap();
+        assert_eq!(big_slice.line_start, 4500);
+        assert_eq!(big_slice.line_end, 4502);
+        assert_eq!(big_slice.total_lines, Some(5000));
+        assert!(!big_slice.truncated);
+        assert!(big_slice.content.contains("row-04500-"));
+        assert!(big_slice.content.contains("row-04502-"));
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

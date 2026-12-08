@@ -5459,13 +5459,27 @@ impl Adapter {
                 trimmed.to_string()
             }
         };
+        let local_allowed = self
+            .core
+            .config()
+            .agents
+            .is_host_allowed(agent, starfane_proto::LOCAL_HOST_ID);
+        let (host_id, project_root) = if local_allowed {
+            (Some(HostId::new("local")), Some(cwd.clone()))
+        } else {
+            (
+                None,
+                (!self.cfg.p2p_fallback_cwd.trim().is_empty()).then_some(cwd.clone()),
+            )
+        };
         let spawned = self
             .run_cmd(DaemonCommand::SpawnSession {
                 agent,
-                host_id: Some(HostId::new("local")),
+                host_id,
                 model: None,
                 effort: None,
-                project_root: Some(cwd.clone()),
+                service_tier: None,
+                project_root,
                 tmux_session: Some(tmux_session),
                 name: Some("feishu-p2p".into()),
                 prompt: initial_prompt,
@@ -9938,7 +9952,8 @@ esac
             }))
             .await;
 
-        // 7. `/spawn claude` respects `[agents.claude].allowed_hosts` policy.
+        // 7. `/spawn claude` auto-routes to `[agents.claude].allowed_hosts` ("sg-vps"),
+        //    and explicit `/spawn claude local` is rejected by `allowed_hosts`.
         adapter
             .on_message(&json!({
                 "message_id": "om_cmd_spawn",
@@ -9949,6 +9964,18 @@ esac
                 "message_type": "text",
                 "mentions": [{"key": "@_user_1", "name": "bot"}],
                 "content": "{\"text\":\"@_user_1 /spawn claude\"}"
+            }))
+            .await;
+        adapter
+            .on_message(&json!({
+                "message_id": "om_cmd_spawn_local",
+                "chat_id": "oc_topic_main",
+                "chat_type": "group",
+                "sender_id": "ou_me",
+                "sender_type": "user",
+                "message_type": "text",
+                "mentions": [{"key": "@_user_1", "name": "bot"}],
+                "content": "{\"text\":\"@_user_1 /spawn claude local\"}"
             }))
             .await;
 
@@ -9998,6 +10025,10 @@ esac
             "ANSI escape leaked:\n{lark_calls}"
         );
         assert!(lark_calls.contains("额度查询"), "{lark_calls}");
+        assert!(
+            lark_calls.contains("unknown remote host sg-vps"),
+            "{lark_calls}"
+        );
         assert!(lark_calls.contains("allowed_hosts"), "{lark_calls}");
         assert!(
             lark_calls.contains("已向 agy · main-dev (%71) 发送中断信号"),

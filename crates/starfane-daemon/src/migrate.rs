@@ -4349,8 +4349,10 @@ async fn prepare_handoff_packet(
         self_test: None,
         todo: Vec::new(),
         refs: vec![source_cwd.to_string(), target_dir.to_string()],
+        diff: None,
         status: HandoffStatus::Pending,
         created_ms: id::now_ms(),
+        updated_ms: None,
     };
 
     PreparedHandoff {
@@ -4792,7 +4794,7 @@ async fn launch_handoff_target(
     req: &MigrateSessionReq,
 ) -> Result<LaunchedTarget, String> {
     let agent = source_session.agent;
-    let host_opt = (target_host.as_str() != LOCAL_HOST_ID).then(|| target_host.clone());
+    let host_opt = Some(target_host.clone());
     let model = req
         .model
         .as_deref()

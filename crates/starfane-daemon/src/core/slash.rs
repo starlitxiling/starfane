@@ -285,6 +285,20 @@ pub fn native_commands_for_lang(agent: AgentKind, is_en: bool) -> Vec<SlashComma
                 native(agent, "/new", "", "Start a new conversation session", false),
                 native(
                     agent,
+                    "/fork",
+                    "[prompt]",
+                    "Fork current conversation into a new thread",
+                    false,
+                ),
+                native(
+                    agent,
+                    "/plan",
+                    "[goal]",
+                    "Switch to collaboration planning mode",
+                    false,
+                ),
+                native(
+                    agent,
                     "/review",
                     "[note]",
                     "Review workspace code changes",
@@ -302,6 +316,20 @@ pub fn native_commands_for_lang(agent: AgentKind, is_en: bool) -> Vec<SlashComma
                     "/model",
                     "[model]",
                     "Switch Codex model and reasoning effort",
+                    false,
+                ),
+                native(
+                    agent,
+                    "/fast",
+                    "[on|off]",
+                    "Toggle priority service tier speed",
+                    false,
+                ),
+                native(
+                    agent,
+                    "/ultrafast",
+                    "[on|off]",
+                    "Toggle ultrafast service tier speed",
                     false,
                 ),
                 native(
@@ -352,6 +380,8 @@ pub fn native_commands_for_lang(agent: AgentKind, is_en: bool) -> Vec<SlashComma
         AgentKind::Codex => vec![
             native(agent, "/compact", "", "压缩上下文释放窗口", false),
             native(agent, "/new", "", "开启新对话会话", false),
+            native(agent, "/fork", "[提示]", "从当前上下文分叉新线程", false),
+            native(agent, "/plan", "[目标]", "进入协作规划模式", false),
             native(agent, "/review", "[说明]", "审查工作区代码变更", false),
             native(agent, "/diff", "", "查看当前 Git 变更差异", false),
             native(
@@ -359,6 +389,14 @@ pub fn native_commands_for_lang(agent: AgentKind, is_en: bool) -> Vec<SlashComma
                 "/model",
                 "[模型]",
                 "切换 Codex 模型与推理等级",
+                false,
+            ),
+            native(agent, "/fast", "[on|off]", "切换高速优先服务档位", false),
+            native(
+                agent,
+                "/ultrafast",
+                "[on|off]",
+                "切换极速响应服务档位（gpt-6.2-sol 等）",
                 false,
             ),
             native(agent, "/status", "", "查看会话与限额状态", false),
@@ -395,6 +433,11 @@ pub fn starfane_commands_for_lang(is_en: bool) -> Vec<SlashCommand> {
                 "toggle_terminal",
             ),
             starfane_cmd(
+                "/rewind",
+                "Open timeline to restore workspace code or rewind conversation",
+                "open_rewind",
+            ),
+            starfane_cmd(
                 "/drawer",
                 "Open current session detail drawer",
                 "open_drawer",
@@ -406,6 +449,11 @@ pub fn starfane_commands_for_lang(is_en: bool) -> Vec<SlashCommand> {
         starfane_cmd("/debug", "切换为排查 Debug 协作模式", "mode_debug"),
         starfane_cmd("/mute", "打开通知静音与渠道设置", "open_mute"),
         starfane_cmd("/terminal", "切换阅读视图 / 原始终端", "toggle_terminal"),
+        starfane_cmd(
+            "/rewind",
+            "打开时空回溯（回滚代码或对话上下文）",
+            "open_rewind",
+        ),
         starfane_cmd("/drawer", "展开当前会话详情抽屉", "open_drawer"),
     ]
 }
@@ -434,6 +482,11 @@ pub fn scan_all_local_skills(home: Option<&Path>) -> BTreeMap<AgentKind, Vec<Sla
     let mut codex = Vec::new();
     scan_skill_dirs(
         &home.join(".codex").join("skills"),
+        AgentKind::Codex,
+        &mut codex,
+    );
+    scan_skill_dirs(
+        &home.join(".agents").join("skills"),
         AgentKind::Codex,
         &mut codex,
     );
@@ -712,6 +765,7 @@ mod tests {
         fs::create_dir_all(root.join(".claude/skills/my-skill")).unwrap();
         fs::create_dir_all(root.join(".claude/skills/.hidden")).unwrap();
         fs::create_dir_all(root.join(".codex/skills/review-loop")).unwrap();
+        fs::create_dir_all(root.join(".agents/skills/shared-codex")).unwrap();
         fs::create_dir_all(root.join(".gemini/config/skills/excalidraw-diagram")).unwrap();
 
         fs::write(
@@ -732,6 +786,11 @@ mod tests {
         fs::write(
             root.join(".codex/skills/review-loop/SKILL.md"),
             "---\nname: review-loop\ndescription: Codex review loop\n---\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join(".agents/skills/shared-codex/SKILL.md"),
+            "---\nname: shared-codex\ndescription: Shared agent skill\n---\n",
         )
         .unwrap();
         fs::write(
@@ -763,6 +822,23 @@ mod tests {
 
         let codex_res = build_catalog(Some(AgentKind::Codex), scanned, false);
         assert!(codex_res.commands.iter().any(|c| c.cmd == "/review-loop"));
+        assert!(codex_res.commands.iter().any(|c| c.cmd == "/shared-codex"));
+        assert!(codex_res
+            .commands
+            .iter()
+            .any(|c| c.cmd == "/fork" && c.group == "native"));
+        assert!(codex_res
+            .commands
+            .iter()
+            .any(|c| c.cmd == "/fast" && c.group == "native"));
+        assert!(codex_res
+            .commands
+            .iter()
+            .any(|c| c.cmd == "/ultrafast" && c.group == "native"));
+        assert!(codex_res
+            .commands
+            .iter()
+            .any(|c| c.cmd == "/plan" && c.group == "native"));
         let agy_res = build_catalog(Some(AgentKind::Agy), scanned, false);
         assert!(agy_res
             .commands
@@ -787,7 +863,7 @@ mod tests {
             .expect("/drawer in catalog");
         assert_eq!(drawer_en.action.as_deref(), Some("open_drawer"));
         assert_eq!(native_commands(AgentKind::Agy).len(), 9);
-        assert_eq!(starfane_commands().len(), 5);
+        assert_eq!(starfane_commands().len(), 6);
 
         // Add a new skill on disk and confirm 60s TTL cache serves the cached snapshot without re-scanning.
         fs::create_dir_all(root.join(".codex/skills/fresh-skill")).unwrap();

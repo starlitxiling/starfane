@@ -14,9 +14,10 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-const EFFORT_ORDER: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
+const EFFORT_ORDER: [&str; 6] = ["low", "medium", "high", "xhigh", "max", "ultra"];
 const CLAUDE_EFFORTS: [&str; 4] = ["low", "medium", "high", "max"];
-const CODEX_EFFORTS: [&str; 4] = ["low", "medium", "high", "xhigh"];
+const CODEX_EFFORTS: [&str; 6] = ["low", "medium", "high", "xhigh", "max", "ultra"];
+const CODEX_SPEED_ORDER: [&str; 2] = ["fast", "ultrafast"];
 const AGY_DEFAULT_EFFORTS: [&str; 4] = ["low", "medium", "high", "xhigh"];
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -25,12 +26,16 @@ pub struct ModelOption {
     pub label: String,
     #[serde(default)]
     pub efforts: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub speed_tiers: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentModelCatalog {
     pub default: String,
     pub default_effort: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_speed_tier: Option<String>,
     pub efforts: Vec<String>,
     pub models: Vec<ModelOption>,
 }
@@ -40,6 +45,16 @@ pub struct ModelCatalog {
     pub claude: AgentModelCatalog,
     pub codex: AgentModelCatalog,
     pub agy: AgentModelCatalog,
+}
+
+/// Pure built-in model catalog with zero CLI invocations or filesystem reads
+/// (safe fallback for SSH-only, offline, or non-supporting remote hosts).
+pub fn builtin_model_catalog() -> ModelCatalog {
+    ModelCatalog {
+        claude: build_claude_catalog(None, &[]),
+        codex: build_codex_catalog(None, &[]),
+        agy: build_agy_catalog(None, "", &[]),
+    }
 }
 
 /// Discover the local model catalog for all three agents. Never fails; missing CLIs
@@ -111,12 +126,13 @@ fn str_vec(slice: &[&str]) -> Vec<String> {
     slice.iter().map(|s| (*s).to_string()).collect()
 }
 
-fn push_unique_model(
+fn push_unique_model_with_tiers(
     list: &mut Vec<ModelOption>,
     seen: &mut HashSet<String>,
     id: &str,
     label: &str,
     efforts: &[&str],
+    speed_tiers: &[&str],
 ) {
     let id = id.trim();
     if id.is_empty() {
@@ -133,8 +149,19 @@ fn push_unique_model(
                 lbl.to_string()
             },
             efforts: str_vec(efforts),
+            speed_tiers: str_vec(speed_tiers),
         });
     }
+}
+
+fn push_unique_model(
+    list: &mut Vec<ModelOption>,
+    seen: &mut HashSet<String>,
+    id: &str,
+    label: &str,
+    efforts: &[&str],
+) {
+    push_unique_model_with_tiers(list, seen, id, label, efforts, &[]);
 }
 
 fn normalize_effort_choice(raw: Option<&str>, allowed: &[&str], fallback: &str) -> String {
@@ -215,6 +242,7 @@ pub(crate) fn build_claude_catalog(home: Option<&Path>, recent: &[String]) -> Ag
     AgentModelCatalog {
         default,
         default_effort,
+        default_speed_tier: None,
         efforts: str_vec(&CLAUDE_EFFORTS),
         models,
     }
@@ -230,40 +258,223 @@ fn claude_label(id: &str) -> String {
     }
 }
 
+fn normalize_speed_tier_ui(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "fast" | "priority" => Some("fast"),
+        "ultrafast" => Some("ultrafast"),
+        _ => None,
+    }
+}
+
+fn sort_speed_tiers_canonical(tiers: &mut Vec<String>) {
+    tiers.sort_by_key(|t| {
+        CODEX_SPEED_ORDER
+            .iter()
+            .position(|&x| x == t.as_str())
+            .unwrap_or(99)
+    });
+    tiers.dedup();
+}
+
+fn codex_fallback_speed_tiers(id: &str) -> &'static [&'static str] {
+    let low = id.trim().to_ascii_lowercase();
+    if low == "gpt-6.2-sol" {
+        &["fast", "ultrafast"]
+    } else if low.starts_with("gpt-6") || low.starts_with("gpt-5.6") {
+        &["fast"]
+    } else {
+        &[]
+    }
+}
+
+fn read_codex_models_cache(home: Option<&Path>) -> Vec<ModelOption> {
+    let Some(h) = home else {
+        return Vec::new();
+    };
+    let Ok(text) = std::fs::read_to_string(h.join(".codex/models_cache.json")) else {
+        return Vec::new();
+    };
+    let Ok(root) = serde_json::from_str::<Value>(&text) else {
+        return Vec::new();
+    };
+    let Some(items) = root.get("models").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for item in items {
+        let Some(slug) = item
+            .get("slug")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        if slug == "codex-auto-review"
+            || item
+                .get("visibility")
+                .and_then(Value::as_str)
+                .is_some_and(|v| v.eq_ignore_ascii_case("hide"))
+        {
+            continue;
+        }
+        let key = slug.to_ascii_lowercase();
+        if !seen.insert(key) {
+            continue;
+        }
+        let label = item
+            .get("display_name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(slug)
+            .to_string();
+        let mut efforts: Vec<String> = item
+            .get("supported_reasoning_levels")
+            .and_then(Value::as_array)
+            .map(|levels| {
+                levels
+                    .iter()
+                    .filter_map(|lvl| {
+                        lvl.get("effort")
+                            .and_then(Value::as_str)
+                            .map(|s| s.trim().to_ascii_lowercase())
+                            .filter(|s| !s.is_empty())
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        if efforts.is_empty() {
+            efforts = str_vec(&CODEX_EFFORTS);
+        } else {
+            sort_efforts_canonical(&mut efforts);
+        }
+        let mut speed_tiers: Vec<String> = Vec::new();
+        if let Some(arr) = item.get("additional_speed_tiers").and_then(Value::as_array) {
+            for v in arr {
+                if let Some(t) = v.as_str().and_then(normalize_speed_tier_ui) {
+                    speed_tiers.push(t.to_string());
+                }
+            }
+        }
+        if let Some(arr) = item.get("service_tiers").and_then(Value::as_array) {
+            for v in arr {
+                let raw = v.get("id").and_then(Value::as_str).or_else(|| v.as_str());
+                if let Some(t) = raw.and_then(normalize_speed_tier_ui) {
+                    speed_tiers.push(t.to_string());
+                }
+            }
+        }
+        if speed_tiers.is_empty() {
+            speed_tiers = str_vec(codex_fallback_speed_tiers(slug));
+        } else {
+            sort_speed_tiers_canonical(&mut speed_tiers);
+        }
+        out.push(ModelOption {
+            id: slug.to_string(),
+            label,
+            efforts,
+            speed_tiers,
+        });
+    }
+    out
+}
+
 pub(crate) fn build_codex_catalog(home: Option<&Path>, recent: &[String]) -> AgentModelCatalog {
     let mut default_model: Option<String> = None;
     let mut default_effort_raw: Option<String> = None;
+    let mut default_speed_raw: Option<String> = None;
     if let Some(h) = home {
         if let Ok(text) = std::fs::read_to_string(h.join(".codex/config.toml")) {
             default_model = parse_toml_string_field(&text, "model");
             default_effort_raw = parse_toml_string_field(&text, "model_reasoning_effort");
+            default_speed_raw = parse_toml_string_field(&text, "service_tier");
         }
     }
-    let default = default_model.unwrap_or_else(|| "gpt-6.2-sol".to_string());
+    let cached = read_codex_models_cache(home);
+    let default = default_model.unwrap_or_else(|| {
+        cached
+            .first()
+            .map(|m| m.id.clone())
+            .unwrap_or_else(|| "gpt-6.2-sol".to_string())
+    });
     let default_effort =
         normalize_effort_choice(default_effort_raw.as_deref(), &CODEX_EFFORTS, "high");
+    let default_speed_tier = Some(
+        default_speed_raw
+            .as_deref()
+            .and_then(normalize_speed_tier_ui)
+            .unwrap_or("default")
+            .to_string(),
+    );
     let mut models = Vec::new();
     let mut seen = HashSet::new();
 
-    push_unique_model(&mut models, &mut seen, &default, &default, &CODEX_EFFORTS);
+    if let Some(def_cached) = cached.iter().find(|m| m.id.eq_ignore_ascii_case(&default)) {
+        seen.insert(def_cached.id.to_ascii_lowercase());
+        models.push(def_cached.clone());
+    } else {
+        push_unique_model_with_tiers(
+            &mut models,
+            &mut seen,
+            &default,
+            &default,
+            &CODEX_EFFORTS,
+            codex_fallback_speed_tiers(&default),
+        );
+    }
+    for m in cached {
+        if seen.insert(m.id.to_ascii_lowercase()) {
+            models.push(m);
+        }
+    }
     for m in recent {
-        push_unique_model(&mut models, &mut seen, m, m, &CODEX_EFFORTS);
+        push_unique_model_with_tiers(
+            &mut models,
+            &mut seen,
+            m,
+            m,
+            &CODEX_EFFORTS,
+            codex_fallback_speed_tiers(m),
+        );
     }
     for id in [
         "gpt-6.2-sol",
         "gpt-6.2-astra",
+        "gpt-6.1-terra",
         "gpt-6.1-sol",
         "gpt-6-astra",
+        "gpt-6-sol",
         "gpt-5.6-sol",
         "gpt-5-codex",
     ] {
-        push_unique_model(&mut models, &mut seen, id, id, &CODEX_EFFORTS);
+        push_unique_model_with_tiers(
+            &mut models,
+            &mut seen,
+            id,
+            id,
+            &CODEX_EFFORTS,
+            codex_fallback_speed_tiers(id),
+        );
+    }
+
+    let mut all_efforts: Vec<String> = models
+        .iter()
+        .flat_map(|m| m.efforts.iter().cloned())
+        .collect();
+    if all_efforts.is_empty() {
+        all_efforts = str_vec(&CODEX_EFFORTS);
+    } else {
+        sort_efforts_canonical(&mut all_efforts);
     }
 
     AgentModelCatalog {
         default,
         default_effort,
-        efforts: str_vec(&CODEX_EFFORTS),
+        default_speed_tier,
+        efforts: all_efforts,
         models,
     }
 }
@@ -373,6 +584,7 @@ pub(crate) fn parse_agy_models_aggregated(stdout: &str) -> Vec<ModelOption> {
                     base_label.to_string()
                 },
                 efforts: Vec::new(),
+                speed_tiers: Vec::new(),
             }
         });
         if let Some(e) = eff {
@@ -398,56 +610,67 @@ fn builtin_agy_models() -> Vec<ModelOption> {
             id: "gemini-4-neon".into(),
             label: "Gemini 4 Neon".into(),
             efforts: str_vec(&["low", "medium", "high", "xhigh"]),
+            speed_tiers: Vec::new(),
         },
         ModelOption {
             id: "gemini-4-carbon".into(),
             label: "Gemini 4 Carbon".into(),
             efforts: str_vec(&["low", "medium", "high"]),
+            speed_tiers: Vec::new(),
         },
         ModelOption {
             id: "gemini-4-argon".into(),
             label: "Gemini 4 Argon".into(),
             efforts: str_vec(&["low", "medium", "high"]),
+            speed_tiers: Vec::new(),
         },
         ModelOption {
             id: "gemini-4-hydrogen".into(),
             label: "Gemini 4 Hydrogen".into(),
             efforts: str_vec(&["low", "medium", "high", "xhigh"]),
+            speed_tiers: Vec::new(),
         },
         ModelOption {
             id: "gemini-3.8-flash".into(),
             label: "Gemini 3.8 Flash".into(),
             efforts: str_vec(&["low", "medium", "high"]),
+            speed_tiers: Vec::new(),
         },
         ModelOption {
             id: "claude-opus-5-5".into(),
             label: "Claude Opus 5.5".into(),
             efforts: str_vec(&["low", "medium", "high"]),
+            speed_tiers: Vec::new(),
         },
         ModelOption {
             id: "claude-sonnet-5-5".into(),
             label: "Claude Sonnet 5.5".into(),
             efforts: str_vec(&["low", "medium", "high"]),
+            speed_tiers: Vec::new(),
         },
         ModelOption {
             id: "gemini-pro-orchestrator-neon".into(),
             label: "Orchestrator (Neon)".into(),
             efforts: Vec::new(),
+            speed_tiers: Vec::new(),
         },
         ModelOption {
             id: "gemini-pro-orchestrator".into(),
             label: "Orchestrator (Carbon)".into(),
             efforts: Vec::new(),
+            speed_tiers: Vec::new(),
         },
         ModelOption {
             id: "gemini-pro-orchestrator-argon".into(),
             label: "Orchestrator (Argon)".into(),
             efforts: Vec::new(),
+            speed_tiers: Vec::new(),
         },
         ModelOption {
             id: "gpt-oss-120b".into(),
             label: "GPT-OSS 120B".into(),
             efforts: str_vec(&["medium"]),
+            speed_tiers: Vec::new(),
         },
     ]
 }
@@ -457,14 +680,18 @@ pub(crate) fn build_agy_catalog(
     agy_bin: &str,
     recent: &[String],
 ) -> AgentModelCatalog {
-    let mut models = Command::new(agy_bin)
-        .arg("models")
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .and_then(|o| String::from_utf8(o.stdout).ok())
-        .map(|s| parse_agy_models_aggregated(&s))
-        .unwrap_or_default();
+    let mut models = if agy_bin.trim().is_empty() {
+        Vec::new()
+    } else {
+        Command::new(agy_bin)
+            .arg("models")
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .and_then(|o| String::from_utf8(o.stdout).ok())
+            .map(|s| parse_agy_models_aggregated(&s))
+            .unwrap_or_default()
+    };
 
     if models.is_empty() {
         models = builtin_agy_models();
@@ -487,6 +714,7 @@ pub(crate) fn build_agy_catalog(
                 id: base.to_string(),
                 label: base.to_string(),
                 efforts: effs,
+                speed_tiers: Vec::new(),
             });
         }
     }
@@ -516,6 +744,7 @@ pub(crate) fn build_agy_catalog(
     AgentModelCatalog {
         default,
         default_effort,
+        default_speed_tier: None,
         efforts: all_efforts,
         models,
     }
@@ -609,7 +838,7 @@ gpt-oss-120b-medium\tGPT-OSS 120B (Medium)
         .unwrap();
         std::fs::write(
             dir.join(".codex/config.toml"),
-            "model = \"gpt-6.2-sol\"\nmodel_reasoning_effort = \"xhigh\"\n[other]\nmodel = \"ignored\"\n",
+            "model = \"gpt-6.2-sol\"\nservice_tier = \"priority\"\nmodel_reasoning_effort = \"xhigh\"\n[other]\nmodel = \"ignored\"\n",
         )
         .unwrap();
         std::fs::write(
@@ -627,7 +856,31 @@ gpt-oss-120b-medium\tGPT-OSS 120B (Medium)
         let cx = build_codex_catalog(Some(&dir), &["gpt-6.2-astra".into()]);
         assert_eq!(cx.default, "gpt-6.2-sol");
         assert_eq!(cx.default_effort, "xhigh");
-        assert_eq!(cx.efforts, vec!["low", "medium", "high", "xhigh"]);
+        assert_eq!(cx.default_speed_tier.as_deref(), Some("fast"));
+        assert_eq!(
+            cx.efforts,
+            vec!["low", "medium", "high", "xhigh", "max", "ultra"]
+        );
+
+        // Verify `.codex/models_cache.json` filtering and per-model effort & speed tier discovery.
+        std::fs::write(
+            dir.join(".codex/models_cache.json"),
+            r#"{"models":[{"slug":"gpt-6.2-sol","display_name":"GPT-6.2-Sol","visibility":"list","additional_speed_tiers":["fast","ultrafast"],"supported_reasoning_levels":[{"effort":"low"},{"effort":"medium"},{"effort":"high"},{"effort":"xhigh"},{"effort":"max"},{"effort":"ultra"}]},{"slug":"gpt-6-luna","display_name":"GPT-6-Luna","visibility":"list","service_tiers":[{"id":"priority","name":"Fast"}],"supported_reasoning_levels":[{"effort":"low"},{"effort":"high"},{"effort":"max"}]},{"slug":"gpt-reserve","display_name":"GPT-Reserve","visibility":"hide","supported_reasoning_levels":[{"effort":"low"}]}]}"#,
+        )
+        .unwrap();
+        let cx_cached = build_codex_catalog(Some(&dir), &[]);
+        assert_eq!(cx_cached.models[0].id, "gpt-6.2-sol");
+        assert_eq!(cx_cached.models[0].label, "GPT-6.2-Sol");
+        assert!(cx_cached.models[0].efforts.contains(&"ultra".to_string()));
+        assert_eq!(cx_cached.models[0].speed_tiers, vec!["fast", "ultrafast"]);
+        let luna = cx_cached
+            .models
+            .iter()
+            .find(|m| m.id == "gpt-6-luna")
+            .unwrap();
+        assert_eq!(luna.efforts, vec!["low", "high", "max"]);
+        assert_eq!(luna.speed_tiers, vec!["fast"]);
+        assert!(!cx_cached.models.iter().any(|m| m.id == "gpt-reserve"));
 
         // Non-existent agy binary falls back cleanly to built-in aggregated catalog.
         let ag = build_agy_catalog(Some(&dir), "/nonexistent/agy", &[]);

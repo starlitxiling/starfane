@@ -10,6 +10,7 @@ use crate::notice::{ActionStyle, Notice, NoticeAction, NoticeKind};
 use starfane_proto::*;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 fn action(op: &str, label: &str, style: ActionStyle) -> NoticeAction {
     NoticeAction {
@@ -36,19 +37,22 @@ impl Core {
     pub(crate) fn list_sessions(
         &self,
         project: Option<&str>,
+        host_id: Option<&HostId>,
         subs: bool,
         include_ended: bool,
     ) -> Vec<SessionRecord> {
-        let root = project.and_then(|p| self.find_project(p).ok());
-        lock(&self.inner.state)
-            .sessions
+        let want_host = host_id.map(|h| h.as_str().trim()).filter(|h| !h.is_empty());
+        let want_project = project.map(str::trim).filter(|s| !s.is_empty());
+        let resolved_root = want_project.and_then(|p| self.find_project(p).ok());
+        let st = lock(&self.inner.state);
+        let matcher = want_project
+            .map(|needle| ProjectSessionMatcher::new(&st, needle, resolved_root.as_deref()));
+        st.sessions
             .values()
             .filter(|s| subs || !s.is_subagent)
             .filter(|s| include_ended || s.state != SessionState::Ended)
-            .filter(|s| match &root {
-                Some(r) => s.git_root.as_deref() == Some(r.as_str()),
-                None => true,
-            })
+            .filter(|s| want_host.is_none_or(|hid| s.effective_host_id() == hid))
+            .filter(|s| matcher.as_ref().is_none_or(|m| m.matches_session(s)))
             .cloned()
             .collect()
     }
@@ -675,7 +679,7 @@ impl Core {
             handoff_id: None,
             review_id: None,
         };
-        let mut pointer = tasks::pointer(pid, stage);
+        let mut pointer = tasks::pointer(pid, stage, &p.goal);
         if agent == AgentKind::Agy {
             if let Some(slash) = binding.native.and_then(|n| n.slash()) {
                 pointer = format!("{slash} {pointer}");
@@ -719,6 +723,18 @@ impl Core {
                 });
             }
             None => {
+                if !self.inner.cfg.agents.is_host_allowed(agent, LOCAL_HOST_ID) {
+                    let msg = format!(
+                        "spawning {agent} on local host for pipeline stage {stage} is disabled by [agents.{agent}].allowed_hosts"
+                    );
+                    self.update_pipeline(pid, |p| {
+                        p.status = PipelineStatus::Blocked;
+                        if let Some(s) = p.stage_mut(stage) {
+                            s.status = StageStatus::Blocked;
+                        }
+                    })?;
+                    return Err(ApiError::bad_request(msg));
+                }
                 let plan = SpawnPlan {
                     purpose: BindPurpose::Stage {
                         pipeline_id: pid.clone(),
@@ -893,7 +909,9 @@ impl Core {
                 let found = st
                     .sessions
                     .values()
-                    .filter(|s| !s.is_subagent && s.agent == agent && s.pane.is_some())
+                    .filter(|s| {
+                        !s.is_subagent && s.is_local_host() && s.agent == agent && s.pane.is_some()
+                    })
                     .filter(|s| matches!(s.state, SessionState::Idle))
                     .filter(|s| !busy.contains(&s.session_id))
                     .filter(|s| {
@@ -1226,23 +1244,12 @@ impl Core {
             .ok_or_else(|| {
                 ApiError::not_found(format!("unknown session {}", draft.from_session))
             })?;
-        let cwd = from.cwd.clone().or_else(|| from.git_root.clone());
-        let repo = match cwd {
-            Some(dir) => tokio::task::spawn_blocking(move || {
-                let d = PathBuf::from(&dir);
-                util::git_root(&d).map(|root| RepoState {
-                    root,
-                    branch: util::git_branch(&d),
-                    base: None,
-                    head: util::git_head(&d),
-                    dirty: util::git_dirty(&d),
-                })
-            })
-            .await
-            .map_err(|e| ApiError::internal(e.to_string()))?,
-            None => None,
-        };
+        let include_diff = draft.include_diff.unwrap_or(false);
+        let (repo, diff) = self
+            .collect_handoff_repo_and_diff(&from, include_diff)
+            .await?;
         let pipeline_stage = from.stage.clone();
+        let now_ms = id::now_ms();
         let mut packet = HandoffPacket {
             v: PROTO_VERSION,
             id: HandoffId(id::new_id(id::prefix::HANDOFF)),
@@ -1261,8 +1268,10 @@ impl Core {
             self_test: draft.self_test.clone(),
             todo: draft.todo.clone(),
             refs: draft.refs.clone(),
+            diff,
             status: HandoffStatus::Pending,
-            created_ms: id::now_ms(),
+            created_ms: now_ms,
+            updated_ms: Some(now_ms),
         };
         if let (Some(r), Some(stage)) = (packet.repo.as_mut(), pipeline_stage.as_ref()) {
             r.base = self.worktree_base(&stage.pipeline_id);
@@ -1285,6 +1294,7 @@ impl Core {
             .filter(|s| s.stage == StageKind::Implement && draft.intent == HandoffIntent::Review);
         if let Some(stage) = builder_stage {
             packet.status = HandoffStatus::Delivered;
+            packet.updated_ms = Some(id::now_ms());
             self.store_handoff(&packet, &from);
             self.update_pipeline(&stage.pipeline_id, |p| {
                 if let Some(s) = p.stage_mut(StageKind::TestReview) {
@@ -1312,43 +1322,486 @@ impl Core {
             });
         }
 
-        // Ad-hoc handoff.
+        // Ad-hoc handoff (local, Tier 1 Peer deposit, or Tier 2 SSH/Bridge bounded inline).
         let target = self.resolve_handoff_target(&packet.to, &from)?;
         packet.to.session_id = Some(target.clone());
+        let target_session = lock(&self.inner.state)
+            .sessions
+            .get(&target)
+            .cloned()
+            .ok_or_else(|| ApiError::not_found(format!("session {target}")))?;
         self.store_handoff(&packet, &from);
-        {
-            let mut st = lock(&self.inner.state);
-            st.push_inbox(
-                &target,
-                InboxItem {
-                    id: packet.id.0.clone(),
-                    kind: InboxKind::Handoff,
-                    from: Some(packet.from.clone()),
-                    created_ms: packet.created_ms,
-                    title: util::sanitize_line(&packet.summary, 80),
-                    body_md: render_handoff(&packet),
-                    stage: None,
-                    artifact: None,
-                    handoff_id: Some(packet.id.clone()),
-                    review_id: None,
-                },
-            );
-        }
-        let line = format!(
-            "starfane: 你收到来自 {} 的交接 {}，请调用 starfane 的 read_inbox 工具获取",
-            from.agent, packet.id
+
+        let inbox_item = InboxItem {
+            id: packet.id.0.clone(),
+            kind: InboxKind::Handoff,
+            from: Some(packet.from.clone()),
+            created_ms: packet.created_ms,
+            title: util::sanitize_line(&packet.summary, 80),
+            body_md: render_handoff(&packet),
+            stage: None,
+            artifact: None,
+            handoff_id: Some(packet.id.clone()),
+            review_id: None,
+        };
+        let wake_line = super::delivery::format_wake_pointer(
+            &packet.summary,
+            &format!(
+                "来自 {} 的交接（{}），请调用 read_inbox 获取",
+                from.agent, packet.id
+            ),
         );
+
+        if target_session.is_local_host() {
+            {
+                let mut st = lock(&self.inner.state);
+                st.push_inbox(&target, inbox_item);
+            }
+            let report = self
+                .deliver_line(
+                    &target,
+                    &wake_line,
+                    &[DeliveryLevel::L1CodexQueue, DeliveryLevel::L2Inject],
+                )
+                .await;
+            if report.status == DeliveryStatus::Delivered {
+                self.mark_handoff_delivered(&packet.id);
+            }
+            return to_json(CreateHandoffResult {
+                handoff_id: packet.id,
+                delivery: report,
+            });
+        }
+
+        let target_host = HostId::new(target_session.effective_host_id());
+        let provider = self
+            .inner
+            .remote_nodes
+            .get(&target_host)
+            .cloned()
+            .ok_or_else(|| ApiError::not_found(format!("unknown remote host {target_host}")))?;
+
+        if provider.kind() == HostKind::Peer {
+            let unqualified_target = SessionId::new(super::strip_host_colon_prefix(
+                target.as_str(),
+                target_host.as_str(),
+            ));
+            let req = PeerHandoffDeliverRequest {
+                target_session_id: unqualified_target,
+                packet: packet.clone(),
+                inbox_item,
+                wake_line: Some(wake_line),
+            };
+            match provider.deliver_handoff(&req).await {
+                Ok(resp) => {
+                    if resp.delivery.status == DeliveryStatus::Delivered {
+                        self.mark_handoff_delivered(&packet.id);
+                    }
+                    return to_json(CreateHandoffResult {
+                        handoff_id: resp.handoff_id,
+                        delivery: resp.delivery,
+                    });
+                }
+                Err(e) if is_peer_handoff_route_unsupported(&e) => {
+                    log::info!(
+                        "peer {target_host} does not support /api/peer/handoffs/deliver ({}); falling back to Tier 2 inline delivery",
+                        e.message
+                    );
+                }
+                Err(e) => return Err(e),
+            }
+        }
+
         let report = self
-            .deliver_line(
-                &target,
-                &line,
-                &[DeliveryLevel::L1CodexQueue, DeliveryLevel::L2Inject],
-            )
+            .deliver_handoff_tier2_inline(&target_session, &target_host, provider.as_ref(), &packet)
             .await;
+        if report.status == DeliveryStatus::Delivered {
+            self.mark_handoff_delivered(&packet.id);
+        }
         to_json(CreateHandoffResult {
             handoff_id: packet.id,
             delivery: report,
         })
+    }
+
+    async fn collect_handoff_repo_and_diff(
+        &self,
+        from: &SessionRecord,
+        include_diff: bool,
+    ) -> Result<(Option<RepoState>, Option<HandoffDiffAttachment>), ApiError> {
+        if from.is_local_host() {
+            let cwd = from.cwd.clone().or_else(|| from.git_root.clone());
+            let repo = match cwd {
+                Some(dir) => tokio::task::spawn_blocking(move || {
+                    let d = PathBuf::from(&dir);
+                    util::git_root(&d).map(|root| RepoState {
+                        root,
+                        branch: util::git_branch(&d),
+                        base: None,
+                        head: util::git_head(&d),
+                        dirty: util::git_dirty(&d),
+                    })
+                })
+                .await
+                .map_err(|e| ApiError::internal(e.to_string()))?,
+                None => None,
+            };
+            let diff = if include_diff && repo.is_some() {
+                match self
+                    .session_git_diff(&from.session_id, super::git_diff::GitDiffQuery::default())
+                    .await
+                {
+                    Ok(resp) if resp.is_git_repo => build_handoff_diff_attachment(&resp),
+                    Ok(_) => None,
+                    Err(e) => {
+                        log::warn!(
+                            "include_diff for local handoff from {} failed: {}",
+                            from.session_id,
+                            e.message
+                        );
+                        None
+                    }
+                }
+            } else {
+                None
+            };
+            return Ok((repo, diff));
+        }
+
+        let mut query = super::git_diff::GitDiffQuery::default();
+        if !include_diff {
+            query.context = 0;
+        }
+        match self.session_git_diff(&from.session_id, query).await {
+            Ok(resp) if resp.is_git_repo => {
+                let root = resp
+                    .repo_root
+                    .clone()
+                    .or_else(|| from.git_root.clone())
+                    .or_else(|| from.cwd.clone())
+                    .unwrap_or_default();
+                let dirty: Vec<String> = resp
+                    .files
+                    .iter()
+                    .map(|f| f.path.clone())
+                    .take(200)
+                    .collect();
+                let repo = (!root.is_empty()).then_some(RepoState {
+                    root,
+                    branch: resp.branch.clone(),
+                    base: None,
+                    head: None,
+                    dirty,
+                });
+                let diff = if include_diff {
+                    build_handoff_diff_attachment(&resp)
+                } else {
+                    None
+                };
+                Ok((repo, diff))
+            }
+            Ok(_) => Ok((None, None)),
+            Err(e) => {
+                log::warn!(
+                    "remote git inspection for handoff from {} failed: {}",
+                    from.session_id,
+                    e.message
+                );
+                let fallback_repo = from.git_root.as_ref().map(|root| RepoState {
+                    root: root.clone(),
+                    branch: None,
+                    base: None,
+                    head: None,
+                    dirty: Vec::new(),
+                });
+                Ok((fallback_repo, None))
+            }
+        }
+    }
+
+    async fn deliver_handoff_tier2_inline(
+        &self,
+        target_session: &SessionRecord,
+        target_host: &HostId,
+        provider: &dyn crate::nodes::NodeProvider,
+        packet: &HandoffPacket,
+    ) -> DeliveryReport {
+        let Some(pane) = target_session.pane.clone() else {
+            return DeliveryReport {
+                level: DeliveryLevel::L0Inbox,
+                status: DeliveryStatus::Failed,
+                gate: None,
+                pane: None,
+                ack: Some("remote_no_pane".into()),
+            };
+        };
+        if matches!(
+            target_session.state,
+            SessionState::Suspended | SessionState::Ended
+        ) {
+            return DeliveryReport {
+                level: DeliveryLevel::L0Inbox,
+                status: DeliveryStatus::Queued,
+                gate: None,
+                pane: Some(pane),
+                ack: Some(format!("remote:{target_host}:not_awake")),
+            };
+        }
+        let core_key = Arc::as_ptr(&self.inner) as usize;
+        let pane_lock = super::delivery::acquire_pane_inject_lock(core_key, &pane);
+        let _pane_guard = pane_lock.lock().await;
+        let (_, local_pane_str) = starfane_tmux::split_host_prefix(pane.as_str());
+        let local_pane = PaneId::new(local_pane_str);
+        let remote_sid = SessionId::new(super::strip_host_colon_prefix(
+            target_session.session_id.as_str(),
+            target_host.as_str(),
+        ));
+        let settle_ms = self.gate_config().paste_settle_ms;
+        let inline_block = render_handoff_inline(packet);
+
+        let payload = if inline_block.chars().count() <= 4000 {
+            inline_block
+        } else {
+            let file_id = id::new_id("H");
+            let file_name = format!("handoff-{file_id}.md");
+            let local_path = self.inner.state_dir.join("inputs").join(&file_name);
+            let path_for_write = local_path.clone();
+            let bytes_for_write = inline_block.as_bytes().to_vec();
+            let write_res = tokio::task::spawn_blocking(move || {
+                crate::store::write_private(&path_for_write, &bytes_for_write)
+            })
+            .await
+            .map_err(|e| std::io::Error::other(e.to_string()))
+            .and_then(|r| r);
+            let staged_path = match write_res {
+                Ok(()) => provider
+                    .stage_input_files(&[(file_name, local_path.clone())])
+                    .await
+                    .ok()
+                    .and_then(|map| map.get(&local_path).cloned()),
+                Err(e) => {
+                    log::warn!("write tier2 handoff paste {}: {e}", local_path.display());
+                    None
+                }
+            };
+            if let Some(remote_path) = staged_path {
+                format!(
+                    "starfane handoff {} ({} -> {}): {} — 完整交接已写入 {}，请直接读取该文件处理",
+                    packet.id,
+                    packet.from.agent,
+                    target_session.session_id,
+                    util::sanitize_line(&packet.summary, 80),
+                    remote_path
+                )
+            } else {
+                truncate_chars_with_suffix(&inline_block, 4000, "\n... [truncated]")
+            }
+        };
+
+        match provider
+            .dispatch_interactive(Some(&remote_sid), &local_pane, &payload, settle_ms)
+            .await
+        {
+            Ok(mut rep) => {
+                if rep.pane.is_none() {
+                    rep.pane = Some(pane);
+                }
+                if rep.ack.is_none() {
+                    rep.ack = Some(format!("remote:{target_host}"));
+                }
+                rep
+            }
+            Err(e) => {
+                log::warn!(
+                    "tier2 remote handoff deliver to {target_host}/{local_pane} failed: {}",
+                    e.message
+                );
+                DeliveryReport {
+                    level: DeliveryLevel::L0Inbox,
+                    status: DeliveryStatus::Failed,
+                    gate: None,
+                    pane: Some(pane),
+                    ack: Some(format!("remote_err:{}", e.message)),
+                }
+            }
+        }
+    }
+
+    fn mark_handoff_delivered(&self, handoff_id: &HandoffId) {
+        let mut st = lock(&self.inner.state);
+        if let Some(h) = st.handoffs.get_mut(handoff_id) {
+            if h.status == HandoffStatus::Pending {
+                h.status = HandoffStatus::Delivered;
+                h.updated_ms = Some(id::now_ms());
+            }
+        }
+        drop(st);
+        self.mark_dirty();
+    }
+
+    /// Receive a Hub->Peer handoff deposit (`POST /api/peer/handoffs/deliver`), atomically
+    /// storing the `HandoffPacket` + `InboxItem` for the local `target_session_id` and
+    /// waking it via local `deliver_line`.
+    pub(crate) async fn deliver_peer_handoff(
+        &self,
+        req: PeerHandoffDeliverRequest,
+    ) -> Result<PeerHandoffDeliverResponse, ApiError> {
+        let target_session = {
+            let st = lock(&self.inner.state);
+            st.sessions
+                .get(&req.target_session_id)
+                .cloned()
+                .ok_or_else(|| {
+                    ApiError::not_found(format!("unknown session {}", req.target_session_id))
+                })?
+        };
+        if !target_session.is_local_host() {
+            return Err(ApiError::bad_request(format!(
+                "target session {} is not local to this peer",
+                req.target_session_id
+            )));
+        }
+
+        let mut packet = req.packet;
+        packet.to.session_id = Some(req.target_session_id.clone());
+        if packet.updated_ms.is_none() {
+            packet.updated_ms = Some(id::now_ms());
+        }
+        let g1 = starfane_evidence::validate_g1_handoff(&packet);
+        if !g1.ok() {
+            return Err(ApiError::bad_request(format!(
+                "handoff rejected by G1: {}",
+                g1.report
+                    .iter()
+                    .map(|i| format!("{}: {}", i.path, i.reason))
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            )));
+        }
+
+        let mut inbox_item = req.inbox_item;
+        inbox_item.handoff_id = Some(packet.id.clone());
+
+        let updated_target = {
+            let mut st = lock(&self.inner.state);
+            st.handoffs
+                .entry(packet.id.clone())
+                .or_insert_with(|| packet.clone());
+            let already_queued = st
+                .inbox
+                .get(&req.target_session_id)
+                .is_some_and(|entries| entries.iter().any(|e| e.item.id == inbox_item.id));
+            if !already_queued {
+                st.push_inbox(&req.target_session_id, inbox_item);
+            }
+            st.sessions.get(&req.target_session_id).cloned()
+        };
+        self.mark_dirty();
+        if let Some(s) = updated_target {
+            self.publish_session(s);
+        }
+
+        let wake_line = req
+            .wake_line
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| {
+                super::delivery::format_wake_pointer(
+                    &packet.summary,
+                    &format!(
+                        "来自 {} 的交接（{}），请调用 read_inbox 获取",
+                        packet.from.agent, packet.id
+                    ),
+                )
+            });
+        let report = self
+            .deliver_line(
+                &req.target_session_id,
+                &wake_line,
+                &[DeliveryLevel::L1CodexQueue, DeliveryLevel::L2Inject],
+            )
+            .await;
+
+        if report.status == DeliveryStatus::Delivered {
+            self.mark_handoff_delivered(&packet.id);
+        }
+
+        Ok(PeerHandoffDeliverResponse {
+            handoff_id: packet.id,
+            delivery: report,
+        })
+    }
+
+    /// Snapshot active (and recently completed) handoff statuses for `StateSnapshot.handoff_statuses`.
+    #[allow(dead_code)]
+    pub(crate) fn collect_handoff_statuses(&self) -> BTreeMap<HandoffId, HandoffStatusEntry> {
+        let st = lock(&self.inner.state);
+        Self::collect_handoff_statuses_from_state(&st)
+    }
+
+    pub(crate) fn collect_handoff_statuses_from_state(
+        st: &super::state::State,
+    ) -> BTreeMap<HandoffId, HandoffStatusEntry> {
+        let now = id::now_ms();
+        st.handoffs
+            .values()
+            .filter(|h| {
+                h.status != HandoffStatus::Done
+                    || now.saturating_sub(h.updated_ms.unwrap_or(h.created_ms))
+                        <= HANDOFF_STATUS_DONE_TTL_MS
+            })
+            .map(|h| {
+                (
+                    h.id.clone(),
+                    HandoffStatusEntry {
+                        status: h.status,
+                        updated_ms: h.updated_ms.unwrap_or(h.created_ms),
+                    },
+                )
+            })
+            .collect()
+    }
+
+    /// Reconcile `handoff_statuses` received from Peer `host_id` monotonically onto Hub state.
+    pub(crate) fn reconcile_peer_handoff_statuses(
+        &self,
+        host_id: &HostId,
+        statuses: &BTreeMap<HandoffId, HandoffStatusEntry>,
+    ) -> usize {
+        if statuses.is_empty() || host_id.as_str() == LOCAL_HOST_ID {
+            return 0;
+        }
+        let host_prefix = format!("{}:", host_id.as_str());
+        let mut updated = 0usize;
+        let mut st = lock(&self.inner.state);
+        let super::state::State {
+            handoffs, sessions, ..
+        } = &mut *st;
+        for (hid, entry) in statuses {
+            let Some(h) = handoffs.get_mut(hid) else {
+                continue;
+            };
+            let target_belongs_to_peer = h.to.session_id.as_ref().is_some_and(|sid| {
+                sessions.get(sid).map_or_else(
+                    || sid.as_str().starts_with(&host_prefix),
+                    |s| s.effective_host_id() == host_id.as_str(),
+                )
+            });
+            if !target_belongs_to_peer {
+                continue;
+            }
+            if handoff_status_rank(entry.status) > handoff_status_rank(h.status) {
+                h.status = entry.status;
+                let prev_ts = h.updated_ms.unwrap_or(h.created_ms);
+                h.updated_ms = Some(entry.updated_ms.max(prev_ts));
+                updated += 1;
+            }
+        }
+        drop(st);
+        if updated > 0 {
+            self.mark_dirty();
+        }
+        updated
     }
 
     fn resolve_handoff_target(
@@ -1384,13 +1837,52 @@ impl Core {
                 });
         }
         if let Some(agent) = to.agent {
-            let matches_project = st
+            let pool: Vec<&SessionRecord> = st
                 .sessions
                 .values()
                 .filter(|s| !s.is_subagent && s.agent == agent && s.state != SessionState::Ended)
                 .filter(|s| s.session_id != from.session_id)
-                .filter(|s| from.git_root.is_none() || s.git_root == from.git_root)
-                .collect::<Vec<_>>();
+                .collect();
+            let matches_project: Vec<&SessionRecord> = match from.git_root.as_deref() {
+                None => pool,
+                Some(from_root) => {
+                    let exact: Vec<&SessionRecord> = pool
+                        .iter()
+                        .copied()
+                        .filter(|s| s.git_root.as_deref() == Some(from_root))
+                        .collect();
+                    let exact_awake: Vec<&SessionRecord> = exact
+                        .iter()
+                        .copied()
+                        .filter(|s| s.state != SessionState::Suspended)
+                        .collect();
+                    if !exact_awake.is_empty() {
+                        exact_awake
+                    } else {
+                        let matcher = ProjectSessionMatcher::for_session(&st, from, from_root);
+                        let fallback: Vec<&SessionRecord> = pool
+                            .iter()
+                            .copied()
+                            .filter(|s| {
+                                s.git_root.as_deref() != Some(from_root)
+                                    && matcher.matches_session(s)
+                            })
+                            .collect();
+                        let fallback_awake: Vec<&SessionRecord> = fallback
+                            .iter()
+                            .copied()
+                            .filter(|s| s.state != SessionState::Suspended)
+                            .collect();
+                        if !fallback_awake.is_empty() {
+                            fallback_awake
+                        } else if !exact.is_empty() {
+                            exact
+                        } else {
+                            fallback
+                        }
+                    }
+                }
+            };
             // Prefer awake panes so suspended placeholders in the same repo do not cause
             // spurious ambiguity when targeting `to.agent`.
             let active: Vec<&SessionRecord> = matches_project
@@ -1433,22 +1925,27 @@ impl Core {
             .handoffs
             .insert(packet.id.clone(), packet.clone());
         self.mark_dirty();
+        if !from.is_local_host() {
+            return;
+        }
         if let Some(root) = packet
             .repo
             .as_ref()
             .map(|r| r.root.clone())
             .or_else(|| from.git_root.clone())
         {
-            let path = paths::project_dir(Path::new(&root))
-                .join("handoffs")
-                .join(format!("{}.json", packet.id));
-            match serde_json::to_vec_pretty(packet) {
-                Ok(bytes) => {
-                    if let Err(e) = crate::store::atomic_write(&path, &bytes) {
-                        log::warn!("write {}: {e}", path.display());
+            if Path::new(&root).is_dir() {
+                let path = paths::project_dir(Path::new(&root))
+                    .join("handoffs")
+                    .join(format!("{}.json", packet.id));
+                match serde_json::to_vec_pretty(packet) {
+                    Ok(bytes) => {
+                        if let Err(e) = crate::store::atomic_write(&path, &bytes) {
+                            log::warn!("write {}: {e}", path.display());
+                        }
                     }
+                    Err(e) => log::error!("serialize handoff: {e}"),
                 }
-                Err(e) => log::error!("serialize handoff: {e}"),
             }
         }
     }
@@ -1475,6 +1972,7 @@ impl Core {
             ));
         }
         h.status = status;
+        h.updated_ms = Some(id::now_ms());
         drop(st);
         self.mark_dirty();
         self.audit(
@@ -1941,6 +2439,424 @@ impl Core {
     }
 }
 
+const MAX_HANDOFF_DIFF_BYTES: usize = 16 * 1024;
+const MAX_HANDOFF_STAT_BYTES: usize = 2 * 1024;
+const MAX_HANDOFF_INLINE_BYTES: usize = 12 * 1024;
+const MAX_HANDOFF_DIRTY_FILES: usize = 20;
+const HANDOFF_STATUS_DONE_TTL_MS: u64 = 7 * 24 * 3600 * 1000;
+
+fn handoff_status_rank(status: HandoffStatus) -> u8 {
+    match status {
+        HandoffStatus::Pending => 0,
+        HandoffStatus::Delivered => 1,
+        HandoffStatus::Acked => 2,
+        HandoffStatus::Done => 3,
+    }
+}
+
+fn is_peer_handoff_route_unsupported(err: &ApiError) -> bool {
+    err.code == ErrorCode::NotFound
+        || err.message.contains("HTTP 404")
+        || err.message.contains("HTTP 405")
+        || err.message.to_ascii_lowercase().contains("unsupported")
+}
+
+fn normalize_cross_os_path(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed == "/" || trimmed == "\\" {
+        return trimmed.to_string();
+    }
+    trimmed.trim_end_matches(['/', '\\']).to_string()
+}
+
+fn cross_os_basename(raw: &str) -> &str {
+    let norm = raw.trim().trim_end_matches(['/', '\\']);
+    if norm.is_empty() {
+        return "";
+    }
+    let leaf = norm.rsplit(['/', '\\']).next().unwrap_or(norm);
+    if leaf.is_empty() || (leaf.len() == 2 && leaf.ends_with(':')) {
+        ""
+    } else {
+        leaf
+    }
+}
+
+fn cross_os_path_starts_with(child: &str, base: &str) -> bool {
+    if child.is_empty() || base.is_empty() {
+        return false;
+    }
+    if base == "/" || base == "\\" {
+        return child == base;
+    }
+    child == base || (child.starts_with(base) && child[base.len()..].starts_with(['/', '\\']))
+}
+
+fn cross_os_subpath<'a>(child: &'a str, base: &str) -> Option<&'a str> {
+    if child.is_empty() || base.is_empty() || base == "/" || base == "\\" {
+        return None;
+    }
+    if child == base {
+        return Some("");
+    }
+    child
+        .strip_prefix(base)
+        .and_then(|rest| rest.strip_prefix('/').or_else(|| rest.strip_prefix('\\')))
+}
+
+fn join_cross_os_subpath(root: &str, rel: &str) -> String {
+    if rel.is_empty() {
+        return root.to_string();
+    }
+    let sep = if root.contains('\\') && !root.contains('/') {
+        '\\'
+    } else {
+        '/'
+    };
+    let clean_rel = if sep == '\\' {
+        rel.replace('/', "\\")
+    } else {
+        rel.replace('\\', "/")
+    };
+    format!("{root}{sep}{clean_rel}")
+}
+
+struct ProjectSessionMatcher {
+    any_host_paths: Vec<String>,
+    host_paths: Vec<(String, String)>,
+    basenames_lower: Vec<String>,
+}
+
+impl ProjectSessionMatcher {
+    fn new(st: &super::state::State, needle: &str, resolved_root: Option<&str>) -> Self {
+        let mut any_host_paths = Vec::new();
+        let norm_needle = normalize_cross_os_path(needle);
+        if !norm_needle.is_empty() {
+            any_host_paths.push(norm_needle);
+        }
+        if let Some(res) = resolved_root {
+            let norm_res = normalize_cross_os_path(res);
+            if !norm_res.is_empty() && !any_host_paths.contains(&norm_res) {
+                any_host_paths.push(norm_res);
+            }
+        }
+        let mut host_paths = Vec::new();
+        let mut local_equivalents = Vec::new();
+        for p in &any_host_paths {
+            for rec in st.syncs.values() {
+                let l_root = normalize_cross_os_path(&rec.local_path);
+                let r_root = normalize_cross_os_path(&rec.remote_path);
+                if l_root.is_empty() || r_root.is_empty() {
+                    continue;
+                }
+                if let Some(rel) = cross_os_subpath(p, &l_root) {
+                    host_paths.push((
+                        rec.host_id.as_str().to_string(),
+                        join_cross_os_subpath(&r_root, rel),
+                    ));
+                }
+                if let Some(rel) = cross_os_subpath(p, &r_root) {
+                    let local_mapped = join_cross_os_subpath(&l_root, rel);
+                    host_paths.push((LOCAL_HOST_ID.to_string(), local_mapped.clone()));
+                    local_equivalents.push(local_mapped);
+                }
+            }
+        }
+        for lp in local_equivalents {
+            for rec in st.syncs.values() {
+                let l_root = normalize_cross_os_path(&rec.local_path);
+                let r_root = normalize_cross_os_path(&rec.remote_path);
+                if l_root.is_empty() || r_root.is_empty() {
+                    continue;
+                }
+                if let Some(rel) = cross_os_subpath(&lp, &l_root) {
+                    host_paths.push((
+                        rec.host_id.as_str().to_string(),
+                        join_cross_os_subpath(&r_root, rel),
+                    ));
+                }
+            }
+        }
+        let mut basenames_lower = Vec::new();
+        for p in &any_host_paths {
+            let base = cross_os_basename(p);
+            if !base.is_empty() {
+                let low = base.to_ascii_lowercase();
+                if !basenames_lower.contains(&low) {
+                    basenames_lower.push(low);
+                }
+            }
+        }
+        Self {
+            any_host_paths,
+            host_paths,
+            basenames_lower,
+        }
+    }
+
+    fn for_session(st: &super::state::State, from: &SessionRecord, from_root: &str) -> Self {
+        let mut matcher = Self::new(st, from_root, None);
+        let from_host = from.effective_host_id();
+        let clean_root =
+            normalize_cross_os_path(super::strip_host_colon_prefix(from_root, from_host));
+        if !clean_root.is_empty() {
+            for rec in st.syncs.values() {
+                let l_root = normalize_cross_os_path(&rec.local_path);
+                let r_root = normalize_cross_os_path(&rec.remote_path);
+                if l_root.is_empty() || r_root.is_empty() {
+                    continue;
+                }
+                if from_host == LOCAL_HOST_ID {
+                    if let Some(rel) = cross_os_subpath(&clean_root, &l_root) {
+                        matcher.host_paths.push((
+                            rec.host_id.as_str().to_string(),
+                            join_cross_os_subpath(&r_root, rel),
+                        ));
+                    }
+                } else if rec.host_id.as_str() == from_host {
+                    if let Some(rel) = cross_os_subpath(&clean_root, &r_root) {
+                        matcher.host_paths.push((
+                            LOCAL_HOST_ID.to_string(),
+                            join_cross_os_subpath(&l_root, rel),
+                        ));
+                    }
+                }
+            }
+        }
+        matcher
+    }
+
+    fn matches_session(&self, s: &SessionRecord) -> bool {
+        let host = s.effective_host_id();
+        let s_git = s
+            .git_root
+            .as_deref()
+            .map(|p| normalize_cross_os_path(super::strip_host_colon_prefix(p, host)))
+            .filter(|p| !p.is_empty());
+        let s_cwd = s
+            .cwd
+            .as_deref()
+            .map(|p| normalize_cross_os_path(super::strip_host_colon_prefix(p, host)))
+            .filter(|p| !p.is_empty());
+
+        for p in &self.any_host_paths {
+            if s_git.as_deref() == Some(p.as_str())
+                || s_cwd.as_deref() == Some(p.as_str())
+                || s_cwd
+                    .as_deref()
+                    .is_some_and(|c| cross_os_path_starts_with(c, p))
+            {
+                return true;
+            }
+        }
+        for (h, p) in &self.host_paths {
+            if h != host {
+                continue;
+            }
+            if s_git.as_deref() == Some(p.as_str())
+                || s_cwd.as_deref() == Some(p.as_str())
+                || s_cwd
+                    .as_deref()
+                    .is_some_and(|c| cross_os_path_starts_with(c, p))
+            {
+                return true;
+            }
+        }
+        let sess_base = s_git
+            .as_deref()
+            .or(s_cwd.as_deref())
+            .map(cross_os_basename)
+            .filter(|b| !b.is_empty());
+        if let Some(base) = sess_base {
+            let low = base.to_ascii_lowercase();
+            if self.basenames_lower.iter().any(|nb| nb == &low) {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+fn is_secret_diff_path(rel_path: &str, status: &str) -> bool {
+    let lower = rel_path.trim().replace('\\', "/").to_ascii_lowercase();
+    let components: Vec<&str> = lower.split('/').filter(|c| !c.is_empty()).collect();
+    if components
+        .iter()
+        .any(|c| matches!(*c, ".ssh" | ".gnupg" | ".aws" | ".kube" | ".docker"))
+    {
+        return true;
+    }
+    if lower.contains(".config/starfane") || lower.contains(".local/share/starfane") {
+        return true;
+    }
+    let Some(&file_name) = components.last() else {
+        return false;
+    };
+    let is_env_file = file_name == ".env" || file_name.starts_with(".env.");
+    let is_key_or_cred = matches!(
+        file_name,
+        ".netrc"
+            | ".npmrc"
+            | ".git-credentials"
+            | "web.token"
+            | "id_rsa"
+            | "id_dsa"
+            | "id_ecdsa"
+            | "id_ed25519"
+            | "credentials.json"
+    ) || file_name.starts_with("id_rsa.")
+        || file_name.starts_with("id_ed25519.")
+        || file_name.ends_with(".pem")
+        || file_name.ends_with(".key")
+        || file_name.ends_with(".p12")
+        || file_name.ends_with(".pfx")
+        || file_name.ends_with(".kdbx");
+    if status == "untracked" {
+        return is_env_file
+            || is_key_or_cred
+            || file_name.contains("secret")
+            || file_name.contains("credential");
+    }
+    is_env_file || is_key_or_cred
+}
+
+fn truncate_utf8_with_suffix(s: &str, max_bytes: usize, suffix: &str) -> (String, bool) {
+    if s.len() <= max_bytes {
+        return (s.to_string(), false);
+    }
+    if max_bytes <= suffix.len() {
+        let (head, _) = super::git_diff::truncate_utf8_bytes(suffix, max_bytes);
+        return (head.to_string(), true);
+    }
+    let (head, _) = super::git_diff::truncate_utf8_bytes(s, max_bytes - suffix.len());
+    (format!("{head}{suffix}"), true)
+}
+
+fn truncate_chars_with_suffix(s: &str, max_chars: usize, suffix: &str) -> String {
+    if s.chars().count() <= max_chars {
+        return s.to_string();
+    }
+    let suffix_chars = suffix.chars().count();
+    if max_chars <= suffix_chars {
+        return suffix.chars().take(max_chars).collect();
+    }
+    let head: String = s.chars().take(max_chars - suffix_chars).collect();
+    format!("{head}{suffix}")
+}
+
+fn build_handoff_diff_attachment(
+    resp: &super::git_diff::GitDiffResponse,
+) -> Option<HandoffDiffAttachment> {
+    let files: Vec<&super::git_diff::GitDiffFile> = resp
+        .files
+        .iter()
+        .filter(|f| !is_secret_diff_path(&f.path, &f.status))
+        .collect();
+    if files.is_empty() {
+        return None;
+    }
+
+    let mut truncated = resp.truncated;
+    let total_ins: usize = files.iter().map(|f| f.insertions).sum();
+    let total_del: usize = files.iter().map(|f| f.deletions).sum();
+    let mut stat_raw = format!(
+        "{} file(s) changed (+{} -{})",
+        files.len(),
+        total_ins,
+        total_del
+    );
+    for f in &files {
+        truncated |= f.truncated;
+        stat_raw.push_str(&format!(
+            "\n- {} ({}, +{} -{})",
+            f.path, f.status, f.insertions, f.deletions
+        ));
+    }
+    let (stat, stat_trunc) = truncate_utf8_with_suffix(&stat_raw, MAX_HANDOFF_STAT_BYTES, "\n...");
+    truncated |= stat_trunc;
+
+    let patch_budget = MAX_HANDOFF_DIFF_BYTES.saturating_sub(stat.len());
+    let mut patch_raw = String::new();
+    for f in &files {
+        if patch_raw.len() >= patch_budget {
+            truncated = true;
+            break;
+        }
+        let header = match f.old_path.as_deref() {
+            Some(old) => format!("diff --git a/{old} b/{} ({})\n", f.path, f.status),
+            None => format!("diff --git a/{} b/{} ({})\n", f.path, f.path, f.status),
+        };
+        patch_raw.push_str(&header);
+        if f.binary {
+            patch_raw.push_str("Binary file differs\n");
+            continue;
+        }
+        for hunk in &f.hunks {
+            patch_raw.push_str(&hunk.header);
+            patch_raw.push('\n');
+            for line in &hunk.lines {
+                let prefix = match line.kind.as_str() {
+                    "add" => '+',
+                    "del" => '-',
+                    _ => ' ',
+                };
+                patch_raw.push(prefix);
+                patch_raw.push_str(&line.content);
+                patch_raw.push('\n');
+                if patch_raw.len() >= patch_budget {
+                    truncated = true;
+                    break;
+                }
+            }
+            if patch_raw.len() >= patch_budget {
+                break;
+            }
+        }
+    }
+
+    let patch = if patch_raw.trim().is_empty() || patch_budget < 32 {
+        None
+    } else {
+        let (capped, patch_trunc) = truncate_utf8_with_suffix(
+            patch_raw.trim_end_matches('\n'),
+            patch_budget,
+            "\n... [truncated]",
+        );
+        truncated |= patch_trunc;
+        Some(capped)
+    };
+
+    Some(HandoffDiffAttachment {
+        stat: Some(stat),
+        patch,
+        truncated,
+    })
+}
+
+fn format_dirty_summary(dirty: &[String]) -> Option<String> {
+    if dirty.is_empty() {
+        return None;
+    }
+    let shown: Vec<String> = dirty
+        .iter()
+        .take(MAX_HANDOFF_DIRTY_FILES)
+        .map(|p| format!("`{}`", util::sanitize_line(p, 120)))
+        .collect();
+    let extra = dirty.len().saturating_sub(MAX_HANDOFF_DIRTY_FILES);
+    if extra > 0 {
+        Some(format!("{} 等共 {} 项", shown.join(", "), dirty.len()))
+    } else {
+        Some(shown.join(", "))
+    }
+}
+
+fn sanitize_multiline_interactive(s: &str) -> String {
+    s.replace('\r', "")
+        .chars()
+        .filter(|&c| !c.is_control() || c == '\n' || c == '\t')
+        .collect()
+}
+
 fn render_handoff(h: &HandoffPacket) -> String {
     let mut s = format!(
         "# 交接 {}\n\n- 来自：{}（{}）\n- 意图：{:?} · 模式：{:?}\n",
@@ -1953,11 +2869,20 @@ fn render_handoff(h: &HandoffPacket) -> String {
             r.branch.as_deref().unwrap_or("?"),
             r.head.as_deref().unwrap_or("?")
         ));
+        if let Some(dirty) = format_dirty_summary(&r.dirty) {
+            s.push_str(&format!("- 变更文件：{dirty}\n"));
+        }
     }
     s.push_str(&format!(
         "\n## 摘要\n{}\n\n## 详情\n{}\n",
         h.summary, h.body_md
     ));
+    if !h.refs.is_empty() {
+        s.push_str("\n## 引用\n");
+        for r in &h.refs {
+            s.push_str(&format!("- `{r}`\n"));
+        }
+    }
     if !h.todo.is_empty() {
         s.push_str("\n## 待办\n");
         for t in &h.todo {
@@ -1967,8 +2892,105 @@ fn render_handoff(h: &HandoffPacket) -> String {
     if let Some(t) = &h.self_test {
         s.push_str(&format!("\n自测：`{}` → {:?}\n", t.cmd, t.outcome));
     }
+    if let Some(diff) = &h.diff {
+        s.push_str("\n## Diff\n");
+        if let Some(stat) = &diff.stat {
+            s.push_str(stat);
+            if !stat.ends_with('\n') {
+                s.push('\n');
+            }
+        }
+        if let Some(patch) = &diff.patch {
+            s.push_str("```diff\n");
+            s.push_str(patch);
+            if !patch.ends_with('\n') {
+                s.push('\n');
+            }
+            s.push_str("```\n");
+        }
+        if diff.truncated {
+            s.push_str("_（diff 已截断）_\n");
+        }
+    }
     s.push_str("\n> 处理后请调用 ack_handoff。\n");
     s
+}
+
+/// Self-contained bounded handoff block (`<= 12 KiB` UTF-8 char-safe) for Tier 2
+/// (`HostKind::Ssh` / `Bridge` / older `Peer` fallback) without `read_inbox` or `ack_handoff`.
+fn render_handoff_inline(h: &HandoffPacket) -> String {
+    let mut s = format!(
+        "[starfane handoff {}]\nfrom: {} ({}) | intent: {:?} | mode: {:?}\n",
+        h.id, h.from.agent, h.from.session_id, h.intent, h.mode
+    );
+    if let Some(r) = &h.repo {
+        s.push_str(&format!(
+            "repo: {} | branch: {} | head: {}\n",
+            r.root,
+            r.branch.as_deref().unwrap_or("?"),
+            r.head.as_deref().unwrap_or("?")
+        ));
+        if !r.dirty.is_empty() {
+            let shown: Vec<String> = r
+                .dirty
+                .iter()
+                .take(MAX_HANDOFF_DIRTY_FILES)
+                .map(|p| util::sanitize_line(p, 120))
+                .collect();
+            let extra = r.dirty.len().saturating_sub(MAX_HANDOFF_DIRTY_FILES);
+            if extra > 0 {
+                s.push_str(&format!("dirty: {} (+{extra} more)\n", shown.join(", ")));
+            } else {
+                s.push_str(&format!("dirty: {}\n", shown.join(", ")));
+            }
+        }
+    }
+    s.push_str(&format!(
+        "\nsummary: {}\n\n{}\n",
+        h.summary,
+        h.body_md.trim_end_matches('\n')
+    ));
+    if !h.refs.is_empty() {
+        s.push_str("\nrefs:\n");
+        for r in &h.refs {
+            s.push_str(&format!("- {r}\n"));
+        }
+    }
+    if !h.todo.is_empty() {
+        s.push_str("\ntodo:\n");
+        for t in &h.todo {
+            s.push_str(&format!("- {t}\n"));
+        }
+    }
+    if let Some(t) = &h.self_test {
+        s.push_str(&format!("\nself_test: `{}` -> {:?}", t.cmd, t.outcome));
+        if let Some(tail) = &t.output_tail {
+            s.push_str(&format!(" ({})", util::sanitize_line(tail, 240)));
+        }
+        s.push('\n');
+    }
+    if let Some(diff) = &h.diff {
+        s.push_str("\ndiff:\n");
+        if let Some(stat) = &diff.stat {
+            s.push_str(stat);
+            if !stat.ends_with('\n') {
+                s.push('\n');
+            }
+        }
+        if let Some(patch) = &diff.patch {
+            s.push_str("```diff\n");
+            s.push_str(patch);
+            if !patch.ends_with('\n') {
+                s.push('\n');
+            }
+            s.push_str("```\n");
+        }
+        if diff.truncated {
+            s.push_str("[diff truncated]\n");
+        }
+    }
+    let clean = sanitize_multiline_interactive(&s);
+    truncate_utf8_with_suffix(&clean, MAX_HANDOFF_INLINE_BYTES, "\n... [truncated]").0
 }
 
 fn binding_notice(p: &PipelineSpec) -> Notice {
@@ -2015,6 +3037,211 @@ fn binding_notice(p: &PipelineSpec) -> Notice {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::git_diff::{
+        GitDiffFile, GitDiffHunk, GitDiffLine, GitDiffResponse, GitDiffSummary,
+    };
+
+    fn dummy_session(
+        id: &str,
+        host_id: Option<&str>,
+        git_root: Option<&str>,
+        cwd: Option<&str>,
+    ) -> SessionRecord {
+        serde_json::from_value(serde_json::json!({
+            "session_id": id,
+            "host_id": host_id,
+            "agent": "codex",
+            "state": "idle",
+            "git_root": git_root,
+            "cwd": cwd,
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn project_matcher_never_falls_back_to_all_and_handles_syncs_and_basename() {
+        let mut st = super::super::state::State::default();
+        st.syncs.insert(
+            "sync-1".into(),
+            crate::sync::ManagedSyncRecord {
+                id: "sync-1".into(),
+                session_id: SessionId::new("peer-a:s1"),
+                host_id: HostId::new("peer-a"),
+                ssh_target: "peer-a".into(),
+                local_path: "/Users/me/Work/alpha".into(),
+                remote_path: "/srv/remote-alpha-checkout".into(),
+                created_ms: 1,
+                paused_by_suspend: false,
+                workspace_host: None,
+                workspace_group: None,
+            },
+        );
+
+        let local_alpha = dummy_session("s-local", None, Some("/Users/me/Work/alpha"), None);
+        let synced_remote = dummy_session(
+            "peer-a:s1",
+            Some("peer-a"),
+            Some("/srv/remote-alpha-checkout"),
+            None,
+        );
+        let win_alpha = dummy_session("ssh-b:s2", Some("ssh-b"), Some(r"D:\Repos\Alpha"), None);
+        let beta = dummy_session("s-beta", None, Some("/Users/me/Work/beta"), None);
+
+        let m_unknown = ProjectSessionMatcher::new(&st, "nonexistent-project", None);
+        assert!(!m_unknown.matches_session(&local_alpha));
+        assert!(!m_unknown.matches_session(&synced_remote));
+        assert!(!m_unknown.matches_session(&beta));
+
+        let m_local = ProjectSessionMatcher::new(&st, "/Users/me/Work/alpha", None);
+        assert!(m_local.matches_session(&local_alpha));
+        assert!(m_local.matches_session(&synced_remote));
+        assert!(m_local.matches_session(&win_alpha));
+        assert!(!m_local.matches_session(&beta));
+
+        let m_remote = ProjectSessionMatcher::new(&st, "/srv/remote-alpha-checkout", None);
+        assert!(m_remote.matches_session(&local_alpha));
+        assert!(m_remote.matches_session(&synced_remote));
+        assert!(!m_remote.matches_session(&beta));
+    }
+
+    #[test]
+    fn diff_attachment_filters_secrets_and_caps_16kib_char_safe() {
+        assert!(is_secret_diff_path(".env", "untracked"));
+        assert!(is_secret_diff_path("config/.env.local", "untracked"));
+        assert!(is_secret_diff_path("keys/id_ed25519", "untracked"));
+        assert!(is_secret_diff_path("tmp/my_secret.json", "untracked"));
+        assert!(!is_secret_diff_path("src/lib.rs", "modified"));
+
+        let big_line = "中文注释与diff内容测试行0123456789abcdef".repeat(20);
+        let lines: Vec<GitDiffLine> = (1..=40)
+            .map(|n| GitDiffLine {
+                kind: "add".into(),
+                old_lineno: None,
+                new_lineno: Some(n),
+                content: big_line.clone(),
+            })
+            .collect();
+        let resp = GitDiffResponse {
+            session_id: "s1".into(),
+            host_id: "local".into(),
+            is_git_repo: true,
+            repo_root: Some("/repo".into()),
+            branch: Some("main".into()),
+            summary: GitDiffSummary {
+                files_changed: 2,
+                insertions: 40,
+                deletions: 0,
+            },
+            files: vec![
+                GitDiffFile {
+                    path: ".env.local".into(),
+                    old_path: None,
+                    status: "untracked".into(),
+                    insertions: 1,
+                    deletions: 0,
+                    binary: false,
+                    truncated: false,
+                    hunks: vec![GitDiffHunk {
+                        header: "@@ -0,0 +1,1 @@".into(),
+                        old_start: 0,
+                        new_start: 1,
+                        lines: vec![GitDiffLine {
+                            kind: "add".into(),
+                            old_lineno: None,
+                            new_lineno: Some(1),
+                            content: "API_KEY=super-secret-value".into(),
+                        }],
+                    }],
+                },
+                GitDiffFile {
+                    path: "src/lib.rs".into(),
+                    old_path: None,
+                    status: "modified".into(),
+                    insertions: 40,
+                    deletions: 0,
+                    binary: false,
+                    truncated: false,
+                    hunks: vec![GitDiffHunk {
+                        header: "@@ -1,0 +1,40 @@".into(),
+                        old_start: 1,
+                        new_start: 1,
+                        lines,
+                    }],
+                },
+            ],
+            truncated: false,
+        };
+
+        let att = build_handoff_diff_attachment(&resp).expect("diff attachment");
+        let stat = att.stat.as_deref().unwrap_or("");
+        let patch = att.patch.as_deref().unwrap_or("");
+        assert!(!stat.contains(".env.local"));
+        assert!(!patch.contains("super-secret-value"));
+        assert!(att.truncated);
+        assert!(stat.len() + patch.len() <= MAX_HANDOFF_DIFF_BYTES);
+    }
+
+    #[test]
+    fn render_handoff_and_inline_respect_bounds_and_tier2_contract() {
+        let packet = HandoffPacket {
+            v: PROTO_VERSION,
+            id: HandoffId::new("H-123"),
+            pipeline_id: None,
+            from: AuthorRef {
+                agent: AgentKind::Claude,
+                session_id: SessionId::new("s-from"),
+                model: None,
+            },
+            to: HandoffTarget {
+                session_id: Some(SessionId::new("ssh-a:s-to")),
+                ..Default::default()
+            },
+            intent: HandoffIntent::Review,
+            mode: AccessMode::ReadOnly,
+            repo: Some(RepoState {
+                root: "/srv/repo".into(),
+                branch: Some("feat".into()),
+                base: None,
+                head: Some("abc1234".into()),
+                dirty: vec!["src/main.rs".into(), "Cargo.toml".into()],
+            }),
+            summary: "Review parser".into(),
+            body_md: format!("详细说明：{}", "中文内容。".repeat(2000)),
+            self_test: Some(TestRun {
+                cmd: "cargo test".into(),
+                outcome: TestOutcome::Pass,
+                output_tail: None,
+            }),
+            todo: vec!["Verify bounds".into()],
+            refs: vec!["src/main.rs#L10-L20".into()],
+            diff: Some(HandoffDiffAttachment {
+                stat: Some("1 file changed (+1 -0)".into()),
+                patch: Some("+fn ok() {}".into()),
+                truncated: false,
+            }),
+            status: HandoffStatus::Pending,
+            created_ms: 1,
+            updated_ms: Some(1),
+        };
+
+        let md = render_handoff(&packet);
+        assert!(md.contains("src/main.rs#L10-L20"));
+        assert!(md.contains("src/main.rs"));
+        assert!(md.contains("+fn ok() {}"));
+        assert!(md.contains("ack_handoff"));
+
+        let inline = render_handoff_inline(&packet);
+        assert!(inline.len() <= MAX_HANDOFF_INLINE_BYTES);
+        assert!(!inline.contains("read_inbox"));
+        assert!(!inline.contains("ack_handoff"));
+        assert!(inline.contains("[starfane handoff H-123]"));
+        assert!(inline.contains("dirty: src/main.rs, Cargo.toml"));
+    }
+}
+
 fn final_notice(p: &PipelineSpec, title: &str, body: String) -> Notice {
     Notice {
         key: format!("final-{}", util::short_id(p.id.as_str())),
@@ -2029,5 +3256,210 @@ fn final_notice(p: &PipelineSpec, title: &str, body: String) -> Notice {
         reply_session: None,
         target_chat_override: None,
         interactive_prompt: None,
+    }
+}
+
+#[cfg(test)]
+mod cross_host_tests {
+    use super::*;
+    use crate::core::git_diff::{
+        GitDiffFile, GitDiffHunk, GitDiffLine, GitDiffResponse, GitDiffSummary,
+    };
+
+    fn dummy_session(
+        id: &str,
+        host_id: Option<&str>,
+        git_root: Option<&str>,
+        cwd: Option<&str>,
+    ) -> SessionRecord {
+        serde_json::from_value(serde_json::json!({
+            "session_id": id,
+            "host_id": host_id,
+            "agent": "codex",
+            "state": "idle",
+            "git_root": git_root,
+            "cwd": cwd,
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn project_matcher_never_falls_back_to_all_and_handles_syncs_and_basename() {
+        let mut st = super::super::state::State::default();
+        st.syncs.insert(
+            "sync-1".into(),
+            crate::sync::ManagedSyncRecord {
+                id: "sync-1".into(),
+                session_id: SessionId::new("peer-a:s1"),
+                host_id: HostId::new("peer-a"),
+                ssh_target: "peer-a".into(),
+                local_path: "/Users/me/Work/alpha".into(),
+                remote_path: "/srv/remote-alpha-checkout".into(),
+                created_ms: 1,
+                paused_by_suspend: false,
+                workspace_host: None,
+                workspace_group: None,
+            },
+        );
+
+        let local_alpha = dummy_session("s-local", None, Some("/Users/me/Work/alpha"), None);
+        let synced_remote = dummy_session(
+            "peer-a:s1",
+            Some("peer-a"),
+            Some("/srv/remote-alpha-checkout"),
+            None,
+        );
+        let win_alpha = dummy_session("ssh-b:s2", Some("ssh-b"), Some(r"D:\Repos\Alpha"), None);
+        let beta = dummy_session("s-beta", None, Some("/Users/me/Work/beta"), None);
+
+        let m_unknown = ProjectSessionMatcher::new(&st, "nonexistent-project", None);
+        assert!(!m_unknown.matches_session(&local_alpha));
+        assert!(!m_unknown.matches_session(&synced_remote));
+        assert!(!m_unknown.matches_session(&beta));
+
+        let m_local = ProjectSessionMatcher::new(&st, "/Users/me/Work/alpha", None);
+        assert!(m_local.matches_session(&local_alpha));
+        assert!(m_local.matches_session(&synced_remote));
+        assert!(m_local.matches_session(&win_alpha));
+        assert!(!m_local.matches_session(&beta));
+
+        let m_remote = ProjectSessionMatcher::new(&st, "/srv/remote-alpha-checkout", None);
+        assert!(m_remote.matches_session(&local_alpha));
+        assert!(m_remote.matches_session(&synced_remote));
+        assert!(!m_remote.matches_session(&beta));
+    }
+
+    #[test]
+    fn diff_attachment_filters_secrets_and_caps_16kib_char_safe() {
+        assert!(is_secret_diff_path(".env", "untracked"));
+        assert!(is_secret_diff_path("config/.env.local", "untracked"));
+        assert!(is_secret_diff_path("keys/id_ed25519", "untracked"));
+        assert!(is_secret_diff_path("tmp/my_secret.json", "untracked"));
+        assert!(!is_secret_diff_path("src/lib.rs", "modified"));
+
+        let big_line = "中文注释与diff内容测试行0123456789abcdef".repeat(20);
+        let lines: Vec<GitDiffLine> = (1..=40)
+            .map(|n| GitDiffLine {
+                kind: "add".into(),
+                old_lineno: None,
+                new_lineno: Some(n),
+                content: big_line.clone(),
+            })
+            .collect();
+        let resp = GitDiffResponse {
+            session_id: "s1".into(),
+            host_id: "local".into(),
+            is_git_repo: true,
+            repo_root: Some("/repo".into()),
+            branch: Some("main".into()),
+            summary: GitDiffSummary {
+                files_changed: 2,
+                insertions: 40,
+                deletions: 0,
+            },
+            files: vec![
+                GitDiffFile {
+                    path: ".env.local".into(),
+                    old_path: None,
+                    status: "untracked".into(),
+                    insertions: 1,
+                    deletions: 0,
+                    binary: false,
+                    truncated: false,
+                    hunks: vec![GitDiffHunk {
+                        header: "@@ -0,0 +1,1 @@".into(),
+                        old_start: 0,
+                        new_start: 1,
+                        lines: vec![GitDiffLine {
+                            kind: "add".into(),
+                            old_lineno: None,
+                            new_lineno: Some(1),
+                            content: "API_KEY=super-secret-value".into(),
+                        }],
+                    }],
+                },
+                GitDiffFile {
+                    path: "src/lib.rs".into(),
+                    old_path: None,
+                    status: "modified".into(),
+                    insertions: 40,
+                    deletions: 0,
+                    binary: false,
+                    truncated: false,
+                    hunks: vec![GitDiffHunk {
+                        header: "@@ -1,0 +1,40 @@".into(),
+                        old_start: 1,
+                        new_start: 1,
+                        lines,
+                    }],
+                },
+            ],
+            truncated: false,
+        };
+
+        let att = build_handoff_diff_attachment(&resp).expect("diff attachment");
+        let stat = att.stat.as_deref().unwrap_or("");
+        let patch = att.patch.as_deref().unwrap_or("");
+        assert!(!stat.contains(".env.local"));
+        assert!(!patch.contains("super-secret-value"));
+        assert!(att.truncated);
+        assert!(stat.len() + patch.len() <= MAX_HANDOFF_DIFF_BYTES);
+    }
+
+    #[test]
+    fn render_handoff_and_inline_respect_bounds_and_tier2_contract() {
+        let packet = HandoffPacket {
+            v: PROTO_VERSION,
+            id: HandoffId::new("H-123"),
+            pipeline_id: None,
+            from: AuthorRef {
+                agent: AgentKind::Claude,
+                session_id: SessionId::new("s-from"),
+                model: None,
+            },
+            to: HandoffTarget {
+                session_id: Some(SessionId::new("ssh-a:s-to")),
+                ..Default::default()
+            },
+            intent: HandoffIntent::Review,
+            mode: AccessMode::ReadOnly,
+            repo: Some(RepoState {
+                root: "/srv/repo".into(),
+                branch: Some("feat".into()),
+                base: None,
+                head: Some("abc1234".into()),
+                dirty: vec!["src/main.rs".into(), "Cargo.toml".into()],
+            }),
+            summary: "Review parser".into(),
+            body_md: format!("详细说明：{}", "中文内容。".repeat(2000)),
+            self_test: Some(TestRun {
+                cmd: "cargo test".into(),
+                outcome: TestOutcome::Pass,
+                output_tail: None,
+            }),
+            todo: vec!["Verify bounds".into()],
+            refs: vec!["src/main.rs#L10-L20".into()],
+            diff: Some(HandoffDiffAttachment {
+                stat: Some("1 file changed (+1 -0)".into()),
+                patch: Some("+fn ok() {}".into()),
+                truncated: false,
+            }),
+            status: HandoffStatus::Pending,
+            created_ms: 1,
+            updated_ms: Some(1),
+        };
+
+        let md = render_handoff(&packet);
+        assert!(md.contains("src/main.rs#L10-L20"));
+        assert!(md.contains("src/main.rs"));
+        assert!(md.contains("+fn ok() {}"));
+        assert!(md.contains("ack_handoff"));
+
+        let inline = render_handoff_inline(&packet);
+        assert!(inline.len() <= MAX_HANDOFF_INLINE_BYTES);
+        assert!(!inline.contains("read_inbox"));
+        assert!(!inline.contains("ack_handoff"));
+        assert!(inline.contains("[starfane handoff H-123]"));
+        assert!(inline.contains("dirty: src/main.rs, Cargo.toml"));
     }
 }

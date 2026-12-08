@@ -68,6 +68,17 @@ pub(crate) struct PreparedDispatchPayload {
     pub paste_path: Option<PathBuf>,
 }
 
+/// Format a single-line `starfane:` wake pointer carrying a readable short title so native UIs
+/// (ChatGPT/Codex/AGY/Claude) show meaningful context alongside the pointer.
+pub(crate) fn format_wake_pointer(title: &str, body: &str) -> String {
+    let clean = util::sanitize_line(title, 48);
+    if clean.is_empty() {
+        format!("starfane: {body}")
+    } else {
+        format!("starfane: 【{clean}】{body}")
+    }
+}
+
 /// Prepare dispatch text & optional paste / image attachments.
 ///
 /// - Image attachments (`kind == "image"`, or `path` present with empty `content`) are strictly
@@ -458,6 +469,58 @@ impl Core {
         }
     }
 
+    async fn prepare_peer_attachments(
+        &self,
+        provider: &dyn crate::nodes::NodeProvider,
+        raw_text: &str,
+        attachments: &[PasteAttachment],
+    ) -> Result<Vec<PasteAttachment>, ApiError> {
+        let mut img_indices: Vec<usize> = Vec::with_capacity(attachments.len());
+        let mut img_paths: Vec<PathBuf> = Vec::with_capacity(attachments.len());
+        let mut has_valid_text_att = false;
+        for (idx, att) in attachments.iter().enumerate() {
+            let is_image = att
+                .kind
+                .as_deref()
+                .is_some_and(|k| k.eq_ignore_ascii_case("image"))
+                || (att.content.trim().is_empty() && att.path.is_some());
+            if is_image {
+                let raw_path = att
+                    .path
+                    .as_deref()
+                    .ok_or_else(|| ApiError::bad_request("image attachment missing path"))?;
+                let valid =
+                    super::uploads::validate_uploaded_image_path(&self.inner.state_dir, raw_path)?;
+                img_indices.push(idx);
+                img_paths.push(valid);
+            } else if !att.content.trim().is_empty() {
+                has_valid_text_att = true;
+            }
+        }
+        if raw_text.trim().is_empty() && img_paths.is_empty() && !has_valid_text_att {
+            return Err(ApiError::bad_request("text is empty"));
+        }
+        let mut rewritten = attachments.to_vec();
+        if !img_paths.is_empty() {
+            let stage_files = collect_unique_stage_files(&img_paths)?;
+            let staged_map = provider.stage_input_files(&stage_files).await?;
+            for (idx, local_path) in img_indices.into_iter().zip(img_paths.into_iter()) {
+                let remote_path = staged_map.get(&local_path).ok_or_else(|| {
+                    ApiError::new(
+                        ErrorCode::Unavailable,
+                        format!(
+                            "peer host {} did not return staged path for {}",
+                            provider.host_id(),
+                            local_path.display()
+                        ),
+                    )
+                })?;
+                rewritten[idx].path = Some(remote_path.clone());
+            }
+        }
+        Ok(rewritten)
+    }
+
     /// `Dispatch`: store as an inbox message (L0) then try to wake the target.
     /// When `interactive == true` (explicit user send from Web UI), runs only hard tmux safety
     /// checks (`PaneAlive`, `NotInMode`, `NotSynchronized`) and injects immediately without waiting
@@ -470,12 +533,82 @@ impl Core {
         allow: Vec<DeliveryLevel>,
         interactive: bool,
     ) -> Result<DeliveryReport, ApiError> {
+        if interactive {
+            if let Ok((sid_opt, pane, _, _)) = self.resolve_interactive_target(&target) {
+                let (host_opt, local_pane) = starfane_tmux::split_host_prefix(pane.as_str());
+                if let Some(host) = host_opt {
+                    let hid = HostId::new(host);
+                    let peer_provider = self
+                        .inner
+                        .remote_nodes
+                        .get(&hid)
+                        .filter(|p| p.kind() == HostKind::Peer)
+                        .cloned();
+                    if let Some(provider) = peer_provider {
+                        if let Some(sid) = sid_opt.as_ref() {
+                            self.on_user_input_recovery(sid);
+                        }
+                        let peer_attachments = self
+                            .prepare_peer_attachments(&*provider, &text, &attachments)
+                            .await?;
+                        let peer_remote_sid = sid_opt
+                            .as_ref()
+                            .and_then(|s| s.as_str().strip_prefix(&format!("{host}:")))
+                            .map(SessionId::new);
+                        let settle_ms = self.gate_config().paste_settle_ms;
+                        let core_key = Arc::as_ptr(&self.inner) as usize;
+                        let pane_lock = acquire_pane_inject_lock(core_key, &pane);
+                        let _pane_guard = pane_lock.lock().await;
+                        let report = provider
+                            .dispatch_interactive_with_attachments(
+                                peer_remote_sid.as_ref(),
+                                &PaneId::new(local_pane),
+                                &text,
+                                &peer_attachments,
+                                settle_ms,
+                            )
+                            .await?;
+                        if let Some(sid) = sid_opt.as_ref() {
+                            if matches!(
+                                report.status,
+                                DeliveryStatus::Delivered | DeliveryStatus::Queued
+                            ) {
+                                let preview = if !text.trim().is_empty() {
+                                    util::sanitize_line(&text, 240)
+                                } else {
+                                    format!("[{} attachment(s)]", peer_attachments.len())
+                                };
+                                self.capture_pre_prompt_checkpoint(sid, &preview).await;
+                            }
+                        }
+                        self.publish(|seq| DaemonEvent::Delivery {
+                            seq,
+                            report: report.clone(),
+                            target,
+                        });
+                        return Ok(report);
+                    }
+                }
+            }
+        }
+
         let prepared =
             prepare_dispatch_payload_detailed(&self.inner.state_dir, &text, &attachments)?;
 
         if interactive {
-            if let Ok((Some(sid), _, _, _)) = self.resolve_interactive_target(&target) {
+            let mut local_sid: Option<SessionId> = None;
+            let mut remote_sid: Option<SessionId> = None;
+            if let Ok((Some(sid), pane, _, _)) = self.resolve_interactive_target(&target) {
                 self.on_user_input_recovery(&sid);
+                if starfane_tmux::split_host_prefix(pane.as_str()).0.is_none() {
+                    local_sid = Some(sid);
+                } else {
+                    remote_sid = Some(sid);
+                }
+            }
+            if let Some(sid) = local_sid.as_ref() {
+                self.capture_pre_prompt_checkpoint(sid, &prepared.text)
+                    .await;
             }
             let report = self
                 .dispatch_interactive(
@@ -485,6 +618,15 @@ impl Core {
                     prepared.paste_path.as_deref(),
                 )
                 .await?;
+            if let Some(sid) = remote_sid.as_ref() {
+                if matches!(
+                    report.status,
+                    DeliveryStatus::Delivered | DeliveryStatus::Queued
+                ) {
+                    self.capture_pre_prompt_checkpoint(sid, &prepared.text)
+                        .await;
+                }
+            }
             self.publish(|seq| DaemonEvent::Delivery {
                 seq,
                 report: report.clone(),
@@ -530,7 +672,10 @@ impl Core {
         let line = if delivered_verbatim {
             single
         } else {
-            format!("starfane: 你有一条新消息（{item_id}），请调用 starfane 的 read_inbox 工具查看")
+            format_wake_pointer(
+                &text,
+                &format!("新消息（{item_id}），请调用 read_inbox 查看"),
+            )
         };
         let report = self.deliver_line(&session_id, &line, &allow).await;
         if delivered_verbatim && report.status == DeliveryStatus::Delivered {
@@ -1175,15 +1320,19 @@ impl Core {
                         )
                         .await
                     {
-                        Ok(_) => {
-                            self.mark_inbox_poked(session_id);
-                            DeliveryReport {
-                                level: DeliveryLevel::L2Inject,
-                                status: DeliveryStatus::Delivered,
-                                gate: None,
-                                pane: Some(pane),
-                                ack: Some(format!("remote:{host}")),
+                        Ok(mut rep) => {
+                            if rep.pane.is_none() {
+                                rep.pane = Some(pane.clone());
                             }
+                            if rep.ack.is_none() {
+                                rep.ack = Some(format!("remote:{host}"));
+                            }
+                            if rep.status == DeliveryStatus::Delivered {
+                                self.mark_inbox_poked(session_id);
+                            } else if rep.status == DeliveryStatus::Unconfirmed {
+                                self.add_unconfirmed(&session, line);
+                            }
+                            rep
                         }
                         Err(e) => {
                             log::warn!(
@@ -1419,7 +1568,7 @@ impl Core {
     pub(crate) async fn poke_pending_inbox(&self, session_id: &SessionId) {
         const MAX_MESSAGE_POKE_AGE_MS: u64 = 10 * 60 * 1000;
         let now_ms = id::now_ms();
-        let (pending_count, direct_msg, expired_any) = {
+        let (pending_count, direct_msg, first_title, expired_any) = {
             let mut st = lock(&self.inner.state);
             let mut expired_any = false;
             if let Some(entries) = st.inbox.get_mut(session_id) {
@@ -1443,6 +1592,10 @@ impl Core {
                         .collect()
                 })
                 .unwrap_or_default();
+            let first_title = pending
+                .first()
+                .map(|e| e.item.title.clone())
+                .unwrap_or_default();
             let direct = if pending.len() == 1 && pending[0].item.kind == InboxKind::Message {
                 let body = pending[0].item.body_md.trim();
                 let is_short_plain = !body.is_empty()
@@ -1458,7 +1611,7 @@ impl Core {
             } else {
                 None
             };
-            (pending.len(), direct, expired_any)
+            (pending.len(), direct, first_title, expired_any)
         };
         if expired_any {
             self.mark_dirty();
@@ -1470,9 +1623,17 @@ impl Core {
             Some((id, text)) => (Some(id), text),
             None => (
                 None,
-                format!(
-                    "starfane: 你有 {pending_count} 条未读任务/消息，请调用 starfane 的 read_inbox 工具获取"
-                ),
+                if pending_count == 1 {
+                    format_wake_pointer(
+                        &first_title,
+                        "你有 1 条未读任务/消息，请调用 read_inbox 获取",
+                    )
+                } else {
+                    format_wake_pointer(
+                        &format!("{first_title} 等 {pending_count} 条"),
+                        "你有未读任务/消息，请调用 read_inbox 获取",
+                    )
+                },
             ),
         };
         let core = self.clone();
@@ -1551,12 +1712,18 @@ impl Core {
             argv,
         };
         let spawned = tokio::task::spawn_blocking(move || {
-            let target_session = core.inner.tmux.list_panes().ok().and_then(|panes| {
-                panes
-                    .into_iter()
-                    .find(|p| super::util::path_starts_with(&p.current_path, &root))
-                    .map(|p| p.session_name)
-            });
+            let target_session = core
+                .inner
+                .tmux
+                .list_panes()
+                .ok()
+                .and_then(|panes| {
+                    panes
+                        .into_iter()
+                        .find(|p| super::util::path_starts_with(&p.current_path, &root))
+                        .map(|p| p.session_name)
+                })
+                .or_else(|| Some(starfane_tmux::DEFAULT_AGENT_AUTO_SESSION.to_string()));
             core.inner.tmux.spawn_window(&starfane_tmux::SpawnWindow {
                 target_session,
                 create_session: true,

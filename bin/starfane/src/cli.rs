@@ -859,6 +859,7 @@ fn ls(ctx: &Ctx, all: bool, project: Option<String>) -> R<()> {
     let mut c = client(ctx)?;
     let sessions: Vec<SessionRecord> = c.call_as(DaemonCommand::ListSessions {
         project: project.clone(),
+        host_id: None,
         include_subagents: all,
         include_ended: all,
     })?;
@@ -983,6 +984,7 @@ fn resolve_selector(c: &mut DaemonClient, sel: &str) -> R<HandoffTarget> {
     let root = cwd_root();
     let sessions: Vec<SessionRecord> = c.call_as(DaemonCommand::ListSessions {
         project: root,
+        host_id: None,
         include_subagents: false,
         include_ended: false,
     })?;
@@ -1008,6 +1010,7 @@ fn session_of(c: &mut DaemonClient, t: &HandoffTarget) -> R<SessionId> {
     }
     let sessions: Vec<SessionRecord> = c.call_as(DaemonCommand::ListSessions {
         project: None,
+        host_id: None,
         include_subagents: false,
         include_ended: false,
     })?;
@@ -1068,6 +1071,7 @@ fn handoff(ctx: &Ctx, a: HandoffArgs) -> R<()> {
             todo: Vec::new(),
             refs: Vec::new(),
             self_test: None,
+            include_diff: None,
         },
     })?;
     if ctx.json {
@@ -2164,6 +2168,7 @@ fn resolve_session_id_or_fallback(c: &mut DaemonClient, sel: &str) -> R<SessionI
         Err(orig_err) => {
             let sessions: Vec<SessionRecord> = c.call_as(DaemonCommand::ListSessions {
                 project: None,
+                host_id: None,
                 include_subagents: false,
                 include_ended: false,
             })?;

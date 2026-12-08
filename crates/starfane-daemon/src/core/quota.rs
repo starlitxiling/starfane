@@ -18,15 +18,28 @@ use std::io::ErrorKind;
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tokio::io::AsyncReadExt;
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::watch;
 
 pub const QUOTA_AGENTS: [AgentKind; 3] = [AgentKind::Agy, AgentKind::Claude, AgentKind::Codex];
 pub(crate) const AGY_PRINT_TIMEOUT_ARG: &str = "18s";
 const AGY_EXEC_TIMEOUT: Duration = Duration::from_secs(22);
+const CODEX_APP_SERVER_TIMEOUT: Duration = Duration::from_secs(12);
 const ERROR_PREVIEW_BYTES: usize = 280;
 const MAX_PIPE_CAPTURE_BYTES: usize = 512 * 1024;
+pub(crate) const CODEX_QUOTA_RPC_REQUESTS: &str = concat!(
+    "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"clientInfo\":{\"name\":\"starfane-quota\",\"version\":\"0.3.0\"},\"capabilities\":null}}\n",
+    "{\"jsonrpc\":\"2.0\",\"method\":\"initialized\"}\n",
+    "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"account/read\",\"params\":{\"refreshToken\":false}}\n",
+    "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"account/rateLimits/read\",\"params\":{}}\n",
+    "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"account/usage/read\",\"params\":{}}\n",
+);
+pub(crate) const CODEX_CONSUME_FOLLOWUP_RPC_REQUESTS: &str = concat!(
+    "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"account/read\",\"params\":{\"refreshToken\":false}}\n",
+    "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"account/rateLimits/read\",\"params\":{}}\n",
+    "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"account/usage/read\",\"params\":{}}\n",
+);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -78,6 +91,71 @@ pub struct QuotaCredits {
     pub label: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuotaResetCreditItem {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reset_type: Option<String>,
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub granted_at_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuotaResetCredits {
+    pub available_count: u64,
+    #[serde(default)]
+    pub credits: Vec<QuotaResetCreditItem>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CodexAccountUsageSummary {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lifetime_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peak_daily_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub longest_running_turn_sec: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_streak_days: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub longest_streak_days: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CodexQuotaDetails {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ordinary_usage_allowed: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spend_control_reached: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rate_limit_reached_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reset_credits: Option<QuotaResetCredits>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_usage: Option<CodexAccountUsageSummary>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct QuotaResetCreditOutcomeResponse {
+    pub host_id: String,
+    pub agent: AgentKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credit_id: Option<String>,
+    pub idempotency_key: String,
+    pub outcome: String,
+    pub consumed: bool,
+    pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub report: Option<AgentQuotaReport>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AgentQuotaReport {
     pub agent: AgentKind,
@@ -91,6 +169,8 @@ pub struct AgentQuotaReport {
     pub groups: Vec<QuotaGroup>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub credits: Option<QuotaCredits>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub details: Option<CodexQuotaDetails>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -113,9 +193,10 @@ pub struct QuotaSnapshotResponse {
 pub struct QuotaQueryContext {
     pub host_id: String,
     pub agy_bin: String,
+    pub codex_bin: String,
 }
 
-/// Pluggable per-agent quota query interface (`agy` live; `claude`/`codex` stubs).
+/// Pluggable per-agent quota query interface (`agy` & `codex` live; `claude` stub).
 pub trait QuotaProvider: Send + Sync {
     fn agent(&self) -> AgentKind;
     fn is_supported(&self) -> bool;
@@ -138,6 +219,7 @@ pub fn idle_report(
         plan_note: None,
         groups: Vec::new(),
         credits: None,
+        details: None,
         message: None,
         fetched_at_ms: None,
         duration_ms: None,
@@ -155,6 +237,7 @@ pub fn not_implemented_report(agent: AgentKind, host_id: &str) -> AgentQuotaRepo
         plan_note: None,
         groups: Vec::new(),
         credits: None,
+        details: None,
         message: Some("暂未接入该 Agent 账号额度查询接口（后端与 UI 接口已预留）".to_string()),
         fetched_at_ms: None,
         duration_ms: None,
@@ -178,6 +261,7 @@ pub fn error_report(
         plan_note: None,
         groups: Vec::new(),
         credits: None,
+        details: None,
         message: Some(msg.into()),
         fetched_at_ms: Some(id::now_ms()),
         duration_ms,
@@ -201,6 +285,7 @@ pub fn not_configured_report(
         plan_note: None,
         groups: Vec::new(),
         credits: None,
+        details: None,
         message: Some(msg.into()),
         fetched_at_ms: Some(id::now_ms()),
         duration_ms,
@@ -263,6 +348,51 @@ impl QuotaProvider for AgyQuotaProvider {
     }
 }
 
+/// Live quota provider using read-only `codex app-server --stdio` JSON-RPC
+/// (`account/read` + `account/rateLimits/read`), consuming 0 model tokens.
+pub struct CodexQuotaProvider;
+
+impl QuotaProvider for CodexQuotaProvider {
+    fn agent(&self) -> AgentKind {
+        AgentKind::Codex
+    }
+    fn is_supported(&self) -> bool {
+        true
+    }
+    fn source_name(&self) -> &'static str {
+        "codex_app_server"
+    }
+    fn fetch<'a>(&'a self, ctx: &'a QuotaQueryContext) -> BoxFuture<'a, AgentQuotaReport> {
+        Box::pin(async move {
+            let started = Instant::now();
+            match run_codex_app_server_quota(&ctx.codex_bin).await {
+                Err(CodexExecError::NotFound(detail)) => not_configured_report(
+                    AgentKind::Codex,
+                    &ctx.host_id,
+                    self.source_name(),
+                    detail,
+                    Some(started.elapsed().as_millis() as u64),
+                ),
+                Err(CodexExecError::Failed(detail)) => error_report(
+                    AgentKind::Codex,
+                    &ctx.host_id,
+                    self.source_name(),
+                    detail,
+                    Some(started.elapsed().as_millis() as u64),
+                ),
+                Ok(out) => finalize_codex_quota_output(
+                    &out.stdout,
+                    &out.stderr,
+                    out.code,
+                    &ctx.host_id,
+                    self.source_name(),
+                    started.elapsed().as_millis() as u64,
+                ),
+            }
+        })
+    }
+}
+
 struct StubQuotaProvider {
     agent: AgentKind,
 }
@@ -302,9 +432,7 @@ impl QuotaRegistry {
                 Arc::new(StubQuotaProvider {
                     agent: AgentKind::Claude,
                 }),
-                Arc::new(StubQuotaProvider {
-                    agent: AgentKind::Codex,
-                }),
+                Arc::new(CodexQuotaProvider),
             ],
         }
     }
@@ -656,6 +784,1104 @@ fn round_pct_1(v: f64) -> f64 {
     (v.clamp(0.0, 100.0) * 10.0).round() / 10.0
 }
 
+enum CodexExecError {
+    NotFound(String),
+    Failed(String),
+}
+
+async fn run_codex_app_server_quota(codex_bin: &str) -> Result<AgyCmdOutput, CodexExecError> {
+    let clean_bin = if codex_bin.trim().is_empty() {
+        "codex"
+    } else {
+        codex_bin.trim()
+    };
+    let mut cmd = Command::new(clean_bin);
+    cmd.args(["app-server", "--stdio"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            return Err(CodexExecError::NotFound(format!(
+                "未找到 codex 可执行文件（{clean_bin}），请确认已安装或配置 paths.codex"
+            )));
+        }
+        Err(e) => {
+            return Err(CodexExecError::Failed(format!(
+                "启动 `{clean_bin} app-server --stdio` 失败：{e}"
+            )));
+        }
+    };
+
+    let (Some(mut stdin), Some(stdout), stderr_pipe) =
+        (child.stdin.take(), child.stdout.take(), child.stderr.take())
+    else {
+        let _ = child.kill().await;
+        return Err(CodexExecError::Failed(
+            "创建 `codex app-server` 管道失败".to_string(),
+        ));
+    };
+
+    if let Err(e) = stdin.write_all(CODEX_QUOTA_RPC_REQUESTS.as_bytes()).await {
+        let _ = child.kill().await;
+        return Err(CodexExecError::Failed(format!(
+            "写入 `codex app-server` 请求失败：{e}"
+        )));
+    }
+    let _ = stdin.flush().await;
+
+    let stderr_task = tokio::spawn(async move {
+        let mut out = Vec::new();
+        if let Some(mut err_r) = stderr_pipe {
+            let mut buf = [0u8; 4096];
+            while out.len() < MAX_PIPE_CAPTURE_BYTES {
+                match err_r.read(&mut buf).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        let keep = n.min(MAX_PIPE_CAPTURE_BYTES - out.len());
+                        out.extend_from_slice(&buf[..keep]);
+                    }
+                }
+            }
+        }
+        out
+    });
+
+    // Keep `stdin` open until responses arrive (app-server exits immediately on stdin EOF).
+    // Once `account/read` (id=2) and `account/rateLimits/read` (id=3) are both seen, wait at
+    // most 600ms for optional `account/usage/read` (id=4) so older codex builds never stall.
+    let mut reader = BufReader::new(stdout);
+    let mut captured_lines: Vec<String> = Vec::new();
+    let mut total_bytes = 0usize;
+    let mut saw_account = false;
+    let mut saw_limits = false;
+    let mut saw_usage = false;
+    let mut usage_deadline: Option<tokio::time::Instant> = None;
+    let mut exit_code: Option<i32> = None;
+    let overall_deadline = tokio::time::Instant::now() + CODEX_APP_SERVER_TIMEOUT;
+
+    let read_res = loop {
+        let now = tokio::time::Instant::now();
+        let step_deadline = match usage_deadline {
+            Some(ud) if ud < overall_deadline => ud,
+            _ => overall_deadline,
+        };
+        let Some(rem) = step_deadline.checked_duration_since(now) else {
+            break if saw_account && saw_limits {
+                Ok(())
+            } else {
+                Err(())
+            };
+        };
+        let mut line = String::new();
+        match tokio::time::timeout(rem, reader.read_line(&mut line)).await {
+            Err(_) => {
+                break if saw_account && saw_limits {
+                    Ok(())
+                } else {
+                    Err(())
+                };
+            }
+            Ok(Ok(0)) => {
+                if let Ok(st) = child.wait().await {
+                    exit_code = st.code();
+                }
+                break Ok(());
+            }
+            Ok(Ok(_)) => {
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                if total_bytes + trimmed.len() <= MAX_PIPE_CAPTURE_BYTES {
+                    total_bytes += trimmed.len() + 1;
+                    captured_lines.push(trimmed.to_string());
+                }
+                if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
+                    match v.get("id").and_then(Value::as_i64) {
+                        Some(1) if v.get("error").is_some() => break Ok(()),
+                        Some(2) => saw_account = true,
+                        Some(3) => saw_limits = true,
+                        Some(4) => saw_usage = true,
+                        _ => {}
+                    }
+                    if saw_account && saw_limits && saw_usage {
+                        break Ok(());
+                    }
+                    if saw_account && saw_limits && usage_deadline.is_none() {
+                        usage_deadline =
+                            Some(tokio::time::Instant::now() + Duration::from_millis(600));
+                    }
+                }
+            }
+            Ok(Err(_)) => break Ok(()),
+        }
+    };
+
+    drop(stdin);
+    if exit_code.is_none() {
+        let _ = child.kill().await;
+        let _ = tokio::time::timeout(Duration::from_millis(200), child.wait()).await;
+    }
+    let stderr_bytes = tokio::time::timeout(Duration::from_millis(200), stderr_task)
+        .await
+        .ok()
+        .and_then(|r| r.ok())
+        .unwrap_or_default();
+    let stderr_str = String::from_utf8_lossy(&stderr_bytes).into_owned();
+
+    if read_res.is_err() && !saw_limits {
+        return Err(CodexExecError::Failed(format!(
+            "查询 `codex app-server` 额度超时（>{}s）",
+            CODEX_APP_SERVER_TIMEOUT.as_secs()
+        )));
+    }
+
+    Ok(AgyCmdOutput {
+        code: exit_code.or(Some(0)),
+        stdout: captured_lines.join("\n"),
+        stderr: stderr_str,
+    })
+}
+
+pub(crate) fn build_codex_consume_rpc_step1(
+    credit_id: Option<&str>,
+    idempotency_key: &str,
+) -> String {
+    let init = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+            "clientInfo": { "name": "starfane-quota", "version": "0.3.0" },
+            "capabilities": serde_json::Value::Null
+        }
+    });
+    let initialized = serde_json::json!({ "jsonrpc": "2.0", "method": "initialized" });
+    let mut consume_params = serde_json::Map::new();
+    consume_params.insert(
+        "idempotencyKey".into(),
+        Value::String(idempotency_key.to_string()),
+    );
+    if let Some(cid) = credit_id.map(str::trim).filter(|s| !s.is_empty()) {
+        consume_params.insert("creditId".into(), Value::String(cid.to_string()));
+    }
+    let consume = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "account/rateLimitResetCredit/consume",
+        "params": Value::Object(consume_params),
+    });
+    format!("{init}\n{initialized}\n{consume}\n")
+}
+
+async fn run_codex_reset_credit_consume(
+    codex_bin: &str,
+    credit_id: Option<&str>,
+    idempotency_key: &str,
+) -> Result<AgyCmdOutput, CodexExecError> {
+    let clean_bin = if codex_bin.trim().is_empty() {
+        "codex"
+    } else {
+        codex_bin.trim()
+    };
+    let mut cmd = Command::new(clean_bin);
+    cmd.args(["app-server", "--stdio"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            return Err(CodexExecError::NotFound(format!(
+                "未找到 codex 可执行文件（{clean_bin}），请确认已安装或配置 paths.codex"
+            )));
+        }
+        Err(e) => {
+            return Err(CodexExecError::Failed(format!(
+                "启动 `{clean_bin} app-server --stdio` 失败：{e}"
+            )));
+        }
+    };
+
+    let (Some(mut stdin), Some(stdout), stderr_pipe) =
+        (child.stdin.take(), child.stdout.take(), child.stderr.take())
+    else {
+        let _ = child.kill().await;
+        return Err(CodexExecError::Failed(
+            "创建 `codex app-server` 管道失败".to_string(),
+        ));
+    };
+
+    let step1 = build_codex_consume_rpc_step1(credit_id, idempotency_key);
+    if let Err(e) = stdin.write_all(step1.as_bytes()).await {
+        let _ = child.kill().await;
+        return Err(CodexExecError::Failed(format!(
+            "写入 `codex app-server` 重置请求失败：{e}"
+        )));
+    }
+    let _ = stdin.flush().await;
+
+    let stderr_task = tokio::spawn(async move {
+        let mut out = Vec::new();
+        if let Some(mut err_r) = stderr_pipe {
+            let mut buf = [0u8; 4096];
+            while out.len() < MAX_PIPE_CAPTURE_BYTES {
+                match err_r.read(&mut buf).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        let keep = n.min(MAX_PIPE_CAPTURE_BYTES - out.len());
+                        out.extend_from_slice(&buf[..keep]);
+                    }
+                }
+            }
+        }
+        out
+    });
+
+    let mut reader = BufReader::new(stdout);
+    let mut captured_lines: Vec<String> = Vec::new();
+    let mut total_bytes = 0usize;
+    let mut saw_consume = false;
+    let mut sent_followup = false;
+    let mut saw_acct = false;
+    let mut saw_limits = false;
+    let mut saw_usage = false;
+    let mut post_deadline: Option<tokio::time::Instant> = None;
+    let mut exit_code: Option<i32> = None;
+    let overall_deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+
+    let read_res = loop {
+        let now = tokio::time::Instant::now();
+        let step_deadline = match post_deadline {
+            Some(pd) if pd < overall_deadline => pd,
+            _ => overall_deadline,
+        };
+        let Some(rem) = step_deadline.checked_duration_since(now) else {
+            break if saw_consume { Ok(()) } else { Err(()) };
+        };
+        let mut line = String::new();
+        match tokio::time::timeout(rem, reader.read_line(&mut line)).await {
+            Err(_) => {
+                break if saw_consume { Ok(()) } else { Err(()) };
+            }
+            Ok(Ok(0)) => {
+                if let Ok(st) = child.wait().await {
+                    exit_code = st.code();
+                }
+                break Ok(());
+            }
+            Ok(Ok(_)) => {
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                if total_bytes + trimmed.len() <= MAX_PIPE_CAPTURE_BYTES {
+                    total_bytes += trimmed.len() + 1;
+                    captured_lines.push(trimmed.to_string());
+                }
+                if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
+                    match v.get("id").and_then(Value::as_i64) {
+                        Some(1) if v.get("error").is_some() => break Ok(()),
+                        Some(2) => {
+                            saw_consume = true;
+                            if v.get("error").is_some() {
+                                break Ok(());
+                            }
+                            if !sent_followup {
+                                sent_followup = true;
+                                if stdin
+                                    .write_all(CODEX_CONSUME_FOLLOWUP_RPC_REQUESTS.as_bytes())
+                                    .await
+                                    .is_err()
+                                {
+                                    break Ok(());
+                                }
+                                let _ = stdin.flush().await;
+                                post_deadline =
+                                    Some(tokio::time::Instant::now() + Duration::from_millis(3500));
+                            }
+                        }
+                        Some(3) => saw_acct = true,
+                        Some(4) => saw_limits = true,
+                        Some(5) => saw_usage = true,
+                        _ => {}
+                    }
+                    if saw_consume && saw_acct && saw_limits && saw_usage {
+                        break Ok(());
+                    }
+                    if saw_consume && saw_acct && saw_limits {
+                        post_deadline =
+                            Some(tokio::time::Instant::now() + Duration::from_millis(500));
+                    }
+                }
+            }
+            Ok(Err(_)) => break Ok(()),
+        }
+    };
+
+    drop(stdin);
+    if exit_code.is_none() {
+        let _ = child.kill().await;
+        let _ = tokio::time::timeout(Duration::from_millis(200), child.wait()).await;
+    }
+    let stderr_bytes = tokio::time::timeout(Duration::from_millis(200), stderr_task)
+        .await
+        .ok()
+        .and_then(|r| r.ok())
+        .unwrap_or_default();
+    let stderr_str = String::from_utf8_lossy(&stderr_bytes).into_owned();
+
+    if read_res.is_err() && !saw_consume {
+        return Err(CodexExecError::Failed(
+            "使用 Codex 额度重置券超时（>15s）".to_string(),
+        ));
+    }
+
+    Ok(AgyCmdOutput {
+        code: exit_code.or(Some(0)),
+        stdout: captured_lines.join("\n"),
+        stderr: stderr_str,
+    })
+}
+
+fn format_unix_secs_rfc3339(secs: u64) -> String {
+    let days = (secs / 86_400) as i64;
+    let rem = secs % 86_400;
+    let hour = rem / 3_600;
+    let minute = (rem % 3_600) / 60;
+    let second = rem % 60;
+
+    // Howard Hinnant civil-from-days algorithm in UTC.
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + if m <= 2 { 1 } else { 0 };
+
+    format!("{year:04}-{m:02}-{d:02}T{hour:02}:{minute:02}:{second:02}Z")
+}
+
+fn format_codex_window(mins: u64) -> (String, String) {
+    if (295..=305).contains(&mins) {
+        ("5h".to_string(), "Five Hour Limit Remaining".to_string())
+    } else if (10_070..=10_090).contains(&mins) {
+        ("weekly".to_string(), "Weekly Limit Remaining".to_string())
+    } else if mins >= 1_440 && mins % 1_440 == 0 {
+        let d = mins / 1_440;
+        (format!("{d}d"), format!("{d}-Day Limit Remaining"))
+    } else if mins >= 60 && mins % 60 == 0 {
+        let h = mins / 60;
+        (format!("{h}h"), format!("{h}-Hour Limit Remaining"))
+    } else {
+        (format!("{mins}m"), format!("{mins}-Minute Limit Remaining"))
+    }
+}
+
+fn parse_codex_window_bucket(
+    raw: &Value,
+    pool_id: &str,
+    slot_id: &str,
+) -> Option<QuotaWindowBucket> {
+    let obj = raw.as_object()?;
+    let used_raw = obj
+        .get("usedPercent")
+        .or_else(|| obj.get("used_percent"))
+        .and_then(Value::as_f64)
+        .filter(|v| v.is_finite())?;
+    let used_pct = round_pct_1(used_raw);
+    let remaining_pct = round_pct_1(100.0 - used_pct);
+    let remaining_fraction = (remaining_pct / 100.0).clamp(0.0, 1.0);
+    let mins = obj
+        .get("windowDurationMins")
+        .or_else(|| obj.get("window_minutes"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let (window, default_name) = if mins > 0 {
+        format_codex_window(mins)
+    } else {
+        (
+            slot_id.to_string(),
+            if slot_id == "primary" {
+                "Primary Limit Remaining".to_string()
+            } else {
+                "Secondary Limit Remaining".to_string()
+            },
+        )
+    };
+    let reset_secs = obj
+        .get("resetsAt")
+        .or_else(|| obj.get("resets_at"))
+        .and_then(|v| {
+            v.as_u64()
+                .or_else(|| v.as_i64().and_then(|n| u64::try_from(n).ok()))
+        })
+        .filter(|&s| s > 0);
+    let reset_at_ms = reset_secs.and_then(|s| s.checked_mul(1000));
+    let reset_time_raw = reset_secs.map(format_unix_secs_rfc3339);
+
+    Some(QuotaWindowBucket {
+        id: format!("{pool_id}-{slot_id}-{window}"),
+        name: default_name,
+        window,
+        remaining_fraction: Some(remaining_fraction),
+        remaining_pct: Some(remaining_pct),
+        used_pct: Some(used_pct),
+        reset_at_ms,
+        reset_time_raw,
+        description: None,
+        disabled: false,
+    })
+}
+
+fn capitalize_plan_type(raw: &str) -> String {
+    let t = raw.trim();
+    let mut ch = t.chars();
+    match ch.next() {
+        Some(first) => format!("{}{}", first.to_ascii_uppercase(), ch.as_str()),
+        None => String::new(),
+    }
+}
+
+fn parse_json_num_or_str_f64(v: &Value) -> Option<f64> {
+    v.as_f64()
+        .or_else(|| v.as_str().and_then(|s| s.trim().parse::<f64>().ok()))
+        .filter(|n| n.is_finite())
+}
+
+fn parse_json_timestamp_ms(v: &Value) -> Option<u64> {
+    v.as_u64()
+        .or_else(|| v.as_i64().and_then(|n| u64::try_from(n).ok()))
+        .filter(|&n| n > 0)
+        .and_then(|s| s.checked_mul(1000))
+}
+
+fn parse_json_u64(v: &Value) -> Option<u64> {
+    v.as_u64()
+        .or_else(|| v.as_i64().and_then(|n| u64::try_from(n).ok()))
+}
+
+fn parse_codex_reset_credits(result: &Value) -> Option<QuotaResetCredits> {
+    let raw = result
+        .get("rateLimitResetCredits")
+        .or_else(|| result.get("rate_limit_reset_credits"))
+        .filter(|v| v.is_object())?;
+    let available_count = raw
+        .get("availableCount")
+        .or_else(|| raw.get("available_count"))
+        .and_then(parse_json_u64)
+        .unwrap_or(0);
+    let mut credits = Vec::new();
+    if let Some(arr) = raw.get("credits").and_then(Value::as_array) {
+        for item in arr {
+            let Some(id_str) = item
+                .get("id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            let reset_type = item
+                .get("resetType")
+                .or_else(|| item.get("reset_type"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let status = item
+                .get("status")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("unknown")
+                .to_string();
+            let granted_at_ms = item
+                .get("grantedAt")
+                .or_else(|| item.get("granted_at"))
+                .and_then(parse_json_timestamp_ms);
+            let expires_at_ms = item
+                .get("expiresAt")
+                .or_else(|| item.get("expires_at"))
+                .and_then(parse_json_timestamp_ms);
+            let title = item
+                .get("title")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let description = item
+                .get("description")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            credits.push(QuotaResetCreditItem {
+                id: id_str.to_string(),
+                reset_type,
+                status,
+                granted_at_ms,
+                expires_at_ms,
+                title,
+                description,
+            });
+        }
+    }
+    Some(QuotaResetCredits {
+        available_count,
+        credits,
+    })
+}
+
+fn parse_codex_account_usage(usage_resp: Option<&Value>) -> Option<CodexAccountUsageSummary> {
+    let summary = usage_resp?
+        .get("result")?
+        .get("summary")
+        .filter(|v| v.is_object())?;
+    let lifetime_tokens = summary
+        .get("lifetimeTokens")
+        .or_else(|| summary.get("lifetime_tokens"))
+        .and_then(parse_json_u64);
+    let peak_daily_tokens = summary
+        .get("peakDailyTokens")
+        .or_else(|| summary.get("peak_daily_tokens"))
+        .and_then(parse_json_u64);
+    let longest_running_turn_sec = summary
+        .get("longestRunningTurnSec")
+        .or_else(|| summary.get("longest_running_turn_sec"))
+        .and_then(parse_json_u64);
+    let current_streak_days = summary
+        .get("currentStreakDays")
+        .or_else(|| summary.get("current_streak_days"))
+        .and_then(parse_json_u64);
+    let longest_streak_days = summary
+        .get("longestStreakDays")
+        .or_else(|| summary.get("longest_streak_days"))
+        .and_then(parse_json_u64);
+    if lifetime_tokens.is_none()
+        && peak_daily_tokens.is_none()
+        && longest_running_turn_sec.is_none()
+        && current_streak_days.is_none()
+        && longest_streak_days.is_none()
+    {
+        return None;
+    }
+    Some(CodexAccountUsageSummary {
+        lifetime_tokens,
+        peak_daily_tokens,
+        longest_running_turn_sec,
+        current_streak_days,
+        longest_streak_days,
+    })
+}
+
+/// Normalize captured NDJSON output lines from `codex app-server --stdio`
+/// (`account/read` id=2 + `account/rateLimits/read` id=3 + optional `account/usage/read` id=4)
+/// into `AgentQuotaReport`.
+pub(crate) fn finalize_codex_quota_output(
+    stdout: &str,
+    stderr: &str,
+    exit_code: Option<i32>,
+    host_id: &str,
+    source: &str,
+    elapsed_ms: u64,
+) -> AgentQuotaReport {
+    finalize_codex_quota_from_ids(
+        stdout, stderr, exit_code, host_id, source, elapsed_ms, 2, 3, 4,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finalize_codex_quota_from_ids(
+    stdout: &str,
+    stderr: &str,
+    exit_code: Option<i32>,
+    host_id: &str,
+    source: &str,
+    elapsed_ms: u64,
+    acct_id: i64,
+    limits_id: i64,
+    usage_id: i64,
+) -> AgentQuotaReport {
+    let mut acct_resp: Option<Value> = None;
+    let mut limits_resp: Option<Value> = None;
+    let mut usage_resp: Option<Value> = None;
+    for line in stdout.lines() {
+        let trimmed = line.trim();
+        if !trimmed.starts_with('{') {
+            continue;
+        }
+        let Ok(v) = serde_json::from_str::<Value>(trimmed) else {
+            continue;
+        };
+        match v.get("id").and_then(Value::as_i64) {
+            Some(x) if x == acct_id => acct_resp = Some(v),
+            Some(x) if x == limits_id => limits_resp = Some(v),
+            Some(x) if x == usage_id => usage_resp = Some(v),
+            _ => {}
+        }
+    }
+
+    let acct_result = acct_resp.as_ref().and_then(|v| v.get("result"));
+    let acct_obj = acct_result
+        .and_then(|r| r.get("account"))
+        .filter(|v| v.is_object());
+    let acct_type = acct_obj
+        .and_then(|a| a.get("type"))
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase());
+    let requires_auth = acct_result
+        .and_then(|r| r.get("requiresOpenaiAuth"))
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+
+    if let Some(lim_err) = limits_resp.as_ref().and_then(|v| v.get("error")) {
+        let err_msg = lim_err
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim();
+        let lower = err_msg.to_ascii_lowercase();
+        let auth_needed = lower.contains("authentication required")
+            || lower.contains("not logged in")
+            || lower.contains("unauthorized")
+            || acct_obj.is_none()
+            || acct_type.as_deref() == Some("apikey");
+        if auth_needed {
+            let msg = if acct_type.as_deref() == Some("apikey") || !requires_auth {
+                "当前主机 codex 使用 API Key / 无订阅账号模式，无 ChatGPT 额度窗口可查；如需查询请在该主机执行 `codex login` 登录订阅账号".to_string()
+            } else {
+                "当前主机 codex 尚未登录 ChatGPT 账号（或登录已过期），请在该主机终端执行 `codex login` 登录后重试".to_string()
+            };
+            return not_configured_report(AgentKind::Codex, host_id, source, msg, Some(elapsed_ms));
+        }
+        return error_report(
+            AgentKind::Codex,
+            host_id,
+            source,
+            if err_msg.is_empty() {
+                "codex `account/rateLimits/read` 返回未知错误".to_string()
+            } else {
+                format!(
+                    "codex 查询额度失败：{}",
+                    preview_text(err_msg, ERROR_PREVIEW_BYTES)
+                )
+            },
+            Some(elapsed_ms),
+        );
+    }
+
+    if acct_type.as_deref() == Some("apikey") {
+        return not_configured_report(
+            AgentKind::Codex,
+            host_id,
+            source,
+            "当前 codex 使用 API Key 连接，无订阅级额度窗口可查（请在 OpenAI Platform 查看用量）",
+            Some(elapsed_ms),
+        );
+    }
+
+    let Some(result) = limits_resp.as_ref().and_then(|v| v.get("result")) else {
+        let detail = preview_text(
+            if stderr.trim().is_empty() {
+                stdout
+            } else {
+                stderr
+            },
+            ERROR_PREVIEW_BYTES,
+        );
+        let msg = if detail.is_empty() {
+            format!("`codex app-server` 未返回额度响应（exit={exit_code:?}）")
+        } else {
+            format!("`codex app-server` 未返回有效额度响应（exit={exit_code:?}）：{detail}")
+        };
+        return error_report(AgentKind::Codex, host_id, source, msg, Some(elapsed_ms));
+    };
+
+    let mut limit_entries: Vec<(String, &Value)> = Vec::new();
+    if let Some(map) = result
+        .get("rateLimitsByLimitId")
+        .or_else(|| result.get("rate_limits_by_limit_id"))
+        .and_then(Value::as_object)
+    {
+        let mut keys: Vec<&String> = map.keys().collect();
+        keys.sort_by(
+            |a, b| match (a.as_str() == "codex", b.as_str() == "codex") {
+                (true, false) => std::cmp::Ordering::Less,
+                (false, true) => std::cmp::Ordering::Greater,
+                _ => a.cmp(b),
+            },
+        );
+        for k in keys {
+            if let Some(val) = map.get(k).filter(|v| v.is_object()) {
+                limit_entries.push((k.clone(), val));
+            }
+        }
+    }
+    if limit_entries.is_empty() {
+        if let Some(single) = result
+            .get("rateLimits")
+            .or_else(|| result.get("rate_limits"))
+            .filter(|v| v.is_object())
+        {
+            let lid = single
+                .get("limitId")
+                .or_else(|| single.get("limit_id"))
+                .and_then(Value::as_str)
+                .unwrap_or("codex")
+                .to_string();
+            limit_entries.push((lid, single));
+        }
+    }
+
+    let mut groups = Vec::with_capacity(limit_entries.len());
+    let mut credits: Option<QuotaCredits> = None;
+    let mut unlimited_credits = false;
+    let mut detected_plan: Option<String> = None;
+    let mut limit_warnings: Vec<String> = Vec::new();
+    let ordinary_usage_allowed = result
+        .get("ordinaryUsageAllowed")
+        .or_else(|| result.get("ordinary_usage_allowed"))
+        .and_then(Value::as_bool);
+    let mut spend_control_reached: Option<bool> = None;
+    let mut rate_limit_reached_type: Option<String> = None;
+
+    for (key, obj) in limit_entries {
+        let lid = obj
+            .get("limitId")
+            .or_else(|| obj.get("limit_id"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(key.as_str());
+        let name = obj
+            .get("limitName")
+            .or_else(|| obj.get("limit_name"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| {
+                if lid.eq_ignore_ascii_case("codex") {
+                    "Codex Rate Limits".to_string()
+                } else {
+                    format!("Codex ({lid})")
+                }
+            });
+        let models = obj
+            .get("normalModelSlug")
+            .or_else(|| obj.get("normal_model_slug"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| vec![s.to_string()])
+            .unwrap_or_default();
+
+        if detected_plan.is_none() {
+            detected_plan = obj
+                .get("planType")
+                .or_else(|| obj.get("plan_type"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+        }
+
+        if let Some(sc) = obj
+            .get("spendControlReached")
+            .or_else(|| obj.get("spend_control_reached"))
+            .and_then(Value::as_bool)
+        {
+            if spend_control_reached.is_none() || sc {
+                spend_control_reached = Some(sc);
+            }
+            if sc {
+                limit_warnings.push(format!("{name} 已触发消费上限控制"));
+            }
+        }
+        if let Some(reached) = obj
+            .get("rateLimitReachedType")
+            .or_else(|| obj.get("rate_limit_reached_type"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if rate_limit_reached_type.is_none() {
+                rate_limit_reached_type = Some(reached.to_string());
+            }
+            limit_warnings.push(format!("{name} 已触及限流（{reached}）"));
+        }
+
+        let mut buckets = Vec::new();
+        if let Some(primary) = obj
+            .get("primary")
+            .and_then(|w| parse_codex_window_bucket(w, lid, "primary"))
+        {
+            buckets.push(primary);
+        }
+        if let Some(secondary) = obj
+            .get("secondary")
+            .and_then(|w| parse_codex_window_bucket(w, lid, "secondary"))
+        {
+            buckets.push(secondary);
+        }
+
+        if credits.is_none() {
+            if let Some(cred) = obj.get("credits").and_then(Value::as_object) {
+                let has = cred
+                    .get("hasCredits")
+                    .or_else(|| cred.get("has_credits"))
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let unlim = cred
+                    .get("unlimited")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                if unlim {
+                    unlimited_credits = true;
+                } else if has {
+                    if let Some(bal) = cred.get("balance").and_then(parse_json_num_or_str_f64) {
+                        credits = Some(QuotaCredits {
+                            remaining: bal.max(0.0),
+                            unit: "credits".to_string(),
+                            label: Some("Codex Credits".to_string()),
+                        });
+                    }
+                }
+            }
+        }
+
+        groups.push(QuotaGroup {
+            name,
+            description: None,
+            models,
+            buckets,
+        });
+    }
+
+    let acct_plan = acct_obj
+        .and_then(|a| a.get("planType"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or(detected_plan);
+    let acct_email = acct_obj
+        .and_then(|a| a.get("email"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let acct_ws = acct_obj
+        .and_then(|a| a.get("workspaceName"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let reset_credits = parse_codex_reset_credits(result);
+    let reset_credits_avail = reset_credits
+        .as_ref()
+        .map(|r| r.available_count)
+        .unwrap_or(0);
+    let account_usage = parse_codex_account_usage(usage_resp.as_ref());
+
+    let mut note_parts: Vec<String> = Vec::new();
+    if let Some(plan) = acct_plan {
+        note_parts.push(format!("ChatGPT {}", capitalize_plan_type(&plan)));
+    } else if acct_obj.is_some() {
+        note_parts.push("ChatGPT Account".to_string());
+    }
+    if let Some(ws) = acct_ws {
+        note_parts.push(ws.to_string());
+    } else if let Some(email) = acct_email {
+        note_parts.push(email.to_string());
+    }
+    if unlimited_credits {
+        note_parts.push("Credits: Unlimited".to_string());
+    }
+    if reset_credits_avail > 0 {
+        note_parts.push(format!("可用额度重置券 {reset_credits_avail} 张"));
+    }
+    if !limit_warnings.is_empty() {
+        note_parts.push(limit_warnings.join("；"));
+    }
+
+    let details = if ordinary_usage_allowed.is_some()
+        || spend_control_reached.is_some()
+        || rate_limit_reached_type.is_some()
+        || reset_credits.is_some()
+        || account_usage.is_some()
+    {
+        Some(CodexQuotaDetails {
+            ordinary_usage_allowed,
+            spend_control_reached,
+            rate_limit_reached_type,
+            reset_credits,
+            account_usage,
+        })
+    } else {
+        None
+    };
+
+    AgentQuotaReport {
+        agent: AgentKind::Codex,
+        host_id: host_id.to_string(),
+        status: QuotaStatus::Ok,
+        supported: true,
+        source: source.to_string(),
+        plan_note: (!note_parts.is_empty()).then(|| note_parts.join(" · ")),
+        groups,
+        credits,
+        details,
+        message: None,
+        fetched_at_ms: Some(id::now_ms()),
+        duration_ms: Some(elapsed_ms),
+        cached: false,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn finalize_codex_reset_credit_output(
+    stdout: &str,
+    stderr: &str,
+    exit_code: Option<i32>,
+    host_id: &str,
+    source: &str,
+    credit_id: Option<&str>,
+    idempotency_key: &str,
+    elapsed_ms: u64,
+) -> Result<QuotaResetCreditOutcomeResponse, super::ApiError> {
+    use super::{ApiError, ErrorCode};
+
+    let mut consume_resp: Option<Value> = None;
+    for line in stdout.lines() {
+        let trimmed = line.trim();
+        if !trimmed.starts_with('{') {
+            continue;
+        }
+        let Ok(v) = serde_json::from_str::<Value>(trimmed) else {
+            continue;
+        };
+        if v.get("id").and_then(Value::as_i64) == Some(2) {
+            consume_resp = Some(v);
+            break;
+        }
+    }
+
+    let Some(resp) = consume_resp else {
+        let detail = preview_text(
+            if stderr.trim().is_empty() {
+                stdout
+            } else {
+                stderr
+            },
+            ERROR_PREVIEW_BYTES,
+        );
+        return Err(ApiError::new(
+            ErrorCode::Unavailable,
+            if detail.is_empty() {
+                format!("`codex app-server` 未返回重置券兑换响应（exit={exit_code:?}）")
+            } else {
+                format!("`codex app-server` 重置券兑换异常（exit={exit_code:?}）：{detail}")
+            },
+        ));
+    };
+
+    if let Some(err) = resp.get("error") {
+        let err_msg = err
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or("unknown rpc error")
+            .trim();
+        let lower = err_msg.to_ascii_lowercase();
+        let friendly = if lower.contains("authentication required")
+            || lower.contains("not logged in")
+            || lower.contains("unauthorized")
+        {
+            "当前主机 codex 尚未登录 ChatGPT 账号，无法使用额度重置券（请先执行 `codex login`）"
+                .to_string()
+        } else if lower.contains("unknown variant") || lower.contains("method not found") {
+            "当前主机 Codex CLI 版本暂不支持 `account/rateLimitResetCredit/consume` 接口，请升级 Codex CLI 后重试".to_string()
+        } else {
+            format!(
+                "使用 Codex 额度重置券失败：{}",
+                preview_text(err_msg, ERROR_PREVIEW_BYTES)
+            )
+        };
+        return Err(ApiError::bad_request(friendly));
+    }
+
+    let outcome = resp
+        .get("result")
+        .and_then(|r| r.get("outcome"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| ApiError::internal("codex reset credit response missing outcome"))?
+        .to_string();
+    let consumed = outcome == "reset";
+    let message = match outcome.as_str() {
+        "reset" => "已成功兑换额度重置券，Codex 速率限额已重置".to_string(),
+        "nothingToReset" => "当前 Codex 限额尚未耗尽、无需重置（本次未消耗重置券）".to_string(),
+        "noCredit" => "当前账号暂无可用的额度重置券".to_string(),
+        "alreadyRedeemed" => "该额度重置券已被兑换或正在兑换中，已自动刷新最新列表".to_string(),
+        other => format!("重置券接口返回状态：{other}"),
+    };
+
+    let refreshed = finalize_codex_quota_from_ids(
+        stdout, stderr, exit_code, host_id, source, elapsed_ms, 3, 4, 5,
+    );
+    let report = (refreshed.status == QuotaStatus::Ok).then_some(refreshed);
+
+    Ok(QuotaResetCreditOutcomeResponse {
+        host_id: host_id.to_string(),
+        agent: AgentKind::Codex,
+        credit_id: credit_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string),
+        idempotency_key: idempotency_key.to_string(),
+        outcome,
+        consumed,
+        message,
+        report,
+    })
+}
+
+pub(crate) async fn consume_local_codex_reset_credit(
+    ctx: &QuotaQueryContext,
+    credit_id: Option<&str>,
+    idempotency_key: &str,
+) -> Result<QuotaResetCreditOutcomeResponse, super::ApiError> {
+    use super::ApiError;
+
+    let started = Instant::now();
+    match run_codex_reset_credit_consume(&ctx.codex_bin, credit_id, idempotency_key).await {
+        Err(CodexExecError::NotFound(detail)) => Err(ApiError::bad_request(detail)),
+        Err(CodexExecError::Failed(detail)) => {
+            Err(ApiError::new(super::ErrorCode::Unavailable, detail))
+        }
+        Ok(out) => finalize_codex_reset_credit_output(
+            &out.stdout,
+            &out.stderr,
+            out.code,
+            &ctx.host_id,
+            "codex_app_server",
+            credit_id,
+            idempotency_key,
+            started.elapsed().as_millis() as u64,
+        ),
+    }
+}
+
 /// Parse `agy --output-format json -p /usage` payload into an `AgentQuotaReport`.
 pub(crate) fn parse_agy_usage_json(
     raw_stdout: &str,
@@ -796,6 +2022,7 @@ pub(crate) fn parse_agy_usage_json(
         plan_note,
         groups,
         credits: None,
+        details: None,
         message: None,
         fetched_at_ms: Some(fetched_at_ms),
         duration_ms: Some(duration_ms),
@@ -982,6 +2209,13 @@ impl QuotaManager {
             return report;
         }
     }
+
+    pub fn store_report(&self, host_id: &str, report: &AgentQuotaReport) {
+        let key = (host_id.to_string(), report.agent);
+        let mut cache_entry = report.clone();
+        cache_entry.cached = true;
+        lock(&self.cache).insert(key, cache_entry);
+    }
 }
 
 #[cfg(test)]
@@ -1138,7 +2372,8 @@ __SF_QUOTA_CREDITS_END__
         assert_eq!(snap.agents[1].status, QuotaStatus::NotImplemented);
         assert!(!snap.agents[1].supported);
         assert_eq!(snap.agents[2].agent, AgentKind::Codex);
-        assert_eq!(snap.agents[2].status, QuotaStatus::NotImplemented);
+        assert_eq!(snap.agents[2].status, QuotaStatus::Idle);
+        assert!(snap.agents[2].supported);
         assert!(snap.updated_ms.is_none());
 
         let calls = Arc::new(AtomicUsize::new(0));
@@ -1189,5 +2424,139 @@ __SF_QUOTA_CREDITS_END__
         let remote_snap = map.get("mac-xiling").expect("remote idle snapshot");
         assert_eq!(remote_snap.updated_ms, None);
         assert_eq!(remote_snap.agents[0].status, QuotaStatus::Idle);
+    }
+
+    #[test]
+    fn parses_codex_app_server_account_rate_limits_credits_and_auth_states() {
+        let live_ndjson = r#"{"id":1,"result":{"userAgent":"starfane-probe/0.174.0"}}
+{"method":"remoteControl/status/changed","params":{"status":"disabled"}}
+{"id":2,"result":{"account":{"type":"chatgpt","email":"dev@example.com","planType":"pro","workspaceName":null},"requiresOpenaiAuth":true}}
+{"id":3,"result":{"ordinaryUsageAllowed":true,"rateLimits":{"limitId":"codex","limitName":null,"primary":{"usedPercent":12.5,"windowDurationMins":10080,"resetsAt":1797213203},"secondary":{"usedPercent":3.0,"windowDurationMins":300,"resetsAt":1797100000},"credits":{"hasCredits":true,"unlimited":false,"balance":"15718.8792845000"},"spendControlReached":false,"planType":"pro"},"rateLimitsByLimitId":{"codex":{"limitId":"codex","limitName":null,"primary":{"usedPercent":12.5,"windowDurationMins":10080,"resetsAt":1797213203},"secondary":{"usedPercent":3.0,"windowDurationMins":300,"resetsAt":1797100000},"credits":{"hasCredits":true,"unlimited":false,"balance":"15718.8792845000"},"planType":"pro"},"codex_other":{"limitId":"codex_other","limitName":"Spark Pool","normalModelSlug":"gpt-6.2-astra","primary":{"usedPercent":0,"windowDurationMins":300,"resetsAt":1797105000}}},"rateLimitResetCredits":{"availableCount":2,"credits":[{"id":"RateLimitResetCredit_abc","resetType":"codexRateLimits","status":"available","grantedAt":1794522353,"expiresAt":1797114353,"title":"Full reset","description":"One free reset."}]}}}
+{"id":4,"result":{"summary":{"lifetimeTokens":37339392815,"peakDailyTokens":2155763670,"longestRunningTurnSec":37031,"currentStreakDays":4,"longestStreakDays":79}}}"#;
+
+        let rep =
+            finalize_codex_quota_output(live_ndjson, "", Some(0), "local", "codex_app_server", 850);
+        assert_eq!(rep.agent, AgentKind::Codex);
+        assert_eq!(rep.status, QuotaStatus::Ok);
+        assert!(rep.supported);
+        assert_eq!(rep.source, "codex_app_server");
+        assert_eq!(rep.duration_ms, Some(850));
+        let note = rep.plan_note.as_deref().unwrap();
+        assert!(note.contains("ChatGPT Pro"), "{note}");
+        assert!(note.contains("dev@example.com"), "{note}");
+        assert!(note.contains("2 张"), "{note}");
+
+        let det = rep.details.as_ref().expect("codex details parsed");
+        assert_eq!(det.ordinary_usage_allowed, Some(true));
+        let rc = det.reset_credits.as_ref().expect("reset credits parsed");
+        assert_eq!(rc.available_count, 2);
+        assert_eq!(rc.credits.len(), 1);
+        assert_eq!(rc.credits[0].id, "RateLimitResetCredit_abc");
+        assert_eq!(rc.credits[0].reset_type.as_deref(), Some("codexRateLimits"));
+        assert_eq!(rc.credits[0].status, "available");
+        assert_eq!(rc.credits[0].granted_at_ms, Some(1_794_522_353_000));
+        assert_eq!(rc.credits[0].expires_at_ms, Some(1_797_114_353_000));
+        assert_eq!(rc.credits[0].title.as_deref(), Some("Full reset"));
+        let usage = det.account_usage.as_ref().expect("account usage parsed");
+        assert_eq!(usage.lifetime_tokens, Some(37_339_392_815));
+        assert_eq!(usage.longest_streak_days, Some(79));
+
+        let cred = rep.credits.expect("credits parsed");
+        assert!((cred.remaining - 15718.8792845).abs() < 1e-4);
+        assert_eq!(cred.label.as_deref(), Some("Codex Credits"));
+
+        assert_eq!(rep.groups.len(), 2);
+        assert_eq!(rep.groups[0].name, "Codex Rate Limits");
+        assert_eq!(rep.groups[0].buckets.len(), 2);
+        assert_eq!(rep.groups[0].buckets[0].window, "weekly");
+        assert_eq!(rep.groups[0].buckets[0].used_pct, Some(12.5));
+        assert_eq!(rep.groups[0].buckets[0].remaining_pct, Some(87.5));
+        assert_eq!(
+            rep.groups[0].buckets[0].reset_at_ms,
+            Some(1_797_213_203_000)
+        );
+        assert_eq!(rep.groups[0].buckets[1].window, "5h");
+        assert_eq!(rep.groups[0].buckets[1].remaining_pct, Some(97.0));
+
+        assert_eq!(rep.groups[1].name, "Spark Pool");
+        assert_eq!(rep.groups[1].models, vec!["gpt-6.2-astra"]);
+
+        // Unauthenticated response -> NotConfigured.
+        let unauth = r#"{"id":2,"result":{"account":null,"requiresOpenaiAuth":false}}
+{"id":3,"error":{"code":-32600,"message":"codex account authentication required to read rate limits"}}"#;
+        let rep_unauth = finalize_codex_quota_output(
+            unauth,
+            "",
+            Some(0),
+            "mac-xiling",
+            "ssh_codex_app_server",
+            420,
+        );
+        assert_eq!(rep_unauth.status, QuotaStatus::NotConfigured);
+        assert!(rep_unauth.message.unwrap().contains("codex login"));
+    }
+
+    #[test]
+    fn parses_codex_reset_credit_consume_outcomes_and_refreshed_snapshot() {
+        let reset_ndjson = r#"{"id":1,"result":{"userAgent":"starfane"}}
+{"id":2,"result":{"outcome":"reset"}}
+{"id":3,"result":{"account":{"type":"chatgpt","email":"dev@example.com","planType":"pro"},"requiresOpenaiAuth":true}}
+{"id":4,"result":{"ordinaryUsageAllowed":true,"rateLimits":{"limitId":"codex","primary":{"usedPercent":0,"windowDurationMins":10080,"resetsAt":1797213203}},"rateLimitResetCredits":{"availableCount":1,"credits":[{"id":"RateLimitResetCredit_rem","resetType":"codexRateLimits","status":"available","grantedAt":1795672738,"expiresAt":1798264738,"title":"Full reset"}]}}}
+{"id":5,"result":{"summary":{"lifetimeTokens":1000}}}"#;
+
+        let ok = finalize_codex_reset_credit_output(
+            reset_ndjson,
+            "",
+            Some(0),
+            "local",
+            "codex_app_server",
+            Some("RateLimitResetCredit_used"),
+            "00000000-0000-4000-8000-000000000001",
+            410,
+        )
+        .unwrap();
+        assert_eq!(ok.outcome, "reset");
+        assert!(ok.consumed);
+        assert_eq!(ok.credit_id.as_deref(), Some("RateLimitResetCredit_used"));
+        let refreshed = ok.report.expect("refreshed report attached");
+        assert_eq!(refreshed.groups[0].buckets[0].used_pct, Some(0.0));
+        assert_eq!(
+            refreshed
+                .details
+                .as_ref()
+                .and_then(|d| d.reset_credits.as_ref())
+                .map(|r| r.available_count),
+            Some(1)
+        );
+
+        let nothing_ndjson = r#"{"id":2,"result":{"outcome":"nothingToReset"}}"#;
+        let noop = finalize_codex_reset_credit_output(
+            nothing_ndjson,
+            "",
+            Some(0),
+            "local",
+            "codex_app_server",
+            None,
+            "00000000-0000-4000-8000-000000000002",
+            200,
+        )
+        .unwrap();
+        assert_eq!(noop.outcome, "nothingToReset");
+        assert!(!noop.consumed);
+        assert!(noop.message.contains("未消耗重置券"));
+
+        let err_ndjson = r#"{"id":2,"error":{"code":-32600,"message":"authentication required"}}"#;
+        let err = finalize_codex_reset_credit_output(
+            err_ndjson,
+            "",
+            Some(0),
+            "local",
+            "codex_app_server",
+            None,
+            "00000000-0000-4000-8000-000000000003",
+            100,
+        )
+        .unwrap_err();
+        assert!(err.message.contains("codex login"));
     }
 }

@@ -798,7 +798,15 @@ fn apply_event(
     }
 
     if let Some(leg_id) = matched_legacy_id {
+        let mut was_auto_legacy = st.auto_spawned_sessions.remove(&leg_id);
         if let Some(mut legacy) = st.sessions.remove(&leg_id) {
+            if legacy
+                .pane
+                .as_ref()
+                .is_some_and(|p| st.auto_spawned_panes.contains(p))
+            {
+                was_auto_legacy = true;
+            }
             if pane.is_none() && legacy.pane.is_some() {
                 pane = legacy.pane.clone();
                 resolution = legacy.pane_resolution;
@@ -823,11 +831,25 @@ fn apply_event(
         }
         st.reparent_children(&leg_id, &root_id);
         st.migrate_session_feishu_thread(&leg_id, &root_id);
+        st.migrate_session_checkpoints(&leg_id, &root_id);
+        if was_auto_legacy
+            || applied.bound_now.is_some()
+            || pane
+                .as_ref()
+                .is_some_and(|p| st.auto_spawned_panes.contains(p))
+        {
+            st.mark_auto_spawned(&root_id, pane.as_ref());
+        }
     } else if let Some(p) = &pane {
         let leg_id = super::discover::legacy_session_id(p);
         if leg_id != root_id {
             st.migrate_session_feishu_thread(&leg_id, &root_id);
         }
+        if applied.bound_now.is_some() || st.auto_spawned_panes.contains(p) {
+            st.mark_auto_spawned(&root_id, Some(p));
+        }
+    } else if applied.bound_now.is_some() {
+        st.mark_auto_spawned(&root_id, None);
     }
 
     if let Some(p) = &pane {

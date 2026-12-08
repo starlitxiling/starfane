@@ -23,7 +23,7 @@ const MAX_PORTS_CACHE_ENTRIES: usize = 128;
 /// Hard execution budget (`<= 4s`) for local or SSH port discovery.
 const PORTS_PROBE_TIMEOUT: Duration = Duration::from_millis(3_600);
 /// Number of recent scrollback lines scanned for explicit `http(s)://...:<port>` URLs.
-const TERMINAL_SCAN_LINES: usize = 80;
+const TERMINAL_SCAN_LINES: usize = 120;
 /// Maximum BFS depth when walking `pane_pid` child processes.
 const MAX_PID_TREE_DEPTH: usize = 12;
 
@@ -116,9 +116,12 @@ pub struct ExtractedUrlHint {
 #[derive(Debug, Default)]
 struct RawProbeOutput {
     pane_pid: Option<u32>,
+    other_pane_pids: Vec<u32>,
     ps_out: String,
     lsof_out: String,
     ss_out: String,
+    cwd_out: String,
+    ips_out: String,
     scrollback: String,
 }
 
@@ -177,10 +180,37 @@ fn normalize_comm_basename(raw: &str) -> String {
     base.to_string()
 }
 
-/// Parse `ps -eo pid=,ppid=,comm=` output into `(children_by_ppid, comm_by_pid)`.
-pub fn parse_ps_tree(ps_out: &str) -> (HashMap<u32, Vec<u32>>, HashMap<u32, String>) {
-    let mut children: HashMap<u32, Vec<u32>> = HashMap::new();
-    let mut comms: HashMap<u32, String> = HashMap::new();
+fn parse_comm_from_args(raw_cmd: &str) -> String {
+    let trimmed = raw_cmd.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    // Preserve `.app/Contents/MacOS/<Binary Name>` which frequently contains spaces on macOS.
+    if let Some(pos) = trimmed.find(".app/Contents/MacOS/") {
+        let after = &trimmed[pos + ".app/Contents/MacOS/".len()..];
+        let name = after
+            .split(" --")
+            .next()
+            .unwrap_or(after)
+            .split(" -")
+            .next()
+            .unwrap_or(after)
+            .trim();
+        return normalize_comm_basename(name);
+    }
+    let first = trimmed.split_whitespace().next().unwrap_or(trimmed);
+    normalize_comm_basename(first)
+}
+
+#[derive(Debug, Default)]
+struct PsTreeInfo {
+    children: HashMap<u32, Vec<u32>>,
+    comms: HashMap<u32, String>,
+    args: HashMap<u32, String>,
+}
+
+fn parse_ps_tree_with_args(ps_out: &str) -> PsTreeInfo {
+    let mut info = PsTreeInfo::default();
     for line in ps_out.lines() {
         let trimmed = line.trim();
         if trimmed.is_empty() {
@@ -195,16 +225,55 @@ pub fn parse_ps_tree(ps_out: &str) -> (HashMap<u32, Vec<u32>>, HashMap<u32, Stri
         let Ok(ppid) = ppid_s.parse::<u32>() else {
             continue;
         };
-        let rest_comm: Vec<&str> = it.collect();
-        let comm = normalize_comm_basename(&rest_comm.join(" "));
+        let rest_raw: Vec<&str> = it.collect();
+        let full_args = rest_raw.join(" ").replace("\\x20", " ");
+        let comm = parse_comm_from_args(&full_args);
         if !comm.is_empty() {
-            comms.insert(pid, comm);
+            info.comms.insert(pid, comm);
+        }
+        if !full_args.is_empty() {
+            info.args.insert(pid, full_args);
         }
         if pid != ppid {
-            children.entry(ppid).or_default().push(pid);
+            info.children.entry(ppid).or_default().push(pid);
         }
     }
-    (children, comms)
+    info
+}
+
+/// Parse `ps -eo pid=,ppid=,args=` (or `comm=`) output into `(children_by_ppid, comm_by_pid)`.
+pub fn parse_ps_tree(ps_out: &str) -> (HashMap<u32, Vec<u32>>, HashMap<u32, String>) {
+    let info = parse_ps_tree_with_args(ps_out);
+    (info.children, info.comms)
+}
+
+fn parse_lsof_cwds(cwd_out: &str) -> HashMap<u32, String> {
+    let mut cwds = HashMap::new();
+    let mut cur_pid: Option<u32> = None;
+    for line in cwd_out.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some(pid_s) = trimmed.strip_prefix('p') {
+            cur_pid = pid_s.trim().parse::<u32>().ok().filter(|&p| p > 0);
+        } else if let Some(path_s) = trimmed.strip_prefix('n') {
+            if let Some(pid) = cur_pid {
+                let norm = path_s.trim().trim_end_matches('/');
+                if !norm.is_empty() {
+                    cwds.insert(pid, norm.to_string());
+                }
+            }
+        } else if let Some((pid_s, path_s)) = trimmed.split_once('\t') {
+            if let Ok(pid) = pid_s.trim().parse::<u32>() {
+                let norm = path_s.trim().trim_end_matches('/');
+                if pid > 0 && !norm.is_empty() {
+                    cwds.insert(pid, norm.to_string());
+                }
+            }
+        }
+    }
+    cwds
 }
 
 /// Walk `root_pid` and its descendants up to `MAX_PID_TREE_DEPTH`.
@@ -373,9 +442,31 @@ fn is_valid_ipv4_literal(s: &str) -> bool {
     parts.len() == 4 && parts.iter().all(|p| p.parse::<u8>().is_ok())
 }
 
+fn is_valid_fqdn_domain(h: &str) -> bool {
+    if h.len() > 253 || !h.contains('.') || h.starts_with('.') || h.ends_with('.') {
+        return false;
+    }
+    let labels: Vec<&str> = h.split('.').collect();
+    if labels.len() < 2 {
+        return false;
+    }
+    let Some(tld) = labels.last() else {
+        return false;
+    };
+    if tld.len() < 2 || !tld.chars().all(|c| c.is_ascii_alphabetic()) {
+        return false;
+    }
+    labels.iter().all(|lbl| {
+        !lbl.is_empty()
+            && !lbl.starts_with('-')
+            && !lbl.ends_with('-')
+            && lbl.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+    })
+}
+
 fn is_supported_url_host(host: &str) -> bool {
     let h = host.trim();
-    if h.eq_ignore_ascii_case("localhost") || is_valid_ipv4_literal(h) {
+    if h.eq_ignore_ascii_case("localhost") || is_valid_ipv4_literal(h) || is_valid_fqdn_domain(h) {
         return true;
     }
     if let Some(v6) = h.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
@@ -386,11 +477,29 @@ fn is_supported_url_host(host: &str) -> bool {
     false
 }
 
-/// Extract explicit `http(s)://(localhost|127.0.0.1|0.0.0.0|<ip>):<port>[/path]` hints from text.
+fn is_sensitive_or_non_dev_url(url_body: &str) -> bool {
+    let lower = url_body.to_ascii_lowercase();
+    lower.contains("token=")
+        || lower.contains("secret=")
+        || lower.contains("password=")
+        || lower.contains("apikey=")
+        || lower.contains("api_key=")
+        || lower.contains("/subscribe")
+}
+
+fn normalize_preview_path(raw: &str) -> String {
+    if raw.is_empty() || raw == "/" || raw == "/api" || raw.starts_with("/api/") {
+        "/".to_string()
+    } else {
+        raw.to_string()
+    }
+}
+
+/// Extract explicit `http(s)://(localhost|<ip>|<fqdn>):<port>[/path]` hints from text.
 pub fn extract_http_port_urls(raw_text: &str) -> Vec<ExtractedUrlHint> {
     let clean = strip_ansi_codes(raw_text);
-    let mut results = Vec::new();
-    let mut seen_ports = HashSet::new();
+    let mut results: Vec<ExtractedUrlHint> = Vec::new();
+    let mut seen_keys: HashSet<(u16, String)> = HashSet::new();
 
     for scheme in ["http://", "https://"] {
         let protocol = scheme.trim_end_matches("://");
@@ -409,10 +518,8 @@ pub fn extract_http_port_urls(raw_text: &str) -> Vec<ExtractedUrlHint> {
             let token_end = after_scheme
                 .find(|c: char| {
                     c.is_whitespace()
-                        || matches!(
-                            c,
-                            '"' | '\'' | '`' | ')' | '>' | '<' | ',' | ';' | '（' | '）' | '】'
-                        )
+                        || !c.is_ascii()
+                        || matches!(c, '"' | '\'' | '`' | ')' | '>' | '<' | ',' | ';')
                 })
                 .unwrap_or(after_scheme.len());
             let url_body = after_scheme[..token_end].trim_end_matches(['.', '!', '?']);
@@ -430,20 +537,30 @@ pub fn extract_http_port_urls(raw_text: &str) -> Vec<ExtractedUrlHint> {
             };
 
             if let Some((host, port_str)) = host_port {
-                if is_supported_url_host(host) {
+                if is_supported_url_host(host) && !is_sensitive_or_non_dev_url(url_body) {
                     if let Ok(port) = port_str.parse::<u16>() {
-                        if port > 0 && seen_ports.insert(port) {
-                            let path = if path_raw.is_empty() {
-                                "/".to_string()
-                            } else {
-                                path_raw.to_string()
-                            };
-                            results.push(ExtractedUrlHint {
+                        if port > 0 {
+                            let path = normalize_preview_path(path_raw);
+                            let host_key = host.to_ascii_lowercase();
+                            let candidate = ExtractedUrlHint {
                                 protocol: protocol.to_string(),
                                 host: host.to_string(),
                                 port,
                                 path,
-                            });
+                            };
+                            if let Some(pos_existing) = results
+                                .iter()
+                                .position(|u| u.port == port && u.host.eq_ignore_ascii_case(host))
+                            {
+                                // Prefer root `/` preview URLs over non-root paths; otherwise keep newer URL.
+                                let keep_existing_root =
+                                    results[pos_existing].path == "/" && candidate.path != "/";
+                                if !keep_existing_root {
+                                    results[pos_existing] = candidate;
+                                }
+                            } else if seen_keys.insert((port, host_key)) {
+                                results.push(candidate);
+                            }
                         }
                     }
                 }
@@ -458,38 +575,151 @@ pub fn extract_http_port_urls(raw_text: &str) -> Vec<ExtractedUrlHint> {
         }
     }
 
-    results.sort_by_key(|u| u.port);
+    results.sort_by(|a, b| a.port.cmp(&b.port).then_with(|| a.host.cmp(&b.host)));
     results
 }
 
-/// Filter out internal agent-CLI / multiplexer IPC sockets (e.g. `agy` ephemeral gRPC ports)
-/// unless that exact port was explicitly printed as an `http(s)://...:<port>` URL.
+/// Filter out internal agent-CLI, IDE, browser debug, proxy, OS daemon, and LSP/MCP IPC sockets
+/// so non-dev background listeners never masquerade as active web dev servers.
+#[cfg(test)]
 fn is_internal_harness_ipc(process_name: Option<&str>, _port: u16) -> bool {
-    let Some(proc_raw) = process_name else {
+    is_non_dev_listener(process_name, None)
+}
+
+fn is_non_dev_listener(process_name: Option<&str>, full_args: Option<&str>) -> bool {
+    if let Some(proc_raw) = process_name {
+        let lower = proc_raw.to_ascii_lowercase();
+        if matches!(
+            lower.as_str(),
+            "agy"
+                | "antigravity"
+                | "claude"
+                | "codex"
+                | "tmux"
+                | "zellij"
+                | "sshd"
+                | "mosh-server"
+                | "git"
+                | "google"
+                | "google chrome"
+                | "chromium"
+                | "chrome"
+                | "headless_shell"
+                | "chromedriver"
+                | "msedge"
+                | "code"
+                | "code helper"
+                | "cursor"
+                | "cursor helper"
+                | "electron"
+                | "gost"
+                | "clash"
+                | "clash-ver"
+                | "clash-verge"
+                | "clash-meta"
+                | "mihomo"
+                | "v2ray"
+                | "xray"
+                | "sing-box"
+                | "privoxy"
+                | "polipo"
+                | "sslocal"
+                | "surge"
+                | "controlce"
+                | "controlcenter"
+                | "rapportd"
+                | "airplayxpchelper"
+                | "mdnsresponder"
+                | "feishu"
+                | "lark"
+                | "larkshell"
+                | "wechat"
+                | "quarkcloud"
+                | "leigod-au"
+                | "mumuplaye"
+                | "mumuplayer"
+                | "airhand"
+                | "ipnextens"
+                | "tailscaled"
+                | "easytier-core"
+        ) || lower.starts_with("language_server")
+            || lower.starts_with("google chrome")
+            || lower.starts_with("chromium")
+            || lower.starts_with("code helper")
+            || lower.starts_with("cursor helper")
+        {
+            return true;
+        }
+        if lower == "ssh" {
+            let has_local_fwd = full_args.is_some_and(|a| {
+                a.split_whitespace().any(|arg| {
+                    arg.starts_with('-')
+                        && !arg.starts_with("--")
+                        && arg.contains('L')
+                        && !arg.contains('D')
+                })
+            });
+            let is_socks = full_args.is_some_and(|a| {
+                a.split_whitespace()
+                    .any(|arg| arg.starts_with('-') && !arg.starts_with("--") && arg.contains('D'))
+            });
+            if !has_local_fwd || is_socks {
+                return true;
+            }
+        }
+    }
+    if let Some(args) = full_args {
+        let alower = args.to_ascii_lowercase();
+        if alower.contains(" --stdio")
+            || alower.contains("--remote-debugging-port")
+            || alower.contains(" --headless")
+            || alower.contains("playwright-mcp")
+            || alower.contains("chrome-devtools-mcp")
+            || alower.contains("modelcontextprotocol")
+            || alower.contains("/mcp-server")
+            || alower.contains("/mcp_server")
+            || alower.contains("rust-analyzer")
+            || alower.contains("typescript-language-server")
+            || alower.contains("pyright")
+            || alower.contains("gopls")
+            || alower.contains("clangd")
+            || alower.contains(".antigravity-cli/")
+            || alower.contains("larkshell/sandbox_runtime")
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_specific_project_dir(dir: &str) -> bool {
+    let norm = dir.trim().trim_end_matches('/');
+    if norm.is_empty() || norm == "/" || norm.ends_with("/.agent_session") {
         return false;
-    };
-    let lower = proc_raw.to_ascii_lowercase();
-    matches!(
-        lower.as_str(),
-        "agy"
-            | "antigravity"
-            | "claude"
-            | "codex"
-            | "tmux"
-            | "zellij"
-            | "ssh"
-            | "sshd"
-            | "mosh-server"
-            | "git"
-            | "google chrome"
-            | "chromium"
-            | "chrome"
-            | "headless_shell"
-            | "chromedriver"
-            | "msedge"
-    ) || lower.starts_with("language_server")
-        || lower.starts_with("google chrome")
-        || lower.starts_with("chromium")
+    }
+    // Reject bare `/Users/<name>` or `/home/<name>` so unrelated daemon services with cwd=$HOME never leak.
+    let comps: Vec<&str> = norm.split('/').filter(|s| !s.is_empty()).collect();
+    if comps.len() <= 2 && matches!(comps.first().copied(), Some("Users" | "home")) {
+        return false;
+    }
+    true
+}
+
+fn is_cwd_within_project(proc_cwd: &str, project_roots: &[&str]) -> bool {
+    let p_norm = proc_cwd.trim().trim_end_matches('/');
+    if p_norm.is_empty() {
+        return false;
+    }
+    for &root in project_roots {
+        if !is_specific_project_dir(root) {
+            continue;
+        }
+        let r_norm = root.trim().trim_end_matches('/');
+        if p_norm == r_norm || p_norm.starts_with(&format!("{r_norm}/")) {
+            return true;
+        }
+    }
+    false
 }
 
 fn extract_ssh_host_part(ssh_target: &str) -> Option<String> {
@@ -558,6 +788,7 @@ pub(crate) fn build_ssh_tunnel_command(
     }
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn resolve_detected_ports(
     pane_pid: Option<u32>,
@@ -570,18 +801,58 @@ pub(crate) fn resolve_detected_ports(
     ssh_target: Option<&str>,
     ssh_port_override: Option<u16>,
 ) -> Vec<DetectedPort> {
-    let (children, comms) = parse_ps_tree(ps_out);
+    resolve_detected_ports_with_context(
+        pane_pid,
+        &[],
+        ps_out,
+        lsof_out,
+        ss_out,
+        "",
+        &[],
+        scrollback,
+        last_message,
+        is_remote,
+        ssh_target,
+        ssh_port_override,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn resolve_detected_ports_with_context(
+    pane_pid: Option<u32>,
+    other_pane_pids: &[u32],
+    ps_out: &str,
+    lsof_out: &str,
+    ss_out: &str,
+    cwd_out: &str,
+    project_roots: &[&str],
+    scrollback: &str,
+    last_message: Option<&str>,
+    is_remote: bool,
+    ssh_target: Option<&str>,
+    ssh_port_override: Option<u16>,
+) -> Vec<DetectedPort> {
+    let ps_info = parse_ps_tree_with_args(ps_out);
     let tree_pids = pane_pid
-        .map(|root| collect_descendant_pids(root, &children))
+        .map(|root| collect_descendant_pids(root, &ps_info.children))
         .unwrap_or_default();
+    let mut other_tree_pids = HashSet::new();
+    for &opid in other_pane_pids {
+        if Some(opid) == pane_pid {
+            continue;
+        }
+        other_tree_pids.extend(collect_descendant_pids(opid, &ps_info.children));
+    }
+    other_tree_pids.retain(|pid| !tree_pids.contains(pid));
+    let pid_cwds = parse_lsof_cwds(cwd_out);
 
     let mut raw_listeners = parse_lsof_listeners(lsof_out);
     raw_listeners.extend(parse_ss_listeners(ss_out));
 
-    // Enrich listener process names from full `ps -eo pid=,ppid=,comm=` basenames when available.
+    // Enrich listener process names from full `ps -eo pid=,ppid=,args=` basenames when available.
     for l in &mut raw_listeners {
         if let Some(pid) = l.pid {
-            if let Some(ps_comm) = comms.get(&pid) {
+            if let Some(ps_comm) = ps_info.comms.get(&pid) {
                 l.process = Some(ps_comm.clone());
             }
         }
@@ -612,22 +883,57 @@ pub(crate) fn resolve_detected_ports(
         let tree_listener = listeners
             .iter()
             .find(|l| l.pid.is_some_and(|p| tree_pids.contains(&p)));
-        let in_tree = tree_listener.is_some();
+        let cwd_listener = if tree_listener.is_none() && !project_roots.is_empty() {
+            listeners.iter().find(|l| {
+                l.pid
+                    .and_then(|p| pid_cwds.get(&p))
+                    .is_some_and(|c| is_cwd_within_project(c, project_roots))
+            })
+        } else {
+            None
+        };
+        let matched_proc = tree_listener.or(cwd_listener);
+        let in_scope = matched_proc.is_some();
 
-        if !in_tree && url_hint.is_none() {
+        if !in_scope && url_hint.is_none() {
             continue;
         }
 
-        let primary = tree_listener.unwrap_or(&listeners[0]);
-        if in_tree
-            && url_hint.is_none()
-            && is_internal_harness_ipc(primary.process.as_deref(), port)
-        {
+        // Prevent cross-session port theft: if this port is ONLY matched via URL text in chat/scrollback
+        // (not owned by this pane's process tree or project directory), reject it whenever another
+        // live session pane owns the listening PID OR the listener lives inside a different project dir.
+        if !in_scope {
+            let owned_by_other_pane = listeners
+                .iter()
+                .any(|l| l.pid.is_some_and(|p| other_tree_pids.contains(&p)));
+            let listener_project_cwds: Vec<&str> = listeners
+                .iter()
+                .filter_map(|l| l.pid.and_then(|p| pid_cwds.get(&p)).map(String::as_str))
+                .filter(|c| is_specific_project_dir(c))
+                .collect();
+            let disjoint_project_cwd = !listener_project_cwds.is_empty()
+                && !listener_project_cwds
+                    .iter()
+                    .any(|c| is_cwd_within_project(c, project_roots));
+            if owned_by_other_pane || disjoint_project_cwd {
+                continue;
+            }
+        }
+
+        let primary = matched_proc.unwrap_or(&listeners[0]);
+        let primary_args = primary
+            .pid
+            .and_then(|p| ps_info.args.get(&p))
+            .map(String::as_str);
+        if is_non_dev_listener(primary.process.as_deref(), primary_args) {
             continue;
         }
 
         // Determine effective bind_addr & loopback exclusivity across dual-stack sockets.
         let non_loopback = listeners.iter().find(|l| !is_loopback_bind(&l.bind_addr));
+        let has_loopback_or_wildcard = listeners.iter().any(|l| {
+            is_loopback_bind(&l.bind_addr) || matches!(l.bind_addr.as_str(), "*" | "0.0.0.0" | "::")
+        });
         let local_only = non_loopback.is_none();
         let bind_addr = match non_loopback {
             Some(nl) => nl.bind_addr.clone(),
@@ -644,10 +950,15 @@ pub(crate) fn resolve_detected_ports(
         let path = url_hint.map(|u| u.path.as_str()).unwrap_or("/");
 
         let preview_url = if !is_remote {
-            let host = if url_hint.is_some_and(|u| u.host.eq_ignore_ascii_case("localhost")) {
-                "localhost"
+            let concrete_bind = (!has_loopback_or_wildcard
+                && !matches!(bind_addr.as_str(), "*" | "0.0.0.0" | "::"))
+            .then_some(bind_addr.as_str());
+            let host = if let Some(ip) = concrete_bind {
+                format_url_host(ip)
+            } else if url_hint.is_some_and(|u| u.host.eq_ignore_ascii_case("localhost")) {
+                "localhost".to_string()
             } else {
-                "127.0.0.1"
+                "127.0.0.1".to_string()
             };
             Some(format!("{protocol}://{host}:{port}{path}"))
         } else if !local_only {
@@ -669,7 +980,7 @@ pub(crate) fn resolve_detected_ports(
             None
         };
 
-        let source = match (in_tree, url_hint.is_some()) {
+        let source = match (in_scope, url_hint.is_some()) {
             (true, true) => "process_tree+url",
             (true, false) => "process_tree",
             (false, true) => "terminal_url",
@@ -733,6 +1044,8 @@ fn build_probe_shell_script(
                 concat!(
                     "_ppid=$({tmux_cmd} display-message -p -t {pq} '#{{pane_pid}}' 2>/dev/null || true)\n",
                     "printf '__SF_PANE_PID__\\t%s\\n' \"$_ppid\"\n",
+                    "printf '__SF_OTHER_PANES_BEGIN__\\n'\n",
+                    "{tmux_cmd} list-panes -a -F '#{{pane_id}}\t#{{pane_pid}}' 2>/dev/null || true\n",
                     "printf '__SF_SCROLL_BEGIN__\\n'\n",
                     "{cap}",
                     "printf '\\n__SF_PS_BEGIN__\\n'\n",
@@ -753,7 +1066,7 @@ fn build_probe_shell_script(
         concat!(
             "{bootstrap}\n",
             "{pane_snippet}",
-            "ps -eo pid=,ppid=,comm= 2>/dev/null | head -c 262144\n",
+            "ps -eo pid=,ppid=,args= 2>/dev/null | cut -c1-240 | head -c 524288\n",
             "printf '\\n__SF_LSOF_BEGIN__\\n'\n",
             "if command -v lsof >/dev/null 2>&1; then\n",
             "  _uid=$(id -u 2>/dev/null || printf '')\n",
@@ -767,6 +1080,22 @@ fn build_probe_shell_script(
             "if command -v ss >/dev/null 2>&1; then\n",
             "  ss -ltnp 2>/dev/null | head -c 262144\n",
             "fi\n",
+            "printf '\\n__SF_CWD_BEGIN__\\n'\n",
+            "if command -v lsof >/dev/null 2>&1; then\n",
+            "  if [ -n \"$_uid\" ]; then\n",
+            "    lsof -Pan -a -u \"$_uid\" -d cwd -F pn 2>/dev/null | head -c 131072\n",
+            "  else\n",
+            "    lsof -Pan -d cwd -F pn 2>/dev/null | head -c 131072\n",
+            "  fi\n",
+            "elif [ -d /proc ]; then\n",
+            "  for _p in /proc/[0-9]*; do\n",
+            "    _pid=${{_p#/proc/}}\n",
+            "    _c=$(readlink \"$_p/cwd\" 2>/dev/null || true)\n",
+            "    [ -n \"$_c\" ] && printf 'p%s\\nn%s\\n' \"$_pid\" \"$_c\"\n",
+            "  done | head -c 131072\n",
+            "fi\n",
+            "printf '\\n__SF_IPS_BEGIN__\\n'\n",
+            "(hostname -I 2>/dev/null || true; ifconfig 2>/dev/null | sed -n 's/.*inet \\([0-9.]*\\).*/\\1/p' || true)\n",
             "printf '\\n__SF_PORTS_END__\\n'\n",
         ),
         bootstrap = REMOTE_SHELL_ENV_BOOTSTRAP,
@@ -793,11 +1122,151 @@ fn parse_probe_shell_output(stdout: &str) -> RawProbeOutput {
             .unwrap_or(stdout.len());
         stdout[body_start..body_end].trim_matches('\n').to_string()
     };
+    let other_panes_block = extract_between("__SF_OTHER_PANES_BEGIN__\n", "__SF_SCROLL_BEGIN__");
+    for line in other_panes_block.lines() {
+        if let Some((_, pid_s)) = line.trim().split_once('\t') {
+            if let Ok(pid) = pid_s.trim().parse::<u32>() {
+                if pid > 0 && Some(pid) != out.pane_pid && !out.other_pane_pids.contains(&pid) {
+                    out.other_pane_pids.push(pid);
+                }
+            }
+        }
+    }
     out.scrollback = extract_between("__SF_SCROLL_BEGIN__\n", "__SF_PS_BEGIN__");
     out.ps_out = extract_between("__SF_PS_BEGIN__\n", "__SF_LSOF_BEGIN__");
     out.lsof_out = extract_between("__SF_LSOF_BEGIN__\n", "__SF_SS_BEGIN__");
-    out.ss_out = extract_between("__SF_SS_BEGIN__\n", "__SF_PORTS_END__");
+    out.ss_out = extract_between("__SF_SS_BEGIN__\n", "__SF_CWD_BEGIN__");
+    out.cwd_out = extract_between("__SF_CWD_BEGIN__\n", "__SF_IPS_BEGIN__");
+    out.ips_out = extract_between("__SF_IPS_BEGIN__\n", "__SF_PORTS_END__");
     out
+}
+
+fn parse_local_ips(ips_out: &str) -> HashSet<String> {
+    let mut set = HashSet::new();
+    for tok in ips_out.split_whitespace() {
+        let clean = tok.trim();
+        if is_valid_ipv4_literal(clean) || clean.contains(':') {
+            set.insert(clean.to_string());
+        }
+    }
+    set
+}
+
+fn is_local_host_ref(host: &str, local_ips: &HashSet<String>) -> bool {
+    let h = host.trim();
+    let lower = h.to_ascii_lowercase();
+    if lower == "localhost"
+        || lower == "0.0.0.0"
+        || lower == "::"
+        || lower == "[::]"
+        || lower == "::1"
+        || lower == "[::1]"
+        || lower.starts_with("127.")
+    {
+        return true;
+    }
+    let stripped = h
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(h);
+    local_ips.contains(stripped)
+}
+
+fn build_combined_url_text(scrollback: &str, last_message: Option<&str>) -> String {
+    let mut combined =
+        String::with_capacity(scrollback.len() + last_message.map_or(0, str::len) + 2);
+    combined.push_str(scrollback);
+    if let Some(msg) = last_message {
+        combined.push('\n');
+        combined.push_str(msg);
+    }
+    combined
+}
+
+/// Collect candidate cloud/remote-hosted HTTP(S) endpoints mentioned in session output/transcript
+/// whose host is not local to the session host.
+pub(crate) fn collect_remote_url_candidates(
+    scrollback: &str,
+    last_message: Option<&str>,
+    local_ips: &HashSet<String>,
+) -> Vec<ExtractedUrlHint> {
+    let combined = build_combined_url_text(scrollback, last_message);
+    let mut candidates: Vec<ExtractedUrlHint> = extract_http_port_urls(&combined)
+        .into_iter()
+        .filter(|h| !is_local_host_ref(&h.host, local_ips))
+        .collect();
+    if candidates.len() > 8 {
+        candidates.truncate(8);
+    }
+    candidates
+}
+
+async fn probe_reachable_remote_candidates_local(
+    candidates: &[ExtractedUrlHint],
+) -> HashSet<(String, u16)> {
+    let mut reachable = HashSet::new();
+    let mut set = tokio::task::JoinSet::new();
+    for hint in candidates {
+        let host = hint.host.clone();
+        let connect_host = host
+            .strip_prefix('[')
+            .and_then(|s| s.strip_suffix(']'))
+            .unwrap_or(&host)
+            .to_string();
+        let port = hint.port;
+        set.spawn(async move {
+            let ok = tokio::time::timeout(
+                Duration::from_millis(650),
+                tokio::net::TcpStream::connect((connect_host.as_str(), port)),
+            )
+            .await
+            .is_ok_and(|res| res.is_ok());
+            (host, port, ok)
+        });
+    }
+    while let Some(res) = set.join_next().await {
+        if let Ok((host, port, true)) = res {
+            reachable.insert((host.to_ascii_lowercase(), port));
+        }
+    }
+    reachable
+}
+
+fn append_reachable_remote_ports(
+    ports: &mut Vec<DetectedPort>,
+    candidates: &[ExtractedUrlHint],
+    reachable: &HashSet<(String, u16)>,
+) {
+    for hint in candidates {
+        let key = (hint.host.to_ascii_lowercase(), hint.port);
+        if !reachable.contains(&key) {
+            continue;
+        }
+        let already = ports
+            .iter()
+            .any(|p| p.port == hint.port && p.bind_addr.eq_ignore_ascii_case(&hint.host));
+        if already {
+            continue;
+        }
+        let url = format!(
+            "{}://{}:{}{}",
+            hint.protocol,
+            format_url_host(&hint.host),
+            hint.port,
+            hint.path
+        );
+        ports.push(DetectedPort {
+            port: hint.port,
+            bind_addr: hint.host.clone(),
+            pid: None,
+            process: None,
+            protocol: hint.protocol.clone(),
+            local_only: false,
+            preview_url: Some(url),
+            ssh_tunnel_cmd: None,
+            source: "remote_url".to_string(),
+        });
+    }
 }
 
 impl Core {
@@ -842,6 +1311,7 @@ impl Core {
             .map(|p| strip_host_colon_prefix(p, &host_id).to_string())
             .filter(|p| !p.is_empty());
 
+        let mut remote_exec_opt = None;
         let (probe, ssh_target, ssh_port_override) = if !is_remote {
             let tmux_bin = self.inner.cfg.tmux_bin().to_string();
             let tmux_sock = self.inner.cfg.tmux_socket();
@@ -873,6 +1343,7 @@ impl Core {
         } else {
             let (remote_exec, target) =
                 build_remote_exec_for_host(self, &host_id, PORTS_PROBE_TIMEOUT)?;
+            remote_exec_opt = Some(remote_exec.clone());
             let node_cfg = self.inner.cfg.nodes.iter().find(|n| n.id.trim() == host_id);
             let tmux_bin = node_cfg
                 .map(|n| n.tmux_bin.clone())
@@ -921,17 +1392,112 @@ impl Core {
             (raw, target, ssh_port)
         };
 
-        let ports = resolve_detected_ports(
+        let mut url_corpus = probe.scrollback.clone();
+        if let Ok(Ok(tr)) = tokio::time::timeout(
+            Duration::from_millis(800),
+            self.session_transcript(
+                session_id,
+                crate::core::transcript::TranscriptQuery::tail(150),
+            ),
+        )
+        .await
+        {
+            for msg in &tr.messages {
+                if !msg.text.is_empty() {
+                    url_corpus.push('\n');
+                    url_corpus.push_str(&msg.text);
+                }
+            }
+        }
+        let mut project_roots: Vec<&str> = Vec::new();
+        if let Some(gr) = session
+            .git_root
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            project_roots.push(gr);
+        }
+        if let Some(cw) = session
+            .cwd
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if !project_roots.contains(&cw) {
+                project_roots.push(cw);
+            }
+        }
+
+        let mut ports = resolve_detected_ports_with_context(
             probe.pane_pid,
+            &probe.other_pane_pids,
             &probe.ps_out,
             &probe.lsof_out,
             &probe.ss_out,
-            &probe.scrollback,
+            &probe.cwd_out,
+            &project_roots,
+            &url_corpus,
             session.last_message.as_deref(),
             is_remote,
             ssh_target.as_deref(),
             ssh_port_override,
         );
+
+        let local_ips = parse_local_ips(&probe.ips_out);
+        let remote_candidates =
+            collect_remote_url_candidates(&url_corpus, session.last_message.as_deref(), &local_ips);
+        if !remote_candidates.is_empty() {
+            let mut reachable = probe_reachable_remote_candidates_local(&remote_candidates).await;
+            if is_remote && reachable.len() < remote_candidates.len() {
+                if let Some(remote_exec) = remote_exec_opt {
+                    let missing: Vec<(String, u16)> = remote_candidates
+                        .iter()
+                        .filter(|h| !reachable.contains(&(h.host.to_ascii_lowercase(), h.port)))
+                        .map(|h| (h.host.clone(), h.port))
+                        .collect();
+                    if let Ok(Ok(res)) = tokio::task::spawn_blocking(move || {
+                        let pairs: String = missing
+                            .iter()
+                            .filter(|(h, _)| {
+                                h.chars()
+                                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '[' | ']' | ':'))
+                            })
+                            .map(|(h, p)| {
+                                let stripped = h.strip_prefix('[').and_then(|s| s.strip_suffix(']')).unwrap_or(h);
+                                format!("'{stripped}:{p}'")
+                            })
+                            .collect::<Vec<_>>()
+                            .join(" ");
+                        let script = format!(
+                            concat!(
+                                "for _hp in {pairs}; do\n",
+                                "  _h=${{_hp%:*}}; _p=${{_hp##*:}}\n",
+                                "  if command -v nc >/dev/null 2>&1 && nc -z -w 1 \"$_h\" \"$_p\" 2>/dev/null; then\n",
+                                "    printf '%s\\t%s\\n' \"$_h\" \"$_p\"\n",
+                                "  fi\n",
+                                "done\n",
+                            ),
+                            pairs = pairs
+                        );
+                        remote_exec.run_shell_bytes(&script, None, Duration::from_millis(1800))
+                    })
+                    .await
+                    {
+                        if res.exit_code == Some(0) {
+                            for line in String::from_utf8_lossy(&res.stdout).lines() {
+                                if let Some((h, ps)) = line.trim().split_once('\t') {
+                                    if let Ok(p) = ps.trim().parse::<u16>() {
+                                        reachable.insert((h.to_ascii_lowercase(), p));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            append_reachable_remote_ports(&mut ports, &remote_candidates, &reachable);
+        }
 
         let resp = SessionPortsResponse {
             session_id: session_id.as_str().to_string(),
@@ -1100,10 +1666,232 @@ mod tests {
         );
         assert!(path_sock.contains("'tmux' -S '/tmp/tmux-1000/custom.sock' display-message"));
 
-        // Headless Chrome / Chromium CDP debugging sockets are suppressed unless explicitly printed as URLs.
+        // Headless Chrome / Chromium CDP debugging sockets are suppressed.
         assert!(is_internal_harness_ipc(Some("Google Chrome"), 53325));
         assert!(is_internal_harness_ipc(Some("Google Chrome Helper"), 53325));
         assert!(is_internal_harness_ipc(Some("headless_shell"), 9222));
+        assert!(is_non_dev_listener(
+            Some("node"),
+            Some("node /Users/me/.npm/playwright-mcp --stdio")
+        ));
+        assert!(is_non_dev_listener(Some("ControlCe"), None));
+        assert!(is_non_dev_listener(Some("gost"), None));
         assert!(!is_internal_harness_ipc(Some("node"), 5173));
+    }
+
+    #[test]
+    fn detects_detached_project_cwd_server_fixes_nonloopback_bind_and_filters_proxy_noise() {
+        let ps = concat!(
+            " 1000     1 /bin/zsh\n",
+            " 2000     1 /Users/dev/my-app/.venv/bin/python -m uvicorn app:main --port 8790\n",
+            " 2682     1 gost -L :18080\n",
+            " 2686     1 clash-verge\n",
+            " 3000  1000 node /opt/mcp/playwright-mcp --stdio\n",
+        );
+        let lsof = concat!(
+            "COMMAND     PID USER FD TYPE DEVICE SIZE/OFF NODE NAME\n",
+            "python3.1  2000 dev  10u IPv4 0x1 0t0 TCP 10.144.144.3:8790 (LISTEN)\n",
+            "gost       2682 dev   4u IPv4 0x2 0t0 TCP 127.0.0.1:18080 (LISTEN)\n",
+            "clash-ver  2686 dev   5u IPv4 0x3 0t0 TCP 127.0.0.1:7890 (LISTEN)\n",
+            "node       3000 dev   6u IPv4 0x4 0t0 TCP 127.0.0.1:53325 (LISTEN)\n",
+        );
+        let cwds = "p2000\nfcwd\nn/Users/dev/my-app/backend\n";
+        let transcript = "Proxy is http://127.0.0.1:7890 and gost http://127.0.0.1:18080\n";
+
+        let ports = resolve_detected_ports_with_context(
+            Some(1000),
+            &[],
+            ps,
+            lsof,
+            "",
+            cwds,
+            &["/Users/dev/my-app"],
+            transcript,
+            None,
+            false,
+            None,
+            None,
+        );
+        assert_eq!(ports.len(), 1);
+        assert_eq!(ports[0].port, 8790);
+        assert_eq!(
+            ports[0].preview_url.as_deref(),
+            Some("http://10.144.144.3:8790/")
+        );
+        assert!(!ports[0].local_only);
+    }
+
+    #[test]
+    fn url_extraction_stops_on_cjk_punctuation_and_blocks_cross_session_port_theft() {
+        // CJK comma/punctuation immediately after URL must not leak into preview path.
+        let text =
+            "Check http://10.144.144.3:8790/，而非 127.0.0.1，以及 http://127.0.0.1:7878/ 控制台";
+        let hints = extract_http_port_urls(text);
+        assert_eq!(hints.len(), 2);
+        assert_eq!(hints[0].port, 7878);
+        assert_eq!(hints[0].path, "/");
+        assert_eq!(hints[1].port, 8790);
+        assert_eq!(hints[1].path, "/");
+
+        // Session A (%12, pane_pid=1000, repo=/Users/wujie/Work/workflow) quotes Session B's :8790
+        // and also mentions detached :7878 (PPID=1, generic home cwd).
+        let ps = concat!(
+            " 1000     1 /bin/zsh\n",
+            " 2000     1 /bin/zsh\n",
+            "68546  2000 /Users/wujie/Work/geometry-annotation/eval-hub/.venv/bin/python\n",
+            "74664     1 /Users/wujie/.local/bin/starfane daemon --foreground\n",
+        );
+        let lsof = concat!(
+            "COMMAND    PID  USER FD TYPE DEVICE SIZE/OFF NODE NAME\n",
+            "python3.1 68546 wujie 10u IPv4 0x1 0t0 TCP 10.144.144.3:8790 (LISTEN)\n",
+            "starfane  74664 wujie 13u IPv4 0x2 0t0 TCP *:7878 (LISTEN)\n",
+        );
+        let cwds = "p68546\nfcwd\nn/Users/wujie/Work/geometry-annotation/eval-hub\np74664\nfcwd\nn/Users/wujie\n";
+
+        let session_a_ports = resolve_detected_ports_with_context(
+            Some(1000),
+            &[2000],
+            ps,
+            lsof,
+            "",
+            cwds,
+            &["/Users/wujie/Work/workflow"],
+            text,
+            None,
+            false,
+            None,
+            None,
+        );
+        // Session A must NOT steal :8790 from Session B (pid 2000 / disjoint repo),
+        // while keeping :7878 (detached daemon with generic cwd).
+        assert_eq!(session_a_ports.len(), 1);
+        assert_eq!(session_a_ports[0].port, 7878);
+        assert_eq!(
+            session_a_ports[0].preview_url.as_deref(),
+            Some("http://127.0.0.1:7878/")
+        );
+
+        // Session B (pane_pid=2000) accurately gets :8790 with clean URL!
+        let session_b_ports = resolve_detected_ports_with_context(
+            Some(2000),
+            &[1000],
+            ps,
+            lsof,
+            "",
+            cwds,
+            &["/Users/wujie/Work/geometry-annotation"],
+            "",
+            None,
+            false,
+            None,
+            None,
+        );
+        assert_eq!(session_b_ports.len(), 1);
+        assert_eq!(session_b_ports[0].port, 8790);
+        assert_eq!(
+            session_b_ports[0].preview_url.as_deref(),
+            Some("http://10.144.144.3:8790/")
+        );
+
+        // Truncated `lsof` `COMMAND = "Google"` and headless Chrome `--remote-debugging-port`
+        // must never leak into detected dev ports even when running with cwd = repo root.
+        assert!(is_non_dev_listener(Some("Google"), None));
+        assert!(is_non_dev_listener(
+            Some("chrome"),
+            Some("/Applications/Google Chrome.app --headless --remote-debugging-port=53299")
+        ));
+        let chrome_ps = concat!(
+            " 1000     1 /bin/zsh\n",
+            "53299     1 /Applications/Google Chrome.app/Contents/MacOS/Google Chrome --headless --remote-debugging-port=53299\n",
+            "74664     1 /Users/wujie/.local/bin/starfane daemon --foreground\n",
+        );
+        let chrome_lsof = concat!(
+            "COMMAND    PID  USER FD TYPE DEVICE SIZE/OFF NODE NAME\n",
+            "Google    53299 wujie 22u IPv4 0x1 0t0 TCP 127.0.0.1:53299 (LISTEN)\n",
+            "starfane  74664 wujie 13u IPv4 0x2 0t0 TCP *:7878 (LISTEN)\n",
+        );
+        let chrome_cwds =
+            "p53299\nfcwd\nn/Users/wujie/Work/workflow\np74664\nfcwd\nn/Users/wujie\n";
+        let chrome_filtered = resolve_detected_ports_with_context(
+            Some(1000),
+            &[],
+            chrome_ps,
+            chrome_lsof,
+            "",
+            chrome_cwds,
+            &["/Users/wujie/Work/workflow"],
+            "http://127.0.0.1:7878/",
+            None,
+            false,
+            None,
+            None,
+        );
+        assert_eq!(chrome_filtered.len(), 1);
+        assert_eq!(chrome_filtered[0].port, 7878);
+    }
+
+    #[test]
+    fn collects_and_appends_reachable_cloud_endpoints_filters_local_ips_secrets_and_allows_ssh_tunnels(
+    ) {
+        // Explicit `ssh -L` tunnel inside pane is a valid forwarded port; plain ssh / -D SOCKS is filtered.
+        assert!(!is_non_dev_listener(
+            Some("ssh"),
+            Some("ssh -NL 8688:127.0.0.1:8688 ubuntu@tencent")
+        ));
+        assert!(is_non_dev_listener(Some("ssh"), Some("ssh ubuntu@tencent")));
+        assert!(is_non_dev_listener(
+            Some("ssh"),
+            Some("ssh -D 1080 ubuntu@tencent")
+        ));
+
+        let local_ips = parse_local_ips("127.0.0.1 10.144.144.3 100.127.145.86");
+        let text = concat!(
+            "Old endpoint: http://100.88.69.71:8688/api/overview\n",
+            "Live cloud dashboard: http://10.144.144.1:8688/api/overview\n",
+            "HTTPS domain panel: https://panel.example.com:8443/login\n",
+            "Local sibling IP (must stay local): http://10.144.144.3:8790/\n",
+            "Clash secret subscription (must filter): https://47.76.191.105:4300/api/v1/client/subscribe?token=abc123\n",
+        );
+
+        let candidates = collect_remote_url_candidates(text, None, &local_ips);
+        // Should extract 10.144.144.1:8688 (normalized to `/`), 100.88.69.71:8688, and panel.example.com:8443,
+        // while excluding local 10.144.144.3:8790 and `?token=` subscription URL!
+        assert_eq!(candidates.len(), 3);
+        assert!(candidates
+            .iter()
+            .any(|c| c.host == "10.144.144.1" && c.port == 8688 && c.path == "/"));
+        assert!(candidates
+            .iter()
+            .any(|c| c.host == "100.88.69.71" && c.port == 8688 && c.path == "/"));
+        assert!(candidates
+            .iter()
+            .any(|c| c.host == "panel.example.com" && c.port == 8443 && c.path == "/login"));
+        assert!(!candidates.iter().any(|c| c.host == "10.144.144.3"));
+        assert!(!candidates.iter().any(|c| c.port == 4300));
+
+        // Only hosts verified TCP-reachable get appended to final session ports.
+        let mut reachable = HashSet::new();
+        reachable.insert(("10.144.144.1".to_string(), 8688));
+        reachable.insert(("panel.example.com".to_string(), 8443));
+
+        let mut ports = Vec::new();
+        append_reachable_remote_ports(&mut ports, &candidates, &reachable);
+        assert_eq!(ports.len(), 2);
+        assert_eq!(ports[0].port, 8443);
+        assert_eq!(ports[0].bind_addr, "panel.example.com");
+        assert_eq!(
+            ports[0].preview_url.as_deref(),
+            Some("https://panel.example.com:8443/login")
+        );
+        assert_eq!(ports[0].source, "remote_url");
+        assert!(!ports[0].local_only);
+
+        assert_eq!(ports[1].port, 8688);
+        assert_eq!(ports[1].bind_addr, "10.144.144.1");
+        assert_eq!(
+            ports[1].preview_url.as_deref(),
+            Some("http://10.144.144.1:8688/")
+        );
+        assert_eq!(ports[1].source, "remote_url");
     }
 }

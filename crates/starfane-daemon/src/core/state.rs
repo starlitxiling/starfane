@@ -2,7 +2,40 @@
 
 use serde::{Deserialize, Serialize};
 use starfane_proto::*;
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct AutoSpawnPolicyOverride {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle_suspend_mins: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_awake_idle_per_host: Option<usize>,
+}
+
+pub const MAX_CHECKPOINTS_PER_SESSION: usize = 40;
+pub const MAX_CHECKPOINT_SESSIONS: usize = 120;
+pub const ENDED_SESSION_RETENTION_MS: u64 = 24 * 3_600_000;
+pub const DISCOVERED_ONLY_ENDED_RETENTION_MS: u64 = 6 * 3_600_000;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionCheckpoint {
+    pub id: String,
+    pub session_id: SessionId,
+    pub created_ms: u64,
+    pub prompt_preview: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_hint: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git_root: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tree_sha: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head_sha: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+}
 
 #[derive(Debug, Clone)]
 pub(crate) struct PendingAwayItem {
@@ -181,6 +214,18 @@ pub(crate) struct State {
     /// Managed Mutagen sync sessions keyed by Mutagen sync name.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub syncs: BTreeMap<String, crate::sync::ManagedSyncRecord>,
+    /// Agent/system auto-spawned root session IDs (governed by idle auto-suspend + LRU cap).
+    #[serde(default, skip_serializing_if = "HashSet::is_empty")]
+    pub auto_spawned_sessions: HashSet<SessionId>,
+    /// Agent/system auto-spawned tmux/zellij pane IDs (survives legacy -> real session ID swaps).
+    #[serde(default, skip_serializing_if = "HashSet::is_empty")]
+    pub auto_spawned_panes: HashSet<PaneId>,
+    /// Optional Web UI runtime override for auto-spawned idle auto-suspend & LRU cap.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_spawn_policy_override: Option<AutoSpawnPolicyOverride>,
+    /// Per-session pre-turn & pre-rewind workspace checkpoints (`session_id -> chronological list`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub session_checkpoints: BTreeMap<SessionId, Vec<SessionCheckpoint>>,
     /// Live runtime status table for local + federated remote hosts.
     #[serde(skip)]
     pub hosts: HashMap<HostId, HostRecord>,
@@ -255,6 +300,35 @@ pub(crate) struct PersistentStateSnapshot {
     pub host_display_names: HashMap<HostId, String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub syncs: BTreeMap<String, crate::sync::ManagedSyncRecord>,
+    #[serde(default, skip_serializing_if = "HashSet::is_empty")]
+    pub auto_spawned_sessions: HashSet<SessionId>,
+    #[serde(default, skip_serializing_if = "HashSet::is_empty")]
+    pub auto_spawned_panes: HashSet<PaneId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_spawn_policy_override: Option<AutoSpawnPolicyOverride>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub session_checkpoints: BTreeMap<SessionId, Vec<SessionCheckpoint>>,
+}
+
+/// True when `session` resides in the dedicated agent auto-spawn tmux/zellij group (`starfane-sessions`).
+pub(crate) fn is_in_auto_spawn_tmux_session(session: &SessionRecord) -> bool {
+    let auto_sess = starfane_tmux::DEFAULT_AGENT_AUTO_SESSION;
+    let host = session.effective_host_id();
+    if session.tmux_target.as_deref().is_some_and(|raw| {
+        let t = super::strip_host_colon_prefix(raw, host);
+        t.strip_prefix(auto_sess)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with(':'))
+            || t.strip_prefix("zj:")
+                .and_then(|rest| rest.strip_prefix(auto_sess))
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+    }) {
+        return true;
+    }
+    session.tmux_label.as_deref().is_some_and(|raw| {
+        let l = super::strip_host_colon_prefix(raw, host);
+        l.strip_prefix(auto_sess)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('-'))
+    })
 }
 
 /// True when a subagent session is actively running or awaiting interaction (`Ended`/`Idle`/`Error` are inactive).
@@ -311,6 +385,53 @@ impl State {
             feishu_unread_inbox: self.feishu_unread_inbox.clone(),
             host_display_names: self.host_display_names.clone(),
             syncs: self.syncs.clone(),
+            auto_spawned_sessions: self.auto_spawned_sessions.clone(),
+            auto_spawned_panes: self.auto_spawned_panes.clone(),
+            auto_spawn_policy_override: self.auto_spawn_policy_override.clone(),
+            session_checkpoints: self.session_checkpoints.clone(),
+        }
+    }
+
+    pub(crate) fn is_auto_spawned(&self, sid: Option<&SessionId>, pane: Option<&PaneId>) -> bool {
+        sid.is_some_and(|s| self.auto_spawned_sessions.contains(s))
+            || pane.is_some_and(|p| self.auto_spawned_panes.contains(p))
+    }
+
+    pub(crate) fn is_p2p_fallback_session(&self, s: &SessionRecord) -> bool {
+        let Some(ref b) = self.feishu_p2p_fallback else {
+            return false;
+        };
+        b.session_id == s.session_id || (b.pane_id.is_some() && b.pane_id == s.pane)
+    }
+
+    /// True when `session` was spawned by an agent/system automation (tracked in
+    /// `auto_spawned_sessions`/`auto_spawned_panes`, or hosted in the dedicated
+    /// `starfane-sessions` tmux/zellij auto-spawn group).
+    pub(crate) fn is_session_auto_spawned(&self, session: &SessionRecord) -> bool {
+        self.is_auto_spawned(Some(&session.session_id), session.pane.as_ref())
+            || is_in_auto_spawn_tmux_session(session)
+    }
+
+    pub(crate) fn mark_auto_spawned(&mut self, sid: &SessionId, pane: Option<&PaneId>) {
+        self.auto_spawned_sessions.insert(sid.clone());
+        if let Some(p) = pane {
+            self.auto_spawned_panes.insert(p.clone());
+        }
+    }
+
+    pub(crate) fn clear_auto_spawned(&mut self, sid: &SessionId, pane: Option<&PaneId>) {
+        self.auto_spawned_sessions.remove(sid);
+        if let Some(p) = pane {
+            let still_used_by_other = self.sessions.values().any(|s| {
+                !s.is_subagent
+                    && s.session_id != *sid
+                    && s.state != SessionState::Ended
+                    && s.pane.as_ref() == Some(p)
+                    && self.auto_spawned_sessions.contains(&s.session_id)
+            });
+            if !still_used_by_other {
+                self.auto_spawned_panes.remove(p);
+            }
         }
     }
 
@@ -355,6 +476,58 @@ impl State {
             changed = true;
         }
         changed
+    }
+
+    /// Purge legacy Codex memory/suggestion probes and expired non-pipeline `Ended` sessions
+    /// along with all associated per-session runtime/metadata maps.
+    pub fn prune_stale_sessions(&mut self, now_ms: u64) -> usize {
+        let mut purged_ids: Vec<SessionId> = self
+            .sessions
+            .iter()
+            .filter(|(_, s)| {
+                let is_legacy_probe = crate::core::ingest::is_codex_memory_task(
+                    s.agent,
+                    s.cwd.as_deref(),
+                    s.transcript_path.as_deref(),
+                ) || (s.agent == AgentKind::Codex
+                    && s.last_message.as_deref().map(str::trim) == Some("{\"suggestions\":[]}"));
+                if is_legacy_probe {
+                    return true;
+                }
+                if s.state == SessionState::Ended && s.stage.is_none() {
+                    let retention_ms = if s.discovered_only {
+                        DISCOVERED_ONLY_ENDED_RETENTION_MS
+                    } else {
+                        ENDED_SESSION_RETENTION_MS
+                    };
+                    let last_activity_ms = s.last_event_ms.max(s.state_since_ms);
+                    return now_ms.saturating_sub(last_activity_ms) > retention_ms;
+                }
+                false
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
+        purged_ids.sort();
+        purged_ids.dedup();
+        let count = purged_ids.len();
+        if count == 0 {
+            return 0;
+        }
+        let purged_set: HashSet<SessionId> = purged_ids.iter().cloned().collect();
+        for sid in &purged_ids {
+            self.sessions.remove(sid);
+            self.inbox.remove(sid);
+            self.feishu_session_threads.remove(sid);
+            self.session_checkpoints.remove(sid);
+            self.auto_spawned_sessions.remove(sid);
+            self.pending_away_notices.remove(sid);
+            self.web_seen_turns.remove(sid);
+            self.web_presence.remove(sid);
+        }
+        self.feishu_session_thread_order
+            .retain(|x| !purged_set.contains(x));
+        self.cooldown.retain(|(s, _), _| !purged_set.contains(s));
+        count
     }
 
     /// Inbox key for a spawned session whose id is not known yet.
@@ -436,11 +609,34 @@ impl State {
             self.recount_unread(real_id);
         }
         self.migrate_session_feishu_thread(leg_id, real_id);
+        self.migrate_session_checkpoints(leg_id, real_id);
         self.reparent_children(leg_id, real_id);
         for sync_rec in self.syncs.values_mut() {
             if sync_rec.session_id == *leg_id {
                 sync_rec.session_id = real_id.clone();
             }
+        }
+        for handoff in self.handoffs.values_mut() {
+            if handoff.from.session_id == *leg_id {
+                handoff.from.session_id = real_id.clone();
+            }
+            if handoff.to.session_id.as_ref() == Some(leg_id) {
+                handoff.to.session_id = Some(real_id.clone());
+            }
+        }
+        let was_auto = self.auto_spawned_sessions.remove(leg_id)
+            || legacy
+                .pane
+                .as_ref()
+                .is_some_and(|p| self.auto_spawned_panes.contains(p));
+        let real_pane = self.sessions.get(real_id).and_then(|r| r.pane.clone());
+        let carried_pane = legacy.pane.clone().or(real_pane);
+        if was_auto
+            || carried_pane
+                .as_ref()
+                .is_some_and(|p| self.auto_spawned_panes.contains(p))
+        {
+            self.mark_auto_spawned(real_id, carried_pane.as_ref());
         }
         if let Some(real) = self.sessions.get_mut(real_id) {
             if real.pane.is_none() && legacy.pane.is_some() {
@@ -690,6 +886,60 @@ impl State {
         roots.sort();
         roots.dedup();
         roots
+    }
+
+    pub(crate) fn push_session_checkpoint(&mut self, ckpt: SessionCheckpoint) {
+        let list = self
+            .session_checkpoints
+            .entry(ckpt.session_id.clone())
+            .or_default();
+        list.push(ckpt);
+        if list.len() > MAX_CHECKPOINTS_PER_SESSION {
+            let overflow = list.len() - MAX_CHECKPOINTS_PER_SESSION;
+            list.drain(0..overflow);
+        }
+        if self.session_checkpoints.len() > MAX_CHECKPOINT_SESSIONS {
+            let candidate = self
+                .session_checkpoints
+                .iter()
+                .filter(|(sid, _)| {
+                    self.sessions
+                        .get(*sid)
+                        .is_none_or(|s| s.state == SessionState::Ended)
+                })
+                .min_by_key(|(_, entries)| entries.last().map(|e| e.created_ms).unwrap_or(0))
+                .map(|(sid, _)| sid.clone());
+            if let Some(evict_sid) = candidate {
+                self.session_checkpoints.remove(&evict_sid);
+            }
+        }
+    }
+
+    pub(crate) fn migrate_session_checkpoints(
+        &mut self,
+        from_sid: &SessionId,
+        to_sid: &SessionId,
+    ) -> bool {
+        if from_sid == to_sid {
+            return false;
+        }
+        let Some(mut moved) = self.session_checkpoints.remove(from_sid) else {
+            return false;
+        };
+        if moved.is_empty() {
+            return false;
+        }
+        for c in &mut moved {
+            c.session_id = to_sid.clone();
+        }
+        let dest = self.session_checkpoints.entry(to_sid.clone()).or_default();
+        dest.extend(moved);
+        dest.sort_by_key(|c| c.created_ms);
+        if dest.len() > MAX_CHECKPOINTS_PER_SESSION {
+            let overflow = dest.len() - MAX_CHECKPOINTS_PER_SESSION;
+            dest.drain(0..overflow);
+        }
+        true
     }
 }
 
@@ -979,6 +1229,8 @@ mod tests {
             remote_path: "/root/proj".into(),
             created_ms: 42,
             paused_by_suspend: false,
+            workspace_host: None,
+            workspace_group: None,
         };
         st.syncs.insert(rec.id.clone(), rec);
 
@@ -1001,6 +1253,89 @@ mod tests {
                 .as_str(),
             "vps-1:real-uuid"
         );
+    }
+
+    #[test]
+    fn merge_legacy_into_real_migrates_handoffs_to_and_from_session_ids() {
+        let mut st = State::default();
+        let leg = SessionId::new("tmux-%47");
+        let real = SessionId::new("01a24ea0-real-uuid");
+        st.sessions.insert(
+            leg.clone(),
+            mk_rec("tmux-%47", AgentKind::Codex, Some("%47"), true),
+        );
+        st.sessions.insert(
+            real.clone(),
+            mk_rec("01a24ea0-real-uuid", AgentKind::Codex, Some("%47"), false),
+        );
+        let hid_to = HandoffId::new("H-TO-LEGACY");
+        let hid_from = HandoffId::new("H-FROM-LEGACY");
+        st.handoffs.insert(
+            hid_to.clone(),
+            HandoffPacket {
+                v: 1,
+                id: hid_to.clone(),
+                pipeline_id: None,
+                created_ms: 150,
+                from: AuthorRef {
+                    agent: AgentKind::Agy,
+                    session_id: SessionId::new("caller"),
+                    model: None,
+                },
+                to: HandoffTarget {
+                    agent: Some(AgentKind::Codex),
+                    session_id: Some(leg.clone()),
+                    pane: None,
+                    stage: None,
+                },
+                intent: HandoffIntent::Review,
+                mode: AccessMode::ReadOnly,
+                repo: None,
+                summary: "review".into(),
+                body_md: "body".into(),
+                self_test: None,
+                todo: vec![],
+                refs: vec![],
+                diff: None,
+                status: HandoffStatus::Pending,
+                updated_ms: None,
+            },
+        );
+        st.handoffs.insert(
+            hid_from.clone(),
+            HandoffPacket {
+                v: 1,
+                id: hid_from.clone(),
+                pipeline_id: None,
+                created_ms: 160,
+                from: AuthorRef {
+                    agent: AgentKind::Codex,
+                    session_id: leg.clone(),
+                    model: None,
+                },
+                to: HandoffTarget {
+                    agent: Some(AgentKind::Agy),
+                    session_id: Some(SessionId::new("caller")),
+                    pane: None,
+                    stage: None,
+                },
+                intent: HandoffIntent::Fyi,
+                mode: AccessMode::ReadOnly,
+                repo: None,
+                summary: "reply".into(),
+                body_md: "done".into(),
+                self_test: None,
+                todo: vec![],
+                refs: vec![],
+                diff: None,
+                status: HandoffStatus::Pending,
+                updated_ms: None,
+            },
+        );
+
+        assert!(st.merge_legacy_into_real(&leg, &real));
+        assert_eq!(st.handoffs[&hid_to].to.session_id.as_ref(), Some(&real));
+        assert_eq!(st.handoffs[&hid_from].from.session_id, real);
     }
 
     #[test]
@@ -1069,5 +1404,87 @@ mod tests {
         assert_eq!(roundtripped, &enriched);
         assert_eq!(roundtripped.tmux_target.as_deref(), Some("work:0.1"));
         assert_eq!(roundtripped.resume_id.as_deref(), Some("res-abc-123"));
+    }
+
+    #[test]
+    fn prune_stale_sessions_enforces_retention_for_discovered_and_hook_ended_sessions() {
+        let now_ms = 1_800_000_000_000u64;
+        let mut st = State::default();
+
+        // 1. Live non-ended session -> kept regardless of age.
+        let mut live = mk_rec("live-idle", AgentKind::Claude, None, false);
+        live.last_event_ms = now_ms - ENDED_SESSION_RETENTION_MS - 10_000;
+        live.state_since_ms = live.last_event_ms;
+        st.sessions.insert(live.session_id.clone(), live);
+
+        // 2. Discovered-only ended < 6h -> kept; > 6h -> pruned (+ checkpoints).
+        let mut disc_recent = mk_rec("disc-recent-ended", AgentKind::Codex, None, true);
+        disc_recent.last_event_ms = now_ms - DISCOVERED_ONLY_ENDED_RETENTION_MS + 60_000;
+        disc_recent.state = SessionState::Ended;
+        disc_recent.state_since_ms = disc_recent.last_event_ms;
+        st.sessions
+            .insert(disc_recent.session_id.clone(), disc_recent);
+
+        let mut disc_old = mk_rec("disc-old-ended", AgentKind::Codex, None, true);
+        disc_old.last_event_ms = now_ms - DISCOVERED_ONLY_ENDED_RETENTION_MS - 1_000;
+        disc_old.state = SessionState::Ended;
+        disc_old.state_since_ms = disc_old.last_event_ms;
+        st.sessions.insert(disc_old.session_id.clone(), disc_old);
+        st.session_checkpoints.insert(
+            SessionId::new("disc-old-ended"),
+            vec![SessionCheckpoint {
+                id: "cp-1".into(),
+                session_id: SessionId::new("disc-old-ended"),
+                created_ms: 1,
+                prompt_preview: "p".into(),
+                prompt_text: None,
+                turn_hint: None,
+                git_root: None,
+                tree_sha: None,
+                head_sha: None,
+                kind: None,
+            }],
+        );
+
+        // 3. Hook-backed ended at 10h -> kept (< 24h); at 25h -> pruned.
+        let mut hook_recent = mk_rec("hook-recent-ended", AgentKind::Agy, None, false);
+        hook_recent.last_event_ms = now_ms - 10 * 3_600_000;
+        hook_recent.state = SessionState::Ended;
+        hook_recent.state_since_ms = hook_recent.last_event_ms;
+        st.sessions
+            .insert(hook_recent.session_id.clone(), hook_recent);
+
+        let mut hook_old = mk_rec("hook-old-ended", AgentKind::Agy, None, false);
+        hook_old.last_event_ms = now_ms - ENDED_SESSION_RETENTION_MS - 3_600_000;
+        hook_old.state = SessionState::Ended;
+        hook_old.state_since_ms = hook_old.last_event_ms;
+        st.sessions.insert(hook_old.session_id.clone(), hook_old);
+
+        // 4. Pipeline-staged ended > 24h -> kept for pipeline history.
+        let mut pipe_old = mk_rec("pipe-old-ended", AgentKind::Claude, None, false);
+        pipe_old.last_event_ms = now_ms - ENDED_SESSION_RETENTION_MS - 3_600_000;
+        pipe_old.state = SessionState::Ended;
+        pipe_old.state_since_ms = pipe_old.last_event_ms;
+        pipe_old.stage = Some(StageRef {
+            pipeline_id: PipelineId::new("pipe-1"),
+            stage: StageKind::Plan,
+        });
+        st.sessions.insert(pipe_old.session_id.clone(), pipe_old);
+
+        let pruned = st.prune_stale_sessions(now_ms);
+        assert_eq!(pruned, 2);
+        assert!(st.sessions.contains_key(&SessionId::new("live-idle")));
+        assert!(st
+            .sessions
+            .contains_key(&SessionId::new("disc-recent-ended")));
+        assert!(st
+            .sessions
+            .contains_key(&SessionId::new("hook-recent-ended")));
+        assert!(st.sessions.contains_key(&SessionId::new("pipe-old-ended")));
+        assert!(!st.sessions.contains_key(&SessionId::new("disc-old-ended")));
+        assert!(!st.sessions.contains_key(&SessionId::new("hook-old-ended")));
+        assert!(!st
+            .session_checkpoints
+            .contains_key(&SessionId::new("disc-old-ended")));
     }
 }

@@ -136,6 +136,10 @@ pub struct ManagedSyncRecord {
     pub created_ms: u64,
     #[serde(default)]
     pub paused_by_suspend: bool,
+    #[serde(default)]
+    pub workspace_host: Option<String>,
+    #[serde(default)]
+    pub workspace_group: Option<String>,
 }
 
 /// Merged runtime view of a Mutagen sync session for `/api/sync` responses.
@@ -153,6 +157,10 @@ pub struct SyncRuntimeSnapshot {
     pub conflicts_count: usize,
     pub last_error: Option<String>,
     pub paused_by_suspend: bool,
+    #[serde(default)]
+    pub workspace_host: Option<String>,
+    #[serde(default)]
+    pub workspace_group: Option<String>,
     pub updated_ms: u64,
 }
 
@@ -174,6 +182,10 @@ pub struct CreateSyncRequest {
     pub remote_path: String,
     #[serde(default)]
     pub extra_ignores: Vec<String>,
+    #[serde(default)]
+    pub workspace_host: Option<String>,
+    #[serde(default)]
+    pub workspace_group: Option<String>,
 }
 
 /// Parsed raw session entry returned by `mutagen sync list --template {{json .}}`.
@@ -336,6 +348,8 @@ impl MutagenClient {
             remote_path: req.remote_path.clone(),
             created_ms: id::now_ms(),
             paused_by_suspend: false,
+            workspace_host: normalize_opt_label(req.workspace_host.as_deref()),
+            workspace_group: normalize_opt_label(req.workspace_group.as_deref()),
         })
     }
 
@@ -364,6 +378,17 @@ impl MutagenClient {
     /// Flush a Mutagen sync session by name or identifier.
     pub async fn flush_sync(&self, name: &str) -> Result<(), String> {
         self.run_named_sync_action("flush", name).await
+    }
+
+    /// Flush pending changes with an upper wait bound so pre-spawn sync stays responsive on large repos.
+    pub async fn flush_sync_bounded(&self, name: &str, max_wait: Duration) -> Result<(), String> {
+        match tokio::time::timeout(max_wait, self.flush_sync(name)).await {
+            Ok(res) => res,
+            Err(_) => Err(format!(
+                "initial sync flush exceeded {}s (continuing in background)",
+                max_wait.as_secs()
+            )),
+        }
     }
 
     /// Terminate (delete) a Mutagen sync session by name or identifier.
@@ -480,6 +505,8 @@ pub fn merge_snapshots(
                 conflicts_count: live.conflicts_count,
                 last_error: live.last_error.clone(),
                 paused_by_suspend: record.paused_by_suspend,
+                workspace_host: record.workspace_host.clone(),
+                workspace_group: record.workspace_group.clone(),
                 updated_ms: now_ms,
             });
         } else {
@@ -496,6 +523,8 @@ pub fn merge_snapshots(
                 conflicts_count: 0,
                 last_error: Some("sync session not found in mutagen".to_string()),
                 paused_by_suspend: record.paused_by_suspend,
+                workspace_host: record.workspace_host.clone(),
+                workspace_group: record.workspace_group.clone(),
                 updated_ms: now_ms,
             });
         }
@@ -519,11 +548,80 @@ pub fn merge_snapshots(
             conflicts_count: live.conflicts_count,
             last_error: live.last_error.clone(),
             paused_by_suspend: false,
+            workspace_host: None,
+            workspace_group: None,
             updated_ms: now_ms,
         });
     }
 
     out
+}
+
+fn normalize_opt_label(raw: Option<&str>) -> Option<String> {
+    raw.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+/// Derive only the `<sanitized_basename>-<8hex_fnv_hash>` folder segment for `local_path`.
+pub fn derive_remote_mirror_folder_name(local_path: &str) -> Result<String, String> {
+    let lp = local_path.trim();
+    if lp.is_empty() {
+        return Err("local_path cannot be empty".into());
+    }
+    if contains_control_or_nul(lp) {
+        return Err("local_path contains control characters".into());
+    }
+    if lp.starts_with('-') {
+        return Err(format!("local_path cannot start with '-': {lp:?}"));
+    }
+
+    let canonical = fs::canonicalize(lp)
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|_| normalize_path_for_compare(lp).to_string());
+    let norm = normalize_path_for_compare(&canonical);
+    let hash = fnv1a_32(norm.as_bytes());
+    let base_raw = std::path::Path::new(norm)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("workspace");
+    let mut slug = String::new();
+    let mut prev_hyphen = true;
+    for ch in base_raw.chars() {
+        if ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_') {
+            slug.push(ch);
+            prev_hyphen = false;
+        } else if !prev_hyphen {
+            slug.push('-');
+            prev_hyphen = true;
+        }
+        if slug.len() >= 40 {
+            break;
+        }
+    }
+    let slug = slug.trim_matches(|c: char| c == '-' || c == '.');
+    let safe_slug = if slug.is_empty() { "workspace" } else { slug };
+    Ok(format!("{safe_slug}-{hash:08x}"))
+}
+
+/// Derive a deterministic remote Mutagen mirror path for `local_path` under `remote_home`:
+/// `<remote_home>/.starfane/synced/<sanitized_basename>-<8hex_fnv_hash>`.
+pub fn derive_remote_mirror_dir(remote_home: &str, local_path: &str) -> Result<String, String> {
+    let rh = remote_home.trim();
+    if rh.is_empty() {
+        return Err("remote home directory is unknown".into());
+    }
+    if contains_control_or_nul(rh) {
+        return Err("remote home contains control characters".into());
+    }
+    let folder = derive_remote_mirror_folder_name(local_path)?;
+    let home_trimmed = rh.trim_end_matches('/');
+    let prefix = if home_trimmed.is_empty() {
+        ""
+    } else {
+        home_trimmed
+    };
+    Ok(format!("{prefix}/.starfane/synced/{folder}"))
 }
 
 /// Derive a deterministic Mutagen-valid sync name matching `^[a-zA-Z][a-zA-Z0-9-]*$`
@@ -1364,6 +1462,8 @@ timeout_secs = 0
             local_path: local_repo.to_string_lossy().into_owned(),
             remote_path: "/home/ubuntu/work/my repo".into(),
             extra_ignores: vec!["target".into(), "*.log".into()],
+            workspace_host: None,
+            workspace_group: None,
         };
 
         let record = client
@@ -1444,6 +1544,8 @@ timeout_secs = 0
             local_path: valid_dir.to_string_lossy().into_owned(),
             remote_path: "/srv/app".into(),
             extra_ignores: vec![],
+            workspace_host: None,
+            workspace_group: None,
         };
 
         // Non-existent local path.
@@ -1655,6 +1757,8 @@ timeout_secs = 0
                 remote_path: "/srv/p1".into(),
                 created_ms: 1000,
                 paused_by_suspend: true,
+                workspace_host: Some("local".into()),
+                workspace_group: Some("learning".into()),
             },
             ManagedSyncRecord {
                 id: "sf-missing-33334444".into(),
@@ -1665,6 +1769,8 @@ timeout_secs = 0
                 remote_path: "/srv/p2".into(),
                 created_ms: 2000,
                 paused_by_suspend: false,
+                workspace_host: None,
+                workspace_group: None,
             },
         ];
 
@@ -1777,6 +1883,8 @@ timeout_secs = 0
             remote_path: "/srv/repo-a".into(),
             created_ms: 1,
             paused_by_suspend: false,
+            workspace_host: None,
+            workspace_group: None,
         };
         let rec_other_dir = ManagedSyncRecord {
             id: "sf-b-22222222".into(),
@@ -1787,6 +1895,8 @@ timeout_secs = 0
             remote_path: "/srv/repo-b".into(),
             created_ms: 2,
             paused_by_suspend: false,
+            workspace_host: None,
+            workspace_group: None,
         };
         let rec_other_host_same_remote_path = ManagedSyncRecord {
             id: "sf-c-33333333".into(),
@@ -1797,6 +1907,8 @@ timeout_secs = 0
             remote_path: "/srv/repo-a".into(),
             created_ms: 3,
             paused_by_suspend: false,
+            workspace_host: None,
+            workspace_group: None,
         };
         let rec_same_remote_trailing_slash = ManagedSyncRecord {
             id: "sf-d-44444444".into(),
@@ -1807,6 +1919,8 @@ timeout_secs = 0
             remote_path: "/srv/repo-a/".into(),
             created_ms: 4,
             paused_by_suspend: false,
+            workspace_host: None,
+            workspace_group: None,
         };
         let rec_same_local = ManagedSyncRecord {
             id: "sf-e-55555555".into(),
@@ -1817,6 +1931,8 @@ timeout_secs = 0
             remote_path: "/srv/other".into(),
             created_ms: 5,
             paused_by_suspend: false,
+            workspace_host: None,
+            workspace_group: None,
         };
 
         // Only self or disjoint peers -> not shared.
@@ -1855,6 +1971,8 @@ timeout_secs = 0
             remote_path: "/srv/different".into(),
             created_ms: 6,
             paused_by_suspend: false,
+            workspace_host: None,
+            workspace_group: None,
         };
         assert!(is_shared_sync_endpoint(
             &[rec_a.clone(), rec_same_id_other_session],
@@ -1891,6 +2009,8 @@ exit 1
             remote_path: "/srv/a".into(),
             created_ms: 100,
             paused_by_suspend: false,
+            workspace_host: Some("local".into()),
+            workspace_group: Some("learning".into()),
         }];
         let ov = client.overview(&managed, 55_000).await;
         assert!(ov.available);
@@ -1898,6 +2018,21 @@ exit 1
         assert_eq!(ov.syncs.len(), 1);
         assert_eq!(ov.syncs[0].status, SyncStateKind::Synced);
         assert_eq!(ov.syncs[0].updated_ms, 55_000);
+        assert_eq!(ov.syncs[0].workspace_host.as_deref(), Some("local"));
+        assert_eq!(ov.syncs[0].workspace_group.as_deref(), Some("learning"));
+    }
+
+    #[test]
+    fn derive_remote_mirror_dir_is_deterministic_and_sanitized() {
+        let p1 = derive_remote_mirror_dir("/Users/alice/", "/Users/bob/Work/My Repo/")
+            .expect("valid mirror dir");
+        let p2 = derive_remote_mirror_dir("/Users/alice", "/Users/bob/Work/My Repo")
+            .expect("valid mirror dir normalized");
+        assert_eq!(p1, p2);
+        assert!(p1.starts_with("/Users/alice/.starfane/synced/My-Repo-"));
+        assert_eq!(p1.rsplit('-').next().unwrap().len(), 8);
+        assert!(derive_remote_mirror_dir("", "/tmp").is_err());
+        assert!(derive_remote_mirror_dir("/home/u", "-flag").is_err());
     }
 
     #[test]

@@ -708,3 +708,216 @@ exit 0
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn auto_spawned_session_suppresses_no_tool_call_turn_complete_and_keeps_escalations() {
+    use starfane_daemon::config::{
+        NotifierConfig, NotifierKind, NotifyOwnership, NotifyRouteConfig,
+    };
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let n = SEQ.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("starfane-auto-notify-{}-{n}", std::process::id()));
+    let repo = dir.join("repo");
+    std::fs::create_dir_all(dir.join("state")).unwrap();
+    std::fs::create_dir_all(&repo).unwrap();
+
+    // Local mock webhook server capturing all pluggable NotifyRouter dispatches.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let webhook_addr = listener.local_addr().unwrap();
+    let captured_webhooks = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let captured_ref = captured_webhooks.clone();
+    let srv = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            let captured_ref = captured_ref.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 16 * 1024];
+                if let Ok(read_n) = sock.read(&mut buf).await {
+                    let req = String::from_utf8_lossy(&buf[..read_n]);
+                    if let Some((_, body)) = req.split_once("\r\n\r\n") {
+                        captured_ref.lock().unwrap().push(body.to_string());
+                    }
+                    let _ = sock
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                        )
+                        .await;
+                }
+            });
+        }
+    });
+
+    // Seed persisted state with an agent-launched (`auto_spawned`) session and a normal user session.
+    let now = id::now_ms();
+    let snap = json!({
+        "sessions": {
+            "auto-agy-1": {
+                "session_id": "auto-agy-1",
+                "agent": "agy",
+                "pane": "%71",
+                "pane_resolution": "env",
+                "cwd": repo.to_string_lossy(),
+                "tmux_target": "starfane-sessions:0.0",
+                "tmux_label": "starfane-sessions-agy-1",
+                "state": "working",
+                "state_since_ms": now,
+                "last_event_ms": now,
+                "is_subagent": false,
+                "subagent_count": 0,
+                "active_subagents": 0,
+                "unread_inbox": 0,
+                "confidence": "exact",
+                "discovered_only": false
+            },
+            "auto-claude-1": {
+                "session_id": "auto-claude-1",
+                "agent": "claude",
+                "pane": "%73",
+                "pane_resolution": "env",
+                "cwd": repo.to_string_lossy(),
+                "tmux_target": "starfane-sessions:0.1",
+                "tmux_label": "starfane-sessions-claude-1",
+                "state": "working",
+                "state_since_ms": now,
+                "last_event_ms": now,
+                "is_subagent": false,
+                "subagent_count": 0,
+                "active_subagents": 0,
+                "unread_inbox": 0,
+                "confidence": "exact",
+                "discovered_only": false
+            },
+            "user-agy-1": {
+                "session_id": "user-agy-1",
+                "agent": "agy",
+                "pane": "%72",
+                "pane_resolution": "env",
+                "cwd": repo.to_string_lossy(),
+                "tmux_target": "agent-session:0.0",
+                "tmux_label": "agent-session-main",
+                "state": "working",
+                "state_since_ms": now,
+                "last_event_ms": now,
+                "is_subagent": false,
+                "subagent_count": 0,
+                "active_subagents": 0,
+                "unread_inbox": 0,
+                "confidence": "exact",
+                "discovered_only": false
+            }
+        },
+        "auto_spawned_sessions": ["auto-agy-1", "auto-claude-1"],
+        "auto_spawned_panes": ["%71", "%73"]
+    });
+    std::fs::write(
+        dir.join("state/state.json"),
+        serde_json::to_string_pretty(&snap).unwrap(),
+    )
+    .unwrap();
+
+    let mut cfg = StarfaneConfig::default();
+    cfg.paths.tmux = "/nonexistent/tmux".into();
+    cfg.zellij.enabled = false;
+    cfg.feishu.enabled = true;
+    cfg.notify.away_digest_after_secs = 0;
+    cfg.notify.cooldown_secs = 0;
+    cfg.notifiers.push(NotifierConfig {
+        id: "hook-test".into(),
+        kind: NotifierKind::Webhook,
+        enabled: true,
+        ownership: NotifyOwnership::NodeLocal,
+        url: format!("http://{webhook_addr}/hook"),
+        ..NotifierConfig::default()
+    });
+    cfg.notify_routes.push(NotifyRouteConfig {
+        notifiers: vec!["feishu-default".into(), "hook-test".into()],
+        ..NotifyRouteConfig::default()
+    });
+
+    let core = Core::new(&DaemonConfig {
+        state_dir: dir.join("state"),
+        socket: dir.join("state/starfaned.sock"),
+        config: cfg,
+        web_dir: None,
+        foreground: true,
+    })
+    .unwrap();
+    let mut rx = core.take_notice_rx().unwrap();
+
+    // 1. Agent-spawned session finishes turn with NO_TOOL_CALL -> Idle in state, ZERO user notices.
+    core.ingest(emit_agy_stop("%71", "auto-agy-1", &repo.to_string_lossy()))
+        .await;
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    let auto_rec = core
+        .snapshot()
+        .sessions
+        .into_iter()
+        .find(|s| s.session_id.as_str() == "auto-agy-1")
+        .unwrap();
+    assert_eq!(auto_rec.state, SessionState::Idle);
+    assert!(
+        rx.try_recv().is_err(),
+        "auto-spawned NO_TOOL_CALL Stop must NOT emit Feishu notice"
+    );
+    assert!(
+        captured_webhooks.lock().unwrap().is_empty(),
+        "auto-spawned NO_TOOL_CALL Stop must NOT emit pluggable webhook notice"
+    );
+
+    // 2. Agent-spawned session hits NeedsPermission -> MUST escalate to both Feishu and Webhook.
+    core.ingest(EmitRequest {
+        v: 1,
+        agent: AgentKind::Claude,
+        custom_agent: None,
+        hook_event: Some("PermissionRequest".into()),
+        payload: json!({
+            "session_id": "auto-claude-1",
+            "hook_event_name": "PermissionRequest",
+            "cwd": repo.to_string_lossy(),
+            "tool_name": "Bash",
+            "tool_input": { "command": "rm -rf /tmp/x" }
+        }),
+        env: EnvCtx {
+            tmux_pane: Some("%73".into()),
+            ..EnvCtx::default()
+        },
+        recv_ts_ms: id::now_ms(),
+    })
+    .await;
+    let blocked_notice = rx.recv().await.expect("NeedsPermission must emit notice");
+    assert_eq!(
+        blocked_notice.kind,
+        starfane_daemon::notice::NoticeKind::Blocked
+    );
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert_eq!(
+        captured_webhooks.lock().unwrap().len(),
+        1,
+        "NeedsPermission must still reach pluggable webhook"
+    );
+
+    // 3. Normal user session finishes turn with NO_TOOL_CALL -> MUST emit TurnComplete on both.
+    core.ingest(emit_agy_stop("%72", "user-agy-1", &repo.to_string_lossy()))
+        .await;
+    let user_notice = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+        .await
+        .expect("timed out waiting for user TurnComplete")
+        .expect("notice channel closed");
+    assert_eq!(
+        user_notice.kind,
+        starfane_daemon::notice::NoticeKind::TurnComplete
+    );
+    assert!(user_notice.body_md.contains("NO_TOOL_CALL"));
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert_eq!(
+        captured_webhooks.lock().unwrap().len(),
+        2,
+        "normal user TurnComplete must still reach pluggable webhook"
+    );
+
+    srv.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}

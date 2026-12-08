@@ -19,6 +19,7 @@ pub mod qr_svg;
 pub(crate) mod quota;
 pub(crate) mod recovery;
 mod review;
+pub mod rewind;
 pub(crate) mod router;
 pub(crate) mod session_search;
 pub(crate) mod slash;
@@ -43,17 +44,25 @@ use crate::store::{write_private, Store};
 use crate::{DaemonConfig, DaemonError};
 use starfane_proto::*;
 use state::State;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::{broadcast, mpsc, oneshot, watch, Notify};
+
+/// Result of preparing and staging a workspace-bound Mutagen sync prior to remote spawn.
+pub struct PreparedWorkspaceSync {
+    pub record: crate::sync::ManagedSyncRecord,
+    pub resolved_remote_dir: String,
+    pub sync_warning: Option<String>,
+}
 
 const SNAPSHOT_INTERVAL: Duration = Duration::from_secs(3);
 const SPOOL_INTERVAL: Duration = Duration::from_secs(5);
 const MAINTENANCE_INITIAL_DELAY: Duration = Duration::from_secs(10);
 const MAINTENANCE_INTERVAL: Duration = Duration::from_secs(6 * 3600);
+const SESSION_PRUNE_INTERVAL: Duration = Duration::from_secs(3600);
 const DISCOVER_INTERVAL: Duration = Duration::from_secs(3);
 const REMOTE_SYNC_BUSY_FAST_INTERVAL: Duration = Duration::from_secs(3);
 const REMOTE_SYNC_BUSY_SLOW_INTERVAL: Duration = Duration::from_secs(5);
@@ -66,6 +75,9 @@ const REMOTE_RETRY_MAX_SLEEP_MS: u64 = 65_000;
 const EVENT_CHANNEL: usize = 1024;
 const MIGRATION_HISTORY_LIMIT: usize = 64;
 const FEISHU_RATE_WINDOW_MS: u64 = 60_000;
+
+type RemoteSlashCacheMap =
+    HashMap<(String, Option<AgentKind>), (Instant, slash::SlashCommandsResponse)>;
 const MAX_FEISHU_NOTICES_PER_WINDOW: usize = 6;
 /// Maximum serialized byte size of inline `appended_messages` in `DaemonEvent::Output` (32 KiB).
 pub(crate) const MAX_INLINE_OUTPUT_BYTES: usize = 32 * 1024;
@@ -148,7 +160,9 @@ pub(crate) struct Inner {
     pub startup_restore_done: AtomicBool,
     pub last_attention: Mutex<Vec<AttentionItem>>,
     pub model_catalog: Mutex<Option<models::ModelCatalog>>,
+    pub remote_model_catalogs: Mutex<HashMap<String, (Instant, models::ModelCatalog)>>,
     pub slash_cache: Mutex<slash::SlashCache>,
+    pub remote_slash_cache: Mutex<RemoteSlashCacheMap>,
     pub telemetry: Mutex<TelemetryCaches>,
     pub transcript_index: Arc<Mutex<transcript::TranscriptIndexCache>>,
     pub(crate) doc_registry: Arc<linked_docs::DocMatcherRegistry>,
@@ -344,33 +358,8 @@ impl Core {
             log::warn!("legacy tmux backup migration skipped: {e}");
         }
         let startup_now = id::now_ms();
-        // Purge legacy Codex memory/suggestion probes, stale CwdMatch hijackers on claimed panes,
-        // and >24h Ended non-pipeline sessions from snapshots loaded at startup.
-        let mut purged_ids: Vec<SessionId> = state
-            .sessions
-            .iter()
-            .filter(|(_, s)| {
-                ingest::is_codex_memory_task(
-                    s.agent,
-                    s.cwd.as_deref(),
-                    s.transcript_path.as_deref(),
-                ) || (s.agent == AgentKind::Codex
-                    && s.last_message.as_deref().map(str::trim) == Some("{\"suggestions\":[]}"))
-                    || (s.state == SessionState::Ended
-                        && s.stage.is_none()
-                        && startup_now.saturating_sub(s.last_event_ms) > 86_400_000)
-            })
-            .map(|(id, _)| id.clone())
-            .collect();
-        purged_ids.sort();
-        purged_ids.dedup();
-        let mut purged_any = !purged_ids.is_empty();
-        for sid in purged_ids {
-            state.sessions.remove(&sid);
-            state.inbox.remove(&sid);
-            state.feishu_session_threads.remove(&sid);
-            state.feishu_session_thread_order.retain(|x| x != &sid);
-        }
+        // Purge legacy Codex memory/suggestion probes and expired non-pipeline Ended sessions.
+        let mut purged_any = state.prune_stale_sessions(startup_now) > 0;
         // Retire non-Ended CwdMatch hijackers when an exact live owner holds the same pane or >1h stale.
         let exact_claimed_panes: std::collections::HashSet<PaneId> = state
             .sessions
@@ -552,7 +541,7 @@ impl Core {
 
         let feishu_diag = Arc::new(crate::feishu_diag::FeishuDiagnosticsTracker::new());
         feishu_diag.set_enabled(cfg.config.feishu.enabled);
-        let web_token = id::new_id("W").to_lowercase().replace('-', "");
+        let web_token = load_or_create_web_token(&cfg.state_dir);
         let initial_mem_active = store
             .db()
             .ok()
@@ -593,7 +582,9 @@ impl Core {
                 startup_restore_done: AtomicBool::new(false),
                 last_attention: Mutex::new(Vec::new()),
                 model_catalog: Mutex::new(None),
+                remote_model_catalogs: Mutex::new(HashMap::new()),
                 slash_cache: Mutex::new(slash::SlashCache::default()),
+                remote_slash_cache: Mutex::new(HashMap::new()),
                 telemetry: Mutex::new(TelemetryCaches::default()),
                 transcript_index,
                 doc_registry,
@@ -1114,11 +1105,11 @@ impl Core {
     }
 
     pub(crate) fn is_p2p_fallback_session(&self, s: &SessionRecord) -> bool {
-        let st = lock(&self.inner.state);
-        let Some(ref b) = st.feishu_p2p_fallback else {
-            return false;
-        };
-        b.session_id == s.session_id || (b.pane_id.is_some() && b.pane_id == s.pane)
+        lock(&self.inner.state).is_p2p_fallback_session(s)
+    }
+
+    pub(crate) fn is_session_auto_spawned(&self, s: &SessionRecord) -> bool {
+        lock(&self.inner.state).is_session_auto_spawned(s)
     }
 
     /// Mark a session/pane as awaiting a Feishu round-trip reply so its next `TurnComplete`
@@ -1199,29 +1190,109 @@ impl Core {
         &self,
         agent: Option<AgentKind>,
     ) -> Result<slash::SlashCommandsResponse, ApiError> {
-        let core = self.clone();
+        self.slash_commands_for_host(agent, None).await
+    }
+
+    /// Host-aware slash catalog (`host_id` None/`""`/`"local"` uses local skills; `Peer` fetches
+    /// from the remote daemon with a 60s TTL cache; `Ssh`/offline/error falls back to built-ins).
+    pub async fn slash_commands_for_host(
+        &self,
+        agent: Option<AgentKind>,
+        host_id: Option<&str>,
+    ) -> Result<slash::SlashCommandsResponse, ApiError> {
+        let resolved_host = self.resolve_quota_host(host_id.unwrap_or(""))?;
         let is_en = self.inner.cfg.web.is_en();
-        tokio::task::spawn_blocking(move || {
-            let home = slash::user_home_dir();
-            let mut cache = lock(&core.inner.slash_cache);
-            let scanned = cache.get_or_refresh(home.as_deref());
-            slash::build_catalog(agent, scanned, is_en)
-        })
-        .await
-        .map_err(|e| ApiError::internal(e.to_string()))
+        if resolved_host == LOCAL_HOST_ID {
+            let core = self.clone();
+            return tokio::task::spawn_blocking(move || {
+                let home = slash::user_home_dir();
+                let mut cache = lock(&core.inner.slash_cache);
+                let scanned = cache.get_or_refresh(home.as_deref());
+                slash::build_catalog(agent, scanned, is_en)
+            })
+            .await
+            .map_err(|e| ApiError::internal(e.to_string()));
+        }
+
+        const REMOTE_SLASH_TTL: Duration = Duration::from_secs(60);
+        let cache_key = (resolved_host.clone(), agent);
+        if let Some((ts, cached)) = lock(&self.inner.remote_slash_cache).get(&cache_key) {
+            if ts.elapsed() < REMOTE_SLASH_TTL {
+                return Ok(cached.clone());
+            }
+        }
+        let hid = HostId::new(&resolved_host);
+        if let Some(provider) = self.inner.remote_nodes.get(&hid).cloned() {
+            if provider.kind() == HostKind::Peer && provider.circuit_status() != HostStatus::Offline
+            {
+                match provider.fetch_slash_commands(agent).await {
+                    Ok(resp) => {
+                        lock(&self.inner.remote_slash_cache)
+                            .insert(cache_key, (Instant::now(), resp.clone()));
+                        return Ok(resp);
+                    }
+                    Err(e) => {
+                        log::debug!(
+                            "remote slash catalog fetch failed on peer {resolved_host}: {}",
+                            e.message
+                        );
+                    }
+                }
+            }
+        }
+        Ok(slash::build_catalog(agent, &BTreeMap::new(), is_en))
     }
 
     /// Cached model catalog for `GET /api/models` (computed once via `spawn_blocking`).
     pub async fn model_catalog(&self) -> Result<models::ModelCatalog, ApiError> {
-        if let Some(hit) = lock(&self.inner.model_catalog).clone() {
-            return Ok(hit);
+        self.model_catalog_for_host(None).await
+    }
+
+    /// Host-aware model catalog (`Peer` proxies `GET /api/models` with a 120s TTL cache;
+    /// `Ssh`/offline/404/error gracefully returns the pure built-in catalog without SSH scans).
+    pub async fn model_catalog_for_host(
+        &self,
+        host_id: Option<&str>,
+    ) -> Result<models::ModelCatalog, ApiError> {
+        let resolved_host = self.resolve_quota_host(host_id.unwrap_or(""))?;
+        if resolved_host == LOCAL_HOST_ID {
+            if let Some(hit) = lock(&self.inner.model_catalog).clone() {
+                return Ok(hit);
+            }
+            let agy_bin = self.inner.cfg.agent_bin(AgentKind::Agy);
+            let cat = tokio::task::spawn_blocking(move || models::discover_model_catalog(&agy_bin))
+                .await
+                .map_err(|e| ApiError::internal(e.to_string()))?;
+            *lock(&self.inner.model_catalog) = Some(cat.clone());
+            return Ok(cat);
         }
-        let agy_bin = self.inner.cfg.agent_bin(AgentKind::Agy);
-        let cat = tokio::task::spawn_blocking(move || models::discover_model_catalog(&agy_bin))
-            .await
-            .map_err(|e| ApiError::internal(e.to_string()))?;
-        *lock(&self.inner.model_catalog) = Some(cat.clone());
-        Ok(cat)
+
+        const REMOTE_MODEL_TTL: Duration = Duration::from_secs(120);
+        if let Some((ts, cached)) = lock(&self.inner.remote_model_catalogs).get(&resolved_host) {
+            if ts.elapsed() < REMOTE_MODEL_TTL {
+                return Ok(cached.clone());
+            }
+        }
+        let hid = HostId::new(&resolved_host);
+        if let Some(provider) = self.inner.remote_nodes.get(&hid).cloned() {
+            if provider.kind() == HostKind::Peer && provider.circuit_status() != HostStatus::Offline
+            {
+                match provider.fetch_model_catalog().await {
+                    Ok(cat) => {
+                        lock(&self.inner.remote_model_catalogs)
+                            .insert(resolved_host, (Instant::now(), cat.clone()));
+                        return Ok(cat);
+                    }
+                    Err(e) => {
+                        log::debug!(
+                            "remote model catalog fetch failed on peer {resolved_host}: {}",
+                            e.message
+                        );
+                    }
+                }
+            }
+        }
+        Ok(models::builtin_model_catalog())
     }
 
     fn resolve_quota_host(&self, raw_host: &str) -> Result<String, ApiError> {
@@ -1322,6 +1393,7 @@ impl Core {
                 let ctx = quota::QuotaQueryContext {
                     host_id: host.clone(),
                     agy_bin: self.inner.cfg.agent_bin(AgentKind::Agy),
+                    codex_bin: self.inner.cfg.agent_bin(AgentKind::Codex),
                 };
                 if let Some(provider) = self.inner.quota.provider(ag).cloned() {
                     self.inner
@@ -1349,6 +1421,106 @@ impl Core {
         })
     }
 
+    /// Explicitly redeem one Codex rate-limit reset credit (`account/rateLimitResetCredit/consume`),
+    /// optionally targeting `credit_id`, and cache the post-redemption refreshed snapshot.
+    pub async fn consume_quota_reset_credit(
+        &self,
+        host_id: &str,
+        agent: AgentKind,
+        credit_id: Option<String>,
+        idempotency_key: Option<String>,
+    ) -> Result<quota::QuotaResetCreditOutcomeResponse, ApiError> {
+        if agent != AgentKind::Codex {
+            return Err(ApiError::bad_request(
+                "quota reset credits are only supported for codex",
+            ));
+        }
+        let clean_credit_id = match credit_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(c) => {
+                if c.chars().any(char::is_control) {
+                    return Err(ApiError::bad_request("credit_id contains control chars"));
+                }
+                Some(c.to_string())
+            }
+            None => None,
+        };
+        let clean_key = match idempotency_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(k) => {
+                if k.chars().any(char::is_control) {
+                    return Err(ApiError::bad_request(
+                        "idempotency_key contains control chars",
+                    ));
+                }
+                k.to_string()
+            }
+            None => quota_reset_uuid_v4(),
+        };
+
+        let host = self.resolve_quota_host(host_id)?;
+        let res = if host == LOCAL_HOST_ID {
+            let ctx = quota::QuotaQueryContext {
+                host_id: host.clone(),
+                agy_bin: self.inner.cfg.agent_bin(AgentKind::Agy),
+                codex_bin: self.inner.cfg.agent_bin(AgentKind::Codex),
+            };
+            quota::consume_local_codex_reset_credit(&ctx, clean_credit_id.as_deref(), &clean_key)
+                .await?
+        } else {
+            let hid = HostId::new(&host);
+            let node = self.inner.remote_nodes.get(&hid).cloned().ok_or_else(|| {
+                ApiError::new(
+                    ErrorCode::Unavailable,
+                    format!("host {host} has no active remote provider"),
+                )
+            })?;
+            let mut remote_res = node
+                .consume_quota_reset_credit(agent, clean_credit_id.clone(), clean_key.clone())
+                .await?;
+            remote_res.host_id = host.clone();
+            if let Some(ref mut rep) = remote_res.report {
+                rep.host_id = host.clone();
+            }
+            remote_res
+        };
+
+        if let Some(ref rep) = res.report {
+            self.inner.quota.store_report(&host, rep);
+        }
+        Ok(res)
+    }
+}
+
+fn quota_reset_uuid_v4() -> String {
+    use std::io::Read;
+    let mut b = [0u8; 16];
+    let ok = std::fs::File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(&mut b))
+        .is_ok();
+    if !ok {
+        let now = id::now_ms().to_le_bytes();
+        b[..8].copy_from_slice(&now);
+        let fallback = id::new_id("rst");
+        for (i, ch) in fallback.as_bytes().iter().take(8).enumerate() {
+            b[8 + i] = *ch;
+        }
+    }
+    b[6] = (b[6] & 0x0f) | 0x40;
+    b[8] = (b[8] & 0x3f) | 0x80;
+    format!(
+        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]
+    )
+}
+
+impl Core {
     /// Snapshot active global & per-channel notification mutes (pruning expired deadlines).
     pub fn mute_snapshot(&self) -> crate::notify::MuteSnapshot {
         let now_ms = id::now_ms();
@@ -1819,6 +1991,95 @@ impl Core {
             b_local.cmp(&a_local).then_with(|| a.id.cmp(&b.id))
         });
         out
+    }
+
+    /// Return a cloned session record by id (in-memory only).
+    pub(crate) fn session(&self, sid: &SessionId) -> Option<SessionRecord> {
+        lock(&self.inner.state).sessions.get(sid).cloned()
+    }
+
+    /// Return structured hosts, known project roots, `[agents]` routing policies, and in-memory
+    /// Mutagen sync mappings for `DaemonCommand::ListHosts`. Never exposes `NodeConfig.token`
+    /// and never spawns `mutagen` CLI subprocesses.
+    pub fn list_hosts(&self, include_policies: bool, include_syncs: bool) -> ListHostsResponse {
+        let hosts = self.hosts();
+        let (known_by_host, syncs) = {
+            let st = lock(&self.inner.state);
+            let mut projects: HashMap<String, Vec<String>> = HashMap::new();
+            let mut seen: HashMap<String, HashSet<String>> = HashMap::new();
+            for s in st.sessions.values() {
+                if s.is_subagent {
+                    continue;
+                }
+                let hid = s.effective_host_id().to_string();
+                let host_seen = seen.entry(hid.clone()).or_default();
+                let host_list = projects.entry(hid).or_default();
+                for p in [s.git_root.as_deref(), s.cwd.as_deref()]
+                    .into_iter()
+                    .flatten()
+                {
+                    let clean = strip_host_colon_prefix(p, s.effective_host_id()).trim();
+                    if !clean.is_empty() && host_seen.insert(clean.to_string()) {
+                        host_list.push(clean.to_string());
+                    }
+                }
+            }
+            for list in projects.values_mut() {
+                list.sort();
+            }
+            let syncs = if include_syncs {
+                st.syncs
+                    .values()
+                    .map(|r| HostSyncSummary {
+                        id: r.id.clone(),
+                        session_id: r.session_id.clone(),
+                        host_id: r.host_id.clone(),
+                        local_path: r.local_path.clone(),
+                        remote_path: r.remote_path.clone(),
+                        paused_by_suspend: r.paused_by_suspend,
+                        status: None,
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            (projects, syncs)
+        };
+
+        let host_items = hosts
+            .into_iter()
+            .map(|host| {
+                let known_projects = known_by_host
+                    .get(host.id.as_str())
+                    .cloned()
+                    .unwrap_or_default();
+                HostListItem {
+                    host,
+                    known_projects,
+                }
+            })
+            .collect();
+
+        let mut agent_policies = BTreeMap::new();
+        if include_policies {
+            for kind in AgentKind::ALL {
+                if let Some(policy) = self.inner.cfg.agents.policy_for(kind) {
+                    agent_policies.insert(
+                        kind.as_str().to_string(),
+                        AgentHostPolicyInfo {
+                            default_host: policy.default_host.clone(),
+                            allowed_hosts: policy.allowed_hosts.clone(),
+                        },
+                    );
+                }
+            }
+        }
+
+        ListHostsResponse {
+            hosts: host_items,
+            agent_policies,
+            syncs,
+        }
     }
 
     /// Read-only overlay & remote-desktop bridge probe (`GET /api/network/probe`).
@@ -2538,6 +2799,7 @@ impl Core {
         let maybe_auto_restore;
         let mut remote_usage_records: Vec<SessionRecord> = Vec::new();
         let mut ssh_idle_resets: Vec<SessionId> = Vec::new();
+        let peer_handoff_statuses = std::mem::take(&mut snap.handoff_statuses);
         {
             let mut st = lock(&self.inner.state);
             let display = st
@@ -2606,6 +2868,13 @@ impl Core {
                                                 sync_rec.session_id = s.session_id.clone();
                                             }
                                         }
+                                        let was_auto =
+                                            st.is_auto_spawned(Some(&susp_sid), s.pane.as_ref());
+                                        if was_auto {
+                                            st.auto_spawned_sessions.remove(&susp_sid);
+                                            st.mark_auto_spawned(&s.session_id, s.pane.as_ref());
+                                        }
+                                        st.migrate_session_checkpoints(&susp_sid, &s.session_id);
                                         if let Some(mut old) = st.sessions.remove(&susp_sid) {
                                             old.state = SessionState::Ended;
                                             old.state_since_ms = now_ms;
@@ -2617,6 +2886,13 @@ impl Core {
                             }
                         }
                     }
+                }
+                if !s.is_subagent
+                    && s.pane
+                        .as_ref()
+                        .is_some_and(|p| st.auto_spawned_panes.contains(p))
+                {
+                    st.mark_auto_spawned(&s.session_id, s.pane.as_ref());
                 }
                 live_ids.insert(s.session_id.clone());
                 if s.resume_id.is_none() && !s.is_subagent && !s.agent.is_shell() {
@@ -2828,6 +3104,9 @@ impl Core {
                 self.publish_session(s);
             }
             self.refresh_attention();
+        }
+        if !peer_handoff_statuses.is_empty() {
+            let _ = self.reconcile_peer_handoff_statuses(hid, &peer_handoff_statuses);
         }
         if let Some(host) = updated_host {
             self.publish_host(host);
@@ -3197,8 +3476,145 @@ impl Core {
                 "uptime_ms".into(),
                 serde_json::Value::from(id::now_ms().saturating_sub(self.started_ms())),
             );
+            let (auto_ids, policy_json) = {
+                let st = lock(&self.inner.state);
+                let mut ids: Vec<String> = st
+                    .sessions
+                    .values()
+                    .filter(|s| {
+                        !s.is_subagent
+                            && s.state != SessionState::Ended
+                            && st.is_auto_spawned(Some(&s.session_id), s.pane.as_ref())
+                    })
+                    .map(|s| s.session_id.as_str().to_string())
+                    .collect();
+                ids.sort();
+                (ids, self.discovery_policy_json_locked(&st))
+            };
+            obj.insert(
+                "auto_spawned_ids".into(),
+                serde_json::Value::Array(
+                    auto_ids
+                        .into_iter()
+                        .map(serde_json::Value::String)
+                        .collect(),
+                ),
+            );
+            obj.insert("discovery_policy".into(), policy_json);
         }
         v
+    }
+
+    fn discovery_policy_json_locked(&self, st: &State) -> serde_json::Value {
+        let ov_mins = st
+            .auto_spawn_policy_override
+            .as_ref()
+            .and_then(|o| o.idle_suspend_mins);
+        let ov_cap = st
+            .auto_spawn_policy_override
+            .as_ref()
+            .and_then(|o| o.max_awake_idle_per_host);
+        serde_json::json!({
+            "global_auto_suspend_idle_mins": self.inner.cfg.discovery.auto_suspend_idle_mins,
+            "auto_spawned_idle_suspend_mins": ov_mins.unwrap_or(self.inner.cfg.discovery.auto_spawned_idle_suspend_mins),
+            "auto_spawned_max_awake_idle_per_host": ov_cap.unwrap_or(self.inner.cfg.discovery.auto_spawned_max_awake_idle_per_host),
+        })
+    }
+
+    pub async fn update_discovery_policy(
+        &self,
+        idle_suspend_mins: Option<u64>,
+        max_awake_idle_per_host: Option<usize>,
+    ) -> Result<serde_json::Value, ApiError> {
+        let out = {
+            let mut st = lock(&self.inner.state);
+            let mut ov = st.auto_spawn_policy_override.clone().unwrap_or_default();
+            if let Some(m) = idle_suspend_mins {
+                ov.idle_suspend_mins = Some(m.min(24 * 60));
+            }
+            if let Some(c) = max_awake_idle_per_host {
+                ov.max_awake_idle_per_host = Some(c.min(100));
+            }
+            st.auto_spawn_policy_override = Some(ov);
+            self.discovery_policy_json_locked(&st)
+        };
+        self.mark_dirty();
+        self.flush_snapshot_async().await;
+        self.sweep_idle_auto_suspend().await;
+        Ok(out)
+    }
+
+    pub async fn batch_sessions(
+        &self,
+        action: &str,
+        session_ids: &[SessionId],
+    ) -> Result<serde_json::Value, ApiError> {
+        if session_ids.len() > 200 {
+            return Err(ApiError::bad_request(
+                "batch action supports at most 200 sessions at once",
+            ));
+        }
+        let mode = match action.trim() {
+            "suspend_idle" => "suspend_idle",
+            "close_suspended" => "close_suspended",
+            other => {
+                return Err(ApiError::bad_request(format!(
+                    "unknown batch action {other:?}; expected suspend_idle or close_suspended"
+                )));
+            }
+        };
+        let mut ok_ids: Vec<String> = Vec::new();
+        let mut skipped_ids: Vec<String> = Vec::new();
+        let mut failed: Vec<serde_json::Value> = Vec::new();
+        let mut seen: HashSet<SessionId> = HashSet::new();
+
+        for sid in session_ids {
+            if !seen.insert(sid.clone()) {
+                continue;
+            }
+            let eligible = {
+                let st = lock(&self.inner.state);
+                st.sessions.get(sid).map(|s| {
+                    if s.is_subagent || s.pane.is_none() || s.state == SessionState::Ended {
+                        return false;
+                    }
+                    match mode {
+                        "suspend_idle" => {
+                            !s.agent.is_shell()
+                                && s.state == SessionState::Idle
+                                && self.resolve_session_resume_id(s).is_some()
+                        }
+                        "close_suspended" => s.state == SessionState::Suspended,
+                        _ => false,
+                    }
+                })
+            };
+            match eligible {
+                None | Some(false) => {
+                    skipped_ids.push(sid.as_str().to_string());
+                    continue;
+                }
+                Some(true) => {}
+            }
+            let res = match mode {
+                "suspend_idle" => self.suspend_session(sid, false).await,
+                "close_suspended" => self.close_session_window(sid).await,
+                _ => unreachable!(),
+            };
+            match res {
+                Ok(_) => ok_ids.push(sid.as_str().to_string()),
+                Err(e) => failed.push(serde_json::json!({
+                    "session_id": sid.as_str(),
+                    "error": e.message,
+                })),
+            }
+        }
+        Ok(serde_json::json!({
+            "action": mode,
+            "ok_ids": ok_ids,
+            "skipped_ids": skipped_ids,
+            "failed": failed,
+        }))
     }
 
     pub fn snapshot(&self) -> StateSnapshot {
@@ -3211,6 +3627,7 @@ impl Core {
             pipelines: st.pipelines.values().cloned().collect(),
             attention: compute_attention(&st),
             event_seq: self.inner.seq.load(Ordering::SeqCst),
+            handoff_statuses: Self::collect_handoff_statuses_from_state(&st),
         }
     }
 
@@ -3306,6 +3723,8 @@ impl Core {
             local_path: local_trimmed.to_string(),
             remote_path: eff_remote,
             extra_ignores,
+            workspace_host: None,
+            workspace_group: None,
         };
         let rec = self
             .inner
@@ -3466,6 +3885,285 @@ impl Core {
             })
     }
 
+    /// Resolve/ensure the remote mirror directory, start Mutagen bidirectional sync, and perform
+    /// a bounded initial flush BEFORE launching the remote agent CLI.
+    pub async fn prepare_workspace_sync_before_spawn(
+        &self,
+        host_id: Option<&HostId>,
+        sync_local_dir: &str,
+        remote_dir_hint: Option<&str>,
+        workspace_host: Option<&str>,
+        workspace_group: Option<&str>,
+    ) -> Result<PreparedWorkspaceSync, ApiError> {
+        let hid = host_id
+            .filter(|h| h.as_str() != LOCAL_HOST_ID)
+            .cloned()
+            .ok_or_else(|| {
+                ApiError::bad_request(
+                    "workspace Mutagen sync requires selecting a remote compute host",
+                )
+            })?;
+        let local_trimmed = sync_local_dir.trim();
+        if local_trimmed.is_empty() {
+            return Err(ApiError::bad_request("sync_local_dir cannot be empty"));
+        }
+        if local_trimmed.starts_with('-')
+            || local_trimmed.chars().any(|c| c == '\0' || c.is_control())
+        {
+            return Err(ApiError::bad_request(format!(
+                "invalid local workspace path {local_trimmed:?}"
+            )));
+        }
+        let canon_local_pb = std::fs::canonicalize(local_trimmed).map_err(|e| {
+            ApiError::bad_request(format!(
+                "local workspace directory {local_trimmed:?} does not exist or is unreadable: {e}"
+            ))
+        })?;
+        if !canon_local_pb.is_dir() {
+            return Err(ApiError::bad_request(format!(
+                "local workspace path {local_trimmed:?} must be a directory"
+            )));
+        }
+        let canon_local = canon_local_pb.to_string_lossy().into_owned();
+
+        let ssh_target = self
+            .inner
+            .cfg
+            .nodes
+            .iter()
+            .find(|n| n.id.trim() == hid.as_str())
+            .map(|n| n.ssh_target.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                ApiError::bad_request(format!(
+                    "host {hid} has no ssh_target configured; set nodes[].ssh_target for Mutagen sync"
+                ))
+            })?;
+
+        if self.inner.sync_client.probe_version().await.is_none() {
+            return Err(ApiError::bad_request(
+                "Mutagen is not installed or unavailable on Hub; install with `brew install mutagen-io/mutagen/mutagen`",
+            ));
+        }
+
+        let explicit_remote = remote_dir_hint
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let dir_script = if let Some(ref raw) = explicit_remote {
+            if raw.starts_with('-') || raw.chars().any(|c| c == '\0' || c.is_control()) {
+                return Err(ApiError::bad_request(format!(
+                    "invalid remote target directory {raw:?}"
+                )));
+            }
+            if Path::new(raw)
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir))
+            {
+                return Err(ApiError::bad_request(
+                    "remote target directory cannot contain '..' segments",
+                ));
+            }
+            let raw_q = git_diff::shell_single_quote(raw);
+            format!(
+                r#"RAW_DIR={raw_q}
+if [ "$RAW_DIR" = "~" ]; then
+  TARGET="$HOME"
+else
+  case "$RAW_DIR" in
+    "~/"*) TARGET="$HOME/${{RAW_DIR#~/}}" ;;
+    *) TARGET="$RAW_DIR" ;;
+  esac
+fi
+if [ -e "$TARGET" ] && [ ! -d "$TARGET" ]; then
+  printf '__SF_DIR_ERR__:not a directory: %s\n' "$TARGET"
+  exit 0
+fi
+mkdir -p "$TARGET" 2>/dev/null || {{ printf '__SF_DIR_ERR__:mkdir failed: %s\n' "$TARGET"; exit 0; }}
+CANON=$(cd "$TARGET" 2>/dev/null && pwd -P) || {{ printf '__SF_DIR_ERR__:cannot resolve dir: %s\n' "$TARGET"; exit 0; }}
+printf '__SF_DIR_OK__:%s\n' "$CANON"
+"#
+            )
+        } else {
+            let folder = crate::sync::derive_remote_mirror_folder_name(&canon_local)
+                .map_err(ApiError::bad_request)?;
+            let folder_q = git_diff::shell_single_quote(&folder);
+            format!(
+                r#"TARGET="$HOME/.starfane/synced/"{folder_q}
+if [ -e "$TARGET" ] && [ ! -d "$TARGET" ]; then
+  printf '__SF_DIR_ERR__:not a directory: %s\n' "$TARGET"
+  exit 0
+fi
+mkdir -p "$TARGET" 2>/dev/null || {{ printf '__SF_DIR_ERR__:mkdir failed: %s\n' "$TARGET"; exit 0; }}
+CANON=$(cd "$TARGET" 2>/dev/null && pwd -P) || {{ printf '__SF_DIR_ERR__:cannot resolve dir: %s\n' "$TARGET"; exit 0; }}
+printf '__SF_DIR_OK__:%s\n' "$CANON"
+"#
+            )
+        };
+
+        let resolved_remote_dir = self
+            .ensure_remote_workspace_dir(&hid, &ssh_target, &dir_script)
+            .await?;
+
+        let pre_seed = SessionId::new(format!("{}:pre-{}", hid.as_str(), id::now_ms()));
+        let req = crate::sync::CreateSyncRequest {
+            session_id: pre_seed,
+            host_id: hid,
+            ssh_target,
+            local_path: canon_local,
+            remote_path: resolved_remote_dir.clone(),
+            extra_ignores: Vec::new(),
+            workspace_host: workspace_host
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
+            workspace_group: workspace_group
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
+        };
+        let record = self
+            .inner
+            .sync_client
+            .create_sync(&req)
+            .await
+            .map_err(map_sync_exec_err)?;
+
+        let sync_warning = self
+            .inner
+            .sync_client
+            .flush_sync_bounded(&record.id, Duration::from_secs(8))
+            .await
+            .err();
+
+        Ok(PreparedWorkspaceSync {
+            record,
+            resolved_remote_dir,
+            sync_warning,
+        })
+    }
+
+    async fn ensure_remote_workspace_dir(
+        &self,
+        host_id: &HostId,
+        ssh_target: &str,
+        script: &str,
+    ) -> Result<String, ApiError> {
+        let provider = self
+            .inner
+            .remote_nodes
+            .get(host_id)
+            .cloned()
+            .ok_or_else(|| ApiError::not_found(format!("unknown remote host {host_id}")))?;
+        let out_opt = provider
+            .run_shell_cmd(script, Duration::from_secs(15), false)
+            .await?;
+        let out = if let Some(o) = out_opt {
+            o.into_utf8_lossy()
+        } else {
+            // Peer node fallback when SSH conduit isn't primary: invoke `ssh` over configured `ssh_target`.
+            let child = tokio::process::Command::new("ssh")
+                .arg("-o")
+                .arg("BatchMode=yes")
+                .arg("-o")
+                .arg("ConnectTimeout=5")
+                .arg(ssh_target)
+                .arg("sh")
+                .arg("-s")
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .kill_on_drop(true)
+                .spawn()
+                .map_err(|e| {
+                    ApiError::new(
+                        ErrorCode::Unavailable,
+                        format!("spawn ssh to ensure remote dir on {host_id}: {e}"),
+                    )
+                })?;
+            use tokio::io::AsyncWriteExt;
+            let mut child = child;
+            if let Some(mut stdin) = child.stdin.take() {
+                let _ = stdin.write_all(script.as_bytes()).await;
+            }
+            let output = tokio::time::timeout(Duration::from_secs(15), child.wait_with_output())
+                .await
+                .map_err(|_| {
+                    ApiError::new(
+                        ErrorCode::Unavailable,
+                        format!("timed out preparing remote workspace dir on {host_id}"),
+                    )
+                })?
+                .map_err(|e| {
+                    ApiError::new(
+                        ErrorCode::Unavailable,
+                        format!("ssh wait failed preparing remote dir on {host_id}: {e}"),
+                    )
+                })?;
+            starfane_tmux::ExecOutput {
+                success: output.status.success(),
+                code: output.status.code(),
+                stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+                stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+            }
+        };
+
+        for line in out.stdout.lines() {
+            if let Some(msg) = line.trim().strip_prefix("__SF_DIR_ERR__:") {
+                return Err(ApiError::bad_request(format!(
+                    "failed to prepare remote mirror dir on {host_id}: {}",
+                    msg.trim()
+                )));
+            }
+            if let Some(dir) = line.trim().strip_prefix("__SF_DIR_OK__:") {
+                let trimmed = dir.trim();
+                if !trimmed.is_empty() {
+                    return Ok(trimmed.to_string());
+                }
+            }
+        }
+        Err(ApiError::new(
+            ErrorCode::Unavailable,
+            format!(
+                "remote host {host_id} did not return mirror dir (exit {:?}): {}",
+                out.code,
+                out.stderr.trim()
+            ),
+        ))
+    }
+
+    /// Bind a pre-created workspace Mutagen sync record to the newly spawned `SessionId` and persist it.
+    pub async fn finalize_prepared_workspace_sync(
+        &self,
+        mut record: crate::sync::ManagedSyncRecord,
+        session_id: &SessionId,
+    ) -> crate::sync::SyncRuntimeSnapshot {
+        record.session_id = session_id.clone();
+        lock(&self.inner.state)
+            .syncs
+            .insert(record.id.clone(), record.clone());
+        self.mark_dirty();
+        self.flush_snapshot_async().await;
+        self.snapshot_for_sync_record(&record).await
+    }
+
+    /// Best-effort rollback terminating a pre-created workspace Mutagen sync when spawn fails.
+    pub async fn abort_prepared_workspace_sync(&self, record: &crate::sync::ManagedSyncRecord) {
+        let already_managed = {
+            let st = lock(&self.inner.state);
+            st.syncs.values().any(|other| other.id == record.id)
+        };
+        if already_managed {
+            return;
+        }
+        if let Err(err) = self.inner.sync_client.terminate_sync(&record.id).await {
+            log::warn!(
+                "abort_prepared_workspace_sync: terminate {} failed: {err}",
+                record.id
+            );
+        }
+    }
+
     pub fn is_shutting_down(&self) -> bool {
         *self.inner.shutdown_tx.borrow()
     }
@@ -3479,6 +4177,20 @@ impl Core {
     // ------------------------------------------------------------------
     // Internals shared by submodules
     // ------------------------------------------------------------------
+
+    pub fn prune_stale_ended_sessions(&self, now_ms: u64) -> usize {
+        let pruned = {
+            let mut st = lock(&self.inner.state);
+            let pruned = st.prune_stale_sessions(now_ms);
+            if pruned == 0 {
+                return 0;
+            }
+            let _ = prune_feishu_unread_for_state(&mut st);
+            pruned
+        };
+        self.mark_dirty();
+        pruned
+    }
 
     pub(crate) fn mark_dirty(&self) {
         self.inner.dirty.store(true, Ordering::SeqCst);
@@ -3962,9 +4674,66 @@ impl Core {
             C::GetState => Ok(self.state_json().await),
             C::ListSessions {
                 project,
+                host_id,
                 include_subagents,
                 include_ended,
-            } => to_json(self.list_sessions(project.as_deref(), include_subagents, include_ended)),
+            } => to_json(self.list_sessions(
+                project.as_deref(),
+                host_id.as_ref(),
+                include_subagents,
+                include_ended,
+            )),
+            C::ListHosts {
+                include_policies,
+                include_syncs,
+            } => to_json(self.list_hosts(include_policies, include_syncs)),
+            C::SessionFiles {
+                session_id,
+                query,
+                grep,
+                regex,
+                path_prefix,
+                limit,
+            } => self
+                .session_files(
+                    &session_id,
+                    query.as_deref(),
+                    grep.as_deref(),
+                    regex,
+                    path_prefix.as_deref(),
+                    limit,
+                )
+                .await
+                .and_then(to_json),
+            C::ReadSessionFile {
+                session_id,
+                path,
+                line_start,
+                line_end,
+                max_bytes,
+            } => self
+                .read_session_file(&session_id, &path, line_start, line_end, max_bytes)
+                .await
+                .and_then(to_json),
+            C::SessionGitDiff {
+                session_id,
+                file,
+                context,
+                stat_only,
+            } => {
+                let eff_ctx = context
+                    .unwrap_or(git_diff::DEFAULT_DIFF_CONTEXT)
+                    .min(git_diff::MAX_DIFF_CONTEXT);
+                let query = git_diff::GitDiffQuery {
+                    file: file.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
+                    context: eff_ctx,
+                    stat_only,
+                    exclude_secrets: false,
+                };
+                self.session_git_diff(&session_id, query)
+                    .await
+                    .and_then(to_json)
+            }
             C::AckSession { session_id } => self.ack_session(&session_id).and_then(to_json),
             C::ResolveIdentity {
                 agent,
@@ -4084,13 +4853,14 @@ impl Core {
                 host_id,
                 model,
                 effort,
+                service_tier,
                 project_root,
                 tmux_session,
                 name,
                 prompt,
                 from_session: _,
             } => {
-                self.spawn_direct_session(
+                self.spawn_direct_auto_session(
                     agent,
                     host_id,
                     project_root,
@@ -4099,6 +4869,7 @@ impl Core {
                     effort,
                     prompt,
                     name,
+                    service_tier,
                 )
                 .await
             }
@@ -4882,11 +5653,20 @@ pub(crate) async fn run(cfg: DaemonConfig) -> Result<(), DaemonError> {
                 _ = wait_shutdown(&mut shut) => return,
                 _ = tokio::time::sleep(MAINTENANCE_INITIAL_DELAY) => {}
             }
-            let mut tick = tokio::time::interval(MAINTENANCE_INTERVAL);
+            let mut maint_tick = tokio::time::interval(MAINTENANCE_INTERVAL);
+            let mut prune_tick = tokio::time::interval(SESSION_PRUNE_INTERVAL);
+            // Skip immediate first fire (startup already ran prune_stale_sessions).
+            prune_tick.tick().await;
             loop {
                 tokio::select! {
                     _ = wait_shutdown(&mut shut) => return,
-                    _ = tick.tick() => {
+                    _ = prune_tick.tick() => {
+                        let pruned = c.prune_stale_ended_sessions(id::now_ms());
+                        if pruned > 0 {
+                            log::info!("runtime maintenance: pruned {} stale ended session(s)", pruned);
+                        }
+                    }
+                    _ = maint_tick.tick() => {
                         let store = c.inner.store.clone();
                         match tokio::task::spawn_blocking(move || store.run_maintenance(id::now_ms())).await {
                             Ok(Ok(rep)) => {
@@ -5038,7 +5818,9 @@ pub(crate) fn build_core_with_mock_provider<P: NodeProvider + 'static>(
             startup_restore_done: AtomicBool::new(false),
             last_attention: Mutex::new(Vec::new()),
             model_catalog: Mutex::new(None),
+            remote_model_catalogs: Mutex::new(HashMap::new()),
             slash_cache: Mutex::new(slash::SlashCache::default()),
+            remote_slash_cache: Mutex::new(HashMap::new()),
             telemetry: Mutex::new(TelemetryCaches::default()),
             transcript_index: Arc::new(Mutex::new(transcript::TranscriptIndexCache::default())),
             doc_registry: Arc::new(linked_docs::DocMatcherRegistry::default()),
@@ -5056,6 +5838,27 @@ pub(crate) fn build_core_with_mock_provider<P: NodeProvider + 'static>(
             ports_cache: Mutex::new(ports::PortsCache::default()),
         }),
     }
+}
+
+fn load_or_create_web_token(state_dir: &Path) -> String {
+    let path = state_dir.join("web.token");
+    if let Ok(raw) = std::fs::read_to_string(&path) {
+        let trimmed = raw.trim();
+        let valid = !trimmed.is_empty()
+            && trimmed.len() >= 16
+            && trimmed.len() <= 128
+            && trimmed
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+        if valid {
+            return trimmed.to_string();
+        }
+    }
+    let tok = id::new_id("W").to_lowercase().replace('-', "");
+    if let Err(e) = write_private(&path, tok.as_bytes()) {
+        log::warn!("failed to persist web token to {}: {e}", path.display());
+    }
+    tok
 }
 
 #[cfg(test)]
@@ -5177,6 +5980,7 @@ mod push_tests {
                     live_pane_ids: HashSet::new(),
                     events: Vec::new(),
                     output_deltas: Vec::new(),
+                    handoff_statuses: BTreeMap::new(),
                 })
             })
         }
@@ -5222,6 +6026,7 @@ mod push_tests {
                         metrics: None,
                         dirty: false,
                     }],
+                    handoff_statuses: BTreeMap::new(),
                 })
             })
         }
@@ -5381,7 +6186,9 @@ mod push_tests {
                 startup_restore_done: AtomicBool::new(false),
                 last_attention: Mutex::new(Vec::new()),
                 model_catalog: Mutex::new(None),
+                remote_model_catalogs: Mutex::new(HashMap::new()),
                 slash_cache: Mutex::new(slash::SlashCache::default()),
+                remote_slash_cache: Mutex::new(HashMap::new()),
                 telemetry: Mutex::new(TelemetryCaches::default()),
                 transcript_index: Arc::new(Mutex::new(transcript::TranscriptIndexCache::default())),
                 doc_registry: Arc::new(linked_docs::DocMatcherRegistry::default()),
@@ -5683,6 +6490,7 @@ mod push_tests {
                         live_pane_ids: HashSet::new(),
                         events: Vec::new(),
                         output_deltas: Vec::new(),
+                        handoff_statuses: BTreeMap::new(),
                     })
                 })
             }
@@ -5734,6 +6542,7 @@ mod push_tests {
                         live_pane_ids: HashSet::new(),
                         events: Vec::new(),
                         output_deltas: deltas,
+                        handoff_statuses: BTreeMap::new(),
                     })
                 })
             }
@@ -5873,7 +6682,9 @@ mod push_tests {
                 startup_restore_done: AtomicBool::new(false),
                 last_attention: Mutex::new(Vec::new()),
                 model_catalog: Mutex::new(None),
+                remote_model_catalogs: Mutex::new(HashMap::new()),
                 slash_cache: Mutex::new(slash::SlashCache::default()),
+                remote_slash_cache: Mutex::new(HashMap::new()),
                 telemetry: Mutex::new(TelemetryCaches::default()),
                 transcript_index: Arc::new(Mutex::new(transcript::TranscriptIndexCache::default())),
                 doc_registry: Arc::new(linked_docs::DocMatcherRegistry::default()),
@@ -6002,6 +6813,7 @@ mod push_tests {
                             live_pane_ids: HashSet::new(),
                             events: Vec::new(),
                             output_deltas: Vec::new(),
+                            handoff_statuses: BTreeMap::new(),
                         })
                     } else {
                         self.failures.fetch_add(1, Ordering::SeqCst);
@@ -6209,7 +7021,9 @@ mod push_tests {
                 startup_restore_done: AtomicBool::new(false),
                 last_attention: Mutex::new(Vec::new()),
                 model_catalog: Mutex::new(None),
+                remote_model_catalogs: Mutex::new(HashMap::new()),
                 slash_cache: Mutex::new(slash::SlashCache::default()),
+                remote_slash_cache: Mutex::new(HashMap::new()),
                 telemetry: Mutex::new(TelemetryCaches::default()),
                 transcript_index: Arc::new(Mutex::new(transcript::TranscriptIndexCache::default())),
                 doc_registry: Arc::new(linked_docs::DocMatcherRegistry::default()),
@@ -6356,6 +7170,7 @@ mod push_tests {
             .collect(),
             events: Vec::new(),
             output_deltas: Vec::new(),
+            handoff_statuses: BTreeMap::new(),
         };
         core.apply_remote_snapshot(&hid, &provider, stale_snap, false, false)
             .await;
@@ -6378,6 +7193,7 @@ mod push_tests {
             .collect(),
             events: Vec::new(),
             output_deltas: Vec::new(),
+            handoff_statuses: BTreeMap::new(),
         };
         core.apply_remote_snapshot(&hid, &provider, post_suspend_snap, false, false)
             .await;
@@ -6400,6 +7216,7 @@ mod push_tests {
             .collect(),
             events: Vec::new(),
             output_deltas: Vec::new(),
+            handoff_statuses: BTreeMap::new(),
         };
         core.apply_remote_snapshot(&hid, &provider, wake_snap, false, false)
             .await;
@@ -6606,6 +7423,256 @@ mod push_tests {
         assert!(core
             .notifier_thread("feishu", "pane:mac-xiling:%5")
             .is_none());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn web_token_persists_across_restarts_and_host_catalogs_validate_hosts() {
+        let root = std::env::temp_dir().join(format!("starfane-webtok-{}", id::new_id("T")));
+        let mut s_cfg = StarfaneConfig::default();
+        s_cfg.paths.tmux = "/usr/bin/false".into();
+        s_cfg.zellij.enabled = false;
+        let state_dir = root.join("state");
+        let daemon_cfg = DaemonConfig {
+            state_dir: state_dir.clone(),
+            socket: state_dir.join("starfaned.sock"),
+            config: s_cfg,
+            web_dir: None,
+            foreground: true,
+        };
+
+        let c1 = Core::new(&daemon_cfg).unwrap();
+        let tok1 = c1.web_token().to_string();
+        assert!(tok1.starts_with('w') && tok1.len() >= 16, "tok={tok1}");
+        let disk_tok = std::fs::read_to_string(state_dir.join("web.token")).unwrap();
+        assert_eq!(disk_tok.trim(), tok1);
+
+        // Restarting Core with the same state_dir reuses the persisted web.token instead of invalidating sessions.
+        drop(c1);
+        let c2 = Core::new(&daemon_cfg).unwrap();
+        assert_eq!(c2.web_token(), tok1);
+
+        // Host-aware model & slash catalogs accept "local"/None and reject unknown hosts.
+        let local_models = c2.model_catalog_for_host(Some("local")).await.unwrap();
+        assert!(!local_models.codex.models.is_empty());
+        let local_slash = c2
+            .slash_commands_for_host(Some(AgentKind::Codex), None)
+            .await
+            .unwrap();
+        assert!(!local_slash.commands.is_empty());
+        let err_m = c2
+            .model_catalog_for_host(Some("no-such-host"))
+            .await
+            .unwrap_err();
+        assert_eq!(err_m.code, ErrorCode::NotFound);
+        let err_s = c2
+            .slash_commands_for_host(Some(AgentKind::Claude), Some("no-such-host"))
+            .await
+            .unwrap_err();
+        assert_eq!(err_s.code, ErrorCode::NotFound);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn list_hosts_aggregates_projects_policies_syncs_without_leaking_tokens() {
+        let root = std::env::temp_dir().join(format!("starfane-listhosts-{}", id::new_id("T")));
+        let mut s_cfg = StarfaneConfig::default();
+        s_cfg.paths.tmux = "/usr/bin/false".into();
+        s_cfg.zellij.enabled = false;
+        s_cfg.agents.codex.default_host = Some("peer-y".into());
+        s_cfg.agents.codex.allowed_hosts = vec!["peer-y".into(), "local".into()];
+        s_cfg.nodes.push(crate::config::NodeConfig {
+            id: "peer-y".into(),
+            display_name: Some("Peer Y".into()),
+            kind: crate::config::NodeKindConfig::Peer,
+            endpoints: vec!["http://127.0.0.1:7879".into()],
+            token: "super-secret-peer-token-123".into(),
+            ..Default::default()
+        });
+        let core = Core::new(&DaemonConfig {
+            state_dir: root.join("state"),
+            socket: root.join("state/starfaned.sock"),
+            config: s_cfg,
+            web_dir: None,
+            foreground: true,
+        })
+        .unwrap();
+        {
+            let mut st = lock(&core.inner.state);
+            let s1: SessionRecord = serde_json::from_value(serde_json::json!({
+                "session_id": "peer-y:s1",
+                "host_id": "peer-y",
+                "agent": "codex",
+                "state": "idle",
+                "cwd": "/srv/work/repo/sub",
+                "git_root": "/srv/work/repo",
+            }))
+            .unwrap();
+            st.sessions.insert(s1.session_id.clone(), s1);
+            st.syncs.insert(
+                "sync-repo".into(),
+                crate::sync::ManagedSyncRecord {
+                    id: "sync-repo".into(),
+                    session_id: SessionId::new("peer-y:s1"),
+                    host_id: HostId::new("peer-y"),
+                    ssh_target: "user@peer-y".into(),
+                    local_path: "/Users/alice/Work/repo".into(),
+                    remote_path: "/srv/work/repo".into(),
+                    created_ms: 1000,
+                    paused_by_suspend: false,
+                    workspace_host: None,
+                    workspace_group: None,
+                },
+            );
+        }
+
+        let resp = core.list_hosts(true, true);
+        let json_str = serde_json::to_string(&resp).unwrap();
+        assert!(!json_str.contains("super-secret-peer-token-123"));
+
+        let peer = resp
+            .hosts
+            .iter()
+            .find(|h| h.host.id.as_str() == "peer-y")
+            .expect("peer-y host present");
+        assert_eq!(
+            peer.known_projects,
+            vec![
+                "/srv/work/repo".to_string(),
+                "/srv/work/repo/sub".to_string()
+            ]
+        );
+        assert_eq!(
+            resp.agent_policies["codex"].default_host.as_deref(),
+            Some("peer-y")
+        );
+        assert_eq!(resp.syncs.len(), 1);
+        assert_eq!(resp.syncs[0].local_path, "/Users/alice/Work/repo");
+        assert_eq!(resp.syncs[0].remote_path, "/srv/work/repo");
+
+        let bare = core.list_hosts(false, false);
+        assert!(bare.agent_policies.is_empty());
+        assert!(bare.syncs.is_empty());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn prepare_workspace_sync_validates_inputs_and_finalize_persists_workspace_grouping() {
+        let root = std::env::temp_dir().join(format!("starfane-wssync-{}", id::new_id("T")));
+        let existing_dir = root.join("local-repo");
+        std::fs::create_dir_all(&existing_dir).unwrap();
+        let file_not_dir = root.join("not-a-dir.txt");
+        std::fs::write(&file_not_dir, "hi").unwrap();
+
+        let mut s_cfg = StarfaneConfig::default();
+        s_cfg.paths.tmux = "/usr/bin/false".into();
+        s_cfg.zellij.enabled = false;
+        s_cfg.sync.mutagen_bin = root.join("missing-mutagen").to_string_lossy().into_owned();
+        s_cfg.nodes.push(crate::config::NodeConfig {
+            id: "peer-with-ssh".into(),
+            kind: crate::config::NodeKindConfig::Peer,
+            ssh_target: "user@peer-with-ssh".into(),
+            endpoints: vec!["http://127.0.0.1:7879".into()],
+            ..Default::default()
+        });
+        s_cfg.nodes.push(crate::config::NodeConfig {
+            id: "peer-no-ssh".into(),
+            kind: crate::config::NodeKindConfig::Peer,
+            endpoints: vec!["http://127.0.0.1:7880".into()],
+            ..Default::default()
+        });
+        let core = Core::new(&DaemonConfig {
+            state_dir: root.join("state"),
+            socket: root.join("state/starfaned.sock"),
+            config: s_cfg,
+            web_dir: None,
+            foreground: true,
+        })
+        .unwrap();
+
+        // Local host cannot be target of remote sync.
+        let err = core
+            .prepare_workspace_sync_before_spawn(
+                Some(&HostId::new(LOCAL_HOST_ID)),
+                existing_dir.to_str().unwrap(),
+                None,
+                None,
+                None,
+            )
+            .await
+            .err()
+            .expect("local host should fail");
+        assert_eq!(err.code, ErrorCode::BadRequest);
+
+        // Non-dir local path fails before touching remote host or mutagen.
+        let err = core
+            .prepare_workspace_sync_before_spawn(
+                Some(&HostId::new("peer-with-ssh")),
+                file_not_dir.to_str().unwrap(),
+                None,
+                None,
+                None,
+            )
+            .await
+            .err()
+            .expect("regular file local path should fail");
+        assert_eq!(err.code, ErrorCode::BadRequest);
+
+        // Missing ssh_target fails clearly.
+        let err = core
+            .prepare_workspace_sync_before_spawn(
+                Some(&HostId::new("peer-no-ssh")),
+                existing_dir.to_str().unwrap(),
+                None,
+                None,
+                None,
+            )
+            .await
+            .err()
+            .expect("missing ssh_target should fail");
+        assert_eq!(err.code, ErrorCode::BadRequest);
+        assert!(err.message.contains("ssh_target"));
+
+        // Missing mutagen binary fails clearly before spawning pane.
+        let err = core
+            .prepare_workspace_sync_before_spawn(
+                Some(&HostId::new("peer-with-ssh")),
+                existing_dir.to_str().unwrap(),
+                None,
+                None,
+                None,
+            )
+            .await
+            .err()
+            .expect("missing mutagen should fail");
+        assert_eq!(err.code, ErrorCode::BadRequest);
+        assert!(err.message.contains("Mutagen"));
+
+        // Finalize updates session_id and preserves workspace_host + workspace_group.
+        let rec = crate::sync::ManagedSyncRecord {
+            id: "sf-peer-pre-1-12345678".into(),
+            session_id: SessionId::new("peer-with-ssh:pre-1"),
+            host_id: HostId::new("peer-with-ssh"),
+            ssh_target: "user@peer-with-ssh".into(),
+            local_path: existing_dir.to_string_lossy().into_owned(),
+            remote_path: "/home/user/.starfane/synced/local-repo-deadbeef".into(),
+            created_ms: 100,
+            paused_by_suspend: false,
+            workspace_host: Some("local".into()),
+            workspace_group: Some("learning".into()),
+        };
+        let snap = core
+            .finalize_prepared_workspace_sync(rec, &SessionId::new("peer-with-ssh:tmux-%9"))
+            .await;
+        assert_eq!(
+            snap.session_id.as_ref().map(|s| s.as_str()),
+            Some("peer-with-ssh:tmux-%9")
+        );
+        assert_eq!(snap.workspace_host.as_deref(), Some("local"));
+        assert_eq!(snap.workspace_group.as_deref(), Some("learning"));
 
         let _ = std::fs::remove_dir_all(&root);
     }

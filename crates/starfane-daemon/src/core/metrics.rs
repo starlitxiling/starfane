@@ -1427,6 +1427,7 @@ fn normalize_codex_effort_token(tok: &str) -> Option<&'static str> {
         "high" => Some("high"),
         "xhigh" => Some("xhigh"),
         "max" => Some("max"),
+        "ultra" => Some("ultra"),
         "minimal" => Some("minimal"),
         _ => None,
     }

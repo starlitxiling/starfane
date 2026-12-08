@@ -113,6 +113,11 @@ impl DiscoveryScanCache {
         self.last_output_tail_hash.remove(&leg);
     }
 
+    pub(crate) fn evict_session_output_cache(&mut self, sid: &SessionId) {
+        self.last_output_watermarks.remove(sid);
+        self.last_output_tail_hash.remove(sid);
+    }
+
     fn cached_codex_resume_path(&mut self, home: Option<&Path>, uuid: &str) -> Option<PathBuf> {
         let home = home?;
         let key = (home.to_path_buf(), uuid.trim().to_string());
@@ -621,6 +626,7 @@ pub(crate) fn reconcile_discovered_panes_with_restarts(
                     changed = true;
                     updated.push(rec.clone());
                 }
+                st.auto_spawned_panes.remove(&dp.pane_id);
             } else if let Some(rec) = st.sessions.get_mut(&susp_id) {
                 if dp.agent == rec.agent && dp.custom_agent == rec.custom_agent {
                     rec.state = SessionState::Idle;
@@ -703,6 +709,13 @@ pub(crate) fn reconcile_discovered_panes_with_restarts(
             if st.feishu_session_threads.contains_key(&leg_id) {
                 st.migrate_session_feishu_thread(&leg_id, &real_id);
                 changed = true;
+            }
+            if st.migrate_session_checkpoints(&leg_id, &real_id) {
+                changed = true;
+            }
+            if st.is_auto_spawned(Some(&leg_id), Some(&dp.pane_id)) {
+                st.auto_spawned_sessions.remove(&leg_id);
+                st.mark_auto_spawned(&real_id, Some(&dp.pane_id));
             }
             if let Some(rec) = st.sessions.get_mut(&real_id) {
                 let mut rec_changed = false;
@@ -872,7 +885,10 @@ pub(crate) fn reconcile_discovered_panes_with_restarts(
             }
         }
 
-        active_legacy.push((leg_id, dp.pane_id.clone()));
+        active_legacy.push((leg_id.clone(), dp.pane_id.clone()));
+        if st.auto_spawned_panes.contains(&dp.pane_id) {
+            st.auto_spawned_sessions.insert(leg_id);
+        }
     }
 
     // Clean up discovered-only panes that disappeared or are no longer running an agent.
@@ -921,6 +937,7 @@ pub(crate) fn reconcile_discovered_panes_with_restarts(
             updated.push(removed);
             changed = true;
         }
+        st.clear_auto_spawned(&sid, pane.as_ref());
         if let Some(p) = pane {
             st.pane_watch.remove(&p);
         }
@@ -1135,6 +1152,9 @@ pub(crate) fn apply_legacy_tail_hash(
         return apply_prompt_match_to_record(rec, matched, now_ms);
     }
 
+    let active_busy =
+        !rec.agent.is_shell() && starfane_tmux::detect_tail_active_busy(rec.agent, tail);
+
     match st.pane_watch.get_mut(pane) {
         None => {
             st.pane_watch.insert(
@@ -1144,6 +1164,13 @@ pub(crate) fn apply_legacy_tail_hash(
                     stable_ticks: 0,
                 },
             );
+            if active_busy && rec.state != SessionState::Working {
+                rec.state = SessionState::Working;
+                rec.last_error = None;
+                rec.state_since_ms = now_ms;
+                rec.last_event_ms = now_ms;
+                return Some((rec.clone(), None));
+            }
             if matches!(
                 rec.state,
                 SessionState::NeedsPermission | SessionState::NeedsInput
@@ -1157,7 +1184,7 @@ pub(crate) fn apply_legacy_tail_hash(
             None
         }
         Some(watch) => {
-            if watch.last_hash != h {
+            if watch.last_hash != h || active_busy {
                 watch.last_hash = h;
                 watch.stable_ticks = 0;
                 if matches!(
@@ -3593,6 +3620,36 @@ impl Core {
         .await
     }
 
+    /// Spawn a standalone interactive session via MCP/system automation (`auto_spawned = true`).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn spawn_direct_auto_session(
+        &self,
+        agent: AgentKind,
+        host_id: Option<HostId>,
+        project_root: Option<String>,
+        tmux_session: Option<String>,
+        model: Option<String>,
+        effort: Option<Effort>,
+        prompt: Option<String>,
+        name: Option<String>,
+        service_tier: Option<String>,
+    ) -> Result<serde_json::Value, ApiError> {
+        self.spawn_direct_session_with_options(
+            agent,
+            host_id,
+            project_root,
+            tmux_session,
+            model,
+            effort,
+            service_tier,
+            prompt,
+            name,
+            false,
+            true,
+        )
+        .await
+    }
+
     /// Spawn a standalone interactive session directly in tmux (L4, no pipeline required),
     /// optionally auto-creating a missing explicit directory when `create_dir` is true.
     #[allow(clippy::too_many_arguments)]
@@ -3608,21 +3665,105 @@ impl Core {
         name: Option<String>,
         create_dir: bool,
     ) -> Result<serde_json::Value, ApiError> {
+        self.spawn_direct_session_with_options(
+            agent,
+            host_id,
+            project_root,
+            tmux_session,
+            model,
+            effort,
+            None,
+            prompt,
+            name,
+            create_dir,
+            false,
+        )
+        .await
+    }
+
+    /// Spawn a standalone interactive session with an optional Codex `service_tier` override
+    /// (`"default"` / `"priority"` / `"ultrafast"`).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn spawn_direct_session_with_service_tier(
+        &self,
+        agent: AgentKind,
+        host_id: Option<HostId>,
+        project_root: Option<String>,
+        tmux_session: Option<String>,
+        model: Option<String>,
+        effort: Option<Effort>,
+        service_tier: Option<String>,
+        prompt: Option<String>,
+        name: Option<String>,
+        create_dir: bool,
+    ) -> Result<serde_json::Value, ApiError> {
+        self.spawn_direct_session_with_options(
+            agent,
+            host_id,
+            project_root,
+            tmux_session,
+            model,
+            effort,
+            service_tier,
+            prompt,
+            name,
+            create_dir,
+            false,
+        )
+        .await
+    }
+
+    fn resolve_default_tmux_session(
+        explicit: Option<&str>,
+        auto_spawned: bool,
+    ) -> Result<String, ApiError> {
+        match explicit.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(s) => {
+                if s.contains([':', '.']) || s.chars().any(char::is_control) {
+                    return Err(ApiError::bad_request(format!(
+                        "invalid tmux session name {s:?}"
+                    )));
+                }
+                Ok(s.to_string())
+            }
+            None if auto_spawned => Ok(starfane_tmux::DEFAULT_AGENT_AUTO_SESSION.to_string()),
+            None => Ok(starfane_tmux::DEFAULT_DETACHED_SESSION.to_string()),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn spawn_direct_session_with_options(
+        &self,
+        agent: AgentKind,
+        host_id: Option<HostId>,
+        project_root: Option<String>,
+        tmux_session: Option<String>,
+        model: Option<String>,
+        effort: Option<Effort>,
+        service_tier: Option<String>,
+        prompt: Option<String>,
+        name: Option<String>,
+        create_dir: bool,
+        auto_spawned: bool,
+    ) -> Result<serde_json::Value, ApiError> {
         if agent.is_shell() {
             return Err(ApiError::bad_request(
                 "cannot spawn plain shell via coding-agent launcher",
             ));
         }
-        let remote_host_id = host_id
-            .as_ref()
-            .map(|h| h.as_str().trim())
-            .filter(|s| !s.is_empty() && *s != LOCAL_HOST_ID)
-            .map(HostId::new);
-        let effective_host = remote_host_id
-            .as_ref()
-            .map(|h| h.as_str())
-            .unwrap_or(LOCAL_HOST_ID);
-        if !self.inner.cfg.agents.is_host_allowed(agent, effective_host) {
+        let effective_host = self
+            .inner
+            .cfg
+            .agents
+            .resolve_target_host(agent, host_id.as_ref());
+        let remote_host_id =
+            (effective_host != LOCAL_HOST_ID).then(|| HostId::new(&effective_host));
+        if !self
+            .inner
+            .cfg
+            .agents
+            .is_host_allowed(agent, &effective_host)
+        {
             return Err(ApiError::bad_request(format!(
                 "spawning {agent} on host {effective_host:?} is disabled by [agents.{agent}].allowed_hosts"
             )));
@@ -3659,21 +3800,8 @@ impl Core {
                 }
                 (display, projs)
             };
-            let target_session = match tmux_session
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                Some(s) => {
-                    if s.contains([':', '.']) || s.chars().any(char::is_control) {
-                        return Err(ApiError::bad_request(format!(
-                            "invalid tmux session name {s:?}"
-                        )));
-                    }
-                    s.to_string()
-                }
-                None => starfane_tmux::DEFAULT_DETACHED_SESSION.to_string(),
-            };
+            let target_session =
+                Self::resolve_default_tmux_session(tmux_session.as_deref(), auto_spawned)?;
             let req = crate::nodes::RemoteSpawnReq {
                 agent,
                 project_root,
@@ -3681,14 +3809,27 @@ impl Core {
                 window_name: name,
                 model,
                 effort,
+                service_tier,
                 prompt,
                 known_host_projects,
                 create_dir,
+                auto_spawned,
             };
-            let outcome = provider.spawn_session(&display_name, &req).await?;
-            lock(&self.inner.state)
-                .sessions
-                .insert(outcome.session.session_id.clone(), outcome.session.clone());
+            let mut outcome = provider.spawn_session(&display_name, &req).await?;
+            {
+                let mut st = lock(&self.inner.state);
+                if auto_spawned {
+                    st.mark_auto_spawned(
+                        &outcome.session.session_id,
+                        outcome.session.pane.as_ref(),
+                    );
+                    if let Some(obj) = outcome.response.as_object_mut() {
+                        obj.insert("auto_spawned".into(), serde_json::Value::Bool(true));
+                    }
+                }
+                st.sessions
+                    .insert(outcome.session.session_id.clone(), outcome.session.clone());
+            }
             self.mark_dirty();
             self.publish_session(outcome.session);
             self.refresh_attention();
@@ -3699,21 +3840,8 @@ impl Core {
         let cwd =
             self.resolve_spawn_cwd_in(home_env.as_deref(), project_root.as_deref(), create_dir)?;
 
-        let target_session = match tmux_session
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            Some(s) => {
-                if s.contains([':', '.']) || s.chars().any(char::is_control) {
-                    return Err(ApiError::bad_request(format!(
-                        "invalid tmux session name {s:?}"
-                    )));
-                }
-                s.to_string()
-            }
-            None => starfane_tmux::DEFAULT_DETACHED_SESSION.to_string(),
-        };
+        let target_session =
+            Self::resolve_default_tmux_session(tmux_session.as_deref(), auto_spawned)?;
 
         let explicit_name = name
             .as_deref()
@@ -3759,6 +3887,7 @@ impl Core {
             &mut extra,
         );
         starfane_adapters::ensure_codex_mcp_env_vars_arg(agent, home_env.as_deref(), &mut extra);
+        starfane_adapters::push_codex_service_tier_arg(agent, service_tier.as_deref(), &mut extra);
 
         let prompt_clean = prompt
             .as_deref()
@@ -3908,14 +4037,18 @@ impl Core {
         let resp_model = rec.model.clone();
         let resp_effort = rec.effort.clone();
         let resp_cwd = rec.cwd.clone();
-        lock(&self.inner.state)
-            .sessions
-            .insert(sid.clone(), rec.clone());
+        {
+            let mut st = lock(&self.inner.state);
+            if auto_spawned {
+                st.mark_auto_spawned(&sid, Some(&pane));
+            }
+            st.sessions.insert(sid.clone(), rec.clone());
+        }
         self.mark_dirty();
         self.publish_session(rec);
         self.refresh_attention();
 
-        Ok(serde_json::json!({
+        let mut out = serde_json::json!({
             "session_id": sid,
             "pane_id": pane,
             "host_id": LOCAL_HOST_ID,
@@ -3925,7 +4058,20 @@ impl Core {
             "model": resp_model,
             "effort": resp_effort,
             "cwd": resp_cwd,
-        }))
+            "auto_spawned": auto_spawned,
+        });
+        if let Some(norm_tier) = service_tier
+            .as_deref()
+            .and_then(starfane_adapters::normalize_codex_service_tier)
+        {
+            if let Some(obj) = out.as_object_mut() {
+                obj.insert(
+                    "service_tier".into(),
+                    serde_json::Value::String(norm_tier.to_string()),
+                );
+            }
+        }
+        Ok(out)
     }
 
     /// Spawn a standalone interactive session for a configured declarative custom external CLI adapter (`[[custom_agents]]`).
@@ -3971,21 +4117,7 @@ impl Core {
         let home_env = self.effective_home_dir();
         let cwd =
             self.resolve_spawn_cwd_in(home_env.as_deref(), project_root.as_deref(), create_dir)?;
-        let target_session = match tmux_session
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            Some(s) => {
-                if s.contains([':', '.']) || s.chars().any(char::is_control) {
-                    return Err(ApiError::bad_request(format!(
-                        "invalid tmux session name {s:?}"
-                    )));
-                }
-                s.to_string()
-            }
-            None => starfane_tmux::DEFAULT_DETACHED_SESSION.to_string(),
-        };
+        let target_session = Self::resolve_default_tmux_session(tmux_session.as_deref(), false)?;
 
         let explicit_name = name
             .as_deref()
@@ -4171,7 +4303,7 @@ impl Core {
         &self,
         session_id: &SessionId,
     ) -> Result<serde_json::Value, ApiError> {
-        let (pane, tmux_target, host_id) = {
+        let (pane, tmux_target, host_id, codex_archive_tid) = {
             let st = lock(&self.inner.state);
             let s = st
                 .sessions
@@ -4187,14 +4319,28 @@ impl Core {
                     "cannot close subagent or session without terminal pane",
                 ));
             };
+            let leg_id = (s.effective_host_id() == LOCAL_HOST_ID).then(|| legacy_session_id(&pane));
+            let is_auto = st.is_auto_spawned(Some(session_id), Some(&pane))
+                || leg_id
+                    .as_ref()
+                    .is_some_and(|leg| st.is_auto_spawned(Some(leg), Some(&pane)));
+            let codex_archive_tid = if is_auto && s.agent == AgentKind::Codex {
+                self.resolve_session_resume_id(s)
+                    .filter(|tid| Core::is_valid_codex_archive_id(tid))
+            } else {
+                None
+            };
             (
                 pane,
                 s.tmux_target.clone(),
                 HostId::new(s.effective_host_id()),
+                codex_archive_tid,
             )
         };
 
         let mut response_tmux_target = tmux_target;
+        let mut remote_provider_for_archive = None;
+        let mut remote_codex_archived = None;
         if host_id.as_str() != LOCAL_HOST_ID {
             let provider = self
                 .inner
@@ -4211,6 +4357,11 @@ impl Core {
             let remote_res = provider
                 .close_pane(&remote_sid, &PaneId::new(local_pane))
                 .await?;
+            if provider.kind() == HostKind::Peer {
+                remote_codex_archived = remote_res.get("codex_archived").and_then(|v| v.as_bool());
+            } else {
+                remote_provider_for_archive = Some(provider.clone());
+            }
             if response_tmux_target.is_none() {
                 response_tmux_target = remote_res
                     .get("tmux_target")
@@ -4233,6 +4384,10 @@ impl Core {
         let leg_id = (host_id.as_str() == LOCAL_HOST_ID).then(|| legacy_session_id(&pane));
         let (updated_sessions, all_syncs_before_remove, removed_syncs) = {
             let mut st = lock(&self.inner.state);
+            st.clear_auto_spawned(session_id, Some(&pane));
+            if let Some(ref leg) = leg_id {
+                st.clear_auto_spawned(leg, Some(&pane));
+            }
             let mut updated = Vec::new();
             if let Some(rec) = st.sessions.get_mut(session_id) {
                 rec.state = SessionState::Ended;
@@ -4304,6 +4459,29 @@ impl Core {
         self.flush_snapshot_async().await;
         self.terminate_removed_syncs_best_effort(&all_syncs_before_remove, &removed_syncs)
             .await;
+        let codex_archived = if let Some(ref tid) = codex_archive_tid {
+            let archived = if let Some(provider) = remote_provider_for_archive {
+                match provider.archive_codex_thread(tid).await {
+                    Ok(()) => true,
+                    Err(e) => {
+                        log::warn!(
+                            "remote codex archive {tid} on host {} failed: {}",
+                            host_id,
+                            e.message
+                        );
+                        false
+                    }
+                }
+            } else if host_id.as_str() != LOCAL_HOST_ID {
+                remote_codex_archived.unwrap_or(false)
+            } else {
+                let bin = self.inner.cfg.agent_bin(AgentKind::Codex);
+                Core::archive_local_codex_thread(&bin, tid).await
+            };
+            Some(archived)
+        } else {
+            None
+        };
         self.audit(
             "web",
             serde_json::json!({
@@ -4312,18 +4490,51 @@ impl Core {
                 "pane": pane,
                 "tmux_target": response_tmux_target,
                 "host_id": host_id,
+                "codex_archived": codex_archived,
             }),
         );
 
-        Ok(serde_json::json!({
+        let mut out = serde_json::json!({
             "closed": true,
             "session_id": session_id,
             "pane": pane,
             "tmux_target": response_tmux_target,
-        }))
+        });
+        if let Some(archived) = codex_archived {
+            if let Some(obj) = out.as_object_mut() {
+                obj.insert("codex_archived".into(), serde_json::Value::Bool(archived));
+            }
+        }
+        Ok(out)
     }
 
-    fn resolve_session_resume_id(&self, s: &SessionRecord) -> Option<String> {
+    pub(crate) fn is_valid_codex_archive_id(tid: &str) -> bool {
+        let t = tid.trim();
+        !t.is_empty() && t.len() <= 128 && !t.starts_with('-') && !t.chars().any(char::is_control)
+    }
+
+    async fn archive_local_codex_thread(codex_bin: &str, tid: &str) -> bool {
+        if !Core::is_valid_codex_archive_id(tid) {
+            return false;
+        }
+        let clean_bin = if codex_bin.trim().is_empty() {
+            "codex"
+        } else {
+            codex_bin.trim()
+        };
+        let mut cmd = tokio::process::Command::new(clean_bin);
+        cmd.args(["archive", tid.trim()])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .kill_on_drop(true);
+        match tokio::time::timeout(std::time::Duration::from_secs(5), cmd.status()).await {
+            Ok(Ok(status)) => status.success(),
+            _ => false,
+        }
+    }
+
+    pub(super) fn resolve_session_resume_id(&self, s: &SessionRecord) -> Option<String> {
         s.resume_id
             .as_deref()
             .map(str::trim)
@@ -4338,14 +4549,7 @@ impl Core {
     }
 
     fn parse_effort_token(raw: Option<&str>) -> Option<Effort> {
-        match raw?.trim().to_ascii_lowercase().as_str() {
-            "low" => Some(Effort::Low),
-            "medium" | "med" => Some(Effort::Medium),
-            "high" => Some(Effort::High),
-            "xhigh" | "extra_high" | "extra-high" => Some(Effort::Xhigh),
-            "max" => Some(Effort::Max),
-            _ => None,
-        }
+        Effort::parse(raw?)
     }
 
     fn build_fresh_relaunch_argv(
@@ -4377,7 +4581,7 @@ impl Core {
                 }
                 if let Some(e) = parsed_effort {
                     argv.push("--effort".into());
-                    argv.push(e.as_str().to_string());
+                    argv.push(e.for_agent(AgentKind::Claude).to_string());
                 }
                 if bypass_permissions {
                     argv.push(starfane_adapters::default_bypass_permission_flag(agent).to_string());
@@ -4389,12 +4593,7 @@ impl Core {
                     argv.push(m.to_string());
                 }
                 if let Some(e) = parsed_effort {
-                    let mapped = match e {
-                        Effort::Low => "low",
-                        Effort::Medium => "medium",
-                        Effort::High => "high",
-                        Effort::Xhigh | Effort::Max => "xhigh",
-                    };
+                    let mapped = e.for_agent(AgentKind::Codex);
                     argv.push("-c".into());
                     argv.push(format!("model_reasoning_effort=\"{mapped}\""));
                 }
@@ -4416,7 +4615,7 @@ impl Core {
                 if let Some(e) = parsed_effort {
                     if !fixed {
                         argv.push("--effort".into());
-                        argv.push(e.as_str().to_string());
+                        argv.push(e.for_agent(AgentKind::Agy).to_string());
                     }
                 }
                 if bypass_permissions {
@@ -4825,14 +5024,37 @@ impl Core {
         if self.is_shutting_down() {
             return;
         }
-        if self.inner.cfg.discovery.auto_suspend_idle_mins == 0
-            && !self
-                .inner
-                .cfg
-                .nodes
-                .iter()
-                .any(|n| n.auto_suspend_idle_mins.is_some_and(|m| m > 0))
-        {
+        let has_any_auto_suspend_policy = {
+            let st = lock(&self.inner.state);
+            let ov_mins = st
+                .auto_spawn_policy_override
+                .as_ref()
+                .and_then(|o| o.idle_suspend_mins);
+            let ov_cap = st
+                .auto_spawn_policy_override
+                .as_ref()
+                .and_then(|o| o.max_awake_idle_per_host);
+            self.inner.cfg.discovery.auto_suspend_idle_mins > 0
+                || self
+                    .inner
+                    .cfg
+                    .nodes
+                    .iter()
+                    .any(|n| n.auto_suspend_idle_mins.is_some_and(|m| m > 0))
+                || ov_mins.unwrap_or(self.inner.cfg.discovery.auto_spawned_idle_suspend_mins) > 0
+                || ov_cap.unwrap_or(
+                    self.inner
+                        .cfg
+                        .discovery
+                        .auto_spawned_max_awake_idle_per_host,
+                ) > 0
+                || self.inner.cfg.nodes.iter().any(|n| {
+                    n.auto_spawned_idle_suspend_mins.is_some_and(|m| m > 0)
+                        || n.auto_spawned_max_awake_idle_per_host
+                            .is_some_and(|c| c > 0)
+                })
+        };
+        if !has_any_auto_suspend_policy {
             return;
         }
         let now_ms = id::now_ms();
@@ -5105,6 +5327,10 @@ impl Core {
         let now_ms = id::now_ms();
         let (updated_rec, syncs_to_resume) = {
             let mut st = lock(&self.inner.state);
+            if st.is_auto_spawned(Some(session_id), Some(&pane)) {
+                st.auto_spawned_panes.remove(&pane);
+                st.mark_auto_spawned(session_id, Some(&new_pane));
+            }
             let rec = st
                 .sessions
                 .get_mut(session_id)
@@ -5279,7 +5505,7 @@ fn build_bare_interactive_cmd(
             }
             if let Some(e) = effort {
                 argv.push("--effort".into());
-                argv.push(e.as_str().into());
+                argv.push(e.for_agent(AgentKind::Claude).into());
             }
             if let Some(n) = name {
                 argv.push("-n".into());
@@ -5293,12 +5519,7 @@ fn build_bare_interactive_cmd(
                 argv.push(m.into());
             }
             if let Some(e) = effort {
-                let mapped = match e {
-                    Effort::Low => "low",
-                    Effort::Medium => "medium",
-                    Effort::High => "high",
-                    Effort::Xhigh | Effort::Max => "xhigh",
-                };
+                let mapped = e.for_agent(AgentKind::Codex);
                 argv.push("-c".into());
                 argv.push(format!("model_reasoning_effort=\"{mapped}\""));
             }
@@ -5315,7 +5536,7 @@ fn build_bare_interactive_cmd(
             if let Some(e) = effort {
                 if !fixed {
                     argv.push("--effort".into());
-                    argv.push(e.as_str().into());
+                    argv.push(e.for_agent(AgentKind::Agy).into());
                 }
             }
             argv.extend(effective_extra);
@@ -5398,15 +5619,38 @@ pub(crate) fn pick_idle_auto_suspend_candidates(
         }
     }
 
+    let ov_mins = st
+        .auto_spawn_policy_override
+        .as_ref()
+        .and_then(|o| o.idle_suspend_mins);
+    let ov_cap = st
+        .auto_spawn_policy_override
+        .as_ref()
+        .and_then(|o| o.max_awake_idle_per_host);
+
     let mut out = Vec::new();
+    let mut picked: HashSet<SessionId> = HashSet::new();
+    let mut auto_lru_by_host: HashMap<&str, Vec<(u64, SessionId)>> = HashMap::new();
+
     for s in st.sessions.values() {
-        // Guard 1: effective threshold > 0 for this session's host.
         let host_id = s.effective_host_id();
-        let mins = cfg.effective_auto_suspend_idle_mins(host_id);
-        if mins == 0 {
+        let is_auto = st.is_auto_spawned(Some(&s.session_id), s.pane.as_ref());
+
+        // Guard 1: effective threshold > 0 (global opt-in OR auto-spawned idle/LRU policy).
+        let global_mins = cfg.effective_auto_suspend_idle_mins(host_id);
+        let auto_mins = if is_auto {
+            cfg.effective_auto_spawned_idle_suspend_mins(host_id, ov_mins)
+        } else {
+            0
+        };
+        let auto_cap = if is_auto {
+            cfg.effective_auto_spawned_max_awake_idle(host_id, ov_cap)
+        } else {
+            0
+        };
+        if global_mins == 0 && auto_mins == 0 && auto_cap == 0 {
             continue;
         }
-        let threshold_ms = mins.saturating_mul(60_000);
 
         // Guard 2: split ownership — only local and SSH nodes (skip peer nodes & unknown remotes).
         if host_id != LOCAL_HOST_ID {
@@ -5418,13 +5662,6 @@ pub(crate) fn pick_idle_auto_suspend_candidates(
 
         // Guard 3: root coding-agent session with a live pane strictly in Idle state.
         if s.is_subagent || s.agent.is_shell() || s.pane.is_none() || s.state != SessionState::Idle
-        {
-            continue;
-        }
-
-        // Guard 4: idle >= threshold on both state_since_ms and last_event_ms.
-        if now_ms.saturating_sub(s.state_since_ms) < threshold_ms
-            || now_ms.saturating_sub(s.last_event_ms) < threshold_ms
         {
             continue;
         }
@@ -5462,7 +5699,42 @@ pub(crate) fn pick_idle_auto_suspend_candidates(
             continue;
         }
 
-        out.push(s.session_id.clone());
+        // Guard 4: idle >= threshold on both state_since_ms and last_event_ms.
+        let eff_idle_mins = match (global_mins, auto_mins) {
+            (0, a) => a,
+            (g, 0) => g,
+            (g, a) => g.min(a),
+        };
+        let idle_ms = now_ms
+            .saturating_sub(s.state_since_ms)
+            .min(now_ms.saturating_sub(s.last_event_ms));
+        if eff_idle_mins > 0 && idle_ms >= eff_idle_mins.saturating_mul(60_000) {
+            picked.insert(s.session_id.clone());
+            out.push(s.session_id.clone());
+            continue;
+        }
+
+        if is_auto && auto_cap > 0 {
+            let activity_ts = s.last_event_ms.max(s.state_since_ms);
+            auto_lru_by_host
+                .entry(host_id)
+                .or_default()
+                .push((activity_ts, s.session_id.clone()));
+        }
+    }
+
+    for (host_id, mut list) in auto_lru_by_host {
+        let cap = cfg.effective_auto_spawned_max_awake_idle(host_id, ov_cap);
+        if cap == 0 || list.len() <= cap {
+            continue;
+        }
+        // Keep the `cap` most recently active awake auto-spawned sessions; suspend oldest excess (LRU).
+        list.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.as_str().cmp(b.1.as_str())));
+        for (_, sid) in list.into_iter().skip(cap) {
+            if picked.insert(sid.clone()) {
+                out.push(sid);
+            }
+        }
     }
     out
 }
@@ -6455,6 +6727,51 @@ mod tests {
             .expect("recovery transition");
         assert_eq!(rec_work.state, SessionState::Working);
         assert_eq!(rec_work.last_error, None);
+    }
+
+    #[test]
+    fn legacy_tail_hash_stays_working_while_active_spinner_or_esc_to_cancel_visible() {
+        let mut st = State::default();
+        let pane = PaneId::new("%41");
+        let sid = legacy_session_id(&pane);
+        let live: HashSet<PaneId> = [pane.clone()].into_iter().collect();
+        reconcile_discovered_panes(
+            &mut st,
+            &[mk_dp("%41", "opensource:0.0", AgentKind::Agy, None)],
+            &live,
+            1_000,
+        );
+
+        let frozen_loading = "\
+⢿  Loading...
+────────────────────────────────────────────────────────────
+>
+────────────────────────────────────────────────────────────
+esc to cancel                 auto · Gemini 4 Neon · xhigh
+";
+        let (rec, _) = apply_legacy_tail_hash(&mut st, &sid, &pane, frozen_loading, 2_000)
+            .expect("first poll sees Loading... + esc to cancel -> Working");
+        assert_eq!(rec.state, SessionState::Working);
+
+        for t in [5_000, 8_000, 11_000, 14_000, 17_000] {
+            assert!(apply_legacy_tail_hash(&mut st, &sid, &pane, frozen_loading, t).is_none());
+            assert_eq!(st.sessions.get(&sid).unwrap().state, SessionState::Working);
+        }
+
+        let idle_tail = "\
+────────────────────────────────────────────────────────────
+>
+────────────────────────────────────────────────────────────
+? for shortcuts               auto · Gemini 4 Neon · xhigh
+";
+        // Changes screen -> Working -> then 3 stable idle polls -> Idle.
+        assert!(apply_legacy_tail_hash(&mut st, &sid, &pane, idle_tail, 20_000).is_none());
+        assert!(apply_legacy_tail_hash(&mut st, &sid, &pane, idle_tail, 23_000).is_none());
+        assert!(apply_legacy_tail_hash(&mut st, &sid, &pane, idle_tail, 26_000).is_none());
+        let (rec_idle, ev_opt) =
+            apply_legacy_tail_hash(&mut st, &sid, &pane, idle_tail, 29_000).unwrap();
+        assert_eq!(rec_idle.state, SessionState::Idle);
+        assert_eq!(ev_opt.unwrap().kind, EventKind::TurnComplete);
     }
 
     #[tokio::test]
@@ -8178,18 +8495,14 @@ esc to cancel                         auto · Gemini 4 Neon · high
         })
         .unwrap();
 
-        // Implicit local (`None`) is rejected when claude.allowed_hosts = ["vps-a"].
-        let err_local_none = core
+        // Implicit `None` resolves via `claude.default_host` ("vps-a") and attempts remote dial (not local `BadRequest`).
+        let err_default_remote = core
             .spawn_direct_session(AgentKind::Claude, None, None, None, None, None, None, None)
             .await
             .unwrap_err();
-        assert_eq!(err_local_none.code, ErrorCode::BadRequest);
-        assert_eq!(
-            err_local_none.message,
-            "spawning claude on host \"local\" is disabled by [agents.claude].allowed_hosts"
-        );
+        assert_eq!(err_default_remote.code, ErrorCode::Unavailable);
 
-        // Explicit `"local"` is also rejected.
+        // Explicit `"local"` is still rejected when claude.allowed_hosts = ["vps-a"].
         let err_local_explicit = core
             .spawn_direct_session(
                 AgentKind::Claude,
@@ -8204,9 +8517,10 @@ esc to cancel                         auto · Gemini 4 Neon · high
             .await
             .unwrap_err();
         assert_eq!(err_local_explicit.code, ErrorCode::BadRequest);
-        assert!(err_local_explicit
-            .message
-            .contains("[agents.claude].allowed_hosts"));
+        assert_eq!(
+            err_local_explicit.message,
+            "spawning claude on host \"local\" is disabled by [agents.claude].allowed_hosts"
+        );
 
         // Remote `"vps-a"` is rejected when agy.allowed_hosts = ["local"].
         let err_remote = core
@@ -8229,5 +8543,223 @@ esc to cancel                         auto · Gemini 4 Neon · high
         );
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn auto_spawned_idle_20m_and_cap_6_lru_never_touches_user_sessions() {
+        use crate::config::{NodeConfig, NodeKindConfig, StarfaneConfig};
+
+        let now_ms = 50_000_000u64;
+        let cfg = StarfaneConfig {
+            nodes: vec![NodeConfig {
+                id: "mac-xiling".into(),
+                kind: NodeKindConfig::Ssh,
+                ssh_target: "mac-xiling".into(),
+                ..NodeConfig::default()
+            }],
+            ..StarfaneConfig::default()
+        };
+        assert_eq!(cfg.discovery.auto_suspend_idle_mins, 0);
+        assert_eq!(cfg.discovery.auto_spawned_idle_suspend_mins, 20);
+        assert_eq!(cfg.discovery.auto_spawned_max_awake_idle_per_host, 6);
+
+        let mut remote_kinds = HashMap::new();
+        remote_kinds.insert(HostId::new("mac-xiling"), NodeKindConfig::Ssh);
+
+        let mut st = State::default();
+
+        // User-opened sessions idle for hours on BOTH local and mac-xiling: MUST NEVER be auto-suspended.
+        let hours_ago = now_ms - 180 * 60_000;
+        for (sid, host, pane) in [
+            ("user-local-1", None, "%1"),
+            ("user-local-2", None, "%2"),
+            ("user-ssh-1", Some("mac-xiling"), "mac-xiling:%3"),
+        ] {
+            st.sessions.insert(
+                SessionId::new(sid),
+                mk_auto_suspend_session(
+                    sid,
+                    AgentKind::Agy,
+                    host,
+                    Some(pane),
+                    SessionState::Idle,
+                    hours_ago,
+                    hours_ago,
+                    Some("r-user"),
+                ),
+            );
+        }
+
+        // Local host: 9 recent auto-spawned sessions (all < 20m idle, 1..9 mins idle) + 1 over-20m auto-spawned.
+        // Expected: over-20m session suspended by time threshold; among remaining 9, newest 6 kept awake and oldest 3 suspended by LRU cap!
+        let old_auto = SessionId::new("auto-local-old25");
+        st.sessions.insert(
+            old_auto.clone(),
+            mk_auto_suspend_session(
+                old_auto.as_str(),
+                AgentKind::Agy,
+                None,
+                Some("%10"),
+                SessionState::Idle,
+                now_ms - 25 * 60_000,
+                now_ms - 25 * 60_000,
+                Some("r-old"),
+            ),
+        );
+        st.mark_auto_spawned(&old_auto, Some(&PaneId::new("%10")));
+
+        for age_mins in 1u64..=9u64 {
+            let sid_str = format!("auto-local-{age_mins}");
+            let pane_str = format!("%{}", 100 + age_mins);
+            let ts = now_ms - age_mins * 60_000;
+            let sid = SessionId::new(&sid_str);
+            st.sessions.insert(
+                sid.clone(),
+                mk_auto_suspend_session(
+                    &sid_str,
+                    AgentKind::Claude,
+                    None,
+                    Some(&pane_str),
+                    SessionState::Idle,
+                    ts,
+                    ts,
+                    Some("r-recent"),
+                ),
+            );
+            st.mark_auto_spawned(&sid, Some(&PaneId::new(&pane_str)));
+        }
+
+        // mac-xiling: only 4 recent auto-spawned (< cap 6) -> 0 suspended on mac-xiling!
+        for age_mins in 1u64..=4u64 {
+            let sid_str = format!("mac-xiling:auto-{age_mins}");
+            let pane_str = format!("mac-xiling:%{}", 200 + age_mins);
+            let ts = now_ms - age_mins * 60_000;
+            let sid = SessionId::new(&sid_str);
+            st.sessions.insert(
+                sid.clone(),
+                mk_auto_suspend_session(
+                    &sid_str,
+                    AgentKind::Codex,
+                    Some("mac-xiling"),
+                    Some(&pane_str),
+                    SessionState::Idle,
+                    ts,
+                    ts,
+                    Some("r-ssh"),
+                ),
+            );
+            st.mark_auto_spawned(&sid, Some(&PaneId::new(&pane_str)));
+        }
+
+        let got: HashSet<SessionId> =
+            pick_idle_auto_suspend_candidates(&st, &cfg, &remote_kinds, &HashMap::new(), now_ms)
+                .into_iter()
+                .collect();
+
+        assert!(!got.contains(&SessionId::new("user-local-1")));
+        assert!(!got.contains(&SessionId::new("user-local-2")));
+        assert!(!got.contains(&SessionId::new("user-ssh-1")));
+        assert!(got.contains(&old_auto));
+        for age in 1..=6 {
+            assert!(
+                !got.contains(&SessionId::new(format!("auto-local-{age}"))),
+                "newest 6 auto-spawned must stay awake: age={age}"
+            );
+        }
+        for age in 7..=9 {
+            assert!(
+                got.contains(&SessionId::new(format!("auto-local-{age}"))),
+                "oldest beyond cap=6 must be LRU auto-suspended: age={age}"
+            );
+        }
+        for age in 1..=4 {
+            assert!(!got.contains(&SessionId::new(format!("mac-xiling:auto-{age}"))));
+        }
+    }
+
+    #[test]
+    fn auto_spawned_provenance_survives_legacy_merge_and_clears_on_close() {
+        let mut st = State::default();
+        let leg = SessionId::new("tmux-%77");
+        let real = SessionId::new("real-uuid-77");
+        let pane = PaneId::new("%77");
+        let leg_rec = mk_auto_suspend_session(
+            leg.as_str(),
+            AgentKind::Agy,
+            None,
+            Some("%77"),
+            SessionState::Starting,
+            1000,
+            1000,
+            None,
+        );
+        let real_rec = mk_auto_suspend_session(
+            real.as_str(),
+            AgentKind::Agy,
+            None,
+            Some("%77"),
+            SessionState::Idle,
+            2000,
+            2000,
+            Some("real-uuid-77"),
+        );
+        st.sessions.insert(leg.clone(), leg_rec);
+        st.sessions.insert(real.clone(), real_rec);
+        st.mark_auto_spawned(&leg, Some(&pane));
+
+        assert!(st.merge_legacy_into_real(&leg, &real));
+        assert!(st.is_auto_spawned(Some(&real), Some(&pane)));
+        assert!(!st.auto_spawned_sessions.contains(&leg));
+
+        st.sessions.remove(&real);
+        st.clear_auto_spawned(&real, Some(&pane));
+        assert!(!st.is_auto_spawned(Some(&real), Some(&pane)));
+    }
+
+    #[test]
+    fn validates_codex_archive_ids_and_wake_pointer_titles() {
+        assert!(Core::is_valid_codex_archive_id("019d-abcd-1234"));
+        assert!(!Core::is_valid_codex_archive_id(""));
+        assert!(!Core::is_valid_codex_archive_id("--force"));
+        assert!(!Core::is_valid_codex_archive_id("bad\nid"));
+
+        let wake = crate::core::delivery::format_wake_pointer(
+            "审阅设计方案\n换行",
+            "来自 agy 的交接（H-1），请调用 read_inbox 获取",
+        );
+        assert!(wake.starts_with("starfane: 【审阅设计方案 换行】"));
+        assert!(wake.contains("read_inbox"));
+
+        use crate::config::{AgentHostPolicy, AgentsConfig};
+        let agents = AgentsConfig {
+            codex: AgentHostPolicy {
+                default_host: Some("wujie".into()),
+                allowed_hosts: vec!["local".into(), "wujie".into()],
+            },
+            claude: AgentHostPolicy {
+                default_host: None,
+                allowed_hosts: vec!["wujie".into()],
+            },
+            ..AgentsConfig::default()
+        };
+        assert_eq!(agents.resolve_target_host(AgentKind::Codex, None), "wujie");
+        assert_eq!(
+            agents.resolve_target_host(AgentKind::Codex, Some(&HostId::new("local"))),
+            "local"
+        );
+        assert_eq!(agents.resolve_target_host(AgentKind::Claude, None), "wujie");
+        assert!(!agents.is_host_allowed(AgentKind::Claude, "local"));
+        assert_eq!(
+            Core::resolve_default_tmux_session(None, false).unwrap(),
+            "agent-session"
+        );
+        assert_eq!(
+            Core::resolve_default_tmux_session(None, true).unwrap(),
+            "starfane-sessions"
+        );
+        assert_eq!(
+            Core::resolve_default_tmux_session(Some("custom"), true).unwrap(),
+            "custom"
+        );
     }
 }

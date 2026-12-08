@@ -1614,6 +1614,7 @@ exit 1
                         live_pane_ids: HashSet::new(),
                         events: Vec::new(),
                         output_deltas: Vec::new(),
+                        handoff_statuses: std::collections::BTreeMap::new(),
                     })
                 })
             }
@@ -1985,6 +1986,7 @@ exit 1
             live_pane_ids: HashSet::new(),
             events: Vec::new(),
             output_deltas: Vec::new(),
+            handoff_statuses: std::collections::BTreeMap::new(),
         };
         core.apply_remote_snapshot(
             &HostId::new("mac-xiling"),

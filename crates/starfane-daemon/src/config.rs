@@ -1388,6 +1388,14 @@ pub struct NodeConfig {
     /// `None` inherits `discovery.auto_suspend_idle_mins`, `Some(0)` disables on this node,
     /// `Some(n)` overrides to `n` minutes.
     pub auto_suspend_idle_mins: Option<u64>,
+    /// Per-node idle auto-suspend override (minutes) for agent/system auto-spawned sessions.
+    /// `None` inherits `discovery.auto_spawned_idle_suspend_mins`, `Some(0)` disables on this node.
+    #[serde(default)]
+    pub auto_spawned_idle_suspend_mins: Option<u64>,
+    /// Per-node awake-idle LRU cap override for agent/system auto-spawned sessions.
+    /// `None` inherits `discovery.auto_spawned_max_awake_idle_per_host`, `Some(0)` disables cap.
+    #[serde(default)]
+    pub auto_spawned_max_awake_idle_per_host: Option<usize>,
     /// Automatically restore this remote node's latest snapshot when it reconnects with 0 live
     /// sessions after a reboot (`false` by default).
     #[serde(default)]
@@ -1436,6 +1444,8 @@ impl Default for NodeConfig {
             token_env: String::new(),
             notify_ownership: None,
             auto_suspend_idle_mins: None,
+            auto_spawned_idle_suspend_mins: None,
+            auto_spawned_max_awake_idle_per_host: None,
             auto_restore_on_reboot: false,
             bridge_provider: String::new(),
             exec_cmd: Vec::new(),
@@ -1691,6 +1701,48 @@ impl AgentsConfig {
         }
     }
 
+    /// Resolve target host for `agent`: explicit non-empty `requested` (including explicit `"local"`)
+    /// is preserved verbatim; only omitted/`None`/blank falls back to `policy.default_host`, then
+    /// `policy.allowed_hosts[0]` (when `"local"` is not in a non-empty allowlist), then `"local"`.
+    pub fn resolve_target_host(
+        &self,
+        agent: starfane_proto::AgentKind,
+        requested: Option<&starfane_proto::HostId>,
+    ) -> String {
+        if let Some(explicit) = requested
+            .map(|h| h.as_str().trim())
+            .filter(|s| !s.is_empty())
+        {
+            return explicit.to_string();
+        }
+        if let Some(policy) = self.policy_for(agent) {
+            if let Some(def) = policy
+                .default_host
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                return def.to_string();
+            }
+            if !policy.allowed_hosts.is_empty()
+                && !policy
+                    .allowed_hosts
+                    .iter()
+                    .any(|h| h.trim() == starfane_proto::LOCAL_HOST_ID)
+            {
+                if let Some(first) = policy
+                    .allowed_hosts
+                    .iter()
+                    .map(|h| h.trim())
+                    .find(|s| !s.is_empty())
+                {
+                    return first.to_string();
+                }
+            }
+        }
+        starfane_proto::LOCAL_HOST_ID.to_string()
+    }
+
     /// True when spawning `agent` on `host_id` is allowed (empty `allowed_hosts` is unrestricted).
     pub fn is_host_allowed(&self, agent: starfane_proto::AgentKind, host_id: &str) -> bool {
         let Some(policy) = self.policy_for(agent) else {
@@ -1709,13 +1761,43 @@ impl AgentsConfig {
     }
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+const DEFAULT_AUTO_SPAWNED_IDLE_SUSPEND_MINS: u64 = 20;
+const DEFAULT_AUTO_SPAWNED_MAX_AWAKE_IDLE_PER_HOST: usize = 6;
+
+fn default_auto_spawned_idle_suspend_mins() -> u64 {
+    DEFAULT_AUTO_SPAWNED_IDLE_SUSPEND_MINS
+}
+
+fn default_auto_spawned_max_awake_idle_per_host() -> usize {
+    DEFAULT_AUTO_SPAWNED_MAX_AWAKE_IDLE_PER_HOST
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DiscoveryConfig {
     /// Also surface non-agent tmux panes (plain shells, training scripts) as `AgentKind::Shell`.
     pub include_shell_panes: bool,
-    /// Opt-in idle auto-suspend threshold in minutes (`0` = disabled).
+    /// Opt-in idle auto-suspend threshold in minutes for all eligible sessions (`0` = disabled).
     pub auto_suspend_idle_mins: u64,
+    /// Default idle auto-suspend threshold in minutes for agent/system auto-spawned sessions
+    /// (`0` = disabled; defaults to `20`). Never touches manually opened user sessions.
+    #[serde(default = "default_auto_spawned_idle_suspend_mins")]
+    pub auto_spawned_idle_suspend_mins: u64,
+    /// Max awake idle auto-spawned sessions retained per host before LRU auto-suspending
+    /// the oldest ones (`0` = unlimited; defaults to `6`). Never touches manually opened sessions.
+    #[serde(default = "default_auto_spawned_max_awake_idle_per_host")]
+    pub auto_spawned_max_awake_idle_per_host: usize,
+}
+
+impl Default for DiscoveryConfig {
+    fn default() -> Self {
+        Self {
+            include_shell_panes: false,
+            auto_suspend_idle_mins: 0,
+            auto_spawned_idle_suspend_mins: default_auto_spawned_idle_suspend_mins(),
+            auto_spawned_max_awake_idle_per_host: default_auto_spawned_max_awake_idle_per_host(),
+        }
+    }
 }
 
 fn default_true_flag() -> bool {
@@ -1940,6 +2022,45 @@ impl StarfaneConfig {
                 .unwrap_or(self.discovery.auto_suspend_idle_mins);
         }
         self.discovery.auto_suspend_idle_mins
+    }
+
+    /// Effective idle auto-suspend threshold (minutes) for agent/system auto-spawned sessions on `host_id`.
+    /// Optional `override_mins` comes from Web UI runtime policy overrides unless the node opts out (`Some(0)`).
+    pub fn effective_auto_spawned_idle_suspend_mins(
+        &self,
+        host_id: &str,
+        override_mins: Option<u64>,
+    ) -> u64 {
+        let base = override_mins.unwrap_or(self.discovery.auto_spawned_idle_suspend_mins);
+        let trimmed = host_id.trim();
+        if trimmed.is_empty() || trimmed == starfane_proto::LOCAL_HOST_ID {
+            return base;
+        }
+        if let Some(node) = self.nodes.iter().find(|n| n.id.trim() == trimmed) {
+            if let Some(m) = node.auto_spawned_idle_suspend_mins {
+                return m;
+            }
+        }
+        base
+    }
+
+    /// Effective per-host awake-idle LRU cap for agent/system auto-spawned sessions (`0` = unlimited).
+    pub fn effective_auto_spawned_max_awake_idle(
+        &self,
+        host_id: &str,
+        override_cap: Option<usize>,
+    ) -> usize {
+        let base = override_cap.unwrap_or(self.discovery.auto_spawned_max_awake_idle_per_host);
+        let trimmed = host_id.trim();
+        if trimmed.is_empty() || trimmed == starfane_proto::LOCAL_HOST_ID {
+            return base;
+        }
+        if let Some(node) = self.nodes.iter().find(|n| n.id.trim() == trimmed) {
+            if let Some(c) = node.auto_spawned_max_awake_idle_per_host {
+                return c;
+            }
+        }
+        base
     }
 
     /// True for configured `ssh` nodes and for `peer` nodes with a non-empty `ssh_target`;

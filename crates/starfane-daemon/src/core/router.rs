@@ -114,6 +114,15 @@ impl Core {
         let is_reply_waiter =
             notice_kind == NoticeKind::TurnComplete && self.has_feishu_reply_waiter(session);
         let is_p2p_fallback = self.is_p2p_fallback_session(session);
+        // Agent-launched sessions (`auto_spawned` / `starfane-sessions`) stay quiet on routine
+        // turn completions while still escalating explicit human blocks/errors and Feishu replies.
+        if notice_kind == NoticeKind::TurnComplete
+            && !is_p2p_fallback
+            && !is_reply_waiter
+            && self.is_session_auto_spawned(session)
+        {
+            return;
+        }
         let bypass_throttle = is_p2p_fallback || is_reply_waiter;
         if !bypass_throttle && self.in_cooldown(&session.session_id, ev.kind) {
             return;
@@ -600,6 +609,9 @@ impl Core {
         delay_secs: u64,
     ) -> Option<(u64, u64)> {
         let mut st = lock(&self.inner.state);
+        if st.is_session_auto_spawned(&session) && !st.is_p2p_fallback_session(&session) {
+            return None;
+        }
         if session.state_since_ms > 0
             && st
                 .web_seen_turns
@@ -714,8 +726,18 @@ impl Core {
         }
         let mut ready: Vec<(SessionRecord, Notice)> = Vec::new();
         for (sid, item) in pending {
-            let current = lock(&self.inner.state).sessions.get(&sid).cloned();
+            let (current, suppress_auto) = {
+                let st = lock(&self.inner.state);
+                let cur = st.sessions.get(&sid).cloned();
+                let suppress = cur.as_ref().is_some_and(|c| {
+                    st.is_session_auto_spawned(c) && !st.is_p2p_fallback_session(c)
+                });
+                (cur, suppress)
+            };
             let Some(cur) = current else { continue };
+            if suppress_auto {
+                continue;
+            }
             if cur.state != SessionState::Idle || cur.state_since_ms != item.session.state_since_ms
             {
                 continue;
@@ -2587,6 +2609,333 @@ esac
             5_100,
             None,
         ));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn auto_spawned_suppresses_turn_complete_and_away_digest_while_keeping_escalations() {
+        let dir = std::env::temp_dir().join(format!("starfane-router-auto-{}", id::new_id("T")));
+        let mut cfg = StarfaneConfig::default();
+        cfg.feishu.enabled = true;
+        cfg.notify.away_digest_after_secs = 0;
+        cfg.notify.cooldown_secs = 0;
+        let core = Core::new(&DaemonConfig {
+            socket: dir.join("starfane.sock"),
+            state_dir: dir.join("state"),
+            web_dir: None,
+            config: cfg,
+            foreground: true,
+        })
+        .unwrap();
+        let mut rx = core.take_notice_rx().unwrap();
+
+        let mk_ev = |sid: &SessionId,
+                     pane: Option<&str>,
+                     kind: EventKind,
+                     confidence: Confidence,
+                     native_event: &str,
+                     termination_reason: Option<&str>,
+                     msg: &str| NormalizedEvent {
+            v: PROTO_VERSION,
+            id: EventId::new(id::new_id("E")),
+            ts_ms: id::now_ms(),
+            agent: AgentKind::Agy,
+            custom_agent: None,
+            kind,
+            confidence,
+            session_id: sid.clone(),
+            subagent_id: None,
+            pane: pane.map(PaneId::new),
+            cwd: Some("/tmp/proj".into()),
+            model: None,
+            native_event: native_event.into(),
+            transcript_path: None,
+            bind_token: None,
+            detail: EventDetail {
+                last_message: Some(msg.to_string()),
+                termination_reason: termination_reason.map(str::to_string),
+                ..EventDetail::default()
+            },
+        };
+
+        // 1. Explicitly auto-spawned local session (`mark_auto_spawned`).
+        let mut s_auto = mk_session(
+            "auto-uuid-1",
+            Some("%101"),
+            Some("starfane-sessions-agy-1"),
+            "/tmp/proj",
+        );
+        s_auto.tmux_target = Some("starfane-sessions:0.0".into());
+
+        // 2. Fallback session detected only via `starfane-sessions` tmux target (e.g. fresh restart / peer).
+        let mut s_starfane_group = mk_session(
+            "group-uuid-2",
+            Some("%102"),
+            Some("starfane-sessions-codex-1"),
+            "/tmp/proj",
+        );
+        s_starfane_group.tmux_target = Some("starfane-sessions:1.0".into());
+
+        // 3. Remote SSH auto-spawned session with heuristic TurnComplete.
+        let mut s_remote_auto =
+            mk_session("ssh-1:auto-3", Some("ssh-1:%103"), Some("work-1"), "/srv/p");
+        s_remote_auto.host_id = Some(HostId::new("ssh-1"));
+        s_remote_auto.tmux_target = Some("work:0.0".into());
+
+        // 4. Normal user session (`agent-session`) must still notify.
+        let mut s_user = mk_session(
+            "user-uuid-4",
+            Some("%104"),
+            Some("agent-session-main"),
+            "/tmp/proj",
+        );
+        s_user.tmux_target = Some("agent-session:0.0".into());
+
+        // 5. Feishu P2P fallback session (even if spawned via SpawnSession / marked auto_spawned) must notify.
+        let mut s_p2p = mk_session(
+            "p2p-uuid-5",
+            Some("%105"),
+            Some("starfane-p2p-feishu-p2p"),
+            "/tmp/proj",
+        );
+        s_p2p.tmux_target = Some("starfane-p2p:0.0".into());
+
+        {
+            let mut st = super::super::lock(&core.inner.state);
+            st.sessions
+                .insert(s_auto.session_id.clone(), s_auto.clone());
+            st.mark_auto_spawned(&s_auto.session_id, s_auto.pane.as_ref());
+            st.sessions.insert(
+                s_starfane_group.session_id.clone(),
+                s_starfane_group.clone(),
+            );
+            st.sessions
+                .insert(s_remote_auto.session_id.clone(), s_remote_auto.clone());
+            st.mark_auto_spawned(&s_remote_auto.session_id, s_remote_auto.pane.as_ref());
+            st.sessions
+                .insert(s_user.session_id.clone(), s_user.clone());
+            st.sessions.insert(s_p2p.session_id.clone(), s_p2p.clone());
+            st.mark_auto_spawned(&s_p2p.session_id, s_p2p.pane.as_ref());
+            st.feishu_p2p_fallback = Some(super::super::state::FeishuP2pFallbackBinding {
+                chat_id: "oc_p2p_1".into(),
+                pane_id: s_p2p.pane.clone(),
+                session_id: s_p2p.session_id.clone(),
+                updated_ms: 1000,
+            });
+        }
+
+        // Routine TurnComplete / NO_TOOL_CALL for auto-spawned local, starfane-sessions group, and remote SSH must stay silent.
+        core.on_session_event(
+            &s_auto,
+            &mk_ev(
+                &s_auto.session_id,
+                Some("%101"),
+                EventKind::TurnComplete,
+                Confidence::Exact,
+                "Stop",
+                Some("NO_TOOL_CALL"),
+                "auto task done",
+            ),
+            None,
+            false,
+        )
+        .await;
+        core.on_session_event(
+            &s_starfane_group,
+            &mk_ev(
+                &s_starfane_group.session_id,
+                Some("%102"),
+                EventKind::TurnComplete,
+                Confidence::Exact,
+                "Stop",
+                Some("NO_TOOL_CALL"),
+                "group task done",
+            ),
+            None,
+            false,
+        )
+        .await;
+        core.on_session_event(
+            &s_remote_auto,
+            &mk_ev(
+                &s_remote_auto.session_id,
+                Some("ssh-1:%103"),
+                EventKind::TurnComplete,
+                Confidence::Heuristic,
+                "tmux_idle_heuristic",
+                None,
+                "remote auto idle",
+            ),
+            None,
+            false,
+        )
+        .await;
+
+        // Even direct away-digest enqueue + flush must reject auto-spawned sessions.
+        let dummy = build_notice_with_output(
+            NoticeKind::TurnComplete,
+            &s_auto,
+            &mk_ev(
+                &s_auto.session_id,
+                Some("%101"),
+                EventKind::TurnComplete,
+                Confidence::Exact,
+                "Stop",
+                Some("NO_TOOL_CALL"),
+                "auto digest attempt",
+            ),
+            Some("auto digest attempt"),
+        );
+        assert!(core
+            .enqueue_away_turn_complete_at(s_auto.clone(), dummy, 1_000, 0)
+            .is_none());
+        core.flush_away_digest().await;
+        assert!(super::super::lock(&core.inner.state)
+            .pending_away_notices
+            .is_empty());
+        assert!(
+            rx.try_recv().is_err(),
+            "auto-spawned TurnComplete must not emit any notice"
+        );
+
+        // Explicit human escalations (`NeedsPermission`, `NeedsInput`, `Error`) must still deliver.
+        core.on_session_event(
+            &s_auto,
+            &mk_ev(
+                &s_auto.session_id,
+                Some("%101"),
+                EventKind::NeedsPermission,
+                Confidence::Exact,
+                "PermissionRequest",
+                None,
+                "Approve bash?",
+            ),
+            None,
+            false,
+        )
+        .await;
+        let perm = rx.try_recv().expect("NeedsPermission must notify");
+        assert_eq!(perm.kind, NoticeKind::Blocked);
+
+        core.on_session_event(
+            &s_auto,
+            &mk_ev(
+                &s_auto.session_id,
+                Some("%101"),
+                EventKind::NeedsInput,
+                Confidence::Exact,
+                "Notification",
+                None,
+                "Need user choice",
+            ),
+            None,
+            false,
+        )
+        .await;
+        let input = rx.try_recv().expect("NeedsInput must notify");
+        assert_eq!(input.kind, NoticeKind::Blocked);
+
+        core.on_session_event(
+            &s_auto,
+            &mk_ev(
+                &s_auto.session_id,
+                Some("%101"),
+                EventKind::Error,
+                Confidence::Exact,
+                "StopFailure",
+                None,
+                "API failure",
+            ),
+            None,
+            false,
+        )
+        .await;
+        let err_notice = rx.try_recv().expect("Error must notify");
+        assert_eq!(err_notice.kind, NoticeKind::Error);
+
+        // Feishu reply waiter allows 1 round-trip reply for an auto-spawned session, then suppresses again.
+        core.mark_feishu_reply_waiter(Some(&s_auto.session_id), s_auto.pane.as_ref());
+        core.on_session_event(
+            &s_auto,
+            &mk_ev(
+                &s_auto.session_id,
+                Some("%101"),
+                EventKind::TurnComplete,
+                Confidence::Exact,
+                "Stop",
+                Some("NO_TOOL_CALL"),
+                "explicit feishu reply",
+            ),
+            None,
+            false,
+        )
+        .await;
+        let waiter_notice = rx.try_recv().expect("Feishu reply waiter must notify once");
+        assert_eq!(waiter_notice.kind, NoticeKind::TurnComplete);
+        assert!(waiter_notice.body_md.contains("explicit feishu reply"));
+
+        core.on_session_event(
+            &s_auto,
+            &mk_ev(
+                &s_auto.session_id,
+                Some("%101"),
+                EventKind::TurnComplete,
+                Confidence::Exact,
+                "Stop",
+                Some("NO_TOOL_CALL"),
+                "follow-up autonomous turn",
+            ),
+            None,
+            false,
+        )
+        .await;
+        core.flush_away_digest().await;
+        assert!(
+            rx.try_recv().is_err(),
+            "subsequent autonomous TurnComplete must stay suppressed"
+        );
+
+        // P2P fallback session still delivers TurnComplete to its override chat.
+        core.on_session_event(
+            &s_p2p,
+            &mk_ev(
+                &s_p2p.session_id,
+                Some("%105"),
+                EventKind::TurnComplete,
+                Confidence::Exact,
+                "Stop",
+                Some("NO_TOOL_CALL"),
+                "p2p reply",
+            ),
+            None,
+            false,
+        )
+        .await;
+        let p2p_notice = rx.try_recv().expect("P2P fallback must still notify");
+        assert_eq!(p2p_notice.kind, NoticeKind::TurnComplete);
+        assert_eq!(p2p_notice.target_chat_override.as_deref(), Some("oc_p2p_1"));
+
+        // Normal user session still notifies via away_digest.
+        core.on_session_event(
+            &s_user,
+            &mk_ev(
+                &s_user.session_id,
+                Some("%104"),
+                EventKind::TurnComplete,
+                Confidence::Exact,
+                "Stop",
+                Some("NO_TOOL_CALL"),
+                "user session done",
+            ),
+            None,
+            false,
+        )
+        .await;
+        core.flush_away_digest().await;
+        let user_notice = rx.try_recv().expect("normal user TurnComplete must notify");
+        assert_eq!(user_notice.kind, NoticeKind::TurnComplete);
+        assert!(user_notice.body_md.contains("user session done"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

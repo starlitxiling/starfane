@@ -224,10 +224,7 @@ impl PairingService {
             .filter(|s| !s.is_empty())
         {
             Some(explicit) => normalize_and_validate_base_url(explicit)?,
-            None => candidate_urls
-                .first()
-                .cloned()
-                .unwrap_or_else(|| format!("http://127.0.0.1:{}", cfg.web.port)),
+            None => select_default_base_url(&candidate_details, cfg.web.port),
         };
 
         let mut st = self.lock_state();
@@ -940,6 +937,16 @@ fn build_candidate_urls(
     ranked.into_iter().map(|(_, d)| d).collect()
 }
 
+fn select_default_base_url(candidate_details: &[CandidateUrlDetail], port: u16) -> String {
+    candidate_details
+        .iter()
+        .find(|d| d.access_allowed && d.kind != "loopback")
+        .or_else(|| candidate_details.iter().find(|d| d.access_allowed))
+        .or_else(|| candidate_details.first())
+        .map(|d| d.url.clone())
+        .unwrap_or_else(|| format!("http://127.0.0.1:{port}"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1201,5 +1208,33 @@ utun4: flags=8051<UP,POINTOPOINT,RUNNING,MULTICAST> mtu 1500
         assert_eq!(lin_res[0].ip, Ipv4Addr::new(192, 168, 1, 42));
         assert_eq!(lin_res[1].iface, "tailscale0");
         assert_eq!(lin_res[1].ip, Ipv4Addr::new(100, 101, 20, 30));
+    }
+
+    #[test]
+    fn default_base_url_prefers_allowed_non_loopback_candidate() {
+        let candidates = vec![
+            CandidateUrlDetail {
+                url: "http://192.168.1.20:7878".into(),
+                kind: "lan".into(),
+                label: "LAN (en0)".into(),
+                access_allowed: false,
+            },
+            CandidateUrlDetail {
+                url: "http://127.0.0.1:7878".into(),
+                kind: "loopback".into(),
+                label: "本机回环".into(),
+                access_allowed: true,
+            },
+            CandidateUrlDetail {
+                url: "http://100.74.71.91:7878".into(),
+                kind: "tailscale".into(),
+                label: "Tailscale".into(),
+                access_allowed: true,
+            },
+        ];
+        assert_eq!(
+            select_default_base_url(&candidates, 7878),
+            "http://100.74.71.91:7878"
+        );
     }
 }

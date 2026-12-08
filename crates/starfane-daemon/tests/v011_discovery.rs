@@ -176,6 +176,7 @@ async fn real_hook_upgrades_legacy_tmux_session_without_duplicates() {
         env.core
             .handle(DaemonCommand::ListSessions {
                 project: None,
+                host_id: None,
                 include_subagents: false,
                 include_ended: false,
             })
@@ -219,6 +220,7 @@ async fn real_hook_upgrades_legacy_tmux_session_without_duplicates() {
         env.core
             .handle(DaemonCommand::ListSessions {
                 project: None,
+                host_id: None,
                 include_subagents: false,
                 include_ended: false,
             })
@@ -1849,6 +1851,7 @@ async fn v0112_agy_hook_upgrades_working_legacy_pane_without_misfolding_and_sepa
     let all: Vec<SessionRecord> = serde_json::from_value(
         core.handle(DaemonCommand::ListSessions {
             project: None,
+            host_id: None,
             include_subagents: true,
             include_ended: false,
         })
@@ -1899,6 +1902,7 @@ async fn v0112_agy_hook_upgrades_working_legacy_pane_without_misfolding_and_sepa
     let all_with_sub: Vec<SessionRecord> = serde_json::from_value(
         core.handle(DaemonCommand::ListSessions {
             project: None,
+            host_id: None,
             include_subagents: true,
             include_ended: false,
         })

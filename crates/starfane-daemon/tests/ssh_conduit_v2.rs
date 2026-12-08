@@ -1117,16 +1117,21 @@ DIGEST_FILE="{digest_file}"
 printf '%%begin 1000 1 0\n%%end 1000 1 0\n'
 
 # Background trigger forwarder emitting async `%output` / `%pause` lines on demand.
+# Exits cleanly if parent is killed (even via SIGKILL) or after 60s hard cap.
+MAIN_PID=$$
 (
-  while true; do
+  _i=0
+  while [ "$_i" -lt 1200 ]; do
+    kill -0 "$MAIN_PID" 2>/dev/null || exit 0
     if [ -s "$EMIT_FILE" ]; then
-      mv "$EMIT_FILE" "$EMIT_FILE.sending" 2>/dev/null || {{ sleep 0.05; continue; }}
+      mv "$EMIT_FILE" "$EMIT_FILE.sending" 2>/dev/null || {{ sleep 0.05; _i=$((_i + 1)); continue; }}
       cat "$EMIT_FILE.sending"
       rm -f "$EMIT_FILE.sending"
     fi
     sleep 0.05
+    _i=$((_i + 1))
   done
-) &
+) </dev/null &
 EMIT_PID=$!
 trap 'kill -TERM "$EMIT_PID" 2>/dev/null || true; exit 0' INT TERM HUP EXIT
 

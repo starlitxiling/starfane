@@ -21,11 +21,13 @@ use crate::core::metrics::parse_codex_default_effort_toml;
 use crate::core::transcript::{TranscriptIndexCache, TranscriptQuery, TranscriptResponse};
 use crate::core::util::sanitize_line;
 use crate::nodes::{
-    build_compound_discover_script_v3, build_remote_bare_interactive_cmd, encode_base64, fnv1a_64,
-    has_codex_mcp_env_vars_arg, hash_tail, is_ssh_transport_tmux_error, parse_capture_pane_output,
-    parse_remote_file_read_output, parse_spawn_preflight_output, parse_ssh_compound_v3_output,
-    parse_ssh_watch_probe, parse_zellij_sessions_into_panes_and_clients,
-    reconcile_ssh_discovery_inner, resolve_remote_project_arg, stderr_means_zellij_not_found,
+    build_compound_discover_script_v3, build_remote_bare_interactive_cmd,
+    build_remote_session_file_read_script, encode_base64, fnv1a_64, has_codex_mcp_env_vars_arg,
+    hash_tail, is_ssh_transport_tmux_error, parse_capture_pane_output,
+    parse_remote_file_read_output, parse_remote_session_file_read_output,
+    parse_spawn_preflight_output, parse_ssh_compound_v3_output, parse_ssh_watch_probe,
+    parse_zellij_sessions_into_panes_and_clients, reconcile_ssh_discovery_inner,
+    resolve_remote_project_arg, resolve_remote_session_roots, stderr_means_zellij_not_found,
     validate_stage_filename, validate_tmux_pane_id, zellij_suspend_resume_argv, HostCircuitBreaker,
     HostProbeOutcome, NodeProvider, NodeSnapshot, RemoteFileRead, RemoteSessionLookup,
     RemoteSpawnOutcome, RemoteSpawnReq, SshDiscoveryState, SshSpawnedPaneMeta, StagedFileCache,
@@ -35,7 +37,8 @@ use crate::remote_mirror::{RemoteFileStat, RemoteTranscriptMirror};
 use starfane_proto::{
     id, AgentKind, ApiError, Confidence, DaemonEvent, DeliveryLevel, DeliveryReport,
     DeliveryStatus, ErrorCode, GateCheck, GateReport, HostId, HostKind, HostRecord, HostStatus,
-    PaneId, PaneResolution, SessionId, SessionRecord, SessionState,
+    PaneId, PaneResolution, SessionFileReadResponse, SessionFilesResponse, SessionGitDiffResponse,
+    SessionId, SessionRecord, SessionState,
 };
 use starfane_tmux::{
     adaptive_paste_settle_ms, build_snapshot, capture_zellij_backup_sessions,
@@ -47,7 +50,7 @@ use starfane_tmux::{
     PanePreview, RestoreOptions, RestoreReport, SuspendPaneReq, TerminalMux, Tmux,
     TmuxBackupSnapshot, TmuxError, WakePaneReq, ZellijMux, MAX_FULL_CAPTURE_LINES,
 };
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
@@ -1938,6 +1941,7 @@ printf '\n__SF_TR_END__\n'
             live_pane_ids,
             events,
             output_deltas,
+            handoff_statuses: BTreeMap::new(),
         })
     }
 }
@@ -2215,6 +2219,11 @@ printf '\n__SF_PF_AGENT_CFG__\n'
                     extra.push(ov);
                 }
             }
+            starfane_adapters::push_codex_service_tier_arg(
+                req.agent,
+                req.service_tier.as_deref(),
+                &mut extra,
+            );
             let effective_model = req
                 .model
                 .as_deref()
@@ -3657,6 +3666,332 @@ printf '\n__SF_RF_B64_END__\n'
                 .record_success();
 
             parse_remote_file_read_output(&raw_stdout, &out.stderr)
+        })
+    }
+
+    fn session_files<'a>(
+        &'a self,
+        session: &'a SessionRecord,
+        query: Option<&'a str>,
+        grep: Option<&'a str>,
+        regex: bool,
+        path_prefix: Option<&'a str>,
+        limit: usize,
+    ) -> BoxFuture<'a, Result<SessionFilesResponse, ApiError>> {
+        let sid = session.session_id.clone();
+        let host_id = self.host_id.0.clone();
+        let clean_query = crate::core::workspace_files::normalize_file_query(query.unwrap_or(""));
+        let grep_owned = grep.map(str::to_string);
+        let prefix_owned = path_prefix.map(str::to_string);
+        let root_opt = resolve_remote_session_roots(session).into_iter().next();
+        let has_git_root = session
+            .git_root
+            .as_deref()
+            .and_then(crate::core::workspace_files::validate_workspace_root)
+            .is_some();
+        Box::pin(async move {
+            let eff_limit = limit.clamp(1, crate::core::workspace_files::MAX_WORKSPACE_FILES_LIMIT);
+            let clean_grep = match grep_owned.as_deref() {
+                Some(g) => crate::core::workspace_files::validate_grep_pattern(g)?,
+                None => None,
+            };
+            let clean_prefix = match prefix_owned.as_deref() {
+                Some(p) => crate::core::workspace_files::validate_workspace_path_prefix(p)?,
+                None => None,
+            };
+            let Some(root) = root_opt else {
+                return Ok(SessionFilesResponse {
+                    session_id: sid,
+                    host_id,
+                    is_remote: true,
+                    root: None,
+                    query: clean_query,
+                    grep: clean_grep,
+                    total_indexed: 0,
+                    truncated: false,
+                    source: "none".to_string(),
+                    items: Vec::new(),
+                    matches: Vec::new(),
+                });
+            };
+            {
+                let cb = self.circuit.lock().unwrap_or_else(|p| p.into_inner());
+                cb.fast_fail_if_offline(&self.host_id, id::now_ms())?;
+            }
+            let _permit = self
+                .io_sem
+                .clone()
+                .acquire_owned()
+                .await
+                .map_err(|_| ApiError::internal("bridge io semaphore closed"))?;
+
+            if let Some(ref pattern) = clean_grep {
+                let deny_home = !has_git_root && clean_prefix.is_none();
+                let script = crate::core::workspace_files::build_remote_grep_script(
+                    &root,
+                    pattern,
+                    regex,
+                    clean_prefix.as_deref(),
+                    eff_limit,
+                    deny_home,
+                );
+                let out = self
+                    .exec_remote_script(&script, Duration::from_secs(6))
+                    .await
+                    .map_err(|e| {
+                        self.circuit
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .record_failure(id::now_ms(), e.to_string());
+                        ApiError::new(
+                            ErrorCode::Unavailable,
+                            format!("bridge {} session_files grep failed: {e}", self.host_id),
+                        )
+                    })?
+                    .into_utf8_lossy();
+                self.circuit
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .record_success();
+                let (matches, truncated, is_none) =
+                    crate::core::workspace_files::parse_remote_grep_output(&out.stdout, eff_limit)?;
+                return Ok(SessionFilesResponse {
+                    session_id: sid,
+                    host_id,
+                    is_remote: true,
+                    root: if is_none { None } else { Some(root) },
+                    query: String::new(),
+                    grep: Some(pattern.clone()),
+                    total_indexed: matches.len(),
+                    truncated,
+                    source: if is_none {
+                        "none".to_string()
+                    } else {
+                        "remote_grep".to_string()
+                    },
+                    items: Vec::new(),
+                    matches,
+                });
+            }
+
+            let script = crate::core::workspace_files::build_remote_files_script_with_prefix(
+                &root,
+                clean_prefix.as_deref(),
+                crate::core::workspace_files::MAX_INDEXED_PATHS,
+            );
+            let out = self
+                .exec_remote_script(&script, Duration::from_secs(6))
+                .await
+                .map_err(|e| {
+                    self.circuit
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .record_failure(id::now_ms(), e.to_string());
+                    ApiError::new(
+                        ErrorCode::Unavailable,
+                        format!("bridge {} session_files failed: {e}", self.host_id),
+                    )
+                })?;
+            self.circuit
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .record_success();
+            let capped = &out.stdout[..out.stdout.len().min(2 * 1024 * 1024)];
+            let text = String::from_utf8_lossy(capped);
+            let ws = crate::core::workspace_files::parse_remote_files_output(
+                &text,
+                crate::core::workspace_files::MAX_INDEXED_PATHS,
+            );
+            let items = crate::core::workspace_files::rank_workspace_files(
+                &ws.entries,
+                &clean_query,
+                eff_limit,
+            );
+            Ok(SessionFilesResponse {
+                session_id: sid,
+                host_id,
+                is_remote: true,
+                root: Some(root),
+                query: clean_query,
+                grep: None,
+                total_indexed: ws.entries.len(),
+                truncated: ws.truncated,
+                source: ws.source,
+                items,
+                matches: Vec::new(),
+            })
+        })
+    }
+
+    fn read_session_file<'a>(
+        &'a self,
+        session: &'a SessionRecord,
+        path: &'a str,
+        line_start: Option<usize>,
+        line_end: Option<usize>,
+        max_bytes: usize,
+    ) -> BoxFuture<'a, Result<SessionFileReadResponse, ApiError>> {
+        let sid = session.session_id.clone();
+        let host_id = self.host_id.0.clone();
+        let roots = resolve_remote_session_roots(session);
+        let path_owned = path.to_string();
+        Box::pin(async move {
+            let inner_script = build_remote_session_file_read_script(
+                &roots,
+                &path_owned,
+                line_start,
+                line_end,
+                max_bytes,
+            )?;
+            {
+                let cb = self.circuit.lock().unwrap_or_else(|p| p.into_inner());
+                cb.fast_fail_if_offline(&self.host_id, id::now_ms())?;
+            }
+            let _permit = self
+                .io_sem
+                .clone()
+                .acquire_owned()
+                .await
+                .map_err(|_| ApiError::internal("bridge io semaphore closed"))?;
+
+            let script = format!(
+                r#"OUT_TMP=$(mktemp "${{TMPDIR:-/tmp}}/sf-sf-out.XXXXXX") || exit 10
+{{
+{inner_script}
+}} > "$OUT_TMP"
+printf '__SF_RF_B64_BEGIN__\n'
+base64 < "$OUT_TMP" 2>/dev/null || openssl base64 -e < "$OUT_TMP"
+rm -f "$OUT_TMP" 2>/dev/null || true
+printf '\n__SF_RF_B64_END__\n'
+"#,
+                inner_script = inner_script
+            );
+
+            let out = self
+                .exec_remote_script(&script, Duration::from_secs(6))
+                .await
+                .map_err(|e| {
+                    self.circuit
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .record_failure(id::now_ms(), e.to_string());
+                    ApiError::new(
+                        ErrorCode::Unavailable,
+                        format!("bridge {} read_session_file failed: {e}", self.host_id),
+                    )
+                })?
+                .into_utf8_lossy();
+            if !out.success {
+                return Err(ApiError::new(
+                    ErrorCode::Unavailable,
+                    format!(
+                        "bridge {} read_session_file failed (exit {:?}): {}",
+                        self.host_id,
+                        out.code,
+                        out.stderr.trim()
+                    ),
+                ));
+            }
+            let Some((_, after_begin)) = out.stdout.split_once("__SF_RF_B64_BEGIN__") else {
+                return Err(ApiError::internal(
+                    "bridge read_session_file missing begin marker",
+                ));
+            };
+            let Some((b64_body, _)) = after_begin.split_once("__SF_RF_B64_END__") else {
+                return Err(ApiError::internal(
+                    "bridge read_session_file missing end marker",
+                ));
+            };
+            let raw_stdout = decode_base64(b64_body).map_err(|e| {
+                ApiError::internal(format!("bridge read_session_file base64 decode: {e}"))
+            })?;
+            self.circuit
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .record_success();
+
+            parse_remote_session_file_read_output(
+                &raw_stdout,
+                &out.stderr,
+                sid,
+                host_id,
+                &path_owned,
+            )
+        })
+    }
+
+    fn session_git_diff<'a>(
+        &'a self,
+        session: &'a SessionRecord,
+        file: Option<&'a str>,
+        context: usize,
+        stat_only: bool,
+        exclude_secrets: bool,
+    ) -> BoxFuture<'a, Result<SessionGitDiffResponse, ApiError>> {
+        let sid = session.session_id.clone();
+        let host_id = self.host_id.0.clone();
+        let workdir_opt = resolve_remote_session_roots(session).into_iter().next();
+        let file_owned = file.map(str::to_string);
+        Box::pin(async move {
+            let Some(workdir) = workdir_opt else {
+                return Ok(crate::core::git_diff::not_git_repo_response(
+                    sid.as_str(),
+                    &host_id,
+                ));
+            };
+            {
+                let cb = self.circuit.lock().unwrap_or_else(|p| p.into_inner());
+                cb.fast_fail_if_offline(&self.host_id, id::now_ms())?;
+            }
+            let _permit = self
+                .io_sem
+                .clone()
+                .acquire_owned()
+                .await
+                .map_err(|_| ApiError::internal("bridge io semaphore closed"))?;
+
+            let script = crate::core::git_diff::build_remote_git_diff_script(
+                &workdir,
+                file_owned.as_deref(),
+                context,
+                stat_only,
+                exclude_secrets,
+            );
+            let out = self
+                .exec_remote_script(&script, crate::core::git_diff::REMOTE_GIT_TIMEOUT)
+                .await
+                .map_err(|e| {
+                    self.circuit
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .record_failure(id::now_ms(), e.to_string());
+                    ApiError::new(
+                        ErrorCode::Unavailable,
+                        format!("bridge {} git-diff failed: {e}", self.host_id),
+                    )
+                })?;
+            self.circuit
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .record_success();
+
+            let snap_opt = crate::core::git_diff::parse_remote_git_diff_output(
+                &out.stdout,
+                stat_only,
+                exclude_secrets,
+            )?;
+            let Some(snap) = snap_opt else {
+                return Ok(crate::core::git_diff::not_git_repo_response(
+                    sid.as_str(),
+                    &host_id,
+                ));
+            };
+            Ok(crate::core::git_diff::assemble_git_diff_response(
+                sid.as_str().to_string(),
+                host_id,
+                snap,
+                stat_only,
+            ))
         })
     }
 }

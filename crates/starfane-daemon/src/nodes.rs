@@ -28,12 +28,14 @@ use crate::remote_mirror::{
     parse_codex_default_effort_toml, parse_sf_stat_line, RemoteFileStat, RemoteTranscriptMirror,
     MAX_INLINE_DELTA_BYTES,
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use starfane_proto::{
     id, AgentKind, ApiError, Confidence, DaemonEvent, DeliveryLevel, DeliveryReport,
     DeliveryStatus, Effort, ErrorCode, EventDetail, EventId, EventKind, GateCheck, GateReport,
-    HostId, HostKind, HostRecord, HostStatus, NormalizedEvent, PaneId, PaneResolution, SessionId,
+    HandoffId, HandoffStatusEntry, HostId, HostKind, HostRecord, HostStatus, NormalizedEvent,
+    PaneId, PaneResolution, PeerHandoffDeliverRequest, PeerHandoffDeliverResponse,
+    SessionFileReadResponse, SessionFilesResponse, SessionGitDiffResponse, SessionId,
     SessionMetrics, SessionRecord, SessionState, LOCAL_HOST_ID, PROTO_VERSION,
 };
 use starfane_tmux::{
@@ -50,14 +52,14 @@ use starfane_tmux::{
     SuspendPaneReq, TerminalMux, Tmux, TmuxBackupSnapshot, TmuxError, WakePaneReq, ZellijMux,
     MAX_CAPTURE_BYTES, MAX_CAPTURE_LINES, MAX_FULL_CAPTURE_BYTES, MAX_FULL_CAPTURE_LINES,
 };
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::Semaphore;
 
 const SSH_SPLIT_MARKER: &str = "__SF_SSH_PS_SPLIT__";
@@ -419,6 +421,8 @@ pub struct NodeSnapshot {
     pub events: Vec<NormalizedEvent>,
     /// Incremental `DaemonEvent::Output` payloads emitted when remote transcripts or live tails advance.
     pub output_deltas: Vec<DaemonEvent>,
+    /// Active handoff statuses (`handoff_id -> {status, updated_ms}`) synced from a Peer daemon.
+    pub handoff_statuses: BTreeMap<HandoffId, HandoffStatusEntry>,
 }
 
 /// Request payload for spawning an interactive coding-agent session on a remote host.
@@ -430,9 +434,11 @@ pub struct RemoteSpawnReq {
     pub window_name: Option<String>,
     pub model: Option<String>,
     pub effort: Option<Effort>,
+    pub service_tier: Option<String>,
     pub prompt: Option<String>,
     pub known_host_projects: Vec<String>,
     pub create_dir: bool,
+    pub auto_spawned: bool,
 }
 
 /// Result of spawning an interactive coding-agent session on a remote host.
@@ -608,6 +614,75 @@ pub struct RemoteFileRead {
     pub entries: Vec<RemoteDirEntry>,
 }
 
+/// Summary of one persisted Codex turn returned by `codex app-server` (`thread/turns/list`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CodexTurnSummary {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root_turn_id: Option<String>,
+    #[serde(default)]
+    pub user_text: String,
+}
+
+/// Extract normalized turn metadata and user prompt text from one `Turn` JSON object.
+pub(crate) fn extract_codex_turn_summary(val: &Value) -> Option<CodexTurnSummary> {
+    let id = val.get("id")?.as_str()?.trim();
+    if id.is_empty() {
+        return None;
+    }
+    let root_turn_id = val
+        .get("rootTurnId")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let mut user_parts = Vec::new();
+    if let Some(items) = val.get("items").and_then(|v| v.as_array()) {
+        for item in items {
+            if item.get("type").and_then(|v| v.as_str()) != Some("userMessage") {
+                continue;
+            }
+            if let Some(content) = item.get("content").and_then(|v| v.as_array()) {
+                for part in content {
+                    if let Some(txt) = part.get("text").and_then(|v| v.as_str()) {
+                        let t = txt.trim();
+                        if !t.is_empty() {
+                            user_parts.push(t.to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Some(CodexTurnSummary {
+        id: id.to_string(),
+        root_turn_id,
+        user_text: user_parts.join("\n"),
+    })
+}
+
+/// Extract turns and `nextCursor` from one `thread/turns/list` JSON result payload.
+pub(crate) fn extract_codex_turns_from_page(
+    page: &Value,
+) -> (Vec<CodexTurnSummary>, Option<String>) {
+    let turns = page
+        .get("data")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(extract_codex_turn_summary)
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    let next_cursor = page
+        .get("nextCursor")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    (turns, next_cursor)
+}
+
 pub trait NodeProvider: Send + Sync {
     fn host_id(&self) -> &HostId;
     fn kind(&self) -> HostKind;
@@ -705,6 +780,41 @@ pub trait NodeProvider: Send + Sync {
         settle_ms: u64,
     ) -> BoxFuture<'a, Result<DeliveryReport, ApiError>>;
 
+    fn dispatch_interactive_with_attachments<'a>(
+        &'a self,
+        remote_session: Option<&'a SessionId>,
+        local_pane: &'a PaneId,
+        text: &'a str,
+        attachments: &'a [starfane_proto::PasteAttachment],
+        settle_ms: u64,
+    ) -> BoxFuture<'a, Result<DeliveryReport, ApiError>> {
+        let _ = attachments;
+        self.dispatch_interactive(remote_session, local_pane, text, settle_ms)
+    }
+
+    fn fetch_model_catalog(
+        &self,
+    ) -> BoxFuture<'_, Result<crate::core::models::ModelCatalog, ApiError>> {
+        Box::pin(async {
+            Err(ApiError::new(
+                ErrorCode::Unavailable,
+                "remote model catalog unsupported on this node kind",
+            ))
+        })
+    }
+
+    fn fetch_slash_commands(
+        &self,
+        _agent: Option<AgentKind>,
+    ) -> BoxFuture<'_, Result<crate::core::slash::SlashCommandsResponse, ApiError>> {
+        Box::pin(async {
+            Err(ApiError::new(
+                ErrorCode::Unavailable,
+                "remote slash command catalog unsupported on this node kind",
+            ))
+        })
+    }
+
     fn focus_pane<'a>(
         &'a self,
         remote_session: &'a SessionId,
@@ -716,6 +826,18 @@ pub trait NodeProvider: Send + Sync {
         remote_session: &'a SessionId,
         local_pane: &'a PaneId,
     ) -> BoxFuture<'a, Result<serde_json::Value, ApiError>>;
+
+    fn archive_codex_thread<'a>(
+        &'a self,
+        _thread_id: &'a str,
+    ) -> BoxFuture<'a, Result<(), ApiError>> {
+        Box::pin(async {
+            Err(ApiError::new(
+                ErrorCode::Unavailable,
+                "remote codex archive unsupported on this node kind",
+            ))
+        })
+    }
 
     fn suspend_pane<'a>(
         &'a self,
@@ -742,6 +864,31 @@ pub trait NodeProvider: Send + Sync {
         Box::pin(async {
             Err(ApiError::bad_request(
                 "remote host does not support waking suspended sessions",
+            ))
+        })
+    }
+
+    fn codex_list_turns<'a>(
+        &'a self,
+        thread_id: &'a str,
+    ) -> BoxFuture<'a, Result<Vec<CodexTurnSummary>, ApiError>> {
+        let _ = thread_id;
+        Box::pin(async {
+            Err(ApiError::bad_request(
+                "remote host does not support codex turn listing",
+            ))
+        })
+    }
+
+    fn codex_revert_thread<'a>(
+        &'a self,
+        thread_id: &'a str,
+        before_turn_id: &'a str,
+    ) -> BoxFuture<'a, Result<(), ApiError>> {
+        let _ = (thread_id, before_turn_id);
+        Box::pin(async {
+            Err(ApiError::bad_request(
+                "remote host does not support codex thread/revert",
             ))
         })
     }
@@ -796,6 +943,20 @@ pub trait NodeProvider: Send + Sync {
         Box::pin(async move { Ok(crate::core::quota::not_implemented_report(agent, &hid)) })
     }
 
+    fn consume_quota_reset_credit<'a>(
+        &'a self,
+        agent: AgentKind,
+        _credit_id: Option<String>,
+        _idempotency_key: String,
+    ) -> BoxFuture<'a, Result<crate::core::quota::QuotaResetCreditOutcomeResponse, ApiError>> {
+        let _ = agent;
+        Box::pin(async {
+            Err(ApiError::bad_request(
+                "remote host does not support quota reset-credit redemption",
+            ))
+        })
+    }
+
     /// Fail-closed check whether a human client is currently watching `local_pane`
     /// within `inactive_secs`. Returns `true` on error or unknown state.
     fn is_pane_user_watching<'a>(
@@ -834,6 +995,15 @@ pub trait NodeProvider: Send + Sync {
         })
     }
 
+    fn run_shell_cmd<'a>(
+        &'a self,
+        _script: &'a str,
+        _timeout: Duration,
+        _background: bool,
+    ) -> BoxFuture<'a, Result<Option<starfane_tmux::ExecBytesOutput>, ApiError>> {
+        Box::pin(async { Ok(None) })
+    }
+
     fn auto_restore_on_reboot(&self) -> bool {
         false
     }
@@ -857,6 +1027,80 @@ pub trait NodeProvider: Send + Sync {
                 "remote host does not support on-demand file preview",
             ))
         })
+    }
+
+    fn session_files<'a>(
+        &'a self,
+        session: &'a SessionRecord,
+        query: Option<&'a str>,
+        grep: Option<&'a str>,
+        regex: bool,
+        path_prefix: Option<&'a str>,
+        limit: usize,
+    ) -> BoxFuture<'a, Result<SessionFilesResponse, ApiError>> {
+        let _ = (session, query, grep, regex, path_prefix, limit);
+        Box::pin(async {
+            Err(ApiError::new(
+                ErrorCode::Unavailable,
+                "remote host does not support session_files",
+            ))
+        })
+    }
+
+    fn read_session_file<'a>(
+        &'a self,
+        session: &'a SessionRecord,
+        path: &'a str,
+        line_start: Option<usize>,
+        line_end: Option<usize>,
+        max_bytes: usize,
+    ) -> BoxFuture<'a, Result<SessionFileReadResponse, ApiError>> {
+        let _ = (session, path, line_start, line_end, max_bytes);
+        Box::pin(async {
+            Err(ApiError::new(
+                ErrorCode::Unavailable,
+                "remote host does not support read_session_file",
+            ))
+        })
+    }
+
+    fn session_git_diff<'a>(
+        &'a self,
+        session: &'a SessionRecord,
+        file: Option<&'a str>,
+        context: usize,
+        stat_only: bool,
+        exclude_secrets: bool,
+    ) -> BoxFuture<'a, Result<SessionGitDiffResponse, ApiError>> {
+        let _ = (session, file, context, stat_only, exclude_secrets);
+        Box::pin(async {
+            Err(ApiError::new(
+                ErrorCode::Unavailable,
+                "remote host does not support session_git_diff",
+            ))
+        })
+    }
+
+    fn deliver_handoff<'a>(
+        &'a self,
+        req: &'a PeerHandoffDeliverRequest,
+    ) -> BoxFuture<'a, Result<PeerHandoffDeliverResponse, ApiError>> {
+        let _ = req;
+        Box::pin(async {
+            Err(ApiError::new(
+                ErrorCode::Unavailable,
+                "remote host does not support peer handoff deposit",
+            ))
+        })
+    }
+}
+
+/// Strip `<host_id>:` prefix from a host-qualified session ID before sending outbound to that host.
+pub(crate) fn unqualify_host_session(host_id: &HostId, sid: &SessionId) -> SessionId {
+    let prefix = format!("{}:", host_id.as_str());
+    match sid.as_str().strip_prefix(&prefix) {
+        Some(rest) if !rest.is_empty() => SessionId::new(rest),
+        _ => sid.clone(),
     }
 }
 
@@ -2147,7 +2391,9 @@ fn apply_ssh_pane_tail_watch(
         );
     }
 
-    if entry.last_hash != h {
+    let active_busy = !agent.is_shell() && starfane_tmux::detect_tail_active_busy(agent, tail);
+
+    if entry.last_hash != h || active_busy {
         entry.last_hash = h;
         entry.stable_ticks = 0;
         if matches!(
@@ -4485,7 +4731,162 @@ fi"#,
     }
 }
 
+const CODEX_APP_SERVER_RPC_PY: &str = r#"import json, select, subprocess, sys, time
+
+cbin = sys.argv[1]
+req = json.loads(sys.argv[2])
+p = subprocess.Popen(
+    [cbin, 'app-server', '--stdio'],
+    stdin=subprocess.PIPE,
+    stdout=subprocess.PIPE,
+    stderr=subprocess.PIPE,
+    text=True,
+    bufsize=1,
+)
+dl = time.time() + 15.0
+
+def emit(obj):
+    print('__SF_CODEX_RPC_JSON__' + json.dumps(obj, ensure_ascii=False))
+
+def rpc(rid, method, params):
+    msg = {'jsonrpc': '2.0', 'id': rid, 'method': method, 'params': params}
+    p.stdin.write(json.dumps(msg) + '\n')
+    p.stdin.flush()
+    while time.time() < dl:
+        rem = max(0.02, min(0.2, dl - time.time()))
+        r, _, _ = select.select([p.stdout], [], [], rem)
+        if not r:
+            if p.poll() is not None:
+                break
+            continue
+        ln = p.stdout.readline()
+        if not ln:
+            break
+        s = ln.strip()
+        if not s:
+            continue
+        try:
+            obj = json.loads(s)
+        except Exception:
+            continue
+        if obj.get('id') == rid:
+            if 'error' in obj:
+                err = obj['error']
+                em = err.get('message') if isinstance(err, dict) else str(err)
+                raise RuntimeError(f"{method}: {em}")
+            return obj.get('result') or {}
+    raise RuntimeError(f"{method}: timed out or process exited")
+
+try:
+    rpc(1, 'initialize', {'clientInfo': {'name': 'starfane', 'version': '0.1.0'}, 'capabilities': None})
+    op = req.get('op')
+    tid = req.get('threadId')
+    if op == 'list_turns':
+        turns = []
+        cursor = None
+        rid = 2
+        for _ in range(25):
+            res = rpc(rid, 'thread/turns/list', {
+                'threadId': tid,
+                'cursor': cursor,
+                'limit': 100,
+                'sortDirection': 'asc',
+                'itemsView': 'summary',
+            })
+            rid += 1
+            turns.extend(res.get('data') or [])
+            nxt = res.get('nextCursor')
+            if not nxt or nxt == cursor:
+                break
+            cursor = nxt
+        emit({'ok': True, 'turns': turns})
+    elif op == 'revert':
+        rpc(2, 'thread/resume', {'threadId': tid})
+        res = rpc(3, 'thread/revert', {'threadId': tid, 'beforeTurnId': req.get('beforeTurnId')})
+        emit({'ok': True, 'result': res})
+    else:
+        raise RuntimeError(f"unknown op: {op}")
+except Exception as e:
+    emit({'ok': False, 'error': str(e)})
+finally:
+    try:
+        p.terminate()
+        p.communicate(timeout=2)
+    except Exception:
+        try:
+            p.kill()
+            p.communicate()
+        except Exception:
+            pass
+"#;
+
 impl SshMuxNodeProvider {
+    /// Run a structured request against remote `codex app-server --stdio` over the interactive conduit.
+    async fn run_codex_app_server_rpc(&self, payload: &Value) -> Result<Value, ApiError> {
+        let raw_bin = self.agent_bin(AgentKind::Codex).trim();
+        let bin = if raw_bin.is_empty() { "codex" } else { raw_bin };
+        let bin_q = shell_single_quote(bin);
+        let payload_json = serde_json::to_string(payload)
+            .map_err(|e| ApiError::internal(format!("serialize codex rpc payload: {e}")))?;
+        let payload_q = shell_single_quote(&payload_json);
+        let script = format!(
+            r##"{bootstrap}_bin={bin_q}
+if [ ! -x "$_bin" ] && ! command -v "$_bin" >/dev/null 2>&1; then
+  echo 'codex binary not found' >&2
+  exit 127
+fi
+if ! command -v python3 >/dev/null 2>&1; then
+  echo 'python3 required for remote codex app-server RPC' >&2
+  exit 127
+fi
+python3 - "$_bin" {payload_q} <<'__SFCODEX_PY_EOF__'
+{py}__SFCODEX_PY_EOF__
+"##,
+            bootstrap = REMOTE_PATH_BOOTSTRAP,
+            bin_q = bin_q,
+            payload_q = payload_q,
+            py = CODEX_APP_SERVER_RPC_PY,
+        );
+        let out = self
+            .conduit_pool
+            .exec_bytes(
+                ConduitLane::Interactive,
+                &script,
+                None,
+                Duration::from_secs(20),
+            )
+            .await
+            .map_err(|e| ApiError::new(ErrorCode::Unavailable, format!("ssh codex rpc: {e}")))?
+            .into_utf8_lossy();
+        let json_line = out
+            .stdout
+            .lines()
+            .rev()
+            .find_map(|ln| ln.trim().strip_prefix("__SF_CODEX_RPC_JSON__"));
+        let Some(raw) = json_line else {
+            let err = out.stderr.trim();
+            return Err(ApiError::new(
+                ErrorCode::Unavailable,
+                if err.is_empty() {
+                    format!("ssh codex rpc returned no JSON (exit {:?})", out.code)
+                } else {
+                    format!("ssh codex rpc failed: {err}")
+                },
+            ));
+        };
+        let parsed: Value = serde_json::from_str(raw)
+            .map_err(|e| ApiError::internal(format!("parse remote codex rpc JSON: {e}")))?;
+        if parsed.get("ok").and_then(|v| v.as_bool()) == Some(true) {
+            Ok(parsed)
+        } else {
+            let err_msg = parsed
+                .get("error")
+                .and_then(|v| v.as_str())
+                .unwrap_or("codex app-server RPC failed");
+            Err(ApiError::bad_request(err_msg.to_string()))
+        }
+    }
+
     /// Build the targeted ~18ms single-RTT script for `sync_dirty_panes`:
     /// captures ONLY the specified dirty panes' metadata + 20-line tails + optional inline `<= 64 KiB`
     /// hot transcript deltas (skipping full `ps`/`sqlite3`/`lsof`).
@@ -5490,6 +5891,7 @@ printf 'POST_META:%s\n__SF_POST__\n%s\n__SF_POST_END__\n' "$POST_META" "$POST"
             live_pane_ids,
             events,
             output_deltas,
+            handoff_statuses: BTreeMap::new(),
         })
     }
 
@@ -5826,6 +6228,7 @@ fi
                 live_pane_ids: HashSet::new(),
                 events: Vec::new(),
                 output_deltas: Vec::new(),
+                handoff_statuses: BTreeMap::new(),
             });
         }
 
@@ -6260,6 +6663,7 @@ fi
             live_pane_ids,
             events,
             output_deltas,
+            handoff_statuses: BTreeMap::new(),
         })
     }
 }
@@ -6583,6 +6987,21 @@ struct SshTmuxControlWatcher {
     discovery: Arc<Mutex<SshDiscoveryState>>,
 }
 
+async fn shutdown_control_watch_child(
+    mut child: tokio::process::Child,
+    stdin: Option<tokio::process::ChildStdin>,
+) {
+    drop(stdin);
+    if tokio::time::timeout(Duration::from_millis(120), child.wait())
+        .await
+        .is_ok()
+    {
+        return;
+    }
+    let _ = child.kill().await;
+    let _ = tokio::time::timeout(Duration::from_millis(200), child.wait()).await;
+}
+
 impl SshTmuxControlWatcher {
     fn pane_is_interesting(&self, pane: &PaneId) -> bool {
         if self.include_shell_panes {
@@ -6724,7 +7143,7 @@ impl SshTmuxControlWatcher {
             };
             tokio::select! {
                 _ = tx.closed() => {
-                    let _ = child.kill().await;
+                    shutdown_control_watch_child(child, Some(stdin)).await;
                     return handshake_done;
                 }
                 _ = debounce_fut => {
@@ -6733,13 +7152,13 @@ impl SshTmuxControlWatcher {
                         pending_full_sync = false;
                         pending_dirty.clear();
                         if tx.send(HostPushSignal::FullSync).is_err() {
-                            let _ = child.kill().await;
+                            shutdown_control_watch_child(child, Some(stdin)).await;
                             return handshake_done;
                         }
                     } else if !pending_dirty.is_empty() {
                         let dirty: Vec<PaneId> = pending_dirty.drain().collect();
                         if tx.send(HostPushSignal::DirtyPanes(dirty)).is_err() {
-                            let _ = child.kill().await;
+                            shutdown_control_watch_child(child, Some(stdin)).await;
                             return handshake_done;
                         }
                     }
@@ -6892,8 +7311,7 @@ impl SshTmuxControlWatcher {
             }
         }
 
-        let _ = child.kill().await;
-        let _ = tokio::time::timeout(Duration::from_millis(200), child.wait()).await;
+        shutdown_control_watch_child(child, Some(stdin)).await;
         if handshake_done {
             log::debug!(
                 "ssh {} tmux -C control stream ended; will reconnect",
@@ -7134,7 +7552,7 @@ pub(crate) fn build_remote_bare_interactive_cmd(
             }
             if let Some(e) = effort {
                 argv.push("--effort".into());
-                argv.push(e.as_str().into());
+                argv.push(e.for_agent(AgentKind::Claude).into());
             }
             if let Some(n) = name {
                 argv.push("-n".into());
@@ -7148,12 +7566,7 @@ pub(crate) fn build_remote_bare_interactive_cmd(
                 argv.push(m.into());
             }
             if let Some(e) = effort {
-                let mapped = match e {
-                    Effort::Low => "low",
-                    Effort::Medium => "medium",
-                    Effort::High => "high",
-                    Effort::Xhigh | Effort::Max => "xhigh",
-                };
+                let mapped = e.for_agent(AgentKind::Codex);
                 argv.push("-c".into());
                 argv.push(format!("model_reasoning_effort=\"{mapped}\""));
             }
@@ -7170,7 +7583,7 @@ pub(crate) fn build_remote_bare_interactive_cmd(
             if let Some(e) = effort {
                 if !fixed {
                     argv.push("--effort".into());
-                    argv.push(e.as_str().into());
+                    argv.push(e.for_agent(AgentKind::Agy).into());
                 }
             }
             argv.extend(effective_extra);
@@ -7530,6 +7943,51 @@ impl NodeProvider for SshMuxNodeProvider {
         self.ownership
     }
 
+    fn run_shell_cmd<'a>(
+        &'a self,
+        script: &'a str,
+        timeout: Duration,
+        background: bool,
+    ) -> BoxFuture<'a, Result<Option<starfane_tmux::ExecBytesOutput>, ApiError>> {
+        Box::pin(async move {
+            {
+                let cb = self.circuit.lock().unwrap_or_else(|p| p.into_inner());
+                cb.fast_fail_if_offline(&self.host_id, id::now_ms())?;
+            }
+            let _permit = self
+                .io_sem
+                .clone()
+                .acquire_owned()
+                .await
+                .map_err(|_| ApiError::internal("ssh semaphore closed"))?;
+            let lane = if background {
+                ConduitLane::Background
+            } else {
+                ConduitLane::Interactive
+            };
+            let out = self
+                .exec_conduit_idempotent(lane, script, None, timeout)
+                .await
+                .map_err(|e| {
+                    if is_ssh_transport_tmux_error(&e) {
+                        self.circuit
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .record_failure(id::now_ms(), e.to_string());
+                    }
+                    ApiError::new(
+                        ErrorCode::Unavailable,
+                        format!("ssh {} shell failed: {e}", self.host_id),
+                    )
+                })?;
+            self.circuit
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .record_success();
+            Ok(Some(out))
+        })
+    }
+
     fn sync_with_claimed<'a>(
         &'a self,
         display_name: &'a str,
@@ -7768,6 +8226,11 @@ impl NodeProvider for SshMuxNodeProvider {
                     extra.push(ov);
                 }
             }
+            starfane_adapters::push_codex_service_tier_arg(
+                req.agent,
+                req.service_tier.as_deref(),
+                &mut extra,
+            );
 
             let effective_model = req
                 .model
@@ -9071,6 +9534,102 @@ printf '%s\n' "$META"
         })
     }
 
+    fn archive_codex_thread<'a>(
+        &'a self,
+        thread_id: &'a str,
+    ) -> BoxFuture<'a, Result<(), ApiError>> {
+        let tid = thread_id.trim().to_string();
+        Box::pin(async move {
+            if !crate::Core::is_valid_codex_archive_id(&tid) {
+                return Err(ApiError::bad_request("invalid codex thread_id for archive"));
+            }
+            let raw_bin = self.agent_bin(AgentKind::Codex).trim();
+            let bin = if raw_bin.is_empty() { "codex" } else { raw_bin };
+            let bin_q = shell_single_quote(bin);
+            let tid_q = shell_single_quote(&tid);
+            let script = format!(
+                "{bootstrap}command -v {bin_q} >/dev/null 2>&1 || [ -x {bin_q} ] || {{ echo 'codex binary not found' >&2; exit 127; }}\nexec {bin_q} archive {tid_q}\n",
+                bootstrap = REMOTE_PATH_BOOTSTRAP,
+            );
+            let out = self
+                .conduit_pool
+                .exec_bytes(
+                    ConduitLane::Interactive,
+                    &script,
+                    None,
+                    Duration::from_secs(8),
+                )
+                .await
+                .map_err(|e| {
+                    ApiError::new(ErrorCode::Unavailable, format!("ssh codex archive: {e}"))
+                })?
+                .into_utf8_lossy();
+            if !out.success {
+                let stderr = out.stderr.trim();
+                return Err(ApiError::new(
+                    ErrorCode::Unavailable,
+                    format!(
+                        "ssh codex archive {tid} failed (exit {:?}): {stderr}",
+                        out.code
+                    ),
+                ));
+            }
+            Ok(())
+        })
+    }
+
+    fn codex_list_turns<'a>(
+        &'a self,
+        thread_id: &'a str,
+    ) -> BoxFuture<'a, Result<Vec<CodexTurnSummary>, ApiError>> {
+        let tid = thread_id.trim().to_string();
+        Box::pin(async move {
+            if !crate::Core::is_valid_codex_archive_id(&tid) {
+                return Err(ApiError::bad_request("invalid codex thread_id"));
+            }
+            let payload = serde_json::json!({
+                "op": "list_turns",
+                "threadId": tid,
+            });
+            let resp = self.run_codex_app_server_rpc(&payload).await?;
+            let turns = resp
+                .get("turns")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(extract_codex_turn_summary)
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+            Ok(turns)
+        })
+    }
+
+    fn codex_revert_thread<'a>(
+        &'a self,
+        thread_id: &'a str,
+        before_turn_id: &'a str,
+    ) -> BoxFuture<'a, Result<(), ApiError>> {
+        let tid = thread_id.trim().to_string();
+        let btid = before_turn_id.trim().to_string();
+        Box::pin(async move {
+            if !crate::Core::is_valid_codex_archive_id(&tid)
+                || !crate::Core::is_valid_codex_archive_id(&btid)
+            {
+                return Err(ApiError::bad_request(
+                    "invalid codex thread_id or before_turn_id",
+                ));
+            }
+            let payload = serde_json::json!({
+                "op": "revert",
+                "threadId": tid,
+                "beforeTurnId": btid,
+            });
+            self.run_codex_app_server_rpc(&payload).await?;
+            Ok(())
+        })
+    }
+
     fn suspend_pane<'a>(
         &'a self,
         _remote_session: &'a SessionId,
@@ -9502,17 +10061,22 @@ printf 'STATUS:OK\n'
         Box::pin(async move {
             use crate::core::quota::{
                 error_report, extract_delimited_section, finalize_agy_usage_output,
-                not_configured_report, not_implemented_report, AGY_PRINT_TIMEOUT_ARG,
+                finalize_codex_quota_output, not_configured_report, not_implemented_report,
+                AGY_PRINT_TIMEOUT_ARG, CODEX_QUOTA_RPC_REQUESTS,
             };
 
             let host = self.host_id.as_str();
-            if agent != AgentKind::Agy {
+            if !matches!(agent, AgentKind::Agy | AgentKind::Codex) {
                 return Ok(not_implemented_report(agent, host));
             }
+            let err_source = match agent {
+                AgentKind::Codex => "ssh_codex_app_server",
+                _ => "ssh_agy_cli",
+            };
             {
                 let cb = self.circuit.lock().unwrap_or_else(|p| p.into_inner());
                 if let Err(err) = cb.fast_fail_if_offline(&self.host_id, id::now_ms()) {
-                    return Ok(error_report(agent, host, "ssh_agy_cli", err.message, None));
+                    return Ok(error_report(agent, host, err_source, err.message, None));
                 }
             }
 
@@ -9523,6 +10087,190 @@ printf 'STATUS:OK\n'
                 .acquire_owned()
                 .await
                 .map_err(|_| ApiError::internal("ssh semaphore closed"))?;
+
+            if agent == AgentKind::Codex {
+                let raw_bin = self.agent_bin(AgentKind::Codex).trim();
+                let bin = if raw_bin.is_empty() { "codex" } else { raw_bin };
+                let bin_q = shell_single_quote(bin);
+                let rpc_q = shell_single_quote(CODEX_QUOTA_RPC_REQUESTS);
+                let rpc_py = serde_json::to_string(CODEX_QUOTA_RPC_REQUESTS).unwrap_or_default();
+                let script = format!(
+                    concat!(
+                        "_sfq=$(mktemp -d \"${{TMPDIR:-/tmp}}/sfq.XXXXXX\") || exit 1\n",
+                        "trap 'rm -rf \"$_sfq\"' EXIT INT TERM\n",
+                        "cat <<'__SFQ_EOF__' > \"$_sfq/run.sh\"\n",
+                        "set +e\n",
+                        "{bootstrap}",
+                        "_bin=\"${{_SFQ_BIN:-codex}}\"\n",
+                        "if [ ! -x \"$_bin\" ] && ! command -v \"$_bin\" >/dev/null 2>&1; then\n",
+                        "  printf '__SF_QUOTA_NOT_FOUND__\\n%s\\n' \"$_bin\"\n",
+                        "  exit 0\n",
+                        "fi\n",
+                        "if command -v python3 >/dev/null 2>&1; then\n",
+                        "  python3 - \"$_bin\" \"$_SFQ_DIR\" <<'__SFPY_EOF__'\n",
+                        "import json, os, select, subprocess, sys, time\n",
+                        "cbin, d = sys.argv[1], sys.argv[2]\n",
+                        "req = {rpc_py}\n",
+                        "p = subprocess.Popen([cbin, 'app-server', '--stdio'], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, bufsize=1)\n",
+                        "p.stdin.write(req)\n",
+                        "p.stdin.flush()\n",
+                        "seen, lines, usage_dl = set(), [], None\n",
+                        "dl = time.time() + 11.0\n",
+                        "while time.time() < dl and not (2 in seen and 3 in seen and 4 in seen):\n",
+                        "    if usage_dl is not None and time.time() >= usage_dl:\n",
+                        "        break\n",
+                        "    r, _, _ = select.select([p.stdout], [], [], 0.15)\n",
+                        "    if not r:\n",
+                        "        if p.poll() is not None:\n",
+                        "            break\n",
+                        "        continue\n",
+                        "    ln = p.stdout.readline()\n",
+                        "    if not ln:\n",
+                        "        break\n",
+                        "    st = ln.strip()\n",
+                        "    if st:\n",
+                        "        lines.append(st)\n",
+                        "        try:\n",
+                        "            o = json.loads(st)\n",
+                        "            if 'id' in o:\n",
+                        "                seen.add(o['id'])\n",
+                        "                if o['id'] == 1 and 'error' in o:\n",
+                        "                    break\n",
+                        "                if 2 in seen and 3 in seen and usage_dl is None:\n",
+                        "                    usage_dl = time.time() + 0.6\n",
+                        "        except Exception:\n",
+                        "            pass\n",
+                        "try:\n",
+                        "    p.terminate()\n",
+                        "    _, err = p.communicate(timeout=2)\n",
+                        "except Exception:\n",
+                        "    p.kill()\n",
+                        "    _, err = p.communicate()\n",
+                        "open(os.path.join(d, 'c.out'), 'w').write('\\n'.join(lines))\n",
+                        "open(os.path.join(d, 'c.err'), 'w').write(err or '')\n",
+                        "open(os.path.join(d, 'c.rc'), 'w').write(str(p.returncode if p.returncode is not None else 0))\n",
+                        "if time.time() >= dl and 3 not in seen:\n",
+                        "    print('__SF_QUOTA_TIMEOUT__')\n",
+                        "__SFPY_EOF__\n",
+                        "else\n",
+                        "  (printf '%s' {rpc_q}; sleep 4) | \"$_bin\" app-server --stdio >\"$_SFQ_DIR/c.out\" 2>\"$_SFQ_DIR/c.err\"\n",
+                        "  printf '%s' \"$?\" >\"$_SFQ_DIR/c.rc\"\n",
+                        "fi\n",
+                        "printf '__SF_QUOTA_EXIT_BEGIN__\\n'\n",
+                        "cat \"$_SFQ_DIR/c.rc\" 2>/dev/null || true\n",
+                        "printf '\\n__SF_QUOTA_EXIT_END__\\n__SF_QUOTA_CODEX_BEGIN__\\n'\n",
+                        "cat \"$_SFQ_DIR/c.out\" 2>/dev/null || true\n",
+                        "printf '\\n__SF_QUOTA_CODEX_END__\\n__SF_QUOTA_STDERR_BEGIN__\\n'\n",
+                        "cat \"$_SFQ_DIR/c.err\" 2>/dev/null || true\n",
+                        "printf '\\n__SF_QUOTA_STDERR_END__\\n'\n",
+                        "__SFQ_EOF__\n",
+                        "export _SFQ_DIR=\"$_sfq\"\n",
+                        "export _SFQ_BIN={bin_q}\n",
+                        "if command -v zsh >/dev/null 2>&1; then\n",
+                        "  zsh -lic 'sh \"$_SFQ_DIR/run.sh\"' </dev/null 2>/dev/null\n",
+                        "elif command -v bash >/dev/null 2>&1; then\n",
+                        "  bash -lc 'sh \"$_SFQ_DIR/run.sh\"' </dev/null 2>/dev/null\n",
+                        "else\n",
+                        "  sh \"$_sfq/run.sh\" </dev/null\n",
+                        "fi\n",
+                    ),
+                    bootstrap = REMOTE_PATH_BOOTSTRAP,
+                    rpc_py = rpc_py,
+                    rpc_q = rpc_q,
+                    bin_q = bin_q,
+                );
+
+                let transport = self.transport.clone();
+                let raw_res = tokio::task::spawn_blocking(move || {
+                    transport.run_shell_bytes(&script, None, Duration::from_secs(20))
+                })
+                .await
+                .map_err(|e| ApiError::internal(format!("ssh codex quota join: {e}")))?;
+                let elapsed_ms = started.elapsed().as_millis() as u64;
+                let out = match raw_res {
+                    Ok(o) => o.into_utf8_lossy(),
+                    Err(e) => {
+                        let msg = format!("ssh {host} codex 额度查询失败：{e}");
+                        self.circuit
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .record_failure(id::now_ms(), msg.clone());
+                        return Ok(error_report(
+                            agent,
+                            host,
+                            "ssh_codex_app_server",
+                            msg,
+                            Some(elapsed_ms),
+                        ));
+                    }
+                };
+                if out.code == Some(255) {
+                    let msg = format!(
+                        "ssh {host} codex 额度查询连接中断（exit 255）：{}",
+                        out.stderr.trim()
+                    );
+                    self.circuit
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .record_failure(id::now_ms(), msg.clone());
+                    return Ok(error_report(
+                        agent,
+                        host,
+                        "ssh_codex_app_server",
+                        msg,
+                        Some(elapsed_ms),
+                    ));
+                }
+                self.circuit
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .record_success();
+
+                if out.stdout.contains("__SF_QUOTA_NOT_FOUND__") {
+                    return Ok(not_configured_report(
+                        agent,
+                        host,
+                        "ssh_codex_app_server",
+                        format!("远程主机 {host} 未找到 codex 可执行文件（{bin}）"),
+                        Some(elapsed_ms),
+                    ));
+                }
+                if out.stdout.contains("__SF_QUOTA_TIMEOUT__") {
+                    return Ok(error_report(
+                        agent,
+                        host,
+                        "ssh_codex_app_server",
+                        format!("远程主机 {host} 查询 `codex app-server` 额度超时（>11s）"),
+                        Some(elapsed_ms),
+                    ));
+                }
+                let codex_stdout = extract_delimited_section(
+                    &out.stdout,
+                    "__SF_QUOTA_CODEX_BEGIN__",
+                    "__SF_QUOTA_CODEX_END__",
+                )
+                .unwrap_or(&out.stdout);
+                let codex_stderr = extract_delimited_section(
+                    &out.stdout,
+                    "__SF_QUOTA_STDERR_BEGIN__",
+                    "__SF_QUOTA_STDERR_END__",
+                )
+                .unwrap_or("");
+                let codex_exit = extract_delimited_section(
+                    &out.stdout,
+                    "__SF_QUOTA_EXIT_BEGIN__",
+                    "__SF_QUOTA_EXIT_END__",
+                )
+                .and_then(|s| s.trim().parse::<i32>().ok());
+                return Ok(finalize_codex_quota_output(
+                    codex_stdout,
+                    codex_stderr,
+                    codex_exit,
+                    host,
+                    "ssh_codex_app_server",
+                    elapsed_ms,
+                ));
+            }
 
             let raw_bin = self.agent_bin(AgentKind::Agy).trim();
             let bin = if raw_bin.is_empty() { "agy" } else { raw_bin };
@@ -9761,6 +10509,214 @@ printf 'STATUS:OK\n'
             );
             rep.source = "ssh_agy_cli".to_string();
             Ok(rep)
+        })
+    }
+
+    fn consume_quota_reset_credit<'a>(
+        &'a self,
+        agent: AgentKind,
+        credit_id: Option<String>,
+        idempotency_key: String,
+    ) -> BoxFuture<'a, Result<crate::core::quota::QuotaResetCreditOutcomeResponse, ApiError>> {
+        Box::pin(async move {
+            use crate::core::quota::{
+                build_codex_consume_rpc_step1, extract_delimited_section,
+                finalize_codex_reset_credit_output, CODEX_CONSUME_FOLLOWUP_RPC_REQUESTS,
+            };
+
+            if agent != AgentKind::Codex {
+                return Err(ApiError::bad_request(
+                    "quota reset credits are only supported for codex",
+                ));
+            }
+            let host = self.host_id.as_str();
+            {
+                let cb = self.circuit.lock().unwrap_or_else(|p| p.into_inner());
+                cb.fast_fail_if_offline(&self.host_id, id::now_ms())?;
+            }
+
+            let started = Instant::now();
+            let _permit = self
+                .io_sem
+                .clone()
+                .acquire_owned()
+                .await
+                .map_err(|_| ApiError::internal("ssh semaphore closed"))?;
+
+            let raw_bin = self.agent_bin(AgentKind::Codex).trim();
+            let bin = if raw_bin.is_empty() { "codex" } else { raw_bin };
+            let bin_q = shell_single_quote(bin);
+            let step1 = build_codex_consume_rpc_step1(credit_id.as_deref(), &idempotency_key);
+            let step1_py = serde_json::to_string(&step1).unwrap_or_default();
+            let step2_py =
+                serde_json::to_string(CODEX_CONSUME_FOLLOWUP_RPC_REQUESTS).unwrap_or_default();
+            let script = format!(
+                concat!(
+                    "_sfq=$(mktemp -d \"${{TMPDIR:-/tmp}}/sfrc.XXXXXX\") || exit 1\n",
+                    "trap 'rm -rf \"$_sfq\"' EXIT INT TERM\n",
+                    "cat <<'__SFQ_EOF__' > \"$_sfq/run.sh\"\n",
+                    "set +e\n",
+                    "{bootstrap}",
+                    "_bin=\"${{_SFQ_BIN:-codex}}\"\n",
+                    "if [ ! -x \"$_bin\" ] && ! command -v \"$_bin\" >/dev/null 2>&1; then\n",
+                    "  printf '__SF_QUOTA_NOT_FOUND__\\n%s\\n' \"$_bin\"\n",
+                    "  exit 0\n",
+                    "fi\n",
+                    "if ! command -v python3 >/dev/null 2>&1; then\n",
+                    "  printf '__SF_NO_PY__\\n'\n",
+                    "  exit 0\n",
+                    "fi\n",
+                    "python3 - \"$_bin\" \"$_SFQ_DIR\" <<'__SFPY_EOF__'\n",
+                    "import json, os, select, subprocess, sys, time\n",
+                    "cbin, d = sys.argv[1], sys.argv[2]\n",
+                    "step1 = {step1_py}\n",
+                    "step2 = {step2_py}\n",
+                    "p = subprocess.Popen([cbin, 'app-server', '--stdio'], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, bufsize=1)\n",
+                    "p.stdin.write(step1)\n",
+                    "p.stdin.flush()\n",
+                    "seen, lines, post_dl, sent2 = set(), [], None, False\n",
+                    "dl = time.time() + 14.0\n",
+                    "while time.time() < dl:\n",
+                    "    if post_dl is not None and time.time() >= post_dl:\n",
+                    "        break\n",
+                    "    r, _, _ = select.select([p.stdout], [], [], 0.15)\n",
+                    "    if not r:\n",
+                    "        if p.poll() is not None:\n",
+                    "            break\n",
+                    "        continue\n",
+                    "    ln = p.stdout.readline()\n",
+                    "    if not ln:\n",
+                    "        break\n",
+                    "    st = ln.strip()\n",
+                    "    if st:\n",
+                    "        lines.append(st)\n",
+                    "        try:\n",
+                    "            o = json.loads(st)\n",
+                    "            oid = o.get('id')\n",
+                    "            if oid is not None:\n",
+                    "                seen.add(oid)\n",
+                    "                if oid == 1 and 'error' in o:\n",
+                    "                    break\n",
+                    "                if oid == 2:\n",
+                    "                    if 'error' in o:\n",
+                    "                        break\n",
+                    "                    if not sent2:\n",
+                    "                        sent2 = True\n",
+                    "                        p.stdin.write(step2)\n",
+                    "                        p.stdin.flush()\n",
+                    "                        post_dl = time.time() + 3.5\n",
+                    "                if 2 in seen and 3 in seen and 4 in seen and 5 in seen:\n",
+                    "                    break\n",
+                    "                if 2 in seen and 3 in seen and 4 in seen:\n",
+                    "                    post_dl = min(post_dl or (time.time() + 0.5), time.time() + 0.5)\n",
+                    "        except Exception:\n",
+                    "            pass\n",
+                    "try:\n",
+                    "    p.terminate()\n",
+                    "    _, err = p.communicate(timeout=2)\n",
+                    "except Exception:\n",
+                    "    p.kill()\n",
+                    "    _, err = p.communicate()\n",
+                    "open(os.path.join(d, 'c.out'), 'w').write('\\n'.join(lines))\n",
+                    "open(os.path.join(d, 'c.err'), 'w').write(err or '')\n",
+                    "open(os.path.join(d, 'c.rc'), 'w').write(str(p.returncode if p.returncode is not None else 0))\n",
+                    "__SFPY_EOF__\n",
+                    "printf '__SF_QUOTA_EXIT_BEGIN__\\n'\n",
+                    "cat \"$_SFQ_DIR/c.rc\" 2>/dev/null || true\n",
+                    "printf '\\n__SF_QUOTA_EXIT_END__\\n__SF_QUOTA_CODEX_BEGIN__\\n'\n",
+                    "cat \"$_SFQ_DIR/c.out\" 2>/dev/null || true\n",
+                    "printf '\\n__SF_QUOTA_CODEX_END__\\n__SF_QUOTA_STDERR_BEGIN__\\n'\n",
+                    "cat \"$_SFQ_DIR/c.err\" 2>/dev/null || true\n",
+                    "printf '\\n__SF_QUOTA_STDERR_END__\\n'\n",
+                    "__SFQ_EOF__\n",
+                    "export _SFQ_DIR=\"$_sfq\"\n",
+                    "export _SFQ_BIN={bin_q}\n",
+                    "if command -v zsh >/dev/null 2>&1; then\n",
+                    "  zsh -lic 'sh \"$_SFQ_DIR/run.sh\"' </dev/null 2>/dev/null\n",
+                    "elif command -v bash >/dev/null 2>&1; then\n",
+                    "  bash -lc 'sh \"$_SFQ_DIR/run.sh\"' </dev/null 2>/dev/null\n",
+                    "else\n",
+                    "  sh \"$_sfq/run.sh\" </dev/null\n",
+                    "fi\n",
+                ),
+                bootstrap = REMOTE_PATH_BOOTSTRAP,
+                step1_py = step1_py,
+                step2_py = step2_py,
+                bin_q = bin_q,
+            );
+
+            // NON-idempotent SSH execution: never auto-retry a reset-credit consume command.
+            let transport = self.transport.clone();
+            let raw_res = tokio::task::spawn_blocking(move || {
+                transport.run_shell_bytes(&script, None, Duration::from_secs(20))
+            })
+            .await
+            .map_err(|e| ApiError::internal(format!("ssh codex reset-credit join: {e}")))?;
+            let elapsed_ms = started.elapsed().as_millis() as u64;
+            let out = raw_res
+                .map_err(|e| {
+                    ApiError::new(
+                        ErrorCode::Unavailable,
+                        format!("ssh {host} 使用 codex 重置券失败：{e}"),
+                    )
+                })?
+                .into_utf8_lossy();
+            if out.code == Some(255) {
+                let msg = format!(
+                    "ssh {host} 使用 codex 重置券连接中断（exit 255）：{}",
+                    out.stderr.trim()
+                );
+                self.circuit
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .record_failure(id::now_ms(), msg.clone());
+                return Err(ApiError::new(ErrorCode::Unavailable, msg));
+            }
+            self.circuit
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .record_success();
+
+            if out.stdout.contains("__SF_QUOTA_NOT_FOUND__") {
+                return Err(ApiError::bad_request(format!(
+                    "远程主机 {host} 未找到 codex 可执行文件（{bin}）"
+                )));
+            }
+            if out.stdout.contains("__SF_NO_PY__") {
+                return Err(ApiError::bad_request(format!(
+                    "远程主机 {host} 缺少 python3，无法通过 stdio app-server 使用重置券"
+                )));
+            }
+            let codex_stdout = extract_delimited_section(
+                &out.stdout,
+                "__SF_QUOTA_CODEX_BEGIN__",
+                "__SF_QUOTA_CODEX_END__",
+            )
+            .unwrap_or(&out.stdout);
+            let codex_stderr = extract_delimited_section(
+                &out.stdout,
+                "__SF_QUOTA_STDERR_BEGIN__",
+                "__SF_QUOTA_STDERR_END__",
+            )
+            .unwrap_or(&out.stderr);
+            let codex_exit = extract_delimited_section(
+                &out.stdout,
+                "__SF_QUOTA_EXIT_BEGIN__",
+                "__SF_QUOTA_EXIT_END__",
+            )
+            .and_then(|s| s.trim().parse::<i32>().ok())
+            .or(out.code);
+
+            finalize_codex_reset_credit_output(
+                codex_stdout,
+                codex_stderr,
+                codex_exit,
+                host,
+                "ssh_codex_app_server",
+                credit_id.as_deref(),
+                &idempotency_key,
+                elapsed_ms,
+            )
         })
     }
 
@@ -10167,9 +11123,670 @@ printf 'STATUS:OK\n'
             parse_remote_file_read_output(&out.stdout, &out.stderr)
         })
     }
+
+    fn session_files<'a>(
+        &'a self,
+        session: &'a SessionRecord,
+        query: Option<&'a str>,
+        grep: Option<&'a str>,
+        regex: bool,
+        path_prefix: Option<&'a str>,
+        limit: usize,
+    ) -> BoxFuture<'a, Result<SessionFilesResponse, ApiError>> {
+        let sid = session.session_id.clone();
+        let host_id = self.host_id.0.clone();
+        let clean_query = crate::core::workspace_files::normalize_file_query(query.unwrap_or(""));
+        let grep_owned = grep.map(str::to_string);
+        let prefix_owned = path_prefix.map(str::to_string);
+        let root_opt = resolve_remote_session_roots(session).into_iter().next();
+        let has_git_root = session
+            .git_root
+            .as_deref()
+            .and_then(crate::core::workspace_files::validate_workspace_root)
+            .is_some();
+        Box::pin(async move {
+            let eff_limit = limit.clamp(1, crate::core::workspace_files::MAX_WORKSPACE_FILES_LIMIT);
+            let clean_grep = match grep_owned.as_deref() {
+                Some(g) => crate::core::workspace_files::validate_grep_pattern(g)?,
+                None => None,
+            };
+            let clean_prefix = match prefix_owned.as_deref() {
+                Some(p) => crate::core::workspace_files::validate_workspace_path_prefix(p)?,
+                None => None,
+            };
+            let Some(root) = root_opt else {
+                return Ok(SessionFilesResponse {
+                    session_id: sid,
+                    host_id,
+                    is_remote: true,
+                    root: None,
+                    query: clean_query,
+                    grep: clean_grep,
+                    total_indexed: 0,
+                    truncated: false,
+                    source: "none".to_string(),
+                    items: Vec::new(),
+                    matches: Vec::new(),
+                });
+            };
+            {
+                let cb = self.circuit.lock().unwrap_or_else(|p| p.into_inner());
+                cb.fast_fail_if_offline(&self.host_id, id::now_ms())?;
+            }
+            let _permit = self
+                .io_sem
+                .clone()
+                .acquire_owned()
+                .await
+                .map_err(|_| ApiError::internal("ssh semaphore closed"))?;
+
+            if let Some(ref pattern) = clean_grep {
+                let deny_home = !has_git_root && clean_prefix.is_none();
+                let script = crate::core::workspace_files::build_remote_grep_script(
+                    &root,
+                    pattern,
+                    regex,
+                    clean_prefix.as_deref(),
+                    eff_limit,
+                    deny_home,
+                );
+                let out = self
+                    .exec_conduit_idempotent(
+                        ConduitLane::Interactive,
+                        &script,
+                        None,
+                        Duration::from_secs(6),
+                    )
+                    .await
+                    .map_err(|e| {
+                        self.circuit
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .record_failure(id::now_ms(), e.to_string());
+                        ApiError::new(
+                            ErrorCode::Unavailable,
+                            format!("ssh {} session_files grep failed: {e}", self.host_id),
+                        )
+                    })?
+                    .into_utf8_lossy();
+                self.circuit
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .record_success();
+                let (matches, truncated, is_none) =
+                    crate::core::workspace_files::parse_remote_grep_output(&out.stdout, eff_limit)?;
+                return Ok(SessionFilesResponse {
+                    session_id: sid,
+                    host_id,
+                    is_remote: true,
+                    root: if is_none { None } else { Some(root) },
+                    query: String::new(),
+                    grep: Some(pattern.clone()),
+                    total_indexed: matches.len(),
+                    truncated,
+                    source: if is_none {
+                        "none".to_string()
+                    } else {
+                        "remote_grep".to_string()
+                    },
+                    items: Vec::new(),
+                    matches,
+                });
+            }
+
+            let script = crate::core::workspace_files::build_remote_files_script_with_prefix(
+                &root,
+                clean_prefix.as_deref(),
+                crate::core::workspace_files::MAX_INDEXED_PATHS,
+            );
+            let out = self
+                .exec_conduit_idempotent(
+                    ConduitLane::Interactive,
+                    &script,
+                    None,
+                    Duration::from_secs(6),
+                )
+                .await
+                .map_err(|e| {
+                    self.circuit
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .record_failure(id::now_ms(), e.to_string());
+                    ApiError::new(
+                        ErrorCode::Unavailable,
+                        format!("ssh {} session_files failed: {e}", self.host_id),
+                    )
+                })?;
+            self.circuit
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .record_success();
+            let capped = &out.stdout[..out.stdout.len().min(2 * 1024 * 1024)];
+            let text = String::from_utf8_lossy(capped);
+            let ws = crate::core::workspace_files::parse_remote_files_output(
+                &text,
+                crate::core::workspace_files::MAX_INDEXED_PATHS,
+            );
+            let items = crate::core::workspace_files::rank_workspace_files(
+                &ws.entries,
+                &clean_query,
+                eff_limit,
+            );
+            Ok(SessionFilesResponse {
+                session_id: sid,
+                host_id,
+                is_remote: true,
+                root: Some(root),
+                query: clean_query,
+                grep: None,
+                total_indexed: ws.entries.len(),
+                truncated: ws.truncated,
+                source: ws.source,
+                items,
+                matches: Vec::new(),
+            })
+        })
+    }
+
+    fn read_session_file<'a>(
+        &'a self,
+        session: &'a SessionRecord,
+        path: &'a str,
+        line_start: Option<usize>,
+        line_end: Option<usize>,
+        max_bytes: usize,
+    ) -> BoxFuture<'a, Result<SessionFileReadResponse, ApiError>> {
+        let sid = session.session_id.clone();
+        let host_id = self.host_id.0.clone();
+        let roots = resolve_remote_session_roots(session);
+        let path_owned = path.to_string();
+        Box::pin(async move {
+            let script = build_remote_session_file_read_script(
+                &roots,
+                &path_owned,
+                line_start,
+                line_end,
+                max_bytes,
+            )?;
+            {
+                let cb = self.circuit.lock().unwrap_or_else(|p| p.into_inner());
+                cb.fast_fail_if_offline(&self.host_id, id::now_ms())?;
+            }
+            let _permit = self
+                .io_sem
+                .clone()
+                .acquire_owned()
+                .await
+                .map_err(|_| ApiError::internal("ssh semaphore closed"))?;
+
+            let out = self
+                .exec_conduit_idempotent(
+                    ConduitLane::Interactive,
+                    &script,
+                    None,
+                    Duration::from_secs(6),
+                )
+                .await
+                .map_err(|e| {
+                    self.circuit
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .record_failure(id::now_ms(), e.to_string());
+                    ApiError::new(
+                        ErrorCode::Unavailable,
+                        format!("ssh {} read_session_file failed: {e}", self.host_id),
+                    )
+                })?;
+            self.circuit
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .record_success();
+
+            parse_remote_session_file_read_output(
+                &out.stdout,
+                &out.stderr,
+                sid,
+                host_id,
+                &path_owned,
+            )
+        })
+    }
+
+    fn session_git_diff<'a>(
+        &'a self,
+        session: &'a SessionRecord,
+        file: Option<&'a str>,
+        context: usize,
+        stat_only: bool,
+        exclude_secrets: bool,
+    ) -> BoxFuture<'a, Result<SessionGitDiffResponse, ApiError>> {
+        let sid = session.session_id.clone();
+        let host_id = self.host_id.0.clone();
+        let workdir_opt = resolve_remote_session_roots(session).into_iter().next();
+        let file_owned = file.map(str::to_string);
+        Box::pin(async move {
+            let Some(workdir) = workdir_opt else {
+                return Ok(crate::core::git_diff::not_git_repo_response(
+                    sid.as_str(),
+                    &host_id,
+                ));
+            };
+            {
+                let cb = self.circuit.lock().unwrap_or_else(|p| p.into_inner());
+                cb.fast_fail_if_offline(&self.host_id, id::now_ms())?;
+            }
+            let _permit = self
+                .io_sem
+                .clone()
+                .acquire_owned()
+                .await
+                .map_err(|_| ApiError::internal("ssh semaphore closed"))?;
+
+            let script = crate::core::git_diff::build_remote_git_diff_script(
+                &workdir,
+                file_owned.as_deref(),
+                context,
+                stat_only,
+                exclude_secrets,
+            );
+            let out = self
+                .exec_conduit_idempotent(
+                    ConduitLane::Interactive,
+                    &script,
+                    None,
+                    crate::core::git_diff::REMOTE_GIT_TIMEOUT,
+                )
+                .await
+                .map_err(|e| {
+                    self.circuit
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .record_failure(id::now_ms(), e.to_string());
+                    ApiError::new(
+                        ErrorCode::Unavailable,
+                        format!("ssh {} git-diff failed: {e}", self.host_id),
+                    )
+                })?;
+            self.circuit
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .record_success();
+
+            let snap_opt = crate::core::git_diff::parse_remote_git_diff_output(
+                &out.stdout,
+                stat_only,
+                exclude_secrets,
+            )?;
+            let Some(snap) = snap_opt else {
+                return Ok(crate::core::git_diff::not_git_repo_response(
+                    sid.as_str(),
+                    &host_id,
+                ));
+            };
+            Ok(crate::core::git_diff::assemble_git_diff_response(
+                sid.as_str().to_string(),
+                host_id,
+                snap,
+                stat_only,
+            ))
+        })
+    }
 }
 
-pub(crate) const REMOTE_FILE_READ_PY: &str = r#"import json, os, sys
+pub(crate) fn resolve_remote_session_roots(session: &SessionRecord) -> Vec<String> {
+    let hid = session.effective_host_id();
+    let mut roots = Vec::new();
+    for raw_opt in [session.git_root.as_deref(), session.cwd.as_deref()] {
+        let Some(raw) = raw_opt.map(str::trim).filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let stripped = crate::core::strip_host_colon_prefix(raw, hid);
+        if let Some(valid) = crate::core::workspace_files::validate_workspace_root(stripped) {
+            if !roots.iter().any(|r| r == &valid) {
+                roots.push(valid);
+            }
+        }
+    }
+    roots
+}
+
+pub(crate) const REMOTE_SESSION_FILE_READ_SH: &str = r#"emit_err() {
+  _c="$1"
+  _m=$(printf '%s' "$2" | tr '\r\n"' '   ' | sed 's/\\/\\\\/g')
+  printf '{"ok":false,"code":"%s","msg":"%s"}\n' "$_c" "$_m"
+  exit 0
+}
+is_sensitive() {
+  _low=$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]' | tr '\\' '/')
+  case "/$_low/" in
+    */.ssh/*|*/.gnupg/*|*/.aws/*|*/.kube/*|*/.docker/*|*/.netrc/*|*/.npmrc/*|*/.git-credentials/*|*/.config/starfane/*|*/.local/share/starfane/*|*/web.token/*|*/starfane.toml/*)
+      return 0 ;;
+  esac
+  return 1
+}
+canon_dir() {
+  [ -n "$1" ] || return 1
+  (cd -P -- "$1" 2>/dev/null && pwd -P)
+}
+within_root() {
+  _p="$1"
+  _r="${2%/}"
+  [ -n "$_r" ] && [ "$_r" != "/" ] || return 1
+  [ "$_p" = "$_r" ] && return 0
+  case "$_p" in
+    "$_r"/*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+R1=$(canon_dir "$1") || emit_err gate_rejected "invalid workspace root"
+[ "$R1" = "/" ] && emit_err gate_rejected "refusing root directory"
+R2=""
+if [ -n "$2" ]; then
+  R2=$(canon_dir "$2") || R2=""
+  [ "$R2" = "/" ] && R2=""
+fi
+TARGET="$3"
+LSTART="$4"
+LEND="$5"
+MAXB="$6"
+[ -n "$TARGET" ] || emit_err bad_request "path is empty"
+case "$TARGET" in
+  "~"*) emit_err gate_rejected "tilde expansion is not allowed" ;;
+esac
+if is_sensitive "$TARGET"; then
+  emit_err gate_rejected "access to sensitive credential or config path is denied"
+fi
+case "$TARGET" in
+  /*) CAND="$TARGET" ;;
+  *)
+    CAND="$R1/$TARGET"
+    if [ ! -e "$CAND" ] && [ ! -L "$CAND" ] && [ -n "$R2" ]; then
+      if [ -e "$R2/$TARGET" ] || [ -L "$R2/$TARGET" ]; then
+        CAND="$R2/$TARGET"
+      fi
+    fi
+    ;;
+esac
+if is_sensitive "$CAND"; then
+  emit_err gate_rejected "access to sensitive credential or config path is denied"
+fi
+if [ ! -e "$CAND" ] && [ ! -L "$CAND" ]; then
+  emit_err not_found "session file not found: $TARGET"
+fi
+if [ -L "$CAND" ] && [ ! -e "$CAND" ]; then
+  emit_err not_found "session file not found: $TARGET"
+fi
+if command -v readlink >/dev/null 2>&1 && CANON=$(readlink -f -- "$CAND" 2>/dev/null) && [ -n "$CANON" ]; then
+  :
+elif command -v realpath >/dev/null 2>&1 && CANON=$(realpath -- "$CAND" 2>/dev/null) && [ -n "$CANON" ]; then
+  :
+else
+  if [ -L "$CAND" ]; then
+    emit_err gate_rejected "symlink resolution unavailable on remote host"
+  fi
+  _d=$(dirname -- "$CAND")
+  _b=$(basename -- "$CAND")
+  _cd=$(canon_dir "$_d") || emit_err gate_rejected "cannot resolve parent directory"
+  CANON="$_cd/$_b"
+fi
+if ! within_root "$CANON" "$R1" && { [ -z "$R2" ] || ! within_root "$CANON" "$R2"; }; then
+  emit_err gate_rejected "path $CANON is outside session workspace root"
+fi
+if is_sensitive "$CANON"; then
+  emit_err gate_rejected "access to sensitive credential or config path is denied"
+fi
+if [ -L "$CANON" ]; then
+  emit_err gate_rejected "refusing symlink after canonicalization"
+fi
+if [ -d "$CANON" ]; then
+  emit_err bad_request "path is a directory; use session_files to list files"
+fi
+if [ ! -f "$CANON" ]; then
+  emit_err bad_request "refusing special file (FIFO, socket, or device node)"
+fi
+TOTAL_BYTES=$(wc -c < "$CANON" 2>/dev/null | tr -d ' ')
+[ -n "$TOTAL_BYTES" ] || TOTAL_BYTES=0
+if [ "$TOTAL_BYTES" -eq 0 ] 2>/dev/null; then
+  _ec=$(printf '%s' "$CANON" | sed 's/\\/\\\\/g; s/"/\\"/g')
+  _end=$((LSTART - 1))
+  printf '{"ok":true,"canon":"%s","line_start":%s,"line_end":%s,"total_lines":0,"total_bytes":0,"truncated":false,"len":0}\n' "$_ec" "$LSTART" "$_end"
+  exit 0
+fi
+_raw8k=$(head -c 8192 "$CANON" 2>/dev/null | wc -c | tr -d ' ')
+_tr8k=$(head -c 8192 "$CANON" 2>/dev/null | tr -d '\000' | wc -c | tr -d ' ')
+if [ "$_raw8k" != "$_tr8k" ]; then
+  emit_err bad_request "cannot read binary file containing NUL bytes"
+fi
+SLICE_TMP=$(mktemp "${TMPDIR:-/tmp}/sf-slice.XXXXXX") || emit_err internal "mktemp failed"
+META_TMP=$(mktemp "${TMPDIR:-/tmp}/sf-meta.XXXXXX") || { rm -f "$SLICE_TMP"; emit_err internal "mktemp failed"; }
+head -c 16777216 "$CANON" | LC_ALL=C awk -v ls="$LSTART" -v le="$LEND" -v maxb="$MAXB" -v out="$SLICE_TMP" -v mf="$META_TMP" '
+BEGIN {
+  kept = 0; trunc = 0; last_ln = ls - 1; total_ln = 0; hit_cap = 0;
+}
+{
+  total_ln = NR;
+  if (NR >= ls && (le == 0 || NR <= le)) {
+    if (hit_cap) {
+      trunc = 1;
+    } else {
+      line = $0 "\n";
+      llen = length(line);
+      if (kept + llen <= maxb) {
+        printf "%s", line > out;
+        kept += llen;
+        last_ln = NR;
+      } else {
+        rem = maxb - kept;
+        if (rem > 0) {
+          printf "%s", substr(line, 1, rem) > out;
+          kept += rem;
+          last_ln = NR;
+        }
+        hit_cap = 1;
+        trunc = 1;
+      }
+    }
+  }
+}
+END {
+  close(out);
+  printf "%d %d %d\n", last_ln, total_ln, trunc > mf;
+  close(mf);
+}
+'
+if [ ! -f "$META_TMP" ]; then
+  rm -f "$SLICE_TMP" "$META_TMP"
+  emit_err internal "awk slice failed"
+fi
+read -r LAST_LN TOTAL_LN TRUNC < "$META_TMP"
+rm -f "$META_TMP"
+_sraw=$(wc -c < "$SLICE_TMP" 2>/dev/null | tr -d ' ')
+_str=$(tr -d '\000' < "$SLICE_TMP" 2>/dev/null | wc -c | tr -d ' ')
+if [ "$_sraw" != "$_str" ]; then
+  rm -f "$SLICE_TMP"
+  emit_err bad_request "cannot read binary file containing NUL bytes"
+fi
+if [ "$TOTAL_BYTES" -gt 16777216 ] 2>/dev/null; then
+  if [ "$TOTAL_LN" -lt "$LSTART" ] 2>/dev/null; then
+    rm -f "$SLICE_TMP"
+    emit_err bad_request "line_start exceeds 16 MiB scan limit"
+  fi
+  TOTAL_JSON="null"
+else
+  TOTAL_JSON="$TOTAL_LN"
+fi
+if [ "$TRUNC" = "1" ]; then TRUNC_JSON="true"; else TRUNC_JSON="false"; fi
+_ec=$(printf '%s' "$CANON" | sed 's/\\/\\\\/g; s/"/\\"/g')
+printf '{"ok":true,"canon":"%s","line_start":%s,"line_end":%s,"total_lines":%s,"total_bytes":%s,"truncated":%s,"len":%s}\n' \
+  "$_ec" "$LSTART" "$LAST_LN" "$TOTAL_JSON" "$TOTAL_BYTES" "$TRUNC_JSON" "$_sraw"
+cat "$SLICE_TMP"
+rm -f "$SLICE_TMP"
+"#;
+
+pub(crate) fn build_remote_session_file_read_script(
+    roots: &[String],
+    raw_path: &str,
+    line_start: Option<usize>,
+    line_end: Option<usize>,
+    max_bytes: usize,
+) -> Result<String, ApiError> {
+    let (clean_path, frag_s, frag_e) =
+        crate::core::local_files::parse_session_file_path_and_fragment(raw_path)?;
+    if crate::core::local_files::is_sensitive_rel_str(&clean_path)
+        || crate::core::local_files::is_sensitive_path(Path::new(&clean_path))
+    {
+        return Err(ApiError::new(
+            ErrorCode::GateRejected,
+            "access to sensitive credential or config path is denied",
+        ));
+    }
+    let eff_start = line_start.or(frag_s).unwrap_or(1).max(1);
+    let eff_end = line_end.or(frag_e);
+    if let Some(le) = eff_end {
+        if le < eff_start {
+            return Err(ApiError::bad_request("line_end must be >= line_start"));
+        }
+    }
+    let Some(r1) = roots.first().map(String::as_str) else {
+        return Err(ApiError::new(
+            ErrorCode::GateRejected,
+            "session has no valid remote workspace root (git_root/cwd)",
+        ));
+    };
+    let r2 = roots.get(1).map(String::as_str).unwrap_or("");
+    let eff_max_bytes = max_bytes.clamp(1, crate::core::local_files::MAX_SESSION_FILE_READ_BYTES);
+    let req_json = serde_json::json!({
+        "strict_workspace": true,
+        "path": clean_path,
+        "roots": roots,
+        "line_start": eff_start,
+        "line_end": eff_end,
+        "max_bytes": eff_max_bytes,
+        "max_scan_bytes": crate::core::local_files::MAX_SESSION_FILE_SCAN_BYTES,
+    });
+    let req_q = shell_single_quote(&serde_json::to_string(&req_json).unwrap_or_default());
+    let py_q = shell_single_quote(REMOTE_FILE_READ_PY);
+    let r1_q = shell_single_quote(r1);
+    let r2_q = shell_single_quote(r2);
+    let path_q = shell_single_quote(&clean_path);
+    let end_num = eff_end.unwrap_or(0);
+    Ok(format!(
+        concat!(
+            "{bootstrap}\n",
+            "if command -v python3 >/dev/null 2>&1; then\n",
+            "  printf '%s' {req_q} | python3 -c {py_q}\n",
+            "elif command -v python >/dev/null 2>&1; then\n",
+            "  printf '%s' {req_q} | python -c {py_q}\n",
+            "else\n",
+            "  sh -s -- {r1_q} {r2_q} {path_q} {eff_start} {end_num} {eff_max_bytes} <<'__SF_SH_FALLBACK__'\n",
+            "{sh_fallback}",
+            "__SF_SH_FALLBACK__\n",
+            "fi\n",
+        ),
+        bootstrap = REMOTE_PATH_BOOTSTRAP,
+        req_q = req_q,
+        py_q = py_q,
+        r1_q = r1_q,
+        r2_q = r2_q,
+        path_q = path_q,
+        eff_start = eff_start,
+        end_num = end_num,
+        eff_max_bytes = eff_max_bytes,
+        sh_fallback = REMOTE_SESSION_FILE_READ_SH,
+    ))
+}
+
+pub(crate) fn parse_remote_session_file_read_output(
+    stdout: &[u8],
+    stderr: &str,
+    session_id: SessionId,
+    host_id: String,
+    req_path: &str,
+) -> Result<SessionFileReadResponse, ApiError> {
+    let Some(nl_pos) = stdout.iter().position(|&b| b == b'\n') else {
+        let preview = if stderr.trim().is_empty() {
+            String::from_utf8_lossy(stdout).trim().to_string()
+        } else {
+            stderr.trim().to_string()
+        };
+        return Err(ApiError::internal(format!(
+            "malformed remote session file response: {preview}"
+        )));
+    };
+    let hdr_bytes = &stdout[..nl_pos];
+    let body_bytes = &stdout[nl_pos + 1..];
+    let hdr: serde_json::Value = serde_json::from_slice(hdr_bytes)
+        .map_err(|e| ApiError::internal(format!("invalid remote file header JSON: {e}")))?;
+    if hdr.get("ok").and_then(|v| v.as_bool()) != Some(true) {
+        let code = hdr
+            .get("code")
+            .and_then(|v| v.as_str())
+            .unwrap_or("internal");
+        let msg = hdr
+            .get("msg")
+            .and_then(|v| v.as_str())
+            .unwrap_or("remote session file error")
+            .to_string();
+        return Err(match code {
+            "not_found" => ApiError::not_found(msg),
+            "gate_rejected" => ApiError::new(ErrorCode::GateRejected, msg),
+            "bad_request" => ApiError::bad_request(msg),
+            "unavailable" => ApiError::new(ErrorCode::Unavailable, msg),
+            _ => ApiError::internal(msg),
+        });
+    }
+
+    let canonical_path = hdr
+        .get("canon")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let line_start = hdr.get("line_start").and_then(|v| v.as_u64()).unwrap_or(1) as usize;
+    let line_end = hdr.get("line_end").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+    let total_lines = hdr
+        .get("total_lines")
+        .and_then(|v| v.as_u64())
+        .map(|n| n as usize);
+    let total_bytes = hdr.get("total_bytes").and_then(|v| v.as_u64());
+    let truncated = hdr
+        .get("truncated")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let declared_len = hdr
+        .get("len")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(body_bytes.len() as u64)
+        .min(body_bytes.len() as u64) as usize;
+    let slice = &body_bytes[..declared_len];
+    if slice.contains(&0) {
+        return Err(ApiError::bad_request(
+            "cannot read binary file containing NUL bytes",
+        ));
+    }
+    let content = match std::str::from_utf8(slice) {
+        Ok(s) => s.to_string(),
+        Err(e) if truncated && e.error_len().is_none() => {
+            std::str::from_utf8(&slice[..e.valid_up_to()])
+                .map_err(|_| ApiError::bad_request("file is not valid UTF-8 text"))?
+                .to_string()
+        }
+        Err(_) => return Err(ApiError::bad_request("file is not valid UTF-8 text")),
+    };
+    Ok(SessionFileReadResponse {
+        session_id,
+        host_id,
+        path: req_path.to_string(),
+        canonical_path,
+        line_start,
+        line_end,
+        total_lines,
+        total_bytes,
+        truncated,
+        content,
+    })
+}
+
+pub(crate) const REMOTE_FILE_READ_PY: &str = r#"import json, os, stat, sys
 raw_in = sys.stdin.buffer.read()
 req = json.loads(raw_in.decode("utf-8"))
 target = req.get("path", "")
@@ -10177,10 +11794,229 @@ extra_roots = req.get("roots") or []
 offset = max(0, int(req.get("offset") or 0))
 max_bytes = max(0, int(req.get("max_bytes") or 0))
 list_dir = bool(req.get("list_dir"))
+strict_workspace = bool(req.get("strict_workspace"))
+line_start = req.get("line_start")
+line_end = req.get("line_end")
+max_scan_bytes = max(1, int(req.get("max_scan_bytes") or (16 * 1024 * 1024)))
+
+SENSITIVE_COMPONENTS = {
+    ".ssh", ".gnupg", ".aws", ".kube", ".docker",
+    ".netrc", ".npmrc", ".git-credentials", "web.token", "starfane.toml",
+}
+SENSITIVE_SEQUENCES = (
+    (".config", "starfane"),
+    (".local", "share", "starfane"),
+)
 
 def emit_err(code, msg):
     hdr = json.dumps({"ok": False, "code": code, "msg": msg}, ensure_ascii=True)
     sys.stdout.buffer.write((hdr + "\n").encode("utf-8"))
+    sys.exit(0)
+
+def is_sensitive_path(p):
+    segs = [s.lower() for s in p.replace("\\", "/").split("/") if s and s != "."]
+    if any(s in SENSITIVE_COMPONENTS for s in segs):
+        return True
+    for seq in SENSITIVE_SEQUENCES:
+        n = len(seq)
+        for i in range(max(0, len(segs) - n + 1)):
+            if tuple(segs[i:i+n]) == seq:
+                return True
+    return False
+
+def within(p, root):
+    if not root or root == "/":
+        return False
+    r = root.rstrip("/")
+    return p == r or p.startswith(r + "/")
+
+if strict_workspace:
+    if not target or "\x00" in target or any(ord(c) < 32 for c in target):
+        emit_err("bad_request", "invalid session file path")
+    if target.startswith("~"):
+        emit_err("gate_rejected", "tilde expansion is not allowed")
+    if is_sensitive_path(target):
+        emit_err("gate_rejected", "access to sensitive credential or config path is denied")
+    strict_roots = []
+    for cand in list(extra_roots):
+        if cand:
+            try:
+                rc = os.path.realpath(cand)
+                if rc != "/" and os.path.isdir(rc) and rc not in strict_roots:
+                    strict_roots.append(rc)
+            except Exception:
+                pass
+    if not strict_roots:
+        emit_err("gate_rejected", "session has no valid workspace root")
+    if target.startswith("/"):
+        cand_path = target
+    else:
+        cand_path = os.path.join(strict_roots[0], target)
+        if not os.path.lexists(cand_path) and len(strict_roots) > 1:
+            alt_path = os.path.join(strict_roots[1], target)
+            if os.path.lexists(alt_path):
+                cand_path = alt_path
+    if is_sensitive_path(cand_path):
+        emit_err("gate_rejected", "access to sensitive credential or config path is denied")
+    if not os.path.exists(cand_path):
+        emit_err("not_found", f"session file not found: {target}")
+    try:
+        canon = os.path.realpath(cand_path)
+    except Exception as e:
+        emit_err("bad_request", f"realpath failed: {e}")
+    if not any(within(canon, r) for r in strict_roots):
+        emit_err("gate_rejected", f"path {canon} is outside session workspace root")
+    if is_sensitive_path(canon):
+        emit_err("gate_rejected", "access to sensitive credential or config path is denied")
+    try:
+        lmeta = os.lstat(canon)
+    except FileNotFoundError:
+        emit_err("not_found", f"session file not found: {target}")
+    except PermissionError:
+        emit_err("gate_rejected", f"permission denied: {canon}")
+    except Exception as e:
+        emit_err("internal", f"stat {canon}: {e}")
+    if stat.S_ISLNK(lmeta.st_mode):
+        emit_err("gate_rejected", "refusing symlink after canonicalization")
+    if stat.S_ISDIR(lmeta.st_mode):
+        emit_err("bad_request", "path is a directory; use session_files to list files")
+    if not stat.S_ISREG(lmeta.st_mode):
+        emit_err("bad_request", "refusing special file (FIFO, socket, or device node)")
+
+    eff_start = max(1, int(line_start or 1))
+    eff_end = int(line_end) if line_end is not None else None
+    if eff_end is not None and eff_end < eff_start:
+        emit_err("bad_request", "line_end must be >= line_start")
+    eff_max_bytes = max(1, min(131072, int(max_bytes or 131072)))
+
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(canon, flags)
+    except PermissionError:
+        emit_err("gate_rejected", f"permission denied: {canon}")
+    except FileNotFoundError:
+        emit_err("not_found", f"session file not found: {target}")
+    except Exception as e:
+        emit_err("gate_rejected", f"open {canon}: {e}")
+
+    try:
+        fmeta = os.fstat(fd)
+        if not stat.S_ISREG(fmeta.st_mode):
+            emit_err("bad_request", "refusing special file (FIFO, socket, or device node)")
+        if (fmeta.st_dev, fmeta.st_ino) != (lmeta.st_dev, lmeta.st_ino):
+            emit_err("gate_rejected", "file changed concurrently during open")
+        st_size = int(fmeta.st_size)
+        if st_size == 0:
+            hdr = json.dumps({
+                "ok": True, "canon": canon, "line_start": eff_start,
+                "line_end": eff_start - 1, "total_lines": 0, "total_bytes": 0,
+                "truncated": False, "len": 0,
+            }, ensure_ascii=True)
+            sys.stdout.buffer.write((hdr + "\n").encode("utf-8"))
+            sys.exit(0)
+
+        scanned = 0
+        cur_line = 1
+        prev_nl = False
+        saw_any = False
+        buf = bytearray()
+        hit_cap = False
+        hit_scan = False
+        more_in_range = False
+        last_ln = None
+
+        while True:
+            rem_scan = max_scan_bytes - scanned
+            if rem_scan <= 0:
+                hit_scan = True
+                break
+            chunk = os.read(fd, min(65536, rem_scan))
+            if not chunk:
+                break
+            if b"\x00" in chunk:
+                emit_err("bad_request", "cannot read binary file containing NUL bytes")
+            scanned += len(chunk)
+            pos = 0
+            clen = len(chunk)
+            while pos < clen:
+                saw_any = True
+                if prev_nl:
+                    cur_line += 1
+                    prev_nl = False
+                nl = chunk.find(b"\n", pos)
+                if nl != -1:
+                    seg_end = nl + 1
+                    prev_nl = True
+                else:
+                    seg_end = clen
+                if cur_line >= eff_start and (eff_end is None or cur_line <= eff_end):
+                    if hit_cap:
+                        more_in_range = True
+                    else:
+                        last_ln = cur_line
+                        seg = chunk[pos:seg_end]
+                        rem_b = (eff_max_bytes + 4) - len(buf)
+                        if rem_b > 0:
+                            buf.extend(seg[:rem_b])
+                        if len(seg) > rem_b or len(buf) > eff_max_bytes:
+                            hit_cap = True
+                            more_in_range = True
+                pos = seg_end
+            if eff_end is not None and (cur_line > eff_end or (cur_line == eff_end and prev_nl)) and st_size > max_scan_bytes:
+                hit_scan = True
+                break
+    finally:
+        os.close(fd)
+
+    if not saw_any:
+        hdr = json.dumps({
+            "ok": True, "canon": canon, "line_start": eff_start,
+            "line_end": eff_start - 1, "total_lines": 0, "total_bytes": st_size,
+            "truncated": False, "len": 0,
+        }, ensure_ascii=True)
+        sys.stdout.buffer.write((hdr + "\n").encode("utf-8"))
+        sys.exit(0)
+
+    total_lines = None if (hit_scan or st_size > scanned) else cur_line
+    if cur_line < eff_start and hit_scan:
+        emit_err("bad_request", f"line_start {eff_start} exceeds 16 MiB scan limit")
+
+    out_bytes = bytes(buf)
+    truncated = bool(more_in_range or hit_cap or len(out_bytes) > eff_max_bytes)
+    if len(out_bytes) > eff_max_bytes:
+        out_bytes = out_bytes[:eff_max_bytes]
+        truncated = True
+    if truncated:
+        for trim in range(4):
+            cand_b = out_bytes[:len(out_bytes) - trim] if trim else out_bytes
+            try:
+                cand_b.decode("utf-8")
+                out_bytes = cand_b
+                break
+            except UnicodeDecodeError as ue:
+                if ue.reason != "unexpected end of data":
+                    emit_err("bad_request", "file is not valid UTF-8 text")
+    else:
+        try:
+            out_bytes.decode("utf-8")
+        except UnicodeDecodeError:
+            emit_err("bad_request", "file is not valid UTF-8 text")
+
+    actual_end = last_ln if last_ln is not None else (eff_start - 1)
+    hdr = json.dumps({
+        "ok": True,
+        "canon": canon,
+        "line_start": eff_start,
+        "line_end": actual_end,
+        "total_lines": total_lines,
+        "total_bytes": st_size,
+        "truncated": truncated,
+        "len": len(out_bytes),
+    }, ensure_ascii=True)
+    sys.stdout.buffer.write((hdr + "\n").encode("utf-8"))
+    if out_bytes:
+        sys.stdout.buffer.write(out_bytes)
+    sys.stdout.buffer.flush()
     sys.exit(0)
 
 if not target or not target.startswith("/") or "\x00" in target:
@@ -10203,12 +12039,6 @@ for cand in [os.path.expanduser("~"), "/tmp", "/private/tmp", "/Volumes"] + list
                 allowed.append(rc)
         except Exception:
             pass
-
-def within(p, root):
-    if not root or root == "/":
-        return False
-    r = root.rstrip("/")
-    return p == r or p.startswith(r + "/")
 
 if not any(within(canon, r) for r in allowed):
     emit_err("gate_rejected", f"remote path {canon} is outside allowed user/workspace directories")
@@ -10251,17 +12081,29 @@ if os.path.isdir(canon):
     sys.stdout.buffer.write((hdr + "\n").encode("utf-8"))
     sys.exit(0)
 
-if not os.path.isfile(canon):
+try:
+    lmeta = os.lstat(canon)
+except Exception as e:
+    emit_err("internal", f"stat {canon}: {e}")
+
+if not stat.S_ISREG(lmeta.st_mode):
     emit_err("bad_request", f"unsupported special file: {canon}")
 
 try:
-    st_size = int(os.path.getsize(canon))
+    st_size = int(lmeta.st_size)
     chunk = b""
     if max_bytes > 0 and offset < st_size:
-        with open(canon, "rb") as f:
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+        fd = os.open(canon, flags)
+        try:
+            fmeta = os.fstat(fd)
+            if not stat.S_ISREG(fmeta.st_mode):
+                emit_err("bad_request", f"unsupported special file: {canon}")
             if offset > 0:
-                f.seek(offset)
-            chunk = f.read(max_bytes)
+                os.lseek(fd, offset, os.SEEK_SET)
+            chunk = os.read(fd, max_bytes)
+        finally:
+            os.close(fd)
 except PermissionError:
     emit_err("gate_rejected", f"permission denied: {canon}")
 except Exception as e:
@@ -10646,6 +12488,140 @@ impl PeerDaemonNodeProvider {
         Err(last_err)
     }
 
+    async fn request_json_with_headers(
+        &self,
+        method: &str,
+        path_and_query: &str,
+        body: Option<&serde_json::Value>,
+        extra_headers: &[(&str, &str)],
+    ) -> Result<(String, serde_json::Value), PeerHttpError> {
+        if extra_headers.is_empty() {
+            return self.request_json(method, path_and_query, body).await;
+        }
+        struct PeerCandidate {
+            idx: Option<usize>,
+            base: String,
+            host_override: Option<String>,
+            token: Option<String>,
+        }
+        let mut candidates: Vec<PeerCandidate> = Vec::new();
+        let mut last_err = PeerHttpError::Transport("no peer endpoints configured".into());
+
+        if let Some(ref tun) = self.tunnel {
+            match tun.ensure_endpoint().await {
+                Ok(ep) => {
+                    let tok = self.token.clone().or(ep.token);
+                    candidates.push(PeerCandidate {
+                        idx: None,
+                        base: ep.local_endpoint,
+                        host_override: Some(ep.host_header),
+                        token: tok,
+                    });
+                }
+                Err(e) => {
+                    last_err = e.with_prefix("ssh-tunnel");
+                }
+            }
+        }
+        for (idx, base) in self.ordered_candidates() {
+            candidates.push(PeerCandidate {
+                idx: Some(idx),
+                base,
+                host_override: None,
+                token: self.token.clone(),
+            });
+        }
+        if candidates.is_empty() {
+            return Err(last_err);
+        }
+
+        let is_idempotent =
+            method.eq_ignore_ascii_case("GET") || method.eq_ignore_ascii_case("HEAD");
+        for PeerCandidate {
+            idx: idx_opt,
+            base,
+            host_override,
+            token: tok,
+        } in candidates
+        {
+            let url = format!("{base}{path_and_query}");
+            let started = Instant::now();
+            let res = peer_http_json_with_headers(
+                method,
+                &url,
+                host_override.as_deref(),
+                tok.as_deref(),
+                extra_headers,
+                body,
+                Duration::from_secs(6),
+            )
+            .await;
+            match res {
+                Ok(val) => {
+                    let sample = started.elapsed().as_millis().min((RTT_UNSET - 1) as u128) as u64;
+                    self.pool.record_rtt_sample(sample);
+                    if let Some(idx) = idx_opt {
+                        *self
+                            .active_endpoint_idx
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner()) = idx;
+                    }
+                    return Ok((base, val));
+                }
+                Err(PeerHttpError::Http { status, body })
+                    if matches!(status, 400 | 404 | 405 | 409 | 422) =>
+                {
+                    let sample = started.elapsed().as_millis().min((RTT_UNSET - 1) as u128) as u64;
+                    self.pool.record_rtt_sample(sample);
+                    if let Some(idx) = idx_opt {
+                        *self
+                            .active_endpoint_idx
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner()) = idx;
+                    }
+                    return Err(PeerHttpError::Http { status, body });
+                }
+                Err(e) => {
+                    if idx_opt.is_none()
+                        && is_idempotent
+                        && matches!(e, PeerHttpError::Transport(_))
+                    {
+                        if let Some(ref tun) = self.tunnel {
+                            self.pool.clear_idle();
+                            if let Ok(fresh_ep) = tun.reconnect().await {
+                                let fresh_tok = self.token.clone().or(fresh_ep.token);
+                                let fresh_url =
+                                    format!("{}{path_and_query}", fresh_ep.local_endpoint);
+                                let retry_start = Instant::now();
+                                if let Ok(val) = peer_http_json_with_headers(
+                                    method,
+                                    &fresh_url,
+                                    Some(&fresh_ep.host_header),
+                                    fresh_tok.as_deref(),
+                                    extra_headers,
+                                    body,
+                                    Duration::from_secs(6),
+                                )
+                                .await
+                                {
+                                    let sample = retry_start
+                                        .elapsed()
+                                        .as_millis()
+                                        .min((RTT_UNSET - 1) as u128)
+                                        as u64;
+                                    self.pool.record_rtt_sample(sample);
+                                    return Ok((fresh_ep.local_endpoint, val));
+                                }
+                            }
+                        }
+                    }
+                    last_err = e.with_prefix(&base);
+                }
+            }
+        }
+        Err(last_err)
+    }
+
     async fn run_sync_inner(
         &self,
         display_name: &str,
@@ -10741,6 +12717,11 @@ impl PeerDaemonNodeProvider {
             .and_then(|h| h.get("auto_suspend_idle_mins"))
             .and_then(|v| v.as_u64())
             .filter(|&m| m > 0);
+        let handoff_statuses: BTreeMap<HandoffId, HandoffStatusEntry> = data
+            .get("handoff_statuses")
+            .cloned()
+            .and_then(|v| serde_json::from_value(v).ok())
+            .unwrap_or_default();
         Ok(NodeSnapshot {
             host: HostRecord {
                 id: self.host_id.clone(),
@@ -10762,6 +12743,7 @@ impl PeerDaemonNodeProvider {
             live_pane_ids,
             events: Vec::new(),
             output_deltas: Vec::new(),
+            handoff_statuses,
         })
     }
 }
@@ -10846,6 +12828,14 @@ impl NodeProvider for PeerDaemonNodeProvider {
             if let Some(e) = req.effort {
                 body.insert("effort".into(), Value::String(e.as_str().to_string()));
             }
+            if let Some(st) = req
+                .service_tier
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                body.insert("service_tier".into(), Value::String(st.to_string()));
+            }
             if let Some(p) = req
                 .prompt
                 .as_deref()
@@ -10864,6 +12854,9 @@ impl NodeProvider for PeerDaemonNodeProvider {
             }
             if req.create_dir {
                 body.insert("create_dir".into(), Value::Bool(true));
+            }
+            if req.auto_spawned {
+                body.insert("auto_spawned".into(), Value::Bool(true));
             }
 
             let (_, env) = self
@@ -11316,6 +13309,17 @@ impl NodeProvider for PeerDaemonNodeProvider {
         remote_session: Option<&'a SessionId>,
         local_pane: &'a PaneId,
         text: &'a str,
+        settle_ms: u64,
+    ) -> BoxFuture<'a, Result<DeliveryReport, ApiError>> {
+        self.dispatch_interactive_with_attachments(remote_session, local_pane, text, &[], settle_ms)
+    }
+
+    fn dispatch_interactive_with_attachments<'a>(
+        &'a self,
+        remote_session: Option<&'a SessionId>,
+        local_pane: &'a PaneId,
+        text: &'a str,
+        attachments: &'a [starfane_proto::PasteAttachment],
         _settle_ms: u64,
     ) -> BoxFuture<'a, Result<DeliveryReport, ApiError>> {
         let target = match remote_session {
@@ -11328,11 +13332,19 @@ impl NodeProvider for PeerDaemonNodeProvider {
                 "id": local_pane.as_str(),
             }),
         };
-        let body = serde_json::json!({
+        let mut body = serde_json::json!({
             "target": target,
             "text": text,
             "interactive": true,
         });
+        if !attachments.is_empty() {
+            if let Some(obj) = body.as_object_mut() {
+                obj.insert(
+                    "attachments".into(),
+                    serde_json::to_value(attachments).unwrap_or(Value::Array(Vec::new())),
+                );
+            }
+        }
         let host_id = self.host_id.clone();
         let qualified_pane = qualify_host_pane(&self.host_id, local_pane);
         Box::pin(async move {
@@ -11348,6 +13360,47 @@ impl NodeProvider for PeerDaemonNodeProvider {
                 None => qualified_pane,
             });
             Ok(report)
+        })
+    }
+
+    fn fetch_model_catalog(
+        &self,
+    ) -> BoxFuture<'_, Result<crate::core::models::ModelCatalog, ApiError>> {
+        Box::pin(async move {
+            {
+                let cb = self.circuit.lock().unwrap_or_else(|p| p.into_inner());
+                cb.fast_fail_if_offline(&self.host_id, id::now_ms())?;
+            }
+            let (_, env) = self
+                .request_json("GET", "/api/models", None)
+                .await
+                .map_err(|e| e.into_api_error("peer model catalog failed"))?;
+            let data = env.get("data").cloned().unwrap_or(env);
+            serde_json::from_value(data)
+                .map_err(|e| ApiError::internal(format!("decode peer model catalog: {e}")))
+        })
+    }
+
+    fn fetch_slash_commands(
+        &self,
+        agent: Option<AgentKind>,
+    ) -> BoxFuture<'_, Result<crate::core::slash::SlashCommandsResponse, ApiError>> {
+        let path = match agent {
+            Some(a) => format!("/api/slash-commands?agent={}", a.as_str()),
+            None => "/api/slash-commands".to_string(),
+        };
+        Box::pin(async move {
+            {
+                let cb = self.circuit.lock().unwrap_or_else(|p| p.into_inner());
+                cb.fast_fail_if_offline(&self.host_id, id::now_ms())?;
+            }
+            let (_, env) = self
+                .request_json("GET", &path, None)
+                .await
+                .map_err(|e| e.into_api_error("peer slash commands failed"))?;
+            let data = env.get("data").cloned().unwrap_or(env);
+            serde_json::from_value(data)
+                .map_err(|e| ApiError::internal(format!("decode peer slash commands: {e}")))
         })
     }
 
@@ -11513,7 +13566,7 @@ impl NodeProvider for PeerDaemonNodeProvider {
             };
 
             let host = self.host_id.as_str();
-            if agent != AgentKind::Agy {
+            if !matches!(agent, AgentKind::Agy | AgentKind::Codex) {
                 return Ok(not_implemented_report(agent, host));
             }
             {
@@ -11588,13 +13641,559 @@ impl NodeProvider for PeerDaemonNodeProvider {
             }
         })
     }
+
+    fn consume_quota_reset_credit<'a>(
+        &'a self,
+        agent: AgentKind,
+        credit_id: Option<String>,
+        idempotency_key: String,
+    ) -> BoxFuture<'a, Result<crate::core::quota::QuotaResetCreditOutcomeResponse, ApiError>> {
+        Box::pin(async move {
+            use crate::core::quota::QuotaResetCreditOutcomeResponse;
+
+            if agent != AgentKind::Codex {
+                return Err(ApiError::bad_request(
+                    "quota reset credits are only supported for codex",
+                ));
+            }
+            {
+                let cb = self.circuit.lock().unwrap_or_else(|p| p.into_inner());
+                cb.fast_fail_if_offline(&self.host_id, id::now_ms())?;
+            }
+            let mut body = serde_json::Map::new();
+            body.insert("host_id".into(), Value::String(LOCAL_HOST_ID.to_string()));
+            body.insert(
+                "agent".into(),
+                serde_json::to_value(agent)
+                    .map_err(|e| ApiError::internal(format!("encode agent: {e}")))?,
+            );
+            body.insert("idempotency_key".into(), Value::String(idempotency_key));
+            if let Some(cid) = credit_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                body.insert("credit_id".into(), Value::String(cid.to_string()));
+            }
+            let (_, env) = self
+                .request_json(
+                    "POST",
+                    "/api/quota/reset-credit",
+                    Some(&Value::Object(body)),
+                )
+                .await
+                .map_err(|e| e.into_api_error("peer quota reset-credit failed"))?;
+            self.circuit
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .record_success();
+            let data = env.get("data").cloned().unwrap_or(env);
+            let mut parsed: QuotaResetCreditOutcomeResponse = serde_json::from_value(data)
+                .map_err(|e| {
+                    ApiError::internal(format!("parse peer quota reset-credit response: {e}"))
+                })?;
+            parsed.host_id = self.host_id.to_string();
+            if let Some(ref mut rep) = parsed.report {
+                rep.host_id = self.host_id.to_string();
+                rep.source = "peer_daemon".to_string();
+                rep.cached = false;
+            }
+            Ok(parsed)
+        })
+    }
+
+    fn session_files<'a>(
+        &'a self,
+        session: &'a SessionRecord,
+        query: Option<&'a str>,
+        grep: Option<&'a str>,
+        regex: bool,
+        path_prefix: Option<&'a str>,
+        limit: usize,
+    ) -> BoxFuture<'a, Result<SessionFilesResponse, ApiError>> {
+        let raw_sid = unqualify_host_session(&self.host_id, &session.session_id);
+        let encoded_sid = pct_encode(raw_sid.as_str());
+        let eff_limit = limit.clamp(1, crate::core::workspace_files::MAX_WORKSPACE_FILES_LIMIT);
+        let mut qs = format!("limit={eff_limit}");
+        if let Some(q) = query.map(str::trim).filter(|s| !s.is_empty()) {
+            qs.push_str("&q=");
+            qs.push_str(&pct_encode(q));
+        }
+        if let Some(g) = grep.filter(|s| !s.is_empty()) {
+            qs.push_str("&grep=");
+            qs.push_str(&pct_encode(g));
+        }
+        if regex {
+            qs.push_str("&regex=true");
+        }
+        if let Some(p) = path_prefix.map(str::trim).filter(|s| !s.is_empty()) {
+            qs.push_str("&path_prefix=");
+            qs.push_str(&pct_encode(p));
+        }
+        let path = format!("/api/sessions/{encoded_sid}/files?{qs}");
+        Box::pin(async move {
+            {
+                let cb = self.circuit.lock().unwrap_or_else(|p| p.into_inner());
+                cb.fast_fail_if_offline(&self.host_id, id::now_ms())?;
+            }
+            let (_, env) = match self
+                .request_json_with_headers("GET", &path, None, &[("x-starfane-peer-hop", "1")])
+                .await
+            {
+                Ok(v) => v,
+                Err(e) => {
+                    if !matches!(
+                        e,
+                        PeerHttpError::Http { status, .. }
+                            if matches!(status, 400 | 404 | 405 | 409 | 422)
+                    ) {
+                        self.circuit
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .record_failure(id::now_ms(), e.to_string());
+                    }
+                    return Err(e.into_api_error("peer session_files failed"));
+                }
+            };
+            self.circuit
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .record_success();
+            let data = env.get("data").cloned().unwrap_or(env);
+            let mut resp: SessionFilesResponse = serde_json::from_value(data)
+                .map_err(|e| ApiError::internal(format!("decode peer session_files: {e}")))?;
+            let unq = unqualify_host_session(&self.host_id, &resp.session_id);
+            resp.session_id = qualify_host_session(&self.host_id, &unq);
+            resp.host_id = self.host_id.0.clone();
+            resp.is_remote = true;
+            Ok(resp)
+        })
+    }
+
+    fn read_session_file<'a>(
+        &'a self,
+        session: &'a SessionRecord,
+        path: &'a str,
+        line_start: Option<usize>,
+        line_end: Option<usize>,
+        max_bytes: usize,
+    ) -> BoxFuture<'a, Result<SessionFileReadResponse, ApiError>> {
+        let raw_sid = unqualify_host_session(&self.host_id, &session.session_id);
+        let encoded_sid = pct_encode(raw_sid.as_str());
+        let eff_max = max_bytes.clamp(1, crate::core::local_files::MAX_SESSION_FILE_READ_BYTES);
+        let mut qs = format!("path={}&max_bytes={eff_max}", pct_encode(path));
+        if let Some(ls) = line_start {
+            qs.push_str(&format!("&line_start={ls}"));
+        }
+        if let Some(le) = line_end {
+            qs.push_str(&format!("&line_end={le}"));
+        }
+        let url_path = format!("/api/sessions/{encoded_sid}/file-read?{qs}");
+        Box::pin(async move {
+            {
+                let cb = self.circuit.lock().unwrap_or_else(|p| p.into_inner());
+                cb.fast_fail_if_offline(&self.host_id, id::now_ms())?;
+            }
+            let (_, env) = match self
+                .request_json_with_headers("GET", &url_path, None, &[("x-starfane-peer-hop", "1")])
+                .await
+            {
+                Ok(v) => v,
+                Err(e) => {
+                    if !matches!(
+                        e,
+                        PeerHttpError::Http { status, .. }
+                            if matches!(status, 400 | 404 | 405 | 409 | 422)
+                    ) {
+                        self.circuit
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .record_failure(id::now_ms(), e.to_string());
+                    }
+                    return Err(e.into_api_error("peer read_session_file failed"));
+                }
+            };
+            self.circuit
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .record_success();
+            let data = env.get("data").cloned().unwrap_or(env);
+            let mut resp: SessionFileReadResponse = serde_json::from_value(data)
+                .map_err(|e| ApiError::internal(format!("decode peer read_session_file: {e}")))?;
+            let unq = unqualify_host_session(&self.host_id, &resp.session_id);
+            resp.session_id = qualify_host_session(&self.host_id, &unq);
+            resp.host_id = self.host_id.0.clone();
+            Ok(resp)
+        })
+    }
+
+    fn session_git_diff<'a>(
+        &'a self,
+        session: &'a SessionRecord,
+        file: Option<&'a str>,
+        context: usize,
+        stat_only: bool,
+        exclude_secrets: bool,
+    ) -> BoxFuture<'a, Result<SessionGitDiffResponse, ApiError>> {
+        let raw_sid = unqualify_host_session(&self.host_id, &session.session_id);
+        let encoded_sid = pct_encode(raw_sid.as_str());
+        let eff_ctx = context.min(crate::core::git_diff::MAX_DIFF_CONTEXT);
+        let mut qs = format!("context={eff_ctx}");
+        if let Some(f) = file.map(str::trim).filter(|s| !s.is_empty()) {
+            qs.push_str("&file=");
+            qs.push_str(&pct_encode(f));
+        }
+        if stat_only {
+            qs.push_str("&stat_only=true");
+        }
+        let url_path = format!("/api/sessions/{encoded_sid}/git-diff?{qs}");
+        Box::pin(async move {
+            {
+                let cb = self.circuit.lock().unwrap_or_else(|p| p.into_inner());
+                cb.fast_fail_if_offline(&self.host_id, id::now_ms())?;
+            }
+            let (_, env) = match self
+                .request_json_with_headers("GET", &url_path, None, &[("x-starfane-peer-hop", "1")])
+                .await
+            {
+                Ok(v) => v,
+                Err(e) => {
+                    if !matches!(
+                        e,
+                        PeerHttpError::Http { status, .. }
+                            if matches!(status, 400 | 404 | 405 | 409 | 422)
+                    ) {
+                        self.circuit
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .record_failure(id::now_ms(), e.to_string());
+                    }
+                    return Err(e.into_api_error("peer session_git_diff failed"));
+                }
+            };
+            self.circuit
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .record_success();
+            let data = env.get("data").cloned().unwrap_or(env);
+            let mut resp: SessionGitDiffResponse = serde_json::from_value(data)
+                .map_err(|e| ApiError::internal(format!("decode peer session_git_diff: {e}")))?;
+            if exclude_secrets {
+                let before = resp.files.len();
+                resp.files
+                    .retain(|f| !crate::core::git_diff::is_secret_untracked_path(&f.path));
+                if resp.files.len() != before {
+                    resp.summary.files_changed = resp.files.len();
+                    resp.summary.insertions = resp.files.iter().map(|f| f.insertions).sum();
+                    resp.summary.deletions = resp.files.iter().map(|f| f.deletions).sum();
+                }
+            }
+            let unq = unqualify_host_session(&self.host_id, &SessionId::new(&resp.session_id));
+            resp.session_id = qualify_host_session(&self.host_id, &unq).0;
+            resp.host_id = self.host_id.0.clone();
+            Ok(resp)
+        })
+    }
+
+    fn deliver_handoff<'a>(
+        &'a self,
+        req: &'a PeerHandoffDeliverRequest,
+    ) -> BoxFuture<'a, Result<PeerHandoffDeliverResponse, ApiError>> {
+        let mut outbound = req.clone();
+        outbound.target_session_id = unqualify_host_session(&self.host_id, &req.target_session_id);
+        Box::pin(async move {
+            {
+                let cb = self.circuit.lock().unwrap_or_else(|p| p.into_inner());
+                cb.fast_fail_if_offline(&self.host_id, id::now_ms())?;
+            }
+            let body = serde_json::to_value(&outbound)
+                .map_err(|e| ApiError::internal(format!("encode peer handoff deliver: {e}")))?;
+            let (_, env) = match self
+                .request_json_with_headers(
+                    "POST",
+                    "/api/peer/handoffs/deliver",
+                    Some(&body),
+                    &[("x-starfane-peer-hop", "1")],
+                )
+                .await
+            {
+                Ok(v) => v,
+                Err(e) => {
+                    if !matches!(
+                        e,
+                        PeerHttpError::Http { status, .. }
+                            if matches!(status, 400 | 404 | 405 | 409 | 422)
+                    ) {
+                        self.circuit
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .record_failure(id::now_ms(), e.to_string());
+                    }
+                    return Err(e.into_api_error("peer deliver_handoff failed"));
+                }
+            };
+            self.circuit
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .record_success();
+            let data = env.get("data").cloned().unwrap_or(env);
+            let mut resp: PeerHandoffDeliverResponse = serde_json::from_value(data)
+                .map_err(|e| ApiError::internal(format!("decode peer deliver_handoff: {e}")))?;
+            let prefix = format!("{}:", self.host_id);
+            resp.delivery.pane = resp.delivery.pane.map(|p| {
+                if p.as_str().starts_with(&prefix) {
+                    p
+                } else {
+                    qualify_host_pane(&self.host_id, &p)
+                }
+            });
+            Ok(resp)
+        })
+    }
+}
+
+async fn peer_http_json_with_headers(
+    method: &str,
+    url: &str,
+    host_override: Option<&str>,
+    token: Option<&str>,
+    extra_headers: &[(&str, &str)],
+    body: Option<&Value>,
+    timeout: Duration,
+) -> Result<Value, PeerHttpError> {
+    if url.contains(['\r', '\n', '\0']) {
+        return Err(PeerHttpError::Transport("invalid peer URL".into()));
+    }
+    if let Some(tok) = token {
+        if tok.contains(['\r', '\n', '\0']) {
+            return Err(PeerHttpError::Transport("invalid bearer token".into()));
+        }
+    }
+    if let Some(h) = host_override {
+        if h.contains(['\r', '\n', '\0']) {
+            return Err(PeerHttpError::Transport("invalid Host header".into()));
+        }
+    }
+    for (k, v) in extra_headers {
+        if k.contains(['\r', '\n', '\0', ':']) || v.contains(['\r', '\n', '\0']) {
+            return Err(PeerHttpError::Transport("invalid extra header".into()));
+        }
+    }
+
+    if let Some(without_scheme) = url.strip_prefix("http://") {
+        let (host_port, path) = match without_scheme.find('/') {
+            Some(idx) => (&without_scheme[..idx], &without_scheme[idx..]),
+            None => (without_scheme, "/"),
+        };
+        if host_port.is_empty() {
+            return Err(PeerHttpError::Transport("empty peer host".into()));
+        }
+        let connect_addr = if host_port.starts_with('[') {
+            if host_port.contains("]:") {
+                host_port.to_string()
+            } else {
+                format!("{host_port}:80")
+            }
+        } else if host_port.contains(':') {
+            host_port.to_string()
+        } else {
+            format!("{host_port}:80")
+        };
+        let host_header = host_override
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(host_port);
+        let body_bytes = match body {
+            Some(v) => serde_json::to_vec(v)
+                .map_err(|e| PeerHttpError::Transport(format!("encode body: {e}")))?,
+            None => Vec::new(),
+        };
+        let mut req = format!(
+            "{method} {path} HTTP/1.1\r\nHost: {host_header}\r\nConnection: close\r\nAccept: application/json\r\n"
+        );
+        if let Some(tok) = token {
+            req.push_str(&format!("Authorization: Bearer {tok}\r\n"));
+        }
+        for (k, v) in extra_headers {
+            req.push_str(&format!("{k}: {v}\r\n"));
+        }
+        let is_non_get =
+            !method.eq_ignore_ascii_case("GET") && !method.eq_ignore_ascii_case("HEAD");
+        if body.is_some() {
+            req.push_str("Content-Type: application/json\r\n");
+            req.push_str(&format!("Content-Length: {}\r\n", body_bytes.len()));
+            req.push_str(&format!("Origin: http://{host_header}\r\n"));
+        } else if is_non_get {
+            req.push_str("Content-Length: 0\r\n");
+            req.push_str(&format!("Origin: http://{host_header}\r\n"));
+        }
+        req.push_str("\r\n");
+        let mut wire = req.into_bytes();
+        wire.extend_from_slice(&body_bytes);
+
+        let fut = async move {
+            let mut stream = tokio::net::TcpStream::connect(&connect_addr)
+                .await
+                .map_err(|e| PeerHttpError::Transport(format!("connect {connect_addr}: {e}")))?;
+            let _ = stream.set_nodelay(true);
+            stream
+                .write_all(&wire)
+                .await
+                .map_err(|e| PeerHttpError::Transport(format!("write request: {e}")))?;
+            let mut raw = Vec::new();
+            let mut limited = stream.take(32 * 1024 * 1024);
+            limited
+                .read_to_end(&mut raw)
+                .await
+                .map_err(|e| PeerHttpError::Transport(format!("read response: {e}")))?;
+            let Some(hdr_end) = raw.windows(4).position(|w| w == b"\r\n\r\n") else {
+                return Err(PeerHttpError::Transport(
+                    "malformed HTTP response (missing header terminator)".into(),
+                ));
+            };
+            let hdr_str = std::str::from_utf8(&raw[..hdr_end])
+                .map_err(|e| PeerHttpError::Transport(format!("response header utf8: {e}")))?;
+            let mut lines = hdr_str.split("\r\n");
+            let status_line = lines.next().unwrap_or("");
+            let status = status_line
+                .split_whitespace()
+                .nth(1)
+                .and_then(|c| c.parse::<u16>().ok())
+                .ok_or_else(|| {
+                    PeerHttpError::Transport(format!("malformed HTTP status line: {status_line:?}"))
+                })?;
+            let mut is_chunked = false;
+            let mut content_length: Option<usize> = None;
+            for line in lines {
+                if let Some((name, value)) = line.split_once(':') {
+                    if name.trim().eq_ignore_ascii_case("transfer-encoding")
+                        && value
+                            .split(',')
+                            .any(|t| t.trim().eq_ignore_ascii_case("chunked"))
+                    {
+                        is_chunked = true;
+                    } else if name.trim().eq_ignore_ascii_case("content-length") {
+                        if let Ok(cl) = value.trim().parse::<usize>() {
+                            content_length = Some(cl);
+                        }
+                    }
+                }
+            }
+            let raw_body = &raw[hdr_end + 4..];
+            let body_bytes = if is_chunked {
+                decode_chunked(raw_body).map_err(PeerHttpError::Transport)?
+            } else if let Some(cl) = content_length {
+                raw_body[..raw_body.len().min(cl)].to_vec()
+            } else {
+                raw_body.to_vec()
+            };
+            if !(200..300).contains(&status) {
+                return Err(PeerHttpError::Http {
+                    status,
+                    body: String::from_utf8_lossy(&body_bytes).trim().to_string(),
+                });
+            }
+            serde_json::from_slice(&body_bytes)
+                .map_err(|e| PeerHttpError::Transport(format!("parse JSON: {e}")))
+        };
+
+        return tokio::time::timeout(timeout, fut).await.map_err(|_| {
+            PeerHttpError::Transport(format!("timeout after {}s", timeout.as_secs()))
+        })?;
+    }
+
+    if url.starts_with("https://") {
+        let esc = |s: &str| -> String {
+            s.replace('\\', "\\\\")
+                .replace('"', "\\\"")
+                .replace('\n', "\\n")
+                .replace('\r', "\\r")
+                .replace('\t', "\\t")
+        };
+        let mut cfg_stdin = format!("url = \"{}\"\n", esc(url));
+        if let Some(h) = host_override.map(str::trim).filter(|s| !s.is_empty()) {
+            cfg_stdin.push_str(&format!("header = \"Host: {}\"\n", esc(h)));
+        }
+        if let Some(tok) = token {
+            cfg_stdin.push_str(&format!(
+                "header = \"Authorization: Bearer {}\"\n",
+                esc(tok)
+            ));
+        }
+        for (k, v) in extra_headers {
+            cfg_stdin.push_str(&format!("header = \"{}: {}\"\n", esc(k), esc(v)));
+        }
+        if let Some(val) = body {
+            let body_str = serde_json::to_string(val)
+                .map_err(|e| PeerHttpError::Transport(format!("encode body: {e}")))?;
+            let origin_host = host_override
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    url.strip_prefix("https://")
+                        .and_then(|rest| rest.split('/').next())
+                        .filter(|h| !h.is_empty())
+                });
+            if let Some(oh) = origin_host {
+                cfg_stdin.push_str(&format!("header = \"Origin: https://{}\"\n", esc(oh)));
+            }
+            cfg_stdin.push_str("header = \"Content-Type: application/json\"\n");
+            cfg_stdin.push_str(&format!("data-raw = \"{}\"\n", esc(&body_str)));
+        }
+        let max_time = timeout.as_secs().max(1).to_string();
+        let mut child = tokio::process::Command::new("curl")
+            .args([
+                "-sS",
+                "--max-time",
+                &max_time,
+                "-X",
+                method,
+                "-w",
+                "\n%{http_code}",
+                "-K",
+                "-",
+            ])
+            .kill_on_drop(true)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| PeerHttpError::Transport(format!("spawn curl: {e}")))?;
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(cfg_stdin.as_bytes()).await;
+        }
+        let out = child
+            .wait_with_output()
+            .await
+            .map_err(|e| PeerHttpError::Transport(format!("wait curl: {e}")))?;
+        if !out.status.success() {
+            return Err(PeerHttpError::Transport(format!(
+                "curl failed: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            )));
+        }
+        let full = String::from_utf8_lossy(&out.stdout);
+        let (body_part, code_part) = full.rsplit_once('\n').unwrap_or(("", full.as_ref()));
+        let status = code_part.trim().parse::<u16>().unwrap_or(0);
+        if !(200..300).contains(&status) {
+            return Err(PeerHttpError::Http {
+                status,
+                body: body_part.trim().to_string(),
+            });
+        }
+        return serde_json::from_str(body_part)
+            .map_err(|e| PeerHttpError::Transport(format!("parse curl JSON: {e}")));
+    }
+
+    Err(PeerHttpError::Transport(format!(
+        "unsupported peer endpoint scheme: {url}"
+    )))
 }
 
 // ---------------------------------------------------------------------------
-// Utility helpers (chunked test parser, Base64, socket-name & URL encoding)
+// Utility helpers (chunked parser, Base64, socket-name & URL encoding)
 // ---------------------------------------------------------------------------
 
-#[cfg(test)]
 fn decode_chunked(mut src: &[u8]) -> Result<Vec<u8>, String> {
     let mut out = Vec::new();
     let mut saw_terminator = false;
@@ -12330,6 +14929,24 @@ gpt-5.4 high · 90% context left · ~/repo
         );
         assert_eq!(st, SessionState::Working);
         assert_eq!(err, None);
+
+        let frozen_compacting = "⣽  Compacting conversation… (23s · esc to cancel)\n────────────────────────────────────────\nesc to cancel\n";
+        for ts in [22_000, 25_000, 28_000, 31_000] {
+            let (st_busy, _, _, _, ev_busy) = apply_ssh_pane_tail_watch(
+                &mut watch,
+                &pane,
+                &qsid,
+                &qpane,
+                AgentKind::Agy,
+                Some("/home/u/repo"),
+                None,
+                frozen_compacting,
+                SessionState::Idle,
+                ts,
+            );
+            assert_eq!(st_busy, SessionState::Working);
+            assert!(ev_busy.is_none());
+        }
     }
 
     #[test]
@@ -12472,7 +15089,7 @@ gpt-5.4 high · 90% context left · ~/repo
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let live_addr = listener.local_addr().unwrap();
         let server = tokio::spawn(async move {
-            for _ in 0..3 {
+            for _ in 0..4 {
                 let (mut sock, _) = listener.accept().await.unwrap();
                 let mut buf = vec![0u8; 8192];
                 let n = sock.read(&mut buf).await.unwrap();
@@ -12488,6 +15105,15 @@ gpt-5.4 high · 90% context left · ~/repo
                     let json_body = req.split("\r\n\r\n").nth(1).unwrap_or("{}");
                     let parsed: Value = serde_json::from_str(json_body).unwrap();
                     assert!(parsed.get("host_id").is_none());
+                    let expected_auto = parsed.get("tmux_session").and_then(Value::as_str)
+                        == Some(starfane_tmux::DEFAULT_AGENT_AUTO_SESSION);
+                    assert_eq!(
+                        parsed
+                            .get("auto_spawned")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false),
+                        expected_auto
+                    );
                     serde_json::json!({
                         "ok": true,
                         "data": {
@@ -12548,13 +15174,35 @@ gpt-5.4 high · 90% context left · ~/repo
                     window_name: None,
                     model: Some("gpt-6.2-sol".into()),
                     effort: Some(Effort::High),
+                    service_tier: None,
                     prompt: None,
                     known_host_projects: Vec::new(),
                     create_dir: false,
+                    auto_spawned: false,
                 },
             )
             .await
             .unwrap();
+        let auto_outcome = provider
+            .spawn_session(
+                "Peer A",
+                &RemoteSpawnReq {
+                    agent: AgentKind::Codex,
+                    project_root: None,
+                    tmux_session: starfane_tmux::DEFAULT_AGENT_AUTO_SESSION.into(),
+                    window_name: None,
+                    model: None,
+                    effort: None,
+                    service_tier: None,
+                    prompt: None,
+                    known_host_projects: Vec::new(),
+                    create_dir: false,
+                    auto_spawned: true,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(auto_outcome.session.session_id.as_str(), "peer-a:tmux-%8");
         assert_eq!(outcome.session.session_id.as_str(), "peer-a:tmux-%8");
         assert_eq!(outcome.session.pane.as_ref().unwrap().as_str(), "peer-a:%8");
         assert_eq!(outcome.response["session_id"], "peer-a:tmux-%8");
@@ -14610,5 +17258,418 @@ exit 1
         assert_eq!(provider.circuit_status(), HostStatus::Degraded);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn remote_session_file_read_sh_and_py_enforce_slicing_denylist_fifo_and_binary() {
+        let base = std::env::temp_dir().join(format!(
+            "starfane-remote-read-{}-{}",
+            std::process::id(),
+            id::now_ms()
+        ));
+        let ws = base.join("ws");
+        let outside = base.join("outside");
+        std::fs::create_dir_all(ws.join("src")).unwrap();
+        std::fs::create_dir_all(ws.join(".ssh")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(ws.join(".ssh/id_ed25519"), "SECRET\n").unwrap();
+        std::fs::write(outside.join("leak.txt"), "OUTSIDE\n").unwrap();
+        std::fs::write(ws.join("bin.dat"), b"abc\x00def").unwrap();
+        let fifo = ws.join("pipe.fifo");
+        let fifo_ok = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .is_ok_and(|s| s.success());
+        let mut big = String::new();
+        for i in 1..=5000 {
+            big.push_str(&format!("line-{i:05}-padding-past-128kb-boundary-check\n"));
+        }
+        std::fs::write(ws.join("src/big.txt"), &big).unwrap();
+
+        let ws_s = ws.to_str().unwrap();
+        let sh_wrap = format!(
+            "sh -s -- {} '' {} 4500 4502 131072 <<'__SF_SH__'\n{}\n__SF_SH__\n",
+            shell_single_quote(ws_s),
+            shell_single_quote("src/big.txt"),
+            REMOTE_SESSION_FILE_READ_SH
+        );
+        let sh_out = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg(&sh_wrap)
+            .output()
+            .unwrap();
+        assert!(sh_out.status.success());
+        let parsed = parse_remote_session_file_read_output(
+            &sh_out.stdout,
+            &String::from_utf8_lossy(&sh_out.stderr),
+            SessionId::new("h1:s1"),
+            "h1".into(),
+            "src/big.txt",
+        )
+        .unwrap();
+        assert_eq!(parsed.line_start, 4500);
+        assert_eq!(parsed.line_end, 4502);
+        assert_eq!(parsed.total_lines, Some(5000));
+        assert!(parsed.content.contains("line-04500-"));
+        assert!(parsed.content.contains("line-04502-"));
+
+        // Denylist & traversal blocked in POSIX sh fallback.
+        for bad in [".ssh/id_ed25519", "../outside/leak.txt", "bin.dat"] {
+            let cmd = format!(
+                "sh -s -- {} '' {} 1 10 131072 <<'__SF_SH__'\n{}\n__SF_SH__\n",
+                shell_single_quote(ws_s),
+                shell_single_quote(bad),
+                REMOTE_SESSION_FILE_READ_SH
+            );
+            let out = std::process::Command::new("/bin/sh")
+                .arg("-c")
+                .arg(&cmd)
+                .output()
+                .unwrap();
+            let err = parse_remote_session_file_read_output(
+                &out.stdout,
+                &String::from_utf8_lossy(&out.stderr),
+                SessionId::new("h1:s1"),
+                "h1".into(),
+                bad,
+            )
+            .unwrap_err();
+            if bad == "bin.dat" {
+                assert_eq!(err.code, ErrorCode::BadRequest);
+            } else {
+                assert_eq!(err.code, ErrorCode::GateRejected);
+            }
+        }
+        if fifo_ok {
+            let fifo_cmd = format!(
+                "sh -s -- {} '' {} 1 10 131072 <<'__SF_SH__'\n{}\n__SF_SH__\n",
+                shell_single_quote(ws_s),
+                shell_single_quote("pipe.fifo"),
+                REMOTE_SESSION_FILE_READ_SH
+            );
+            let out = std::process::Command::new("/bin/sh")
+                .arg("-c")
+                .arg(&fifo_cmd)
+                .output()
+                .unwrap();
+            let err = parse_remote_session_file_read_output(
+                &out.stdout,
+                &String::from_utf8_lossy(&out.stderr),
+                SessionId::new("h1:s1"),
+                "h1".into(),
+                "pipe.fifo",
+            )
+            .unwrap_err();
+            assert_eq!(err.code, ErrorCode::BadRequest);
+        }
+
+        // Also test Python branch when python3 exists.
+        if std::process::Command::new("python3")
+            .arg("--version")
+            .output()
+            .is_ok_and(|o| o.status.success())
+        {
+            let script = build_remote_session_file_read_script(
+                &[ws_s.to_string()],
+                "src/big.txt#L4500-L4501",
+                None,
+                None,
+                131_072,
+            )
+            .unwrap();
+            let py_out = std::process::Command::new("/bin/sh")
+                .arg("-c")
+                .arg(&script)
+                .output()
+                .unwrap();
+            let py_parsed = parse_remote_session_file_read_output(
+                &py_out.stdout,
+                &String::from_utf8_lossy(&py_out.stderr),
+                SessionId::new("h1:s1"),
+                "h1".into(),
+                "src/big.txt#L4500-L4501",
+            )
+            .unwrap();
+            assert_eq!(py_parsed.line_start, 4500);
+            assert_eq!(py_parsed.line_end, 4501);
+            assert_eq!(py_parsed.total_lines, Some(5000));
+            assert!(py_parsed.content.contains("line-04500-"));
+        }
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn peer_proxy_uses_get_with_peer_hop_header_and_reconciles_handoffs() {
+        use starfane_proto::{
+            AccessMode, AuthorRef, HandoffIntent, HandoffPacket, HandoffStatus, HandoffTarget,
+            InboxItem, InboxKind,
+        };
+        use tokio::io::AsyncWriteExt;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let mut deliver_calls = 0usize;
+            for _ in 0..6 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 8192];
+                let n = sock.read(&mut buf).await.unwrap();
+                let req_str = String::from_utf8_lossy(&buf[..n]).to_string();
+                let first_line = req_str.lines().next().unwrap_or("");
+                let lower = req_str.to_ascii_lowercase();
+
+                if first_line.starts_with("GET /api/state ") {
+                    let body = serde_json::json!({
+                        "ok": true,
+                        "data": {
+                            "sessions": [],
+                            "hosts": [],
+                            "handoff_statuses": {
+                                "H-1": { "status": "acked", "updated_ms": 999 }
+                            }
+                        }
+                    })
+                    .to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    sock.write_all(resp.as_bytes()).await.unwrap();
+                } else if first_line.starts_with("GET /api/sessions/s1/files?") {
+                    assert!(lower.contains("x-starfane-peer-hop: 1"));
+                    let body = serde_json::json!({
+                        "ok": true,
+                        "data": {
+                            "session_id": "s1",
+                            "host_id": "local",
+                            "is_remote": false,
+                            "root": "/srv/repo",
+                            "query": "",
+                            "grep": "fn main",
+                            "total_indexed": 1,
+                            "truncated": false,
+                            "source": "grep",
+                            "items": [],
+                            "matches": [{"path": "src/main.rs", "line": 1, "text": "fn main() {}"}]
+                        }
+                    })
+                    .to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    sock.write_all(resp.as_bytes()).await.unwrap();
+                } else if first_line.starts_with("GET /api/sessions/s1/file-read?") {
+                    assert!(lower.contains("x-starfane-peer-hop: 1"));
+                    let body = serde_json::json!({
+                        "ok": true,
+                        "data": {
+                            "session_id": "s1",
+                            "host_id": "local",
+                            "path": "src/main.rs",
+                            "canonical_path": "/srv/repo/src/main.rs",
+                            "line_start": 1,
+                            "line_end": 1,
+                            "total_lines": 1,
+                            "total_bytes": 12,
+                            "truncated": false,
+                            "content": "fn main() {}\n"
+                        }
+                    })
+                    .to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    sock.write_all(resp.as_bytes()).await.unwrap();
+                } else if first_line.starts_with("GET /api/sessions/s1/git-diff?") {
+                    assert!(lower.contains("x-starfane-peer-hop: 1"));
+                    assert!(first_line.contains("stat_only=true"));
+                    let body = serde_json::json!({
+                        "ok": true,
+                        "data": {
+                            "session_id": "s1",
+                            "host_id": "local",
+                            "is_git_repo": true,
+                            "repo_root": "/srv/repo",
+                            "branch": "main",
+                            "summary": {"files_changed": 1, "insertions": 2, "deletions": 0},
+                            "files": [],
+                            "truncated": false
+                        }
+                    })
+                    .to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    sock.write_all(resp.as_bytes()).await.unwrap();
+                } else if first_line.starts_with("POST /api/peer/handoffs/deliver ")
+                    && deliver_calls == 0
+                {
+                    deliver_calls += 1;
+                    assert!(lower.contains("x-starfane-peer-hop: 1"));
+                    assert!(req_str.contains("\"target_session_id\":\"s1\""));
+                    let body = serde_json::json!({
+                        "ok": true,
+                        "data": {
+                            "handoff_id": "H-1",
+                            "delivery": {
+                                "status": "delivered",
+                                "level": "l2_inject",
+                                "pane": "%9",
+                                "attempts": 1
+                            }
+                        }
+                    })
+                    .to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    sock.write_all(resp.as_bytes()).await.unwrap();
+                } else {
+                    let resp = "HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\nConnection: close\r\n\r\nnot found";
+                    sock.write_all(resp.as_bytes()).await.unwrap();
+                }
+            }
+        });
+
+        let cfg = NodeConfig {
+            id: "peer-y".into(),
+            display_name: Some("Peer Y".into()),
+            kind: NodeKindConfig::Peer,
+            enabled: true,
+            endpoints: vec![format!("http://{addr}")],
+            token: "tok-123".into(),
+            ..Default::default()
+        };
+        let provider = PeerDaemonNodeProvider::new(&cfg);
+
+        let snap = provider.run_sync_inner("Peer Y", true).await.unwrap();
+        assert_eq!(
+            snap.handoff_statuses
+                .get(&HandoffId::new("H-1"))
+                .map(|e| e.status),
+            Some(HandoffStatus::Acked)
+        );
+
+        let remote_sess = SessionRecord {
+            session_id: SessionId::new("peer-y:s1"),
+            agent: AgentKind::Codex,
+            custom_agent: None,
+            pane: Some(PaneId::new("peer-y:%9")),
+            pane_resolution: PaneResolution::Env,
+            cwd: Some("/srv/repo".into()),
+            git_root: Some("/srv/repo".into()),
+            model: None,
+            effort: None,
+            state: SessionState::Idle,
+            state_since_ms: 1,
+            last_event_id: None,
+            last_event_ms: 1,
+            last_message: None,
+            last_error: None,
+            parent_session_id: None,
+            is_subagent: false,
+            subagent_count: 0,
+            active_subagents: 0,
+            stage: None,
+            unread_inbox: 0,
+            confidence: Confidence::Exact,
+            tmux_target: None,
+            tmux_label: None,
+            discovered_only: false,
+            transcript_path: None,
+            metrics: None,
+            host_id: Some(HostId::new("peer-y")),
+            host_display_name: Some("Peer Y".into()),
+            mux_kind: None,
+            resume_id: None,
+            suspended_at_ms: None,
+            recovery: None,
+        };
+
+        let files_res = provider
+            .session_files(&remote_sess, None, Some("fn main"), false, None, 20)
+            .await
+            .unwrap();
+        assert_eq!(files_res.session_id.as_str(), "peer-y:s1");
+        assert_eq!(files_res.host_id, "peer-y");
+        assert!(files_res.is_remote);
+        assert_eq!(files_res.matches.len(), 1);
+
+        let read_res = provider
+            .read_session_file(&remote_sess, "src/main.rs", Some(1), Some(1), 131_072)
+            .await
+            .unwrap();
+        assert_eq!(read_res.session_id.as_str(), "peer-y:s1");
+        assert_eq!(read_res.host_id, "peer-y");
+
+        let diff_res = provider
+            .session_git_diff(&remote_sess, None, 3, true, false)
+            .await
+            .unwrap();
+        assert_eq!(diff_res.session_id, "peer-y:s1");
+        assert_eq!(diff_res.host_id, "peer-y");
+
+        let hreq = PeerHandoffDeliverRequest {
+            target_session_id: SessionId::new("peer-y:s1"),
+            packet: HandoffPacket {
+                v: 1,
+                id: HandoffId::new("H-1"),
+                pipeline_id: None,
+                from: AuthorRef {
+                    session_id: SessionId::new("local-s"),
+                    agent: AgentKind::Claude,
+                    model: None,
+                },
+                to: HandoffTarget {
+                    session_id: Some(SessionId::new("peer-y:s1")),
+                    ..Default::default()
+                },
+                intent: HandoffIntent::Review,
+                mode: AccessMode::ReadOnly,
+                repo: None,
+                summary: "check".into(),
+                body_md: "body".into(),
+                self_test: None,
+                todo: Vec::new(),
+                refs: Vec::new(),
+                diff: None,
+                status: HandoffStatus::Pending,
+                created_ms: 1,
+                updated_ms: None,
+            },
+            inbox_item: InboxItem {
+                id: "H-1".into(),
+                kind: InboxKind::Handoff,
+                from: None,
+                created_ms: 1,
+                title: "check".into(),
+                body_md: "body".into(),
+                stage: None,
+                artifact: None,
+                handoff_id: Some(HandoffId::new("H-1")),
+                review_id: None,
+            },
+            wake_line: None,
+        };
+        let hresp = provider.deliver_handoff(&hreq).await.unwrap();
+        assert_eq!(hresp.handoff_id, HandoffId::new("H-1"));
+        assert_eq!(hresp.delivery.pane.unwrap().as_str(), "peer-y:%9");
+
+        // 404 fallback preservation on older peer.
+        let err404 = provider.deliver_handoff(&hreq).await.unwrap_err();
+        assert_eq!(err404.code, ErrorCode::NotFound);
+
+        server.await.unwrap();
     }
 }
