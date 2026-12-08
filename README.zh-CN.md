@@ -103,7 +103,7 @@ Agent 会先**只读体检本机环境**，再像安装向导一样逐项**给�
 把体检结果列给我之后，按下面 6 项逐一给出选项（推荐项标出），等我回复编号或补充「自定义」需求后再动手：
 
 1. **安装方式**
-   - [A] 下载 GitHub Releases 预编译包（`v0.3.0` 推荐：支持 macOS Apple Silicon/Intel 与 Linux x86_64/ARM64：https://github.com/starlitxiling/starfane/releases/latest）
+   - [A] 下载 GitHub Releases 预编译包（`v0.3.1` 推荐：支持 macOS Apple Silicon/Intel 与 Linux x86_64/ARM64：https://github.com/starlitxiling/starfane/releases/latest）
    - [B] 通过 Cargo 安装或从 `main` 源码编译（`cargo install starfane` 或克隆后 `cargo build --release --bin starfane`；若无 Rust 1.82+ 先请求授权再装）
    - [C] Homebrew Tap 一键安装（`brew install starlitxiling/tap/starfane`，macOS / Linux 推荐）
    - [自定义] 例如自定义安装目录或使用 release-fast 本地构建
@@ -228,7 +228,7 @@ Agent 会先**只读体检本机环境**，再像安装向导一样逐项**给�
 
 #### 1. 安装
 
-**预编译二进制包（GitHub Releases — `v0.3.0`，推荐）**：
+**预编译二进制包（GitHub Releases — `v0.3.1`，推荐）**：
 
 从 [GitHub Releases](https://github.com/starlitxiling/starfane/releases/latest) 下载对应架构的 `starfane-<tag>-<target>.tar.gz`（含 `aarch64-apple-darwin`、`x86_64-apple-darwin`、`x86_64-unknown-linux-gnu`、`aarch64-unknown-linux-gnu`）：
 

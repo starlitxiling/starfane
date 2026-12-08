@@ -102,7 +102,7 @@ Inspect and summarize (without modifying any files):
 Present these 6 choice groups cleanly (marking recommended defaults) and wait for me to reply with my selections or custom requirements:
 
 1. **Install Method**
-   - [A] Prebuilt GitHub Release binary (`v0.3.0` Recommended — macOS Apple Silicon/Intel & Linux x86_64/ARM64: https://github.com/starlitxiling/starfane/releases/latest)
+   - [A] Prebuilt GitHub Release binary (`v0.3.1` Recommended — macOS Apple Silicon/Intel & Linux x86_64/ARM64: https://github.com/starlitxiling/starfane/releases/latest)
    - [B] Install via Cargo (`cargo install starfane` from crates.io `v0.3.0`, or clone `main` & `cargo build --release --bin starfane`; ask permission before installing Rust 1.82+ if missing)
    - [C] Homebrew Tap (`brew install starlitxiling/tap/starfane` — macOS & Linux)
    - [Custom] Custom install prefix or `release-fast` local build
@@ -229,7 +229,7 @@ Most coding-agent orchestrators wrap providers in one-shot headless `exec` / `-p
 
 #### 1. Install
 
-**Prebuilt Binaries (GitHub Releases — `v0.3.0`, Recommended)**:
+**Prebuilt Binaries (GitHub Releases — `v0.3.1`, Recommended)**:
 
 Download `starfane-<tag>-<target>.tar.gz` from [GitHub Releases](https://github.com/starlitxiling/starfane/releases/latest) (`aarch64-apple-darwin`, `x86_64-apple-darwin`, `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`):
 

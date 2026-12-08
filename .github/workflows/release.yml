@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v0.3.0; defaults to git ref name)"
+        description: "Release tag (e.g. v0.3.1; defaults to git ref name)"
         required: false
         type: string
 
@@ -123,16 +123,16 @@ jobs:
           cat <<'EOF' | sed "s/__TAG__/${TAG}/g" > release_notes.md
           # starfane __TAG__
 
-          Lightweight, single-binary Rust control plane and embedded Web console for coordinating **Claude Code**, **Codex CLI**, **Antigravity (`agy`)**, custom external CLIs, and optional shell panes across `tmux`, `zellij` (0.44+), and federated remote hosts.
+          Lightweight, single-binary Rust control plane and embedded Web console for coordinating **Claude Code**, **Codex CLI**, **Antigravity (`agy`)**, **DeepSeek Harness (`dsh`)**, custom external CLIs, and optional shell panes across `tmux`, `zellij` (0.44+), and federated remote hosts.
 
           ## Highlights
-          - **Zero Headless, BYO `tmux` & `zellij` (0.44+)**: Keeps long-lived interactive `claude`, `codex`, `agy`, custom external CLIs, and optional shell panes running in your terminal multiplexer via unified `TerminalMux`, attaching unobtrusively with official hooks and 14-tool stdio MCP (`starfane emit` sub-10ms hot path + spool fallback).
-          - **Single-File SQLite WAL (`starfane.db`) & Unified Cross-Agent Memory**: Stores session state, multi-host layout backups, usage analytics, and a shared CJK-aware FTS5 memory store (`memory_search` / `memory_save` / `memory_update` / `memory_forget` + non-destructive legacy import across `~/.claude`, `~/.codex`, `~/.gemini`).
+          - **Native 4th Agent (`dsh` / DeepSeek Harness)**: Interactive tmux ACP bridge (`starfane dsh-session`), permission preset selector (`read-only`, `workspace-write` default, `danger-full-access`), DeepSeek Platform wallet / `DEEPSEEK_API_KEY` on-demand quota inspector, and `.zstd` 35-day historical usage backfill.
+          - **Symmetrical Cross-Host Workspace Sync & Host Probing**: Bidirectional Mutagen workspace sync across local Hub and SSH/Peer nodes, workspace-first sidebar grouping, per-host `available_agents` probing, cloud port detection, `/rewind`, and crisp SVG QR pairing.
+          - **Zero Headless, BYO `tmux` & `zellij` (0.44+)**: Keeps long-lived interactive `claude`, `codex`, `agy`, `dsh`, custom external CLIs, and optional shell panes running in your terminal multiplexer via unified `TerminalMux`, attaching unobtrusively with official hooks and 14-tool stdio/HTTP MCP (`starfane emit` sub-10ms hot path + spool fallback).
+          - **Single-File SQLite WAL (`starfane.db`) & Unified Cross-Agent Memory**: Stores session state, multi-host layout backups, usage analytics, and a shared CJK-aware FTS5 memory store (`memory_search` / `memory_save` / `memory_update` / `memory_forget` + non-destructive legacy import).
           - **Reboot Survival, Suspend/Wake & Guarded Fault-Tolerance**: Periodic multi-host `tmux` & `zellij` snapshots, zero-RAM session suspend/wake (`--resume`), and guarded auto-`continue` recovery for transient `401` / `404` / `429` / `5xx` / stream-disconnect errors with 7-point safety gates and circuit breakers.
           - **Flagship Feishu Topic-Per-Pane Console**: 1-pane-1-topic live-patched anchor cards, Card 2.0 interactive permission/question approvals, `/snap` `/stop` `/suspend` `/wake` `/quota` `/spawn` topic commands, rich media forwarding, and P2P fallback assistant.
-          - **Embedded Web Console (Zero Node.js Runtime)**: Cursor-paginated transcripts, per-session Linked Docs panel, clickable inline URLs & `file://` chooser/preview, per-turn TTFT/TPS & AGY quota, end-to-end multi-hop RTT telemetry, tablet/mobile layouts, and system/light/dark themes.
-          - **Multi-Host Federation & Cross-Host Migration**: Zero-install SSH `ControlMaster` nodes, Peer `starfaned` federation, EasyTier / Tailscale mesh presets, and `starfane migrate` (Native Protobuf path rewrite & structured Handoff).
-          - **100% Local-First & Zero Telemetry**: Zero analytics SDKs, zero update phone-homes, strict CSP.
+          - **Embedded Web Console & Multi-Host Federation**: Cursor-paginated transcripts, per-session Linked Docs & Git diff review, per-turn TTFT/TPS & AGY/Codex/DSH quotas, SSH `ControlMaster` & Peer federation, EasyTier/Tailscale presets, and 100% local-first zero telemetry.
 
           ## Install
 
