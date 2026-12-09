@@ -2,6 +2,7 @@
 import { CODE_COLLAPSE_LINES, parseLeadingSlashToken } from './constants.js';
 import { copyText, h, span } from './dom.js';
 import { L } from './i18n.js';
+import { expandMathText, isLikelyLatexDocument, renderMathNode, tokenizeInlineMath } from './math.js';
 
 export function isSafeUrl(url) {
   const u = String(url || '').trim();
@@ -67,16 +68,30 @@ const INLINE_RE_POOL = Array.from({ length: 5 }, () => new RegExp(INLINE_RE_SRC,
 const INLINE_HINT_RE = /[`*_[~<]|https?:\/\//;
 const INLINE_HTML_TAG_MAP = { b: 'strong', strong: 'strong', i: 'em', em: 'em', u: 'u', s: 'del', del: 'del', sub: 'sub', sup: 'sup' };
 
-export function renderInlineMd(text, depth = 0, inLink = false) {
+export function renderInlineMd(text, depth = 0, inLink = false, mathSlots = null) {
   const out = [];
-  const s = String(text || '');
-  if (!s || depth > 4 || !INLINE_HINT_RE.test(s)) return s ? [s] : out;
+  let s = String(text || '');
+  if (!s || depth > 4) return s ? [s] : out;
+  if (depth === 0 && mathSlots === null) {
+    const tok = tokenizeInlineMath(s);
+    s = tok.text;
+    mathSlots = tok.slots;
+  }
+  const pushText = (chunk) => {
+    if (!chunk) return;
+    if (mathSlots) out.push(...expandMathText(chunk, mathSlots));
+    else out.push(chunk);
+  };
+  if (!INLINE_HINT_RE.test(s)) {
+    pushText(s);
+    return out;
+  }
   const re = INLINE_RE_POOL[depth];
   re.lastIndex = 0;
   let last = 0;
   let m;
   while ((m = re.exec(s)) !== null) {
-    if (m.index > last) out.push(s.slice(last, m.index));
+    if (m.index > last) pushText(s.slice(last, m.index));
     if (m[1] !== undefined) {
       if (!inLink) {
         const httpUrl = isStandaloneCodeHttpUrl(m[1]);
@@ -104,7 +119,7 @@ export function renderInlineMd(text, depth = 0, inLink = false) {
       }
       out.push(h('code', { class: 'md-inline-code' }, m[1]));
     } else if (m[2] !== undefined) {
-      const inner = renderInlineMd(m[2], depth + 1, true);
+      const inner = renderInlineMd(m[2], depth + 1, true, mathSlots);
       if (!inLink && isSafeUrl(m[3])) {
         const isHttp = /^https?:\/\//i.test(m[3]);
         if (isHttp) {
@@ -121,11 +136,11 @@ export function renderInlineMd(text, depth = 0, inLink = false) {
         out.push(...inner);
       }
     } else if (m[4] !== undefined || m[5] !== undefined) {
-      out.push(h('strong', null, renderInlineMd(m[4] ?? m[5], depth + 1, inLink)));
+      out.push(h('strong', null, renderInlineMd(m[4] ?? m[5], depth + 1, inLink, mathSlots)));
     } else if (m[6] !== undefined) {
-      out.push(h('del', null, renderInlineMd(m[6], depth + 1, inLink)));
+      out.push(h('del', null, renderInlineMd(m[6], depth + 1, inLink, mathSlots)));
     } else if (m[7] !== undefined) {
-      out.push(h('em', null, renderInlineMd(m[7], depth + 1, inLink)));
+      out.push(h('em', null, renderInlineMd(m[7], depth + 1, inLink, mathSlots)));
     } else if (m[8] !== undefined || m[9] !== undefined) {
       const raw = m[8] ?? m[9];
       const [cleanUrl, trailing] = m[9] !== undefined ? splitBareUrlTrailing(raw) : [raw, ''];
@@ -133,7 +148,7 @@ export function renderInlineMd(text, depth = 0, inLink = false) {
         out.push(h('a', { href: cleanUrl, target: '_blank', rel: 'noopener noreferrer', class: 'md-link' }, cleanUrl));
         if (trailing) out.push(trailing);
       } else {
-        out.push(m[0]);
+        pushText(m[0]);
       }
     } else if (m[10] !== undefined) {
       out.push(h('br'));
@@ -142,12 +157,12 @@ export function renderInlineMd(text, depth = 0, inLink = false) {
         out.push(h('code', { class: 'md-inline-code' }, m[12]));
       } else {
         const tag = INLINE_HTML_TAG_MAP[m[11]] || m[11];
-        out.push(h(tag, null, renderInlineMd(m[12], depth + 1, inLink)));
+        out.push(h(tag, null, renderInlineMd(m[12], depth + 1, inLink, mathSlots)));
       }
     }
     last = re.lastIndex;
   }
-  if (last < s.length) out.push(s.slice(last));
+  if (last < s.length) pushText(s.slice(last));
   return out;
 }
 
@@ -161,8 +176,61 @@ function isClosingFence(line, fenceLen) {
 function splitTableRow(line) {
   let s = line.trim();
   if (s.startsWith('|')) s = s.slice(1);
-  if (s.endsWith('|')) s = s.slice(0, -1);
-  return s.split('|').map((c) => c.trim());
+  if (s.endsWith('|') && (s.length < 2 || s[s.length - 2] !== '\\')) s = s.slice(0, -1);
+  const cells = [];
+  let cur = '';
+  let codeTicks = 0;
+  let inDollar = false;
+  let inParenMath = false;
+
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i];
+    if (ch === '`' && !inDollar && !inParenMath) {
+      let run = 1;
+      while (i + run < s.length && s[i + run] === '`') run++;
+      if (!codeTicks) codeTicks = run;
+      else if (run === codeTicks) codeTicks = 0;
+      cur += s.slice(i, i + run);
+      i += run - 1;
+      continue;
+    }
+    if (!codeTicks && ch === '\\' && i + 1 < s.length) {
+      const next = s[i + 1];
+      if (!inDollar && !inParenMath && next === '(') {
+        inParenMath = true;
+        cur += '\\(';
+        i++;
+        continue;
+      }
+      if (inParenMath && next === ')') {
+        inParenMath = false;
+        cur += '\\)';
+        i++;
+        continue;
+      }
+      if (next === '|' && !inDollar && !inParenMath) {
+        cur += '|';
+        i++;
+        continue;
+      }
+      cur += ch + next;
+      i++;
+      continue;
+    }
+    if (!codeTicks && !inParenMath && ch === '$') {
+      inDollar = !inDollar;
+      cur += '$';
+      continue;
+    }
+    if (!codeTicks && !inDollar && !inParenMath && ch === '|') {
+      cells.push(cur.trim());
+      cur = '';
+      continue;
+    }
+    cur += ch;
+  }
+  cells.push(cur.trim());
+  return cells;
 }
 
 function isTableSep(line) {
@@ -476,7 +544,13 @@ export function renderMarkdown(src, opts = null) {
         i++;
       }
       if (i < lines.length) i++;
-      root.appendChild(renderCodeBlock(lang, buf.join('\n')));
+      const codeText = buf.join('\n');
+      const langLower = lang.toLowerCase();
+      if ((langLower === 'math' || langLower === 'katex' || ((langLower === 'latex' || langLower === 'tex') && !isLikelyLatexDocument(codeText))) && codeText.trim()) {
+        root.appendChild(renderMathNode(codeText, true));
+      } else {
+        root.appendChild(renderCodeBlock(lang, codeText));
+      }
       continue;
     }
     if (/^[█▀▄ \u00a0]+$/.test(line) && /[█▀▄]/.test(line)) {
@@ -498,6 +572,64 @@ export function renderMarkdown(src, opts = null) {
       flushPara();
       i++;
       continue;
+    }
+    const singleDollarBlock = line.match(/^\s*\$\$(.+?)\$\$\s*$/);
+    if (singleDollarBlock && singleDollarBlock[1].trim() && !singleDollarBlock[1].includes('$$')) {
+      flushPara();
+      root.appendChild(renderMathNode(singleDollarBlock[1].trim(), true));
+      i++;
+      continue;
+    }
+    const openDollarBlock = line.match(/^\s*\$\$(.*)$/);
+    if (openDollarBlock && !openDollarBlock[1].includes('$$')) {
+      let closeRow = -1;
+      let closeHead = '';
+      for (let k = i + 1; k < lines.length; k++) {
+        const cm = lines[k].match(/^(.*?)(?<!\\)\$\$\s*$/);
+        if (cm) {
+          closeRow = k;
+          closeHead = cm[1];
+          break;
+        }
+      }
+      if (closeRow >= 0) {
+        const tex = [openDollarBlock[1], ...lines.slice(i + 1, closeRow), closeHead].join('\n').trim();
+        if (tex) {
+          flushPara();
+          root.appendChild(renderMathNode(tex, true));
+          i = closeRow + 1;
+          continue;
+        }
+      }
+    }
+    const singleBracketBlock = line.match(/^\s*\\\[(.+?)\\\]\s*$/);
+    if (singleBracketBlock && singleBracketBlock[1].trim() && !/^\d{1,3}$/.test(singleBracketBlock[1].trim())) {
+      flushPara();
+      root.appendChild(renderMathNode(singleBracketBlock[1].trim(), true));
+      i++;
+      continue;
+    }
+    const openBracketBlock = line.match(/^\s*\\\[\s*(.*)$/);
+    if (openBracketBlock && !openBracketBlock[1].includes('\\]')) {
+      let closeRow = -1;
+      let closeHead = '';
+      for (let k = i + 1; k < lines.length; k++) {
+        const cm = lines[k].match(/^(.*?)\\\]\s*$/);
+        if (cm && !cm[1].endsWith('\\')) {
+          closeRow = k;
+          closeHead = cm[1];
+          break;
+        }
+      }
+      if (closeRow >= 0) {
+        const tex = [openBracketBlock[1], ...lines.slice(i + 1, closeRow), closeHead].join('\n').trim();
+        if (tex) {
+          flushPara();
+          root.appendChild(renderMathNode(tex, true));
+          i = closeRow + 1;
+          continue;
+        }
+      }
     }
     if (/^\s*(?:---+|\*\*\*+|___+|<hr\s*\/?>)\s*$/i.test(line)) {
       flushPara();

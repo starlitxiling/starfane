@@ -629,6 +629,15 @@
  .md-table td{padding:9px 12px;border-bottom:1px solid var(--border-subtle);color:var(--ink)}
  .md-table tbody tr:hover{background:var(--bg-subtle)}
  .md-table tr:last-child td{border-bottom:0}
+ .md-math-inline{display:inline;vertical-align:baseline}
+ .md-math-inline .katex{font-size:1.04em;line-height:1.2}
+ .md-math-inline.is-pending{font-family:var(--serif,Georgia,serif);font-style:italic;color:var(--ink)}
+ .md-math-block-wrap{position:relative;margin:10px 0;padding:10px 14px;border-radius:10px;background:var(--bg-subtle);border:1px solid var(--border-subtle);max-width:100%}
+ .md-math-block{overflow-x:auto;overflow-y:hidden;-webkit-overflow-scrolling:touch;text-align:center;padding:2px 0;max-width:100%}
+ .md-math-block .katex-display{margin:0.15em 0}
+ .md-math-copy-btn{position:absolute;top:6px;right:8px;opacity:0;transition:opacity var(--ease),background var(--ease);font-size:11px;line-height:1.2;padding:3px 8px;background:var(--surface);border-color:var(--border);z-index:2}
+ .md-math-block-wrap:hover .md-math-copy-btn,.md-math-block-wrap:focus-within .md-math-copy-btn{opacity:1}
+ .md-body .katex-error{color:var(--amber) !important;font-family:var(--mono);font-size:0.9em}
  .ws-hidden{display:none !important}
  .prompt-dock-wrap{position:relative;z-index:14;flex-shrink:0;background:var(--bg);padding:6px 28px 2px;contain:layout style}
  .prompt-action-card{display:flex;flex-direction:column;gap:9px;padding:12px 15px;border-radius:13px;background:linear-gradient(180deg,#FFFBF2 0%,#FDF5E4 100%);border:1px solid rgba(186,120,20,0.32);border-left:3.5px solid #C27A14;box-shadow:0 1px 3px rgba(166,104,16,0.08),0 4px 12px rgba(24,24,27,0.03);color:var(--ink)}
@@ -1303,6 +1312,8 @@
   .md-inline-code{font-size:12.5px}
   .md-code-pre{padding:12px;font-size:12.5px}
   .md-table th,.md-table td{padding:7px 10px;font-size:13px}
+  .md-math-block-wrap{display:flex;flex-direction:column;gap:4px;padding:6px 10px 10px;margin:8px 0}
+  .md-math-copy-btn{position:static;align-self:flex-end;min-height:24px;height:24px;padding:2px 8px;opacity:0.9}
   .raw-shell{padding:0 10px 20px}
   .raw-toolbar{position:static;margin:8px 0 6px;padding:8px 10px;border-radius:var(--r-md);border-top:1px solid var(--border);box-shadow:none;gap:6px}
   .raw-toolbar .view-seg button{min-height:32px;padding:4px 9px;font-size:12px}
