@@ -954,6 +954,19 @@ impl TranscriptIndex {
         }
     }
 
+    fn rewind_agy_turns_to(&mut self, step_index: u64) {
+        if let Some(cut) = self
+            .turns
+            .iter()
+            .position(|t| t.step_index.is_some_and(|s| s >= step_index))
+        {
+            self.turns.truncate(cut);
+            self.pending_tools.clear();
+            self.pending_delegation = None;
+            self.cached_watermark = None;
+        }
+    }
+
     fn push_agy_turn(&mut self, item: IndexedTurn) {
         if let Some(last) = self.turns.last_mut() {
             let same_text = last.msg.role == item.msg.role
@@ -1003,6 +1016,9 @@ impl TranscriptIndex {
             "USER_INPUT" => {
                 if source == "SYSTEM" {
                     return;
+                }
+                if let Some(si) = step_index {
+                    self.rewind_agy_turns_to(si);
                 }
                 self.pending_tools.clear();
                 self.pending_delegation = None;
@@ -1330,6 +1346,19 @@ impl TranscriptIndex {
             let Some(full_obj) = full_idx.read_step(&full_path, step_idx) else {
                 continue;
             };
+            let ts_mismatch = match (
+                it.msg.ts_ms,
+                full_obj
+                    .get("created_at")
+                    .and_then(Value::as_str)
+                    .and_then(parse_iso8601_ms),
+            ) {
+                (Some(turn_ts), Some(full_ts)) => turn_ts != full_ts,
+                _ => false,
+            };
+            if ts_mismatch {
+                continue;
+            }
             if it.needs_content_hydration {
                 if let Some(full_raw) = full_obj.get("content").and_then(Value::as_str) {
                     match it.msg.role {
@@ -5082,6 +5111,149 @@ not valid json at all
             Some("gemini-4-neon-xhigh")
         );
         assert_eq!(idx.turns[4].msg.effort.as_deref(), Some("xhigh"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn agy_rewind_truncates_single_and_multi_turn_superseded_steps_and_rehydrates_latest() {
+        let dir = std::env::temp_dir().join(format!(
+            "starfane-tr-agy-rewind-{}",
+            starfane_proto::id::new_id("T")
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let compact = dir.join("transcript.jsonl");
+        let full = dir.join("transcript_full.jsonl");
+
+        let compact_lines = [
+            serde_json::json!({
+                "step_index": 166,
+                "type": "PLANNER_RESPONSE",
+                "created_at": "2026-12-09T09:52:47Z",
+                "content": "Initial estimate"
+            }),
+            // Old turn at step_index=167 before rewind
+            serde_json::json!({
+                "step_index": 167,
+                "source": "USER_EXPLICIT",
+                "type": "USER_INPUT",
+                "created_at": "2026-12-09T10:03:39Z",
+                "content": "<USER_REQUEST>\nold prompt before rewind ...<truncated 40 chars>\n</USER_REQUEST>",
+                "truncated_fields": ["content"]
+            }),
+            serde_json::json!({
+                "step_index": 168,
+                "type": "PLANNER_RESPONSE",
+                "status": "CANCELED",
+                "created_at": "2026-12-09T10:03:39Z",
+                "tool_calls": [{"name": "read_file"}]
+            }),
+            // Rewound & re-sent turn reusing step_index=167
+            serde_json::json!({
+                "step_index": 167,
+                "source": "USER_EXPLICIT",
+                "type": "USER_INPUT",
+                "created_at": "2026-12-09T10:05:27Z",
+                "content": "<USER_REQUEST>\nedited prompt after rewind ...<truncated 40 chars>\n</USER_REQUEST>",
+                "truncated_fields": ["content"]
+            }),
+            // Parallel out-of-order GENERIC rows must NOT truncate valid turns
+            serde_json::json!({
+                "step_index": 169,
+                "type": "GENERIC",
+                "status": "INVALID",
+                "created_at": "2026-12-09T10:05:28Z",
+                "content": "parallel-a"
+            }),
+            serde_json::json!({
+                "step_index": 168,
+                "type": "GENERIC",
+                "created_at": "2026-12-09T10:05:27Z",
+                "content": "parallel-b"
+            }),
+            serde_json::json!({
+                "step_index": 170,
+                "type": "PLANNER_RESPONSE",
+                "created_at": "2026-12-09T10:05:29Z",
+                "content": "First post-rewind reply"
+            }),
+            serde_json::json!({
+                "step_index": 171,
+                "source": "USER_EXPLICIT",
+                "type": "USER_INPUT",
+                "created_at": "2026-12-09T10:06:00Z",
+                "content": "<USER_REQUEST>\nfollow-up turn to also rewind\n</USER_REQUEST>"
+            }),
+            // Multi-turn rewind back to step_index=167 again
+            serde_json::json!({
+                "step_index": 167,
+                "source": "USER_EXPLICIT",
+                "type": "USER_INPUT",
+                "created_at": "2026-12-09T10:07:00Z",
+                "content": "<USER_REQUEST>\nfinal rewritten prompt ...<truncated 40 chars>\n</USER_REQUEST>",
+                "truncated_fields": ["content"]
+            }),
+            serde_json::json!({
+                "step_index": 168,
+                "type": "PLANNER_RESPONSE",
+                "created_at": "2026-12-09T10:07:02Z",
+                "content": "Final reply"
+            }),
+        ];
+        let full_lines = [
+            serde_json::json!({
+                "step_index": 167,
+                "type": "USER_INPUT",
+                "created_at": "2026-12-09T10:03:39Z",
+                "content": "<USER_REQUEST>\nold prompt before rewind full\n</USER_REQUEST>"
+            }),
+            serde_json::json!({
+                "step_index": 167,
+                "type": "USER_INPUT",
+                "created_at": "2026-12-09T10:05:27Z",
+                "content": "<USER_REQUEST>\nedited prompt after rewind full\n</USER_REQUEST>"
+            }),
+            serde_json::json!({
+                "step_index": 167,
+                "type": "USER_INPUT",
+                "created_at": "2026-12-09T10:07:00Z",
+                "content": "<USER_REQUEST>\nfinal rewritten prompt full\n</USER_REQUEST>"
+            }),
+        ];
+
+        std::fs::write(
+            &compact,
+            format!(
+                "{}\n",
+                compact_lines
+                    .iter()
+                    .map(serde_json::Value::to_string)
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            &full,
+            format!(
+                "{}\n",
+                full_lines
+                    .iter()
+                    .map(serde_json::Value::to_string)
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            ),
+        )
+        .unwrap();
+
+        let mut idx = TranscriptIndex::new(AgentKind::Agy, 0, 0);
+        idx.sync_file(&compact);
+        let page = idx.slice_page(&compact, TranscriptQuery::tail(24), None, 0);
+        assert_eq!(page.messages.len(), 3, "{:?}", page.messages);
+        assert_eq!(page.messages[0].text, "Initial estimate");
+        assert_eq!(page.messages[1].text, "final rewritten prompt full");
+        assert_eq!(page.messages[2].text, "Final reply");
+        assert!(page.messages[2].tools.is_empty());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

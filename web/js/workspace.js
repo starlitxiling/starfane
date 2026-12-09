@@ -870,7 +870,7 @@ function syncOutlineRail(W, s, effectiveMode) {
   }
 
   const railOpen = effectiveMode === 'reading' && prompts.length > 0 && !UI.outlineCollapsed;
-  const showFloatDocs = linkedDocs.length > 0 && !railOpen;
+  const showFloatDocs = effectiveMode === 'reading' && linkedDocs.length > 0 && !railOpen;
   if (!showFloatDocs && docsPopOpenSid === s.session_id) {
     docsPopOpenSid = null;
   }
@@ -903,7 +903,7 @@ function syncOutlineRail(W, s, effectiveMode) {
             span('docs-float-pop-title', L(`关联文档 · ${linkedDocs.length}`, `Linked Docs · ${linkedDocs.length}`))),
           h('div', { class: 'docs-float-pop-list' }, ...linkedDocs.map((d) => renderLinkedDocRow(d, { variant: 'pop' }))))
         : null;
-      W.docsFloatSlot.replaceChildren(renderFloatDocPill(linkedDocs[0]), triggerBtn, pop);
+      W.docsFloatSlot.replaceChildren(...[renderFloatDocPill(linkedDocs[0]), triggerBtn, pop].filter(Boolean));
     }
   }
   const showReopenNow = !W.reopenBtn.classList.contains('ws-hidden');

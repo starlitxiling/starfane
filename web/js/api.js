@@ -1214,7 +1214,7 @@ export async function loadTranscript(sessionId, { silent = false, limit, all = f
         if (!prefetch || isActive) APP.notifyOutputUpdated(sessionId);
         return;
       }
-      if (silent) {
+      if (silent && totalMessages >= prev.totalMessages) {
         // Larger gap than one 60-message tail while reviewing expanded/full history:
         // pause silent auto-refresh instead of silently downloading `all=1` or clobbering scrollback.
         setTranscriptEntry(sessionId, {
