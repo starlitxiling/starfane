@@ -68,3 +68,7 @@
   - 组网/隧道类：`[web].presets` 新增 **`zerotier`**、**`wireguard`**、**`headscale`**、**`frp`** 与 **`cloudflare_tunnel`**（反向隧道强制校验 `auth_enabled = true` 防裸奔），并提供只读环境探测面板（`GET /api/network/probe`）。
   - 消费级远控终端传输适配器（`[[nodes]] kind = "bridge"`）：落地 `BridgeNodeProvider`（`bridge_provider = "todesk" | "sunlogin" | "uuremote" | "cloudflared" | "frp" | "custom"`），支持任意命令桥接复用 `tmux` / `zellij` 发现、7 重安全注入门禁、休眠/唤醒及带 SHA-256 校验的分块 Base64 文件暂存/拉取。
 - [x] **无编译一键分发与声明式外部 CLI 扩展协议**：提供 GitHub Releases 四架构预编译包与官方 Homebrew Tap（`brew install starlitxiling/tap/starfane` + `Formula/starfane.rb` 自动同步流水线），并开放零改 Rust 代码的声明式外部编码 CLI 适配器协议（`[[custom_agents]]` 与 `~/.config/starfane/adapters/*.toml`，内置 `aider` / `opencode` / `goose` / `qwen-code` 预设及 JSON Hook 归一化）。
+- [ ] **可插拔语音转文字（`[stt]` · 轻量外部适配）**：**不将数百 MB 语音模型打入 Rust 单二进制**，保持控制面轻量与零模型体积膨胀；通过极薄 `[stt]` 适配层统一兼容 OpenAI `/v1/audio/transcriptions` 协议（直连硅基流动 `SenseVoiceSmall`、Groq Whisper v3 Turbo、OpenAI，或本机/局域网 `whisper-server` / `mlx-whisper` 纯离线推理，并可选外部 CLI 命令模式）：
+  - **上下文热词强化**：自动注入当前会话 `cwd`、仓库名与常用技术词作为识别 `prompt`，提升中英混排与代码术语准确率。
+  - **IM 语音条直通（不受浏览器 HTTPS 限制）**：复用现有 `im/` 媒体下载链路，在飞书 / Slack / Discord 收到语音消息时自动下载音频转写并回执转发给绑定窗格。
+  - **Web 端可选按需录音**：仅在已配置 `[stt]` 且浏览器处于 Secure Context（`localhost` / `https://`）时在输入框旁显示录音按钮，转写结果优先回填输入框确认后再发送（非 Secure Context 或未配置时继续无痛复用系统听写/输入法语音）。
