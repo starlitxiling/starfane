@@ -122,6 +122,7 @@ export const COLLAPSED_KEY = 'starfane_collapsed_groups';
 export const GROUPS_INIT_KEY = 'starfane_groups_init';
 export const SPAWN_PREFS_KEY = 'starfane_spawn_prefs';
 export const OUTLINE_COLLAPSED_KEY = 'starfane_outline_collapsed';
+export const FOCUS_MODE_KEY = 'starfane_tab_focus_mode';
 export const GLYPH_MODE_KEY = 'starfane_term_glyph_mode';
 export const NON_TMUX_GROUP = '非 tmux / 后台';
 export const DEFAULT_TMUX_SESSION = 'agent-session';
@@ -147,6 +148,7 @@ export function starfaneSlash() {
     { cmd: '/debug', args_hint: '', desc: L('切换为两速查错模式', 'Switch to two-speed debug mode'), group: 'starfane', action: 'mode_debug' },
     { cmd: '/mute', args_hint: '', desc: L('打开通知静音与渠道设置', 'Open notification mute & channel settings'), group: 'starfane', action: 'open_mute' },
     { cmd: '/terminal', args_hint: '', desc: L('切换阅读视图 / 原始终端', 'Toggle reading / raw terminal view'), group: 'starfane', action: 'toggle_terminal' },
+    { cmd: '/focus', args_hint: '', desc: L('切换当前标签页专注模式（快捷键 f）', 'Toggle tab focus mode (shortcut f)'), group: 'starfane', action: 'toggle_focus' },
     { cmd: '/rewind', args_hint: '', desc: L('打开时空回溯（回滚代码或对话上下文）', 'Open timeline to restore code or rewind conversation'), group: 'starfane', action: 'open_rewind' },
     { cmd: '/drawer', args_hint: '', desc: L('展开当前会话详情抽屉', 'Open current session inspector drawer'), group: 'starfane', action: 'open_drawer' },
   ];

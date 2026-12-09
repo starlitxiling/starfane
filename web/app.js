@@ -65,8 +65,11 @@ import {
   pvModeOf,
   resolvedTheme,
   rootSessions,
+  saveTabFocusMode,
   sessionLabel,
+  subagentDisplayName,
   systemTheme,
+  workspaceHash,
 } from './js/store.js';
 import { renderTop, syncConnTitle } from './js/topbar.js';
 import { viewMemory } from './js/memory.js';
@@ -304,14 +307,46 @@ function computeNonWsViewSig() {
   return hashStr(`${head}|${alertCount()}|${sessSig}|${pipeMin}|${revMin}|${[...UI.open].sort().join(',')}`);
 }
 
+function setFocusMode(on) {
+  const want = Boolean(on);
+  if (want && UI.view !== 'workspace') {
+    UI.focusMode = true;
+    saveTabFocusMode(true);
+    go('workspace', currentSession()?.session_id || UI.selSession || '');
+    return;
+  }
+  if (UI.focusMode === want) return;
+  UI.focusMode = want;
+  saveTabFocusMode(want);
+  if (want) {
+    UI.mobileSessionsOpen = false;
+    UI.themeMenu = false;
+    UI.muteMenu = false;
+  }
+  if (UI.view === 'workspace') {
+    const sid = currentSession()?.session_id || UI.arg || UI.selSession || '';
+    history.replaceState(null, '', workspaceHash(sid, want));
+  }
+  rerender();
+}
+
+function toggleFocusMode() {
+  setFocusMode(!UI.focusMode);
+}
+
 function renderView() {
   const el = $('#view');
   const appEl = $('#app');
   const isWs = UI.view === 'workspace' && S.loaded;
   const wantFull = UI.view === 'workspace';
+  const activeFocus = Boolean(UI.focusMode && UI.view === 'workspace' && (!S.loaded || currentSession()));
   const wantCls = `view${wantFull ? ' full-h' : ''}`;
   if (el.className !== wantCls) el.className = wantCls;
-  if (appEl) appEl.classList.toggle('is-ws-view', wantFull);
+  if (appEl) {
+    appEl.classList.toggle('is-ws-view', wantFull);
+    appEl.classList.toggle('is-focus-mode', activeFocus);
+  }
+  document.documentElement.classList.toggle('is-focus-mode', activeFocus);
   if (isWs) {
     lastNonWsViewSig = '';
     mountOrPatchWorkspace(el);
@@ -343,7 +378,12 @@ function computeDocumentTitle(alerts) {
   if (UI.view === 'workspace') {
     const cur = currentSession();
     if (cur) {
-      baseTitle = `starfane · ${sessionLabel(cur) || cur.tmux_target || cur.pane || L('控制面', 'Control Plane')}`;
+      const name = (cur.is_subagent ? subagentDisplayName(cur) : sessionLabel(cur)) || cur.tmux_target || cur.pane || L('控制面', 'Control Plane');
+      if (UI.focusMode) {
+        const needsAttn = cur.state === 'needs_permission' || cur.state === 'needs_input' || cur.state === 'error';
+        return `${needsAttn ? '! ' : ''}${name} · starfane`;
+      }
+      baseTitle = `starfane · ${name}`;
     }
   } else if (UI.view === 'inbox') {
     baseTitle = `starfane · ${L('待处理', 'Inbox')}`;
@@ -432,6 +472,14 @@ function rerender() {
 }
 
 function go(view, arg) {
+  if (view !== 'workspace' && UI.focusMode) {
+    UI.focusMode = false;
+    saveTabFocusMode(false);
+  }
+  if (view === 'workspace') {
+    location.hash = workspaceHash(arg || '', UI.focusMode);
+    return;
+  }
   location.hash = `#/${view}${arg ? `/${enc(arg)}` : ''}`;
 }
 
@@ -444,7 +492,7 @@ function openSession(id) {
   UI.mobileComposerToolsOpen = false;
   const s = S.sessions.get(id);
   if (s) loadSessionOutput(s, { silent: false });
-  const wantHash = `#/workspace/${enc(id)}`;
+  const wantHash = workspaceHash(id, UI.focusMode);
   if (UI.view !== 'workspace' || location.hash !== wantHash) {
     go('workspace', id);
     syncWebSeen();
@@ -457,7 +505,10 @@ function route() {
   const prevSid = UI.selSession;
   UI.mobileSessionsOpen = false;
   UI.mobileComposerToolsOpen = false;
-  const raw = location.hash.replace(/^#\/?/, '') || 'workspace';
+  const rawFull = location.hash.replace(/^#\/?/, '') || 'workspace';
+  const qIdx = rawFull.indexOf('?');
+  const raw = qIdx === -1 ? rawFull : rawFull.slice(0, qIdx);
+  const hashParams = qIdx === -1 ? null : new URLSearchParams(rawFull.slice(qIdx + 1));
   const slash = raw.indexOf('/');
   let v = slash === -1 ? raw : raw.slice(0, slash);
   const a = slash === -1 ? '' : raw.slice(slash + 1);
@@ -468,6 +519,18 @@ function route() {
     try { UI.arg = decodeURIComponent(a); } catch { UI.arg = a; }
   } else {
     UI.arg = null;
+  }
+  if (UI.view !== 'workspace') {
+    if (UI.focusMode) {
+      UI.focusMode = false;
+      saveTabFocusMode(false);
+    }
+  } else if (hashParams?.has('focus')) {
+    const want = hashParams.get('focus') === '1' || hashParams.get('focus') === 'true';
+    UI.focusMode = want;
+    saveTabFocusMode(want);
+  } else if (UI.focusMode && UI.arg) {
+    history.replaceState(null, '', workspaceHash(UI.arg, true));
   }
   if (UI.view === 'workspace' && UI.arg && S.sessions.has(UI.arg)) {
     if (prevSid !== UI.arg) onLeaveSession(prevSid, UI.arg);
@@ -495,6 +558,8 @@ Object.assign(APP, {
   rerender,
   go,
   openSession,
+  setFocusMode,
+  toggleFocusMode,
   openDrawer,
   closeDrawer,
   openSpawnModal,
@@ -580,6 +645,12 @@ document.addEventListener('keydown', (e) => {
   const t = e.target;
   if (t && (/^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName) || t.isContentEditable)) return;
   if (UI.modal || S.authNeeded || document.querySelector('dialog[open]')) return;
+  if (!UI.drawer && UI.view === 'workspace' && (e.key === 'f' || e.key === 'F') && currentSession()) {
+    toggleFocusMode();
+    e.preventDefault();
+    return;
+  }
+  if (UI.focusMode) return;
   const n = Number(e.key);
   if (n >= 1 && n <= VIEWS.length) go(VIEWS[n - 1]);
   else if (e.key === 'n') { openSpawnModal(); e.preventDefault(); }

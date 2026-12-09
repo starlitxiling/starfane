@@ -61,6 +61,7 @@ import {
   upsertHosts,
   upsertPipeline,
   upsertSession,
+  workspaceHash,
 } from './store.js';
 import { linkedDocsSig } from './linked_docs.js';
 import { applyTerminalFontConfig } from './terminal.js';
@@ -2089,11 +2090,13 @@ export async function closeSessionApi(sessionId, { isSplitPane = false } = {}) {
     if (selIsClosed && (!UI.showEnded || !S.sessions.has(UI.selSession))) {
       UI.selSession = null;
     }
-    if (argIsClosed && (!UI.showEnded || !S.sessions.has(UI.arg))) {
-      UI.arg = null;
-      if (UI.view === 'workspace') history.replaceState(null, '', '#/workspace');
-    }
     pickDefaultSession();
+    if (UI.focusMode && !currentSession()) {
+      APP.setFocusMode(false, { silent: true });
+    } else if (argIsClosed && (!UI.showEnded || !S.sessions.has(UI.arg))) {
+      UI.arg = UI.selSession || null;
+      if (UI.view === 'workspace') history.replaceState(null, '', workspaceHash(UI.arg || '', UI.focusMode));
+    }
     APP.closeModal();
     APP.schedule();
     return res;

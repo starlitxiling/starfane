@@ -107,6 +107,7 @@ import {
   agentDisplayName,
   base,
   clearPendingRewindHandoff,
+  connState,
   currentSession,
   customAgentSpec,
   draft,
@@ -336,6 +337,70 @@ function buildRewindHeaderButton(s) {
   },
   rewindHistoryIcon(14),
   span('ws-lbl-desk', L('回溯', 'Rewind')));
+}
+
+function focusModeIcon(active, size = 14) {
+  const paths = active
+    ? [
+      ['path', { d: 'M7.5 3.5v4h-4' }],
+      ['path', { d: 'M12.5 3.5v4h4' }],
+      ['path', { d: 'M7.5 16.5v-4h-4' }],
+      ['path', { d: 'M12.5 16.5v-4h4' }],
+    ]
+    : [
+      ['path', { d: 'M3.5 7.5V3.5h4' }],
+      ['path', { d: 'M16.5 7.5V3.5h-4' }],
+      ['path', { d: 'M3.5 12.5v4h4' }],
+      ['path', { d: 'M16.5 12.5v4h-4' }],
+    ];
+  return wsSvg({
+    class: 'ws-head-ico',
+    viewBox: '0 0 20 20',
+    width: String(size),
+    height: String(size),
+    fill: 'none',
+    stroke: 'currentColor',
+    'stroke-width': '1.85',
+    'stroke-linecap': 'round',
+    'stroke-linejoin': 'round',
+    'aria-hidden': 'true',
+  }, paths);
+}
+
+function buildFocusModeHeaderButton() {
+  const active = Boolean(UI.focusMode);
+  return h('button', {
+    type: 'button',
+    class: `btn sm ws-focus-btn${active ? ' on' : ''}`,
+    'data-action': 'focus-mode',
+    'aria-pressed': active ? 'true' : 'false',
+    'aria-label': active ? L('退出专注模式 (快捷键 f)', 'Exit focus mode (shortcut f)') : L('进入专注模式 (快捷键 f)', 'Enter focus mode (shortcut f)'),
+    title: active
+      ? L('退出专注模式，恢复顶栏与会话列表（快捷键 f）', 'Exit focus mode and restore topbar & sessions sidebar (shortcut f)')
+      : L('专注模式：仅在当前标签页隐藏顶栏与左侧会话栏，专注于本会话（快捷键 f）', 'Focus mode: hide topbar & sidebar in this browser tab only (shortcut f)'),
+    onclick: () => APP.toggleFocusMode(),
+  },
+  focusModeIcon(active, 14),
+  active
+    ? [span('ws-focus-exit-desk', L('退出专注', 'Exit Focus')), span('ws-focus-exit-mob', L('退出', 'Exit'))]
+    : span('ws-lbl-desk', L('专注', 'Focus')));
+}
+
+function buildFocusConnPill() {
+  if (!UI.focusMode) return null;
+  const cs = connState();
+  if (cs === 'live') return null;
+  const down = cs === 'down';
+  const restarting = S.restarting;
+  const txt = restarting
+    ? L('重启中', 'Restarting')
+    : (down ? L('连接断开', 'Offline') : L('重连中', 'Connecting'));
+  return h('button', {
+    type: 'button',
+    class: `ws-focus-conn-pill${down ? ' is-down' : ''}`,
+    title: L('与守护进程实时连接已中断，点击立即重连', 'Live daemon connection interrupted — click to reconnect'),
+    onclick: () => { APP.connectSSE(); APP.loadAll(); },
+  }, h('i', { class: `dot dot-${restarting ? 'restarting' : cs}` }), span(null, txt));
 }
 
 function menuDrawerIcon() {
@@ -2336,24 +2401,31 @@ function outlineRailPane(s, prompts, linkedDocs = []) {
   const fk = `pjump:${s.session_id}`;
   const isExpanded = docsRailExpanded.has(s.session_id);
   const railDocs = Array.isArray(linkedDocs) ? linkedDocs : [];
+  const collapseRailBtn = btn('»', {
+    cls: 'ghost xs outline-collapse-btn',
+    'aria-label': railDocs.length ? L('收起右侧栏', 'Collapse right panel') : L('收起提问目录', 'Collapse outline'),
+    title: railDocs.length ? L('收起右侧栏（关联文档与提问目录）', 'Collapse right panel (docs & outline)') : L('收起提问目录', 'Collapse outline'),
+    onclick: () => setOutlineCollapsed(true),
+  });
   const shownDocs = isExpanded ? railDocs : railDocs.slice(0, 3);
+  const moreDocsBtn = railDocs.length > 3
+    ? btn(isExpanded ? L('精简', 'Less') : L(`+${railDocs.length - 3}`, `+${railDocs.length - 3}`), {
+      cls: 'ghost xs docs-rail-more-btn',
+      title: isExpanded ? L('只看最近 3 个文档', 'Show latest 3 docs') : L(`展开全部 ${railDocs.length} 个文档`, `Show all ${railDocs.length} docs`),
+      onclick: () => {
+        if (docsRailExpanded.has(s.session_id)) docsRailExpanded.delete(s.session_id);
+        else docsRailExpanded.add(s.session_id);
+        if (UI.wsShell) syncOutlineRail(UI.wsShell, s, UI.outputMode);
+      },
+    })
+    : null;
   const docsSecEl = railDocs.length
     ? h('div', { class: 'linked-docs-rail-sec', 'data-cnt': String(railDocs.length) },
       h('div', { class: 'linked-docs-rail-head' },
         h('span', { class: 'linked-docs-rail-label' },
           docsStackIconSvg(13),
           span('linked-docs-rail-title', L(`关联文档 · ${railDocs.length}`, `Linked Docs · ${railDocs.length}`))),
-        railDocs.length > 3
-          ? btn(isExpanded ? L('收起', 'Less') : L(`+${railDocs.length - 3}`, `+${railDocs.length - 3}`), {
-            cls: 'ghost xs docs-rail-more-btn',
-            title: isExpanded ? L('只看最近 3 个文档', 'Show latest 3 docs') : L(`展开全部 ${railDocs.length} 个文档`, `Show all ${railDocs.length} docs`),
-            onclick: () => {
-              if (docsRailExpanded.has(s.session_id)) docsRailExpanded.delete(s.session_id);
-              else docsRailExpanded.add(s.session_id);
-              if (UI.wsShell) syncOutlineRail(UI.wsShell, s, UI.outputMode);
-            },
-          })
-          : null),
+        h('span', { class: 'linked-docs-rail-acts' }, moreDocsBtn, collapseRailBtn)),
       h('div', { class: 'linked-docs-rail-list' }, ...shownDocs.map((d) => renderLinkedDocRow(d, { variant: 'rail' }))))
     : null;
   const listEl = h('div', { class: 'outline-list' });
@@ -2410,7 +2482,7 @@ function outlineRailPane(s, prompts, linkedDocs = []) {
     h('div', { class: 'outline-head' },
       h('div', { class: 'outline-head-row' },
         span('outline-title', L(`提问目录 · ${prompts.length}`, `Prompts · ${prompts.length}`)),
-        btn('»', { cls: 'ghost xs', title: L('收起提问目录', 'Collapse outline'), onclick: () => setOutlineCollapsed(true) })),
+        railDocs.length ? null : collapseRailBtn),
       filterInp),
     listEl);
   railEl._itemByIdx = itemByIdx;
@@ -4093,7 +4165,7 @@ export function patchWorkspace(W) {
     }
     saveCollapsedGroups();
   }
-  const isSideOpen = Boolean(UI.mobileSessionsOpen);
+  const isSideOpen = Boolean(UI.mobileSessionsOpen) && !UI.focusMode;
   if (isSideOpen && !W.wasMobileSideOpen) {
     prefetchTopMobileSessions(shown);
   }
@@ -4252,7 +4324,8 @@ export function patchWorkspace(W) {
   const syncHeadSig = primarySync
     ? `${primarySync.id}:${primarySync.status}:${primarySync.paused ? 1 : 0}:${primarySync.paused_by_suspend ? 1 : 0}:${primarySync.conflicts_count || 0}:${primarySync.last_error || ''}:${sessionSyncs.length}`
     : '';
-  const headBaseSig = `${s.session_id}|${displayTitle}|${paneBadge}|${s.agent}|${muxKindOf(s)}|${meLabel}|${s.state}|${effectiveMode}|${headHostLabel}|${titleTip}|${canSusp ? 1 : 0}|${canWake ? 1 : 0}|${suspBusy ? 1 : 0}|${wakeBusy ? 1 : 0}|${syncHeadSig}|${lang}`;
+  const focusConn = UI.focusMode ? connState() : 'live';
+  const headBaseSig = `${s.session_id}|${displayTitle}|${paneBadge}|${s.agent}|${muxKindOf(s)}|${meLabel}|${s.state}|${effectiveMode}|${headHostLabel}|${titleTip}|${canSusp ? 1 : 0}|${canWake ? 1 : 0}|${suspBusy ? 1 : 0}|${wakeBusy ? 1 : 0}|${syncHeadSig}|fm:${UI.focusMode ? 1 : 0}|fc:${focusConn}|${lang}`;
   const nextTelSig = telemetrySigOf(s);
   if (W.headSig !== headBaseSig) {
     W.headSig = headBaseSig;
@@ -4274,9 +4347,12 @@ export function patchWorkspace(W) {
     const mobTitleBtn = h('button', {
       type: 'button',
       class: 'ws-head-mob-title',
-      'aria-label': L(`切换会话：${displayTitle}`, `Switch session: ${displayTitle}`),
+      'aria-label': UI.focusMode ? L(`会话详情：${displayTitle}`, `Session details: ${displayTitle}`) : L(`切换会话：${displayTitle}`, `Switch session: ${displayTitle}`),
       title: titleTip,
-      onclick: () => { UI.mobileSessionsOpen = true; APP.rerender(); },
+      onclick: () => {
+        if (UI.focusMode) APP.openDrawer('session', { sessionId: s.session_id });
+        else { UI.mobileSessionsOpen = true; APP.rerender(); }
+      },
     },
     h('span', { class: 'ws-mob-title-row' },
       h('i', { class: `dot dot-${s.state}` }),
@@ -4408,6 +4484,7 @@ export function patchWorkspace(W) {
         deskStatus,
         deskSyncPill),
       h('div', { class: 'ws-head-right' },
+        buildFocusConnPill(),
         buildTelemetryStrip(s),
         mobDocsBtn,
         mobOutlineBtn,
@@ -4417,7 +4494,8 @@ export function patchWorkspace(W) {
         viewToggle,
         mobModeBtn,
         suspendWakeBtn,
-        detailsBtn),
+        detailsBtn,
+        buildFocusModeHeaderButton()),
     );
   } else if (W.telSig !== nextTelSig) {
     patchTelemetryStrip(s.session_id);

@@ -4,6 +4,7 @@ import {
   AGENT_DISPLAY,
   COLLAPSED_KEY,
   FALLBACK_MODELS,
+  FOCUS_MODE_KEY,
   GLYPH_MODE_KEY,
   GROUPS_INIT_KEY,
   NON_TMUX_GROUP,
@@ -114,6 +115,22 @@ function loadGlyphMode() {
   } catch {
     return 'auto';
   }
+}
+
+export function loadTabFocusMode() {
+  try { return sessionStorage.getItem(FOCUS_MODE_KEY) === '1'; } catch { return false; }
+}
+
+export function saveTabFocusMode(on) {
+  try {
+    if (on) sessionStorage.setItem(FOCUS_MODE_KEY, '1');
+    else sessionStorage.removeItem(FOCUS_MODE_KEY);
+  } catch { /* ignore */ }
+}
+
+export function workspaceHash(sid = '', focus = UI.focusMode) {
+  const baseHash = `#/workspace${sid ? `/${enc(sid)}` : ''}`;
+  return focus ? `${baseHash}?focus=1` : baseHash;
 }
 
 export const S = {
@@ -292,6 +309,7 @@ export const UI = {
   collapsedHosts: loadCollapsedHosts(),
   groupsInited: !!localStorage.getItem(GROUPS_INIT_KEY),
   outlineCollapsed: localStorage.getItem(OUTLINE_COLLAPSED_KEY) === '1',
+  focusMode: loadTabFocusMode(),
   mobileSessionsOpen: false,
   jumpLockUntil: 0,
   themeMenu: false,
@@ -373,6 +391,8 @@ export const APP = {
   rerender: () => {},
   go: () => {},
   openSession: () => {},
+  setFocusMode: () => {},
+  toggleFocusMode: () => {},
   openDrawer: () => {},
   closeDrawer: () => {},
   openSpawnModal: () => {},
@@ -1339,7 +1359,7 @@ export function migrateSessionSelection(oldId, newId) {
   if (UI.selSession === oldId) UI.selSession = newId;
   if (UI.arg === oldId) {
     UI.arg = newId;
-    if (UI.view === 'workspace') history.replaceState(null, '', `#/workspace/${enc(newId)}`);
+    if (UI.view === 'workspace') history.replaceState(null, '', workspaceHash(newId));
   }
   const dkOld = `ws:msg:${oldId}`;
   const dkNew = `ws:msg:${newId}`;

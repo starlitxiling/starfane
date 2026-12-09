@@ -522,6 +522,8 @@ function runStarfaneSlashAction(action) {
   } else if (action === 'open_rewind') {
     const cur = currentSession();
     if (cur) APP.openRewindModal(cur.session_id);
+  } else if (action === 'toggle_focus') {
+    APP.toggleFocusMode();
   } else if (action === 'open_drawer') {
     const cur = currentSession();
     if (cur) APP.openDrawer('session', { sessionId: cur.session_id });

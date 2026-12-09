@@ -96,6 +96,7 @@ import {
   updateDiscoveryPolicyApi,
 } from './api.js';
 import { expandAttachmentToInput, queueParse, removeAttachment } from './composer.js';
+import { openGitDiffModal } from './git_diff.js';
 import { mdProse, renderMarkdown } from './markdown.js';
 import {
   APP,
@@ -150,6 +151,7 @@ import {
   syncsForSession,
   tmuxGroupOf,
   upsertPipeline,
+  workspaceHash,
 } from './store.js';
 import { formatTerminalText, renderChunkedTerminal } from './terminal.js';
 import { dropReasons, effSev, focusBtn, g2Of, g3Of, sevTagCls } from './views.js';
@@ -937,6 +939,23 @@ function drawerSession(s) {
   return h('div', { class: 'stack' },
     h('div', { class: 'drawer-controls' },
       s.pane ? focusBtn(s.session_id, 'sm') : null,
+      h('a', {
+        class: 'btn sm ghost',
+        href: workspaceHash(s.session_id, true),
+        target: '_blank',
+        rel: 'noopener',
+        title: L('在新浏览器标签页中以专注模式打开此会话', 'Open this session in a new focused browser tab'),
+      }, L('新标签专注', 'Focus Tab ↗')),
+      (!s.is_subagent && s.agent !== 'shell') ? btn('Git Diff', {
+        cls: 'ghost sm',
+        title: L('查看当前工作区 Git 改动与行级评审', 'Inspect workspace Git diff & inline review'),
+        onclick: () => { closeDrawer(); openGitDiffModal(s.session_id); },
+      }) : null,
+      (!s.is_subagent && s.agent !== 'shell') ? btn(L('回溯', 'Rewind'), {
+        cls: 'ghost sm',
+        title: L('打开时空回溯 (/rewind)', 'Open Rewind Timeline (/rewind)'),
+        onclick: () => { closeDrawer(); openRewindModal(s.session_id); },
+      }) : null,
       (s.state === 'error' || s.state === 'needs_permission' || s.state === 'needs_input' || s.last_error)
         ? btn(L('清除异常状态', 'Clear error state'), { cls: 'sm danger', busyKey: `ack:${s.session_id}`, onclick: () => APP.ackSessionError(s) }) : null,
       btn(L('手动刷新', 'Refresh'), { cls: 'sm', onclick: () => { loadSessionOutput(s, { silent: false, forcePreview: true, force: true }); toast(L('已刷新会话输出', 'Session output refreshed')); } }),

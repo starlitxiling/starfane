@@ -519,6 +519,7 @@ export function initSessionSearchShortcuts() {
     if ((e.metaKey || e.ctrlKey) && !e.altKey && !e.shiftKey && String(e.key || '').toLowerCase() === 'k') {
       if (S.authNeeded || UI.modal || document.querySelector('dialog[open]')) return;
       e.preventDefault();
+      if (UI.focusMode) APP.setFocusMode(false, { silent: true });
       if (UI.view !== 'workspace') {
         APP.go('workspace');
       }
