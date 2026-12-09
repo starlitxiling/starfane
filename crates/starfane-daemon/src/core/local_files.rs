@@ -1240,6 +1240,8 @@ pub fn build_preview_response(
     line_start: Option<u32>,
     line_end: Option<u32>,
     download: bool,
+    raw_inline: bool,
+    session_id: Option<&str>,
     range_header: Option<&str>,
 ) -> Result<PreviewHttpPayload, ApiError> {
     let meta = std::fs::metadata(canon)
@@ -1291,6 +1293,29 @@ pub fn build_preview_response(
         });
     }
 
+    if raw_inline && is_svg_path(canon) {
+        if total_len > MAX_DIRECT_MEDIA_BYTES {
+            return Err(ApiError::new(
+                ErrorCode::BadRequest,
+                format!(
+                    "文件较大（{} MiB），请通过「系统默认应用」或「在 Finder 中显示」直接打开",
+                    total_len / (1024 * 1024)
+                ),
+            ));
+        }
+        let bytes = std::fs::read(canon)
+            .map_err(|e| ApiError::internal(format!("read {}: {e}", canon.display())))?;
+        return Ok(PreviewHttpPayload::Bytes {
+            status: 200,
+            content_type: "image/svg+xml",
+            csp: Some(RAW_SVG_CSP),
+            content_disposition: None,
+            accept_ranges: false,
+            content_range: None,
+            body: bytes,
+        });
+    }
+
     match cat {
         FileCategory::Image | FileCategory::Video | FileCategory::Audio | FileCategory::Pdf => {
             if let Some(rng) = range_header {
@@ -1312,7 +1337,7 @@ pub fn build_preview_response(
                 body: bytes,
             })
         }
-        FileCategory::Markdown | FileCategory::CodeOrText => {
+        cat @ (FileCategory::Markdown | FileCategory::CodeOrText) => {
             let mut file = std::fs::File::open(canon)
                 .map_err(|e| ApiError::internal(format!("open {}: {e}", canon.display())))?;
             let mut buf = Vec::with_capacity((total_len as usize).min(MAX_PREVIEW_TEXT_BYTES));
@@ -1322,17 +1347,9 @@ pub fn build_preview_response(
                 .map_err(|e| ApiError::internal(format!("read {}: {e}", canon.display())))?;
             let truncated = total_len > MAX_PREVIEW_TEXT_BYTES as u64;
             let text = String::from_utf8_lossy(&buf);
-            let html =
-                render_text_preview_html(canon, &text, line_start, line_end, truncated, None, None);
-            Ok(PreviewHttpPayload::Bytes {
-                status: 200,
-                content_type: "text/html; charset=utf-8",
-                csp: Some("default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'self'"),
-                content_disposition: None,
-                accept_ranges: false,
-                content_range: None,
-                body: html.into_bytes(),
-            })
+            Ok(build_text_or_markdown_preview(
+                cat, canon, &text, line_start, line_end, truncated, session_id, None,
+            ))
         }
         FileCategory::Dir | FileCategory::Binary => unreachable!(),
     }
@@ -1463,6 +1480,146 @@ tr.hl{background:var(--hl);box-shadow:inset 3px 0 0 var(--hl-b)}
 .dir a{color:var(--link);text-decoration:none;font:13px/1.4 ui-monospace,SFMono-Regular,Menlo,monospace}.dir a:hover{text-decoration:underline}
 ";
 
+const TEXT_PREVIEW_CSP: &str =
+    "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'self'";
+const MARKDOWN_PREVIEW_CSP: &str =
+    "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self' data:; img-src 'self' data: https: http:; connect-src 'self'; base-uri 'none'; frame-ancestors 'self'";
+const RAW_SVG_CSP: &str = "default-src 'none'; img-src data:; style-src 'unsafe-inline'; sandbox;";
+
+fn is_svg_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("svg"))
+}
+
+fn escape_json_for_script_tag(raw_json: &str) -> String {
+    raw_json
+        .replace('&', "\\u0026")
+        .replace('<', "\\u003c")
+        .replace('>', "\\u003e")
+        .replace('\u{2028}', "\\u2028")
+        .replace('\u{2029}', "\\u2029")
+}
+
+fn render_text_preview_rows(text: &str, line_start: Option<u32>, line_end: Option<u32>) -> String {
+    let mut rows = String::new();
+    for (idx, line) in text.split('\n').enumerate() {
+        let ln = (idx + 1) as u32;
+        let is_hl = match (line_start, line_end) {
+            (Some(s), Some(e)) => ln >= s && ln <= e,
+            (Some(s), None) => ln == s,
+            _ => false,
+        };
+        let cls = if is_hl { " class=\"hl\"" } else { "" };
+        let clean_line = line.strip_suffix('\r').unwrap_or(line);
+        rows.push_str(&format!(
+            "<tr id=\"L{ln}\"{cls}><td class=\"ln\"><a href=\"#L{ln}\">{ln}</a></td><td class=\"code\">{}</td></tr>\n",
+            escape_html(clean_line)
+        ));
+    }
+    rows
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_text_or_markdown_preview(
+    category: FileCategory,
+    canon: &Path,
+    text: &str,
+    line_start: Option<u32>,
+    line_end: Option<u32>,
+    truncated: bool,
+    session_id: Option<&str>,
+    host_badge: Option<&str>,
+) -> PreviewHttpPayload {
+    let (html, csp) = match category {
+        FileCategory::Markdown => (
+            render_markdown_preview_html(
+                canon, text, line_start, line_end, truncated, session_id, host_badge,
+            ),
+            MARKDOWN_PREVIEW_CSP,
+        ),
+        _ => (
+            render_text_preview_html(
+                canon, text, line_start, line_end, truncated, session_id, host_badge,
+            ),
+            TEXT_PREVIEW_CSP,
+        ),
+    };
+    PreviewHttpPayload::Bytes {
+        status: 200,
+        content_type: "text/html; charset=utf-8",
+        csp: Some(csp),
+        content_disposition: None,
+        accept_ranges: false,
+        content_range: None,
+        body: html.into_bytes(),
+    }
+}
+
+fn render_markdown_preview_html(
+    canon: &Path,
+    text: &str,
+    line_start: Option<u32>,
+    line_end: Option<u32>,
+    truncated: bool,
+    session_id: Option<&str>,
+    host_badge: Option<&str>,
+) -> String {
+    let name = canon
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("file.md");
+    let full_path = canon.display().to_string();
+    let enc_path = encode_uri_component(&full_path);
+    let sid_q = session_id
+        .filter(|s| !s.is_empty())
+        .map(|id| format!("&session_id={}", encode_uri_component(id)))
+        .unwrap_or_default();
+    let host_prefix = host_badge
+        .filter(|h| !h.is_empty())
+        .map(|h| format!("[{}] ", escape_html(h)))
+        .unwrap_or_default();
+    let rows = render_text_preview_rows(text, line_start, line_end);
+    let note = if truncated {
+        format!(
+            "<div class=\"note\">仅预览前 {} MiB 内容；如需查看完整文件请点击右上角「下载原文」。</div>",
+            MAX_PREVIEW_TEXT_BYTES / (1024 * 1024)
+        )
+    } else {
+        String::new()
+    };
+    let line_pill = match (line_start, line_end) {
+        (Some(s), Some(e)) if e > s => format!(
+            "<button type=\"button\" id=\"btn-line-jump\" class=\"mdp-pill mdp-line-pill\" title=\"在源码视图定位高亮行\">L{s}-L{e}</button>"
+        ),
+        (Some(s), _) => format!(
+            "<button type=\"button\" id=\"btn-line-jump\" class=\"mdp-pill mdp-line-pill\" title=\"在源码视图定位高亮行\">L{s}</button>"
+        ),
+        _ => String::new(),
+    };
+    let payload_json = serde_json::json!({
+        "text": text,
+        "filePath": full_path,
+        "sessionId": session_id.unwrap_or(""),
+        "lineStart": line_start,
+        "lineEnd": line_end,
+        "truncated": truncated,
+        "hostBadge": host_badge.unwrap_or(""),
+    })
+    .to_string();
+    let safe_payload = escape_json_for_script_tag(&payload_json);
+
+    format!(
+        "<!doctype html><html lang=\"zh-CN\" data-lang=\"zh\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><meta name=\"theme-color\" content=\"#FAF9F6\"><title>{}</title><link rel=\"icon\" type=\"image/svg+xml\" href=\"/assets/logo.svg\"><script src=\"/assets/theme-init.js\"></script><link rel=\"stylesheet\" href=\"/assets/md-preview.css\"></head><body><header class=\"mdp-hdr\"><div class=\"mdp-meta\"><div class=\"mdp-title\">{}{}</div><div class=\"mdp-path\">{}</div></div><div class=\"mdp-acts\"><div class=\"mdp-seg\" role=\"tablist\" aria-label=\"显示模式\"><button type=\"button\" role=\"tab\" id=\"btn-mode-read\" class=\"on\">阅读</button><button type=\"button\" role=\"tab\" id=\"btn-mode-raw\">源码</button></div>{line_pill}<button type=\"button\" id=\"btn-toc\" class=\"mdp-pill\" hidden>目录</button><button type=\"button\" id=\"btn-copy-raw\" class=\"mdp-pill\">复制原文</button><button type=\"button\" id=\"btn-theme\" class=\"mdp-pill mdp-theme-btn\" aria-label=\"切换明暗主题\">☀</button><a class=\"mdp-pill\" href=\"/api/files/view?path={}&download=1{}\">⬇ 下载</a></div></header>{note}<main id=\"md-stage\" class=\"mdp-stage\"><div class=\"mdp-layout\"><aside id=\"mdp-toc\" class=\"mdp-toc\" hidden></aside><article class=\"mdp-card\"><div id=\"md-fm-slot\"></div><div id=\"md-body\" class=\"md-body mdp-doc\"></div></article></div></main><section id=\"raw-pane\" class=\"mdp-raw\" hidden><table class=\"raw-table\"><tbody>{rows}</tbody></table></section><script type=\"application/json\" id=\"md-payload\">{safe_payload}</script><script type=\"module\" src=\"/assets/js/md_preview.js\"></script></body></html>",
+        escape_html(name),
+        host_prefix,
+        escape_html(name),
+        escape_html(&full_path),
+        escape_html(&enc_path),
+        escape_html(&sid_q),
+    )
+}
+
 fn render_text_preview_html(
     canon: &Path,
     text: &str,
@@ -1483,21 +1640,7 @@ fn render_text_preview_html(
         .filter(|h| !h.is_empty())
         .map(|h| format!("[{}] ", escape_html(h)))
         .unwrap_or_default();
-    let mut rows = String::new();
-    for (idx, line) in text.split('\n').enumerate() {
-        let ln = (idx + 1) as u32;
-        let is_hl = match (line_start, line_end) {
-            (Some(s), Some(e)) => ln >= s && ln <= e,
-            (Some(s), None) => ln == s,
-            _ => false,
-        };
-        let cls = if is_hl { " class=\"hl\"" } else { "" };
-        let clean_line = line.strip_suffix('\r').unwrap_or(line);
-        rows.push_str(&format!(
-            "<tr id=\"L{ln}\"{cls}><td class=\"ln\"><a href=\"#L{ln}\">{ln}</a></td><td class=\"code\">{}</td></tr>\n",
-            escape_html(clean_line)
-        ));
-    }
+    let rows = render_text_preview_rows(text, line_start, line_end);
     let note = if truncated {
         format!(
             "<div class=\"note\">仅预览前 {} MiB 内容；如需查看完整文件请点击右上角「下载原文」。</div>",
@@ -1792,6 +1935,7 @@ impl Core {
         .map_err(|e| ApiError::internal(format!("file open task join: {e}")))?
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub async fn preview_local_file(
         &self,
         raw_path: &str,
@@ -1799,23 +1943,41 @@ impl Core {
         line: Option<u32>,
         end: Option<u32>,
         download: bool,
+        raw_inline: bool,
         range_header: Option<String>,
     ) -> Result<PreviewHttpPayload, ApiError> {
         let session = self.session_for_file(session_id);
         if let Some(ref s) = session {
             if !s.is_local_host() {
                 return self
-                    .preview_remote_file(s, raw_path, line, end, download, range_header.as_deref())
+                    .preview_remote_file(
+                        s,
+                        raw_path,
+                        line,
+                        end,
+                        download,
+                        raw_inline,
+                        range_header.as_deref(),
+                    )
                     .await;
             }
         }
         let raw_owned = raw_path.to_string();
+        let sid_owned = session_id.map(str::to_string);
         tokio::task::spawn_blocking(move || {
             let (canon, frag_s, frag_e) =
                 resolve_allowed_local_path(&raw_owned, session.as_ref(), &[])?;
             let eff_s = line.or(frag_s);
             let eff_e = end.or(frag_e).or(eff_s);
-            build_preview_response(&canon, eff_s, eff_e, download, range_header.as_deref())
+            build_preview_response(
+                &canon,
+                eff_s,
+                eff_e,
+                download,
+                raw_inline,
+                sid_owned.as_deref(),
+                range_header.as_deref(),
+            )
         })
         .await
         .map_err(|e| ApiError::internal(format!("file preview task join: {e}")))?
@@ -2061,6 +2223,7 @@ impl Core {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn preview_remote_file(
         &self,
         s: &SessionRecord,
@@ -2068,6 +2231,7 @@ impl Core {
         line: Option<u32>,
         end: Option<u32>,
         download: bool,
+        raw_inline: bool,
         range_header: Option<&str>,
     ) -> Result<PreviewHttpPayload, ApiError> {
         let parsed = parse_local_file_ref(raw_path)?;
@@ -2089,6 +2253,7 @@ impl Core {
         // Fast 1-round-trip path for non-download known text/code/markdown files without Range header.
         let ext_cat = classify_path_with_sample(&parsed.path, false, Some(b"a")).0;
         let is_known_ext_text = parsed.path.extension().is_some()
+            && !(raw_inline && is_svg_path(&parsed.path))
             && matches!(ext_cat, FileCategory::Markdown | FileCategory::CodeOrText);
         if !download && range_header.is_none() && is_known_ext_text {
             let read = provider
@@ -2118,7 +2283,8 @@ impl Core {
             }
             let truncated = read.total_size > MAX_PREVIEW_TEXT_BYTES as u64;
             let text = String::from_utf8_lossy(&read.data);
-            let html = render_text_preview_html(
+            return Ok(build_text_or_markdown_preview(
+                ext_cat,
                 Path::new(&read.canonical_path),
                 &text,
                 eff_s,
@@ -2126,16 +2292,7 @@ impl Core {
                 truncated,
                 Some(sid_str),
                 Some(host_badge),
-            );
-            return Ok(PreviewHttpPayload::Bytes {
-                status: 200,
-                content_type: "text/html; charset=utf-8",
-                csp: Some("default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'self'"),
-                content_disposition: None,
-                accept_ranges: false,
-                content_range: None,
-                body: html.into_bytes(),
-            });
+            ));
         }
 
         // Probe metadata (+ directory entries or 512B sample).
@@ -2235,6 +2392,32 @@ impl Core {
             });
         }
 
+        if raw_inline && is_svg_path(canon_path) {
+            if total_len > MAX_REMOTE_TRANSFER_BYTES {
+                return Err(ApiError::bad_request(format!(
+                    "远端文件较大（{} MiB），请复制 scp 命令拉取到本地查看",
+                    total_len / (1024 * 1024)
+                )));
+            }
+            let bytes = if total_len <= stat.data.len() as u64 {
+                stat.data
+            } else {
+                provider
+                    .read_remote_file(&stat.canonical_path, &roots, 0, total_len as usize, false)
+                    .await?
+                    .data
+            };
+            return Ok(PreviewHttpPayload::Bytes {
+                status: 200,
+                content_type: "image/svg+xml",
+                csp: Some(RAW_SVG_CSP),
+                content_disposition: None,
+                accept_ranges: false,
+                content_range: None,
+                body: bytes,
+            });
+        }
+
         match cat {
             FileCategory::Image | FileCategory::Video | FileCategory::Audio | FileCategory::Pdf => {
                 if total_len > MAX_REMOTE_TRANSFER_BYTES {
@@ -2277,7 +2460,7 @@ impl Core {
                     body: bytes,
                 })
             }
-            FileCategory::Markdown | FileCategory::CodeOrText => {
+            cat @ (FileCategory::Markdown | FileCategory::CodeOrText) => {
                 let want = (total_len as usize).min(MAX_PREVIEW_TEXT_BYTES);
                 let bytes = if want <= stat.data.len() {
                     stat.data[..want].to_vec()
@@ -2289,7 +2472,8 @@ impl Core {
                 };
                 let truncated = total_len > MAX_PREVIEW_TEXT_BYTES as u64;
                 let text = String::from_utf8_lossy(&bytes);
-                let html = render_text_preview_html(
+                Ok(build_text_or_markdown_preview(
+                    cat,
                     canon_path,
                     &text,
                     eff_s,
@@ -2297,16 +2481,7 @@ impl Core {
                     truncated,
                     Some(sid_str),
                     Some(host_badge),
-                );
-                Ok(PreviewHttpPayload::Bytes {
-                    status: 200,
-                    content_type: "text/html; charset=utf-8",
-                    csp: Some("default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'self'"),
-                    content_disposition: None,
-                    accept_ranges: false,
-                    content_range: None,
-                    body: html.into_bytes(),
-                })
+                ))
             }
             FileCategory::Dir | FileCategory::Binary => unreachable!(),
         }
@@ -2367,7 +2542,7 @@ mod tests {
         assert_eq!(bad_app.code, ErrorCode::BadRequest);
 
         // .html file MUST render as escaped code preview with CSP, never active HTML.
-        let payload = build_preview_response(&canon, l1, l2, false, None).unwrap();
+        let payload = build_preview_response(&canon, l1, l2, false, false, None, None).unwrap();
         match payload {
             PreviewHttpPayload::Bytes {
                 status, csp, body, ..
@@ -2627,6 +2802,95 @@ mod tests {
         assert!(!big_slice.truncated);
         assert!(big_slice.content.contains("row-04500-"));
         assert!(big_slice.content.contains("row-04502-"));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn markdown_preview_html_escapes_script_payload_and_preserves_raw_highlights() {
+        let md = "# Title\nLook </script><script>alert(1)</script> line2\n";
+        let html = render_markdown_preview_html(
+            Path::new("/tmp/ws/data-card-3d.md"),
+            md,
+            Some(2),
+            None,
+            false,
+            Some("sess-1"),
+            Some("mac-xiling"),
+        );
+        assert!(html.contains("/assets/js/md_preview.js"));
+        assert!(html.contains("/assets/md-preview.css"));
+        assert!(html.contains("id=\"L2\" class=\"hl\""));
+        assert!(html.contains("&lt;/script&gt;"));
+        assert!(!html.contains("</script><script>alert(1)</script>"));
+        assert!(html.contains("\\u003c/script\\u003e"));
+        assert!(MARKDOWN_PREVIEW_CSP.contains("img-src 'self' data: https: http:"));
+        assert!(MARKDOWN_PREVIEW_CSP.contains("script-src 'self'"));
+    }
+
+    #[test]
+    fn svg_preview_defaults_to_escaped_html_and_raw_inline_serves_sandboxed_svg() {
+        let base = std::env::temp_dir().join(format!(
+            "starfane-svg-preview-{}-{}",
+            std::process::id(),
+            starfane_proto::id::now_ms()
+        ));
+        std::fs::create_dir_all(&base).unwrap();
+        let svg_path = base.join("diagram.svg");
+        let md_path = base.join("doc.md");
+        std::fs::write(
+            &svg_path,
+            "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"10\" height=\"10\"><script>alert(1)</script><rect width=\"10\" height=\"10\"/></svg>",
+        )
+        .unwrap();
+        std::fs::write(&md_path, "# Hi\n\n![d](./diagram.svg)\n").unwrap();
+
+        let code_payload =
+            build_preview_response(&svg_path, None, None, false, false, None, None).unwrap();
+        match code_payload {
+            PreviewHttpPayload::Bytes {
+                status,
+                content_type,
+                body,
+                ..
+            } => {
+                assert_eq!(status, 200);
+                assert_eq!(content_type, "text/html; charset=utf-8");
+                let body_s = String::from_utf8(body).unwrap();
+                assert!(body_s.contains("&lt;svg"));
+            }
+            _ => panic!("expected bytes payload"),
+        }
+
+        let raw_payload =
+            build_preview_response(&svg_path, None, None, false, true, None, None).unwrap();
+        match raw_payload {
+            PreviewHttpPayload::Bytes {
+                status,
+                content_type,
+                csp,
+                body,
+                ..
+            } => {
+                assert_eq!(status, 200);
+                assert_eq!(content_type, "image/svg+xml");
+                assert!(csp.unwrap_or("").contains("sandbox"));
+                assert!(String::from_utf8(body).unwrap().contains("<svg"));
+            }
+            _ => panic!("expected bytes payload"),
+        }
+
+        let md_payload =
+            build_preview_response(&md_path, None, None, false, false, Some("sess-x"), None)
+                .unwrap();
+        match md_payload {
+            PreviewHttpPayload::Bytes { csp, body, .. } => {
+                assert_eq!(csp, Some(MARKDOWN_PREVIEW_CSP));
+                let body_s = String::from_utf8(body).unwrap();
+                assert!(body_s.contains("\"sessionId\":\"sess-x\""));
+            }
+            _ => panic!("expected bytes payload"),
+        }
 
         let _ = std::fs::remove_dir_all(&base);
     }

@@ -63,12 +63,104 @@ function splitBareUrlTrailing(raw) {
   return [url, trailing];
 }
 
-const INLINE_RE_SRC = '`([^`\\n]+)`|\\[((?:[^\\]\\n`]|`[^`\\n]+`)+)\\]\\(([^)\\s]+)\\)|\\*\\*((?:[^*\\n`]|\\*(?!\\*)|`[^`\\n]+`)+?)\\*\\*|__([^_\\n`]+?)__|~~((?:[^~\\n`]|~(?!~)|`[^`\\n]+`)+?)~~|\\*((?:[^*\\n`]|`[^`\\n]+`)+?)\\*|<((?:https?:\\/\\/)[^\\s<>]+)>|\\b(https?:\\/\\/[^\\s<>\'"`\\u3000-\\u303F\\uFF01-\\uFF0F\\uFF1A-\\uFF20\\uFF3B-\\uFF40\\uFF5B-\\uFF65]+)|(<[bB][rR]\\s*\\/?>)|<(b|strong|i|em|u|s|del|code|sub|sup)>((?:(?!<\\/\\11>)[^\\n])+?)<\\/\\11>';
+const INLINE_RE_SRC = '`([^`\\n]+)`|!\\[((?:[^\\]\\n`]|`[^`\\n]+`)*)\\]\\(([^)\\n]+)\\)|\\[((?:!\\[(?:[^\\]\\n`]|`[^`\\n]+`)*\\]\\([^)\\n]+\\)|[^\\]\\n`]|`[^`\\n]+`)+)\\]\\(([^)\\n]+)\\)|\\*\\*((?:[^*\\n`]|\\*(?!\\*)|`[^`\\n]+`)+?)\\*\\*|__([^_\\n`]+?)__|~~((?:[^~\\n`]|~(?!~)|`[^`\\n]+`)+?)~~|\\*((?:[^*\\n`]|`[^`\\n]+`)+?)\\*|<((?:https?:\\/\\/)[^\\s<>]+)>|\\b(https?:\\/\\/[^\\s<>\'"`\\u3000-\\u303F\\uFF01-\\uFF0F\\uFF1A-\\uFF20\\uFF3B-\\uFF40\\uFF5B-\\uFF65]+)|(<[bB][rR]\\s*\\/?>)|<(b|strong|i|em|u|s|del|code|sub|sup)>((?:(?!<\\/\\13>)[^\\n])+?)<\\/\\13>|<[iI][mM][gG]\\s+([^>\\n]+?)\\s*\\/?>';
 const INLINE_RE_POOL = Array.from({ length: 5 }, () => new RegExp(INLINE_RE_SRC, 'g'));
 const INLINE_HINT_RE = /[`*_[~<]|https?:\/\//;
 const INLINE_HTML_TAG_MAP = { b: 'strong', strong: 'strong', i: 'em', em: 'em', u: 'u', s: 'del', del: 'del', sub: 'sub', sup: 'sup' };
 
-export function renderInlineMd(text, depth = 0, inLink = false, mathSlots = null) {
+function parseMdDestination(raw, allowBareSpacedImage = false) {
+  let s = String(raw || '').trim();
+  if (!s) return null;
+  let title = '';
+  if (s.startsWith('<')) {
+    const endAngle = s.indexOf('>', 1);
+    if (endAngle <= 1) return null;
+    const url = s.slice(1, endAngle).trim();
+    const rest = s.slice(endAngle + 1).trim();
+    if (rest) {
+      const tm = rest.match(/^(?:"([^"\n]*)"|'([^'\n]*)')$/);
+      if (!tm) return null;
+      title = tm[1] ?? tm[2] ?? '';
+    }
+    return url ? { url, title } : null;
+  }
+  const titleMatch = s.match(/^(.+?)\s+(?:"([^"\n]*)"|'([^'\n]*)')\s*$/);
+  if (titleMatch) {
+    s = titleMatch[1].trim();
+    title = titleMatch[2] ?? titleMatch[3] ?? '';
+  }
+  if (/\s/.test(s)) {
+    if (allowBareSpacedImage && /\.(?:png|jpe?g|gif|webp|bmp|svg|ico)(?:[?#][^\s]*)?$/i.test(s)) {
+      return { url: s, title };
+    }
+    return null;
+  }
+  return s ? { url: s, title } : null;
+}
+
+function parseSafeHtmlImgTag(attrStr) {
+  const attrs = {};
+  const re = /([a-zA-Z_:][\w:-]*)\s*(?:=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+)))?/g;
+  let m;
+  while ((m = re.exec(String(attrStr || ''))) !== null) {
+    const k = m[1].toLowerCase();
+    const v = m[2] ?? m[3] ?? m[4] ?? '';
+    attrs[k] = v;
+  }
+  const src = (attrs.src || '').trim();
+  if (!src) return null;
+  const cleanDim = (val) => (/^\d+(?:px|%)?$/i.test(String(val || '').trim()) ? String(val).trim() : null);
+  return {
+    src,
+    alt: attrs.alt || '',
+    title: attrs.title || '',
+    width: cleanDim(attrs.width),
+    height: cleanDim(attrs.height),
+  };
+}
+
+function buildSafeImageNode(rawSrc, alt, title, opts, { inLink = false, width = null, height = null } = {}) {
+  const imgUrl = opts?.resolveImage?.(rawSrc);
+  const allowedUrl = imgUrl && (
+    /^\/api\/files\/view\?/i.test(imgUrl)
+    || /^data:image\//i.test(imgUrl)
+    || /^https?:\/\//i.test(imgUrl)
+  ) ? imgUrl : null;
+  if (!allowedUrl) return null;
+
+  const styleParts = [];
+  if (width) styleParts.push(`width:${/^\d+$/.test(width) ? `${width}px` : width};max-width:100%`);
+  if (height) styleParts.push(`height:${/^\d+$/.test(height) ? `${height}px` : height}`);
+
+  const imgProps = {
+    class: inLink ? 'md-img md-img-inline' : 'md-img',
+    src: allowedUrl,
+    alt: alt || '',
+    title: title || null,
+    loading: 'lazy',
+    referrerpolicy: /^https?:\/\//i.test(allowedUrl) ? 'no-referrer' : null,
+    style: styleParts.length ? styleParts.join(';') : null,
+  };
+  if (!inLink && !/^data:/i.test(allowedUrl)) {
+    imgProps.onclick = () => {
+      window.open(allowedUrl, '_blank', 'noopener,noreferrer');
+    };
+  }
+  const imgEl = h('img', imgProps);
+  imgEl.addEventListener('error', () => {
+    const fallbackLabel = alt || String(rawSrc || '').split('/').pop() || 'image';
+    const isClickableHref = !inLink && (/^\/api\/files\/view\?/i.test(allowedUrl) || /^https?:\/\//i.test(allowedUrl));
+    const fallbackNode = isClickableHref
+      ? h('span', { class: 'md-img-fallback' },
+          h('span', null, `${L('图片加载失败', 'Image unavailable')}: `),
+          h('a', { href: allowedUrl, target: '_blank', rel: 'noopener noreferrer', class: 'md-link' }, fallbackLabel))
+      : h('span', { class: 'md-img-fallback' }, `${L('图片加载失败', 'Image unavailable')}: ${fallbackLabel}`);
+    imgEl.replaceWith(fallbackNode);
+  }, { once: true });
+  return imgEl;
+}
+
+export function renderInlineMd(text, depth = 0, inLink = false, mathSlots = null, opts = null) {
   const out = [];
   let s = String(text || '');
   if (!s || depth > 4) return s ? [s] : out;
@@ -119,46 +211,90 @@ export function renderInlineMd(text, depth = 0, inLink = false, mathSlots = null
       }
       out.push(h('code', { class: 'md-inline-code' }, m[1]));
     } else if (m[2] !== undefined) {
-      const inner = renderInlineMd(m[2], depth + 1, true, mathSlots);
-      if (!inLink && isSafeUrl(m[3])) {
-        const isHttp = /^https?:\/\//i.test(m[3]);
+      const alt = m[2];
+      const dest = parseMdDestination(m[3], true);
+      const rawSrc = dest?.url || '';
+      const imgNode = rawSrc ? buildSafeImageNode(rawSrc, alt, dest.title, opts, { inLink }) : null;
+      if (imgNode) {
+        out.push(imgNode);
+      } else if (!inLink && rawSrc && isSafeUrl(rawSrc)) {
+        out.push(h('a', { href: rawSrc, target: '_blank', rel: 'noopener noreferrer', class: 'md-link' }, alt || rawSrc));
+      } else {
+        out.push(alt ? `[${alt}]` : m[0]);
+      }
+    } else if (m[4] !== undefined) {
+      const dest = parseMdDestination(m[5], false);
+      if (!dest) {
+        pushText(m[0]);
+        last = re.lastIndex;
+        continue;
+      }
+      const inner = renderInlineMd(m[4], depth + 1, true, mathSlots, opts);
+      const rawHref = dest.url;
+      const linkTitle = dest.title || null;
+      if (!inLink && opts?.resolveLink && !/^https?:\/\//i.test(rawHref)) {
+        const resolved = opts.resolveLink(rawHref);
+        if (resolved && resolved.startsWith('#')) {
+          out.push(h('a', { href: resolved, title: linkTitle, class: 'md-link md-anchor-link' }, inner));
+          last = re.lastIndex;
+          continue;
+        }
+        if (resolved && resolved.startsWith('/api/files/view?')) {
+          out.push(h('a', { href: resolved, title: linkTitle, class: 'md-link' }, inner));
+          last = re.lastIndex;
+          continue;
+        }
+      }
+      if (!inLink && isSafeUrl(rawHref)) {
+        const isHttp = /^https?:\/\//i.test(rawHref);
         if (isHttp) {
-          out.push(h('a', { href: m[3], target: '_blank', rel: 'noopener noreferrer', class: 'md-link' }, inner));
+          out.push(h('a', { href: rawHref, title: linkTitle, target: '_blank', rel: 'noopener noreferrer', class: 'md-link' }, inner));
         } else {
           out.push(h('a', {
-            href: m[3],
+            href: rawHref,
             class: 'md-link md-file-link',
-            'data-file-url': m[3],
-            title: decodeFileHrefDisplay(m[3]),
+            'data-file-url': rawHref,
+            title: linkTitle || decodeFileHrefDisplay(rawHref),
           }, inner));
         }
       } else {
         out.push(...inner);
       }
-    } else if (m[4] !== undefined || m[5] !== undefined) {
-      out.push(h('strong', null, renderInlineMd(m[4] ?? m[5], depth + 1, inLink, mathSlots)));
-    } else if (m[6] !== undefined) {
-      out.push(h('del', null, renderInlineMd(m[6], depth + 1, inLink, mathSlots)));
-    } else if (m[7] !== undefined) {
-      out.push(h('em', null, renderInlineMd(m[7], depth + 1, inLink, mathSlots)));
-    } else if (m[8] !== undefined || m[9] !== undefined) {
-      const raw = m[8] ?? m[9];
-      const [cleanUrl, trailing] = m[9] !== undefined ? splitBareUrlTrailing(raw) : [raw, ''];
+    } else if (m[6] !== undefined || m[7] !== undefined) {
+      out.push(h('strong', null, renderInlineMd(m[6] ?? m[7], depth + 1, inLink, mathSlots, opts)));
+    } else if (m[8] !== undefined) {
+      out.push(h('del', null, renderInlineMd(m[8], depth + 1, inLink, mathSlots, opts)));
+    } else if (m[9] !== undefined) {
+      out.push(h('em', null, renderInlineMd(m[9], depth + 1, inLink, mathSlots, opts)));
+    } else if (m[10] !== undefined || m[11] !== undefined) {
+      const raw = m[10] ?? m[11];
+      const [cleanUrl, trailing] = m[11] !== undefined ? splitBareUrlTrailing(raw) : [raw, ''];
       if (!inLink && isSafeUrl(cleanUrl) && /^https?:\/\/[^\s/?#]+/i.test(cleanUrl)) {
         out.push(h('a', { href: cleanUrl, target: '_blank', rel: 'noopener noreferrer', class: 'md-link' }, cleanUrl));
         if (trailing) out.push(trailing);
       } else {
         pushText(m[0]);
       }
-    } else if (m[10] !== undefined) {
+    } else if (m[12] !== undefined) {
       out.push(h('br'));
-    } else if (m[11] !== undefined) {
-      if (m[11] === 'code') {
-        out.push(h('code', { class: 'md-inline-code' }, m[12]));
+    } else if (m[13] !== undefined) {
+      if (m[13] === 'code') {
+        out.push(h('code', { class: 'md-inline-code' }, m[14]));
       } else {
-        const tag = INLINE_HTML_TAG_MAP[m[11]] || m[11];
-        out.push(h(tag, null, renderInlineMd(m[12], depth + 1, inLink, mathSlots)));
+        const tag = INLINE_HTML_TAG_MAP[m[13]] || m[13];
+        out.push(h(tag, null, renderInlineMd(m[14], depth + 1, inLink, mathSlots, opts)));
       }
+    } else if (m[15] !== undefined) {
+      const parsedImg = opts?.resolveImage ? parseSafeHtmlImgTag(m[15]) : null;
+      const imgNode = parsedImg
+        ? buildSafeImageNode(parsedImg.src, parsedImg.alt, parsedImg.title, opts, {
+            inLink,
+            width: parsedImg.width,
+            height: parsedImg.height,
+          })
+        : null;
+      if (imgNode) out.push(imgNode);
+      else pushText(m[0]);
     }
     last = re.lastIndex;
   }
@@ -234,7 +370,7 @@ function splitTableRow(line) {
 }
 
 function isTableSep(line) {
-  return /^\s*\|?\s*:?-{3,}:?\s*(\|\s*:?-{3,}:?\s*)+\|?\s*$/.test(line || '');
+  return /^\s*\|?\s*:?-{1,}:?\s*(\|\s*:?-{1,}:?\s*)+\|?\s*$/.test(line || '');
 }
 
 function tableAligns(line) {
@@ -520,13 +656,20 @@ export function renderMarkdown(src, opts = null) {
         if (slash) {
           if (slash.lead) kids.push(slash.lead);
           kids.push(h('span', { class: 'msg-slash-cmd', 'data-cmd': slash.cmd }, slash.cmd));
-          if (slash.rest) kids.push(...renderInlineMd(slash.rest));
+          if (slash.rest) kids.push(...renderInlineMd(slash.rest, 0, false, null, opts));
           return;
         }
       }
-      kids.push(...renderInlineMd(ln));
+      kids.push(...renderInlineMd(ln, 0, false, null, opts));
     });
     canHighlightSlash = false;
+    const isMixedOrMultiImg = kids.some((k) => (typeof k === 'string' && k.trim()) || (k?.nodeType === 1 && k.tagName !== 'IMG'))
+      || kids.filter((k) => k?.nodeType === 1 && k.tagName === 'IMG').length > 1;
+    if (isMixedOrMultiImg) {
+      for (const k of kids) {
+        if (k?.nodeType === 1 && k.tagName === 'IMG') k.classList.add('md-img-inline');
+      }
+    }
     root.appendChild(h('p', null, kids));
     para = [];
   };
@@ -631,17 +774,76 @@ export function renderMarkdown(src, opts = null) {
         }
       }
     }
+    const beginEnvMatch = line.match(
+      /^\s*\\begin\{(equation\*?|align\*?|aligned|alignat\*?|gather\*?|gathered|cases|dcases|rcases|pmatrix|bmatrix|Bmatrix|vmatrix|Vmatrix|matrix|smallmatrix|split|multline\*?|array|subarray|CD)\}(.*)$/,
+    );
+    if (beginEnvMatch) {
+      const envName = beginEnvMatch[1];
+      const escapedEnv = envName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const openRe = new RegExp(`\\\\begin\\{${escapedEnv}\\}`, 'g');
+      const closeRe = new RegExp(`\\\\end\\{${escapedEnv}\\}`, 'g');
+      let envDepth = (line.match(openRe) || []).length - (line.match(closeRe) || []).length;
+      let endRow = i;
+      while (envDepth > 0 && endRow + 1 < lines.length) {
+        endRow++;
+        envDepth += (lines[endRow].match(openRe) || []).length;
+        envDepth -= (lines[endRow].match(closeRe) || []).length;
+      }
+      if (envDepth <= 0) {
+        flushPara();
+        const tex = lines.slice(i, endRow + 1).join('\n').trim();
+        root.appendChild(renderMathNode(tex, true));
+        i = endRow + 1;
+        continue;
+      }
+    }
+    if (opts?.docMode) {
+      const singleAlign = line.match(/^\s*<(p|div)\s+align=["']?(center|right|left)["']?\s*>(.*)<\/\1>\s*$/i);
+      if (singleAlign) {
+        flushPara();
+        const innerMd = renderMarkdown(singleAlign[3].trim(), { ...opts, headings: null });
+        root.appendChild(h('div', { class: `md-align-${singleAlign[2].toLowerCase()}` }, ...innerMd.childNodes));
+        i++;
+        continue;
+      }
+      const openAlign = line.match(/^\s*<(p|div)\s+align=["']?(center|right|left)["']?\s*>\s*$/i);
+      if (openAlign) {
+        const closeTagRe = new RegExp(`^\\s*</${openAlign[1]}>\\s*$`, 'i');
+        let closeRow = -1;
+        const limit = Math.min(lines.length, i + 25);
+        for (let k = i + 1; k < limit; k++) {
+          if (closeTagRe.test(lines[k])) {
+            closeRow = k;
+            break;
+          }
+        }
+        if (closeRow >= 0) {
+          flushPara();
+          const innerSrc = lines.slice(i + 1, closeRow).join('\n').trim();
+          const innerMd = renderMarkdown(innerSrc, { ...opts, headings: null });
+          root.appendChild(h('div', { class: `md-align-${openAlign[2].toLowerCase()}` }, ...innerMd.childNodes));
+          i = closeRow + 1;
+          continue;
+        }
+      }
+    }
     if (/^\s*(?:---+|\*\*\*+|___+|<hr\s*\/?>)\s*$/i.test(line)) {
       flushPara();
       root.appendChild(h('hr', { class: 'md-hr' }));
       i++;
       continue;
     }
-    const hd = line.match(/^\s*(#{1,4})\s+(.*)$/);
+    const hd = line.match(/^\s*(#{1,6})\s+(.*)$/);
     if (hd) {
       flushPara();
       const lvl = hd[1].length;
-      root.appendChild(h(`h${Math.min(lvl + 2, 6)}`, { class: `md-h${lvl}` }, renderInlineMd(hd[2].trim())));
+      const headingTag = opts?.docMode ? `h${lvl}` : `h${Math.min(lvl + 2, 6)}`;
+      const hid = Array.isArray(opts?.headings) ? `md-h-${opts.headings.length}` : null;
+      const hEl = h(headingTag, { class: `md-h${lvl}`, id: hid }, renderInlineMd(hd[2].trim(), 0, false, null, opts));
+      if (Array.isArray(opts?.headings)) {
+        opts.headings.push({ id: hid, level: lvl, text: hEl.textContent.trim() });
+      }
+      root.appendChild(hEl);
       i++;
       continue;
     }
@@ -656,8 +858,8 @@ export function renderMarkdown(src, opts = null) {
         i++;
       }
       const tbl = h('div', { class: 'md-table-wrap' }, h('table', { class: 'md-table' },
-        h('thead', null, h('tr', null, headers.map((cell, ci) => h('th', { style: aligns[ci] !== 'left' ? `text-align:${aligns[ci]}` : null }, renderInlineMd(cell))))),
-        h('tbody', null, bodyRows.map((row) => h('tr', null, headers.map((_, ci) => h('td', { style: aligns[ci] !== 'left' ? `text-align:${aligns[ci]}` : null }, renderInlineMd(row[ci] ?? ''))))))));
+        h('thead', null, h('tr', null, headers.map((cell, ci) => h('th', { style: aligns[ci] !== 'left' ? `text-align:${aligns[ci]}` : null }, renderInlineMd(cell, 0, false, null, opts))))),
+        h('tbody', null, bodyRows.map((row) => h('tr', null, headers.map((_, ci) => h('td', { style: aligns[ci] !== 'left' ? `text-align:${aligns[ci]}` : null }, renderInlineMd(row[ci] ?? '', 0, false, null, opts))))))));
       root.appendChild(tbl);
       continue;
     }
@@ -668,7 +870,7 @@ export function renderMarkdown(src, opts = null) {
         qLines.push(lines[i].replace(/^\s*>\s?/, ''));
         i++;
       }
-      root.appendChild(h('blockquote', { class: 'md-quote' }, renderMarkdown(qLines.join('\n'))));
+      root.appendChild(h('blockquote', { class: 'md-quote' }, renderMarkdown(qLines.join('\n'), opts)));
       continue;
     }
     const listMatch = line.match(/^(\s*)(?:([-*+])|(\d+)\.)\s+(.*)$/);
@@ -684,7 +886,7 @@ export function renderMarkdown(src, opts = null) {
       const isNonListBlockLine = (ln) => (
         /^\s*`{3,}/.test(ln)
         || /^\s*(?:---+|\*\*\*+|___+|<hr\s*\/?>)\s*$/i.test(ln)
-        || /^\s*#{1,4}\s+/.test(ln)
+        || /^\s*#{1,6}\s+/.test(ln)
         || /^\s*>\s?/.test(ln)
         || (ln.includes('|') && isTableSep(ln))
       );
@@ -720,12 +922,12 @@ export function renderMarkdown(src, opts = null) {
               subOrdered = isOrd;
               lastLi.appendChild(subList);
             }
-            const subLi = h('li', null, renderInlineMd(m[4]));
+            const subLi = h('li', null, renderInlineMd(m[4], 0, false, null, opts));
             subList.appendChild(subLi);
             lastActiveLi = subLi;
           } else if (isOrd === ordered) {
             subList = null;
-            lastLi = h('li', null, renderInlineMd(m[4]));
+            lastLi = h('li', null, renderInlineMd(m[4], 0, false, null, opts));
             topList.appendChild(lastLi);
             lastActiveLi = lastLi;
           } else {
@@ -737,7 +939,7 @@ export function renderMarkdown(src, opts = null) {
         const contIndent = lines[i].match(/^(\s*)/)[1].length;
         if (lastActiveLi && contIndent >= baseIndent + 2 && !isNonListBlockLine(lines[i])) {
           lastActiveLi.appendChild(h('br'));
-          for (const nd of renderInlineMd(lines[i].trim())) {
+          for (const nd of renderInlineMd(lines[i].trim(), 0, false, null, opts)) {
             lastActiveLi.appendChild(typeof nd === 'string' ? document.createTextNode(nd) : nd);
           }
           i++;

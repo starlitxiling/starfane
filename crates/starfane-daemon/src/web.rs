@@ -42,6 +42,11 @@ const EMBEDDED_ASSETS: &[(&str, &[u8], &str)] = &[
     ),
     ("app.js", APP_JS, "text/javascript; charset=utf-8"),
     ("app.css", APP_CSS, "text/css; charset=utf-8"),
+    (
+        "md-preview.css",
+        include_bytes!("../embedded/web/md-preview.css"),
+        "text/css; charset=utf-8",
+    ),
     ("logo.svg", LOGO_SVG, "image/svg+xml"),
     (
         "manifest.webmanifest",
@@ -76,6 +81,11 @@ const EMBEDDED_ASSETS: &[(&str, &[u8], &str)] = &[
     (
         "js/markdown.js",
         include_bytes!("../embedded/web/js/markdown.js"),
+        "text/javascript; charset=utf-8",
+    ),
+    (
+        "js/md_preview.js",
+        include_bytes!("../embedded/web/js/md_preview.js"),
         "text/javascript; charset=utf-8",
     ),
     (
@@ -2444,12 +2454,13 @@ async fn file_view(
     let line = q.get("line").and_then(|s| s.parse::<u32>().ok());
     let end = q.get("end").and_then(|s| s.parse::<u32>().ok());
     let download = flag(&q, "download");
+    let raw = flag(&q, "raw");
     let range = headers
         .get(header::RANGE)
         .and_then(|v| v.to_str().ok())
         .map(str::to_string);
     match core
-        .preview_local_file(raw_path, session_id, line, end, download, range)
+        .preview_local_file(raw_path, session_id, line, end, download, raw, range)
         .await
     {
         Ok(crate::core::local_files::PreviewHttpPayload::Bytes {
