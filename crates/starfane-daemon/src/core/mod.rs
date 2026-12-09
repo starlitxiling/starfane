@@ -170,6 +170,7 @@ pub(crate) struct Inner {
     pub(crate) doc_resolvers: Vec<Arc<dyn linked_docs::DocTitleResolver>>,
     pub(crate) doc_title_cache: Arc<linked_docs::DocTitleCache>,
     pub(crate) recovery: Mutex<recovery::RecoveryTracker>,
+    pub(crate) idle_poke: Mutex<delivery::IdlePokeTracker>,
     pub discovery_cache: Mutex<discover::DiscoveryScanCache>,
     pub(crate) usage_ledger: Mutex<usage::UsageLedger>,
     pub(crate) quota: Arc<quota::QuotaManager>,
@@ -628,6 +629,7 @@ impl Core {
                 doc_resolvers,
                 doc_title_cache,
                 recovery: Mutex::new(recovery::RecoveryTracker::default()),
+                idle_poke: Mutex::new(delivery::IdlePokeTracker::default()),
                 discovery_cache: Mutex::new(discover::DiscoveryScanCache::default()),
                 usage_ledger,
                 quota: Arc::new(quota::QuotaManager::new()),
@@ -4986,6 +4988,20 @@ printf '__SF_DIR_OK__:%s\n' "$CANON"
         }
     }
 
+    /// Append an `InboxItem`, clear stale idle-poke backoff, persist dirty flag, and publish updated `unread_inbox` over SSE.
+    pub(crate) fn push_session_inbox(&self, session: &SessionId, item: InboxItem) {
+        let updated = {
+            let mut st = lock(&self.inner.state);
+            st.push_inbox(session, item);
+            st.sessions.get(session).cloned()
+        };
+        lock(&self.inner.idle_poke).reset(session);
+        self.mark_dirty();
+        if let Some(s) = updated {
+            self.publish_session(s);
+        }
+    }
+
     pub(crate) fn register_ack(&self, session: &SessionId) -> oneshot::Receiver<()> {
         let (tx, rx) = oneshot::channel();
         lock(&self.inner.acks)
@@ -5974,6 +5990,7 @@ pub(crate) async fn run(cfg: DaemonConfig) -> Result<(), DaemonError> {
                     _ = wait_shutdown(&mut shut) => return,
                     _ = tick.tick() => {
                         c.sync_discovered_panes().await;
+                        c.sweep_pending_idle_inbox().await;
                         c.sweep_idle_auto_suspend().await;
                         c.sweep_transient_error_recovery().await;
                     }
@@ -6244,6 +6261,7 @@ pub(crate) fn build_core_with_mock_provider<P: NodeProvider + 'static>(
             doc_resolvers: Vec::new(),
             doc_title_cache: Arc::new(linked_docs::DocTitleCache::default()),
             recovery: Mutex::new(recovery::RecoveryTracker::default()),
+            idle_poke: Mutex::new(delivery::IdlePokeTracker::default()),
             discovery_cache: Mutex::new(discover::DiscoveryScanCache::default()),
             usage_ledger: Mutex::new(usage::UsageLedger::load(&base.inner.state_dir)),
             quota: Arc::new(quota::QuotaManager::new()),
@@ -6634,6 +6652,7 @@ mod push_tests {
                 doc_resolvers: Vec::new(),
                 doc_title_cache: Arc::new(linked_docs::DocTitleCache::default()),
                 recovery: Mutex::new(recovery::RecoveryTracker::default()),
+                idle_poke: Mutex::new(delivery::IdlePokeTracker::default()),
                 discovery_cache: Mutex::new(discover::DiscoveryScanCache::default()),
                 usage_ledger: Mutex::new(usage::UsageLedger::load(&base.inner.state_dir)),
                 quota: Arc::new(quota::QuotaManager::new()),
@@ -7134,6 +7153,7 @@ mod push_tests {
                 doc_resolvers: Vec::new(),
                 doc_title_cache: Arc::new(linked_docs::DocTitleCache::default()),
                 recovery: Mutex::new(recovery::RecoveryTracker::default()),
+                idle_poke: Mutex::new(delivery::IdlePokeTracker::default()),
                 discovery_cache: Mutex::new(discover::DiscoveryScanCache::default()),
                 usage_ledger: Mutex::new(usage::UsageLedger::load(&base.inner.state_dir)),
                 quota: Arc::new(quota::QuotaManager::new()),
@@ -7477,6 +7497,7 @@ mod push_tests {
                 doc_resolvers: Vec::new(),
                 doc_title_cache: Arc::new(linked_docs::DocTitleCache::default()),
                 recovery: Mutex::new(recovery::RecoveryTracker::default()),
+                idle_poke: Mutex::new(delivery::IdlePokeTracker::default()),
                 discovery_cache: Mutex::new(discover::DiscoveryScanCache::default()),
                 usage_ledger: Mutex::new(usage::UsageLedger::load(&base.inner.state_dir)),
                 quota: Arc::new(quota::QuotaManager::new()),
@@ -8323,6 +8344,302 @@ mod push_tests {
             dirty_calls >= 2,
             "expected follow-up dirty syncs for Escape interrupt while Working, got {dirty_calls}"
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn tier2_ssh_handoff_queues_on_busy_suspended_or_watched_and_flushes_on_idle_sweep() {
+        use std::sync::atomic::AtomicBool;
+
+        struct Tier2MockProvider {
+            host_id: HostId,
+            watching: AtomicBool,
+            dispatches: Mutex<Vec<(Option<SessionId>, PaneId, String)>>,
+        }
+
+        impl NodeProvider for Tier2MockProvider {
+            fn host_id(&self) -> &HostId {
+                &self.host_id
+            }
+            fn kind(&self) -> HostKind {
+                HostKind::Ssh
+            }
+            fn default_display_name(&self) -> &str {
+                "SSH Mock"
+            }
+            fn notify_ownership(&self) -> NotifyOwnership {
+                NotifyOwnership::Hub
+            }
+            fn sync_with_claimed<'a>(
+                &'a self,
+                _display_name: &'a str,
+                _claimed_external_ids: &'a HashSet<String>,
+            ) -> BoxFuture<'a, Result<NodeSnapshot, String>> {
+                Box::pin(async { Err("unused".into()) })
+            }
+            fn list_tmux_sessions(&self) -> BoxFuture<'_, Result<Vec<String>, ApiError>> {
+                Box::pin(async { Ok(Vec::new()) })
+            }
+            fn spawn_session<'a>(
+                &'a self,
+                _display_name: &'a str,
+                _req: &'a RemoteSpawnReq,
+            ) -> BoxFuture<'a, Result<RemoteSpawnOutcome, ApiError>> {
+                Box::pin(async { Err(ApiError::internal("unused")) })
+            }
+            fn stage_input_files<'a>(
+                &'a self,
+                _files: &'a [(String, PathBuf)],
+            ) -> BoxFuture<'a, Result<HashMap<PathBuf, String>, ApiError>> {
+                Box::pin(async { Ok(HashMap::new()) })
+            }
+            fn probe_now(&self) -> BoxFuture<'_, Result<HostProbeOutcome, ApiError>> {
+                Box::pin(async { Err(ApiError::internal("unused")) })
+            }
+            fn rtt_ms(&self) -> Option<u64> {
+                Some(12)
+            }
+            fn next_retry_ms(&self) -> Option<u64> {
+                None
+            }
+            fn circuit_status(&self) -> HostStatus {
+                HostStatus::Online
+            }
+            fn capture_pane<'a>(
+                &'a self,
+                _local_pane: &'a PaneId,
+                _req: &'a CaptureRequest,
+            ) -> BoxFuture<'a, Result<PanePreview, ApiError>> {
+                Box::pin(async { Err(ApiError::internal("unused")) })
+            }
+            fn fetch_transcript<'a>(
+                &'a self,
+                _remote_session: &'a SessionId,
+                _query: &'a TranscriptQuery,
+            ) -> BoxFuture<'a, Result<TranscriptResponse, ApiError>> {
+                Box::pin(async { Err(ApiError::internal("unused")) })
+            }
+            fn dispatch_interactive<'a>(
+                &'a self,
+                remote_session: Option<&'a SessionId>,
+                local_pane: &'a PaneId,
+                text: &'a str,
+                _settle_ms: u64,
+            ) -> BoxFuture<'a, Result<DeliveryReport, ApiError>> {
+                self.dispatches.lock().unwrap().push((
+                    remote_session.cloned(),
+                    local_pane.clone(),
+                    text.to_string(),
+                ));
+                Box::pin(async move {
+                    Ok(DeliveryReport {
+                        level: DeliveryLevel::L2Inject,
+                        status: DeliveryStatus::Delivered,
+                        gate: None,
+                        pane: Some(local_pane.clone()),
+                        ack: Some("mock_ssh".into()),
+                    })
+                })
+            }
+            fn focus_pane<'a>(
+                &'a self,
+                _remote_session: &'a SessionId,
+                _local_pane: &'a PaneId,
+            ) -> BoxFuture<'a, Result<serde_json::Value, ApiError>> {
+                Box::pin(async { Err(ApiError::internal("unused")) })
+            }
+            fn close_pane<'a>(
+                &'a self,
+                _remote_session: &'a SessionId,
+                _local_pane: &'a PaneId,
+            ) -> BoxFuture<'a, Result<serde_json::Value, ApiError>> {
+                Box::pin(async { Err(ApiError::internal("unused")) })
+            }
+            fn is_pane_user_watching<'a>(
+                &'a self,
+                _local_pane: &'a PaneId,
+                _inactive_secs: u64,
+            ) -> BoxFuture<'a, bool> {
+                let w = self.watching.load(Ordering::Acquire);
+                Box::pin(async move { w })
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("starfane-tier2-queue-{}", id::new_id("T")));
+        let hid = HostId::new("ssh-t2");
+        let provider = Arc::new(Tier2MockProvider {
+            host_id: hid.clone(),
+            watching: AtomicBool::new(true),
+            dispatches: Mutex::new(Vec::new()),
+        });
+        let mut cfg = StarfaneConfig::default();
+        cfg.paths.tmux = "/usr/bin/false".into();
+        cfg.zellij.enabled = false;
+        let core = super::build_core_with_mock_provider(&dir, cfg, provider.clone());
+
+        let from_rec = SessionRecord {
+            session_id: SessionId::new("local-from"),
+            agent: AgentKind::Claude,
+            custom_agent: None,
+            pane: Some(PaneId::new("%1")),
+            pane_resolution: PaneResolution::Env,
+            cwd: Some("/tmp".into()),
+            git_root: None,
+            model: None,
+            effort: None,
+            state: SessionState::Idle,
+            state_since_ms: id::now_ms(),
+            last_event_id: None,
+            last_event_ms: id::now_ms(),
+            last_message: None,
+            last_error: None,
+            parent_session_id: None,
+            is_subagent: false,
+            subagent_count: 0,
+            active_subagents: 0,
+            stage: None,
+            unread_inbox: 0,
+            confidence: Confidence::Exact,
+            tmux_target: Some("work:0.0".into()),
+            tmux_label: None,
+            discovered_only: false,
+            transcript_path: None,
+            metrics: None,
+            host_id: None,
+            host_display_name: None,
+            mux_kind: None,
+            resume_id: None,
+            suspended_at_ms: None,
+            recovery: None,
+        };
+        let to_sid = SessionId::new("ssh-t2:tmux-%9");
+        let to_rec = SessionRecord {
+            session_id: to_sid.clone(),
+            agent: AgentKind::Claude,
+            custom_agent: None,
+            pane: Some(PaneId::new("ssh-t2:%9")),
+            pane_resolution: PaneResolution::Env,
+            cwd: Some("/srv/repo".into()),
+            git_root: None,
+            model: None,
+            effort: None,
+            state: SessionState::Working,
+            state_since_ms: id::now_ms() - 10_000,
+            last_event_id: None,
+            last_event_ms: id::now_ms() - 10_000,
+            last_message: None,
+            last_error: None,
+            parent_session_id: None,
+            is_subagent: false,
+            subagent_count: 0,
+            active_subagents: 0,
+            stage: None,
+            unread_inbox: 0,
+            confidence: Confidence::Exact,
+            tmux_target: Some("work:0.0".into()),
+            tmux_label: None,
+            discovered_only: false,
+            transcript_path: None,
+            metrics: None,
+            host_id: Some(hid.clone()),
+            host_display_name: Some("SSH Mock".into()),
+            mux_kind: None,
+            resume_id: None,
+            suspended_at_ms: None,
+            recovery: None,
+        };
+        {
+            let mut st = lock(&core.inner.state);
+            st.sessions
+                .insert(from_rec.session_id.clone(), from_rec.clone());
+            st.sessions.insert(to_sid.clone(), to_rec);
+        }
+
+        // 1. Target is Working -> MUST queue in Hub inbox and NOT force-inject into busy remote PTY!
+        let res_busy = core
+            .create_handoff(HandoffDraft {
+                from_session: from_rec.session_id.clone(),
+                to: HandoffTarget {
+                    session_id: Some(to_sid.clone()),
+                    ..Default::default()
+                },
+                intent: HandoffIntent::Review,
+                mode: AccessMode::ReadOnly,
+                summary: "Please review".into(),
+                body_md: "Detailed review context".into(),
+                self_test: None,
+                todo: Vec::new(),
+                refs: Vec::new(),
+                include_diff: Some(false),
+            })
+            .await
+            .unwrap();
+        let hid_busy = HandoffId::new(res_busy["handoff_id"].as_str().unwrap());
+        assert_eq!(res_busy["delivery"]["status"], serde_json::json!("queued"));
+        assert!(provider.dispatches.lock().unwrap().is_empty());
+        assert_eq!(lock(&core.inner.state).sessions[&to_sid].unread_inbox, 1);
+
+        // 2. Target becomes Idle, but user is still watching -> sweep keeps Queued & records backoff.
+        {
+            let mut st = lock(&core.inner.state);
+            st.sessions.get_mut(&to_sid).unwrap().state = SessionState::Idle;
+            if let Some(entries) = st.inbox.get_mut(&to_sid) {
+                entries[0].item.created_ms = id::now_ms() - 10_000;
+            }
+        }
+        core.sweep_pending_idle_inbox().await;
+        assert!(provider.dispatches.lock().unwrap().is_empty());
+        let state_since = lock(&core.inner.state).sessions[&to_sid].state_since_ms;
+        assert!(!lock(&core.inner.idle_poke).is_due(&to_sid, state_since, 1, id::now_ms()));
+
+        // 3. User stops watching and new handoff resets backoff -> sweep delivers Tier 2 inline and marks Delivered!
+        provider.watching.store(false, Ordering::Release);
+        {
+            let res_watch = core
+                .create_handoff(HandoffDraft {
+                    from_session: from_rec.session_id.clone(),
+                    to: HandoffTarget {
+                        session_id: Some(to_sid.clone()),
+                        ..Default::default()
+                    },
+                    intent: HandoffIntent::Ask,
+                    mode: AccessMode::ReadOnly,
+                    summary: "Follow-up".into(),
+                    body_md: "Check this too".into(),
+                    self_test: None,
+                    todo: Vec::new(),
+                    refs: Vec::new(),
+                    include_diff: Some(false),
+                })
+                .await
+                .unwrap();
+            assert_eq!(
+                res_watch["delivery"]["status"],
+                serde_json::json!("delivered")
+            );
+        }
+        assert_eq!(provider.dispatches.lock().unwrap().len(), 1);
+        assert_eq!(
+            lock(&core.inner.state).handoffs[&hid_busy].status,
+            HandoffStatus::Pending
+        );
+        // Backdate created_ms of first queued entry past IDLE_POKE_MIN_AGE_MS and let sweep flush it.
+        {
+            let mut st = lock(&core.inner.state);
+            if let Some(entries) = st.inbox.get_mut(&to_sid) {
+                for e in entries.iter_mut() {
+                    e.item.created_ms = id::now_ms() - 10_000;
+                }
+            }
+        }
+        core.sweep_pending_idle_inbox().await;
+        assert_eq!(provider.dispatches.lock().unwrap().len(), 2);
+        assert_eq!(
+            lock(&core.inner.state).handoffs[&hid_busy].status,
+            HandoffStatus::Delivered
+        );
+        assert_eq!(lock(&core.inner.state).sessions[&to_sid].unread_inbox, 0);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

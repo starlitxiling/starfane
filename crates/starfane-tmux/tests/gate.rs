@@ -2346,3 +2346,46 @@ auto · Gemini 4 Neon · high
         None
     );
 }
+
+#[test]
+fn gate_allows_inactive_sibling_split_pane_when_not_synchronized() {
+    let mut sibling = pane("%2");
+    sibling.pane_active = false;
+    sibling.synchronized = false;
+    let r = gate(
+        &sibling,
+        &[client("work", NOW - 1)],
+        SessionState::Idle,
+        AgentKind::Claude,
+        "> ",
+    );
+    assert!(
+        r.passed,
+        "expected non-synchronized sibling pane to pass: {r:?}"
+    );
+
+    // When panes are synchronized, active sibling client still blocks both Sync and UserInactive.
+    sibling.synchronized = true;
+    let r_sync = gate(
+        &sibling,
+        &[client("work", NOW - 1)],
+        SessionState::Idle,
+        AgentKind::Claude,
+        "> ",
+    );
+    assert!(!r_sync.passed);
+    let failed = r_sync.failed_checks();
+    assert!(failed.contains(&GateCheck::NotSynchronized));
+    assert!(failed.contains(&GateCheck::UserInactive));
+
+    // Focused active pane strictly enforces user_inactive threshold.
+    let active = pane("%1");
+    let r_active = gate(
+        &active,
+        &[client("work", NOW - 1)],
+        SessionState::Idle,
+        AgentKind::Claude,
+        "> ",
+    );
+    assert_eq!(r_active.failed_checks(), vec![GateCheck::UserInactive]);
+}

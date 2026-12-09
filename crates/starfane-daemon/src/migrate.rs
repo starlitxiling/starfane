@@ -4864,8 +4864,8 @@ async fn launch_handoff_target(
     {
         let mut st = lock(&core.inner.state);
         st.handoffs.insert(packet.id.clone(), packet.clone());
-        st.push_inbox(&target_sid, inbox_item);
     }
+    core.push_session_inbox(&target_sid, inbox_item);
     if matches!(target_ep, Some(HostEndpoint::Local)) {
         if let Some(root) = packet
             .repo

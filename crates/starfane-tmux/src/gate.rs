@@ -1929,18 +1929,24 @@ fn check_injection_gate_inner(
         }
     }
 
-    let user_inactive = match newest_activity_for_pane(clients, pane) {
-        Some(act) => {
-            let quiet = idle_for(now_s, act);
-            if quiet <= cfg.user_inactive_secs {
-                notes.push(format!(
-                    "client active {quiet}s ago (need > {}s)",
-                    cfg.user_inactive_secs
-                ));
+    let user_inactive = if !pane.pane_active && !pane.synchronized {
+        // Typing/scrolling in another split pane of the same tmux window must not block
+        // non-synchronized PTY injection into an idle sibling pane.
+        true
+    } else {
+        match newest_activity_for_pane(clients, pane) {
+            Some(act) => {
+                let quiet = idle_for(now_s, act);
+                if quiet <= cfg.user_inactive_secs {
+                    notes.push(format!(
+                        "client active {quiet}s ago (need > {}s)",
+                        cfg.user_inactive_secs
+                    ));
+                }
+                quiet > cfg.user_inactive_secs
             }
-            quiet > cfg.user_inactive_secs
+            None => true,
         }
-        None => true,
     };
 
     let modal_block = visible_screen

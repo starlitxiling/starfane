@@ -137,11 +137,35 @@ impl Core {
         &self,
         agent: AgentKind,
         cwd: Option<String>,
-        pane: Option<PaneId>,
+        mut pane: Option<PaneId>,
         bind_token: Option<BindToken>,
         hint: Option<SessionId>,
         pid_chain: Vec<u32>,
     ) -> IdentityResolution {
+        if let Some(ref p) = pane {
+            if !pid_chain.is_empty() {
+                let core = self.clone();
+                let pane_c = p.clone();
+                let pid_chain_c = pid_chain.clone();
+                let pane_matches_pid = tokio::task::spawn_blocking(move || {
+                    let Ok(panes) = core.inner.mux.list_all_panes() else {
+                        return true;
+                    };
+                    match panes.into_iter().find(|info| info.pane_id == pane_c) {
+                        Some(info) if info.pane_pid > 0 => pid_chain_c.contains(&info.pane_pid),
+                        _ => true,
+                    }
+                })
+                .await
+                .unwrap_or(true);
+                if !pane_matches_pid {
+                    log::info!(
+                        "resolve_identity: dropping stale inherited pane {p} not in caller pid_chain"
+                    );
+                    pane = None;
+                }
+            }
+        }
         if let Some(exact) =
             self.resolve_identity_exact(agent, pane.as_ref(), bind_token.as_ref(), hint.as_ref())
         {
@@ -271,11 +295,36 @@ impl Core {
         }
     }
 
+    pub(crate) fn reject_superseded_ended_caller(&self, sid: &SessionId) -> Result<(), ApiError> {
+        let st = lock(&self.inner.state);
+        let Some(cur) = st.sessions.get(sid) else {
+            return Ok(());
+        };
+        if cur.state == SessionState::Ended {
+            if let Some(ref pane) = cur.pane {
+                let replaced = st.sessions.values().any(|other| {
+                    !other.is_subagent
+                        && other.session_id != *sid
+                        && other.state != SessionState::Ended
+                        && other.pane.as_ref() == Some(pane)
+                });
+                if replaced {
+                    return Err(ApiError::new(
+                        ErrorCode::Conflict,
+                        format!("session {sid} has ended and been superseded on pane {pane}"),
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn read_inbox(
         &self,
         sid: &SessionId,
         mark: bool,
     ) -> Result<Vec<InboxItem>, ApiError> {
+        self.reject_superseded_ended_caller(sid)?;
         let mut st = lock(&self.inner.state);
         if !st.sessions.contains_key(sid) {
             return Err(ApiError::not_found(format!("unknown session {sid}")));
@@ -697,9 +746,9 @@ impl Core {
                             stage,
                         });
                     }
-                    st.push_inbox(&session_id, item);
                     st.sessions.get(&session_id).and_then(|s| s.pane.clone())
                 };
+                self.push_session_inbox(&session_id, item);
                 self.update_pipeline(pid, |p| {
                     if let Some(s) = p.stage_mut(stage) {
                         s.status = StageStatus::Running;
@@ -750,15 +799,14 @@ impl Core {
                 };
                 match self.spawn_session(plan).await {
                     Ok((token, pane)) => {
-                        {
-                            let mut st = lock(&self.inner.state);
-                            let key = st
-                                .binds
+                        let key = {
+                            let st = lock(&self.inner.state);
+                            st.binds
                                 .get(&token)
                                 .and_then(|b| b.session_id.clone())
-                                .unwrap_or_else(|| Core::inbox_key_for_bind(&token));
-                            st.push_inbox(&key, item);
-                        }
+                                .unwrap_or_else(|| Core::inbox_key_for_bind(&token))
+                        };
+                        self.push_session_inbox(&key, item);
                         self.update_pipeline(pid, |p| {
                             if let Some(s) = p.stage_mut(stage) {
                                 s.status = StageStatus::Running;
@@ -1237,6 +1285,7 @@ impl Core {
         &self,
         draft: HandoffDraft,
     ) -> Result<serde_json::Value, ApiError> {
+        self.reject_superseded_ended_caller(&draft.from_session)?;
         let from = lock(&self.inner.state)
             .sessions
             .get(&draft.from_session)
@@ -1353,10 +1402,7 @@ impl Core {
         );
 
         if target_session.is_local_host() {
-            {
-                let mut st = lock(&self.inner.state);
-                st.push_inbox(&target, inbox_item);
-            }
+            self.push_session_inbox(&target, inbox_item);
             let report = self
                 .deliver_line(
                     &target,
@@ -1389,7 +1435,7 @@ impl Core {
             let req = PeerHandoffDeliverRequest {
                 target_session_id: unqualified_target,
                 packet: packet.clone(),
-                inbox_item,
+                inbox_item: inbox_item.clone(),
                 wake_line: Some(wake_line),
             };
             match provider.deliver_handoff(&req).await {
@@ -1413,7 +1459,13 @@ impl Core {
         }
 
         let report = self
-            .deliver_handoff_tier2_inline(&target_session, &target_host, provider.as_ref(), &packet)
+            .deliver_handoff_tier2_inline(
+                &target_session,
+                &target_host,
+                provider.as_ref(),
+                &packet,
+                inbox_item,
+            )
             .await;
         if report.status == DeliveryStatus::Delivered {
             self.mark_handoff_delivered(&packet.id);
@@ -1525,6 +1577,7 @@ impl Core {
         target_host: &HostId,
         provider: &dyn crate::nodes::NodeProvider,
         packet: &HandoffPacket,
+        inbox_item: InboxItem,
     ) -> DeliveryReport {
         let Some(pane) = target_session.pane.clone() else {
             return DeliveryReport {
@@ -1535,16 +1588,75 @@ impl Core {
                 ack: Some("remote_no_pane".into()),
             };
         };
-        if matches!(
-            target_session.state,
-            SessionState::Suspended | SessionState::Ended
-        ) {
+        if target_session.state == SessionState::Ended {
+            return DeliveryReport {
+                level: DeliveryLevel::L0Inbox,
+                status: DeliveryStatus::Failed,
+                gate: None,
+                pane: Some(pane),
+                ack: Some(format!("remote:{target_host}:ended")),
+            };
+        }
+        let (_, local_pane_str) = starfane_tmux::split_host_prefix(pane.as_str());
+        let local_pane = PaneId::new(local_pane_str);
+        let user_watching = if target_session.state == SessionState::Idle {
+            provider
+                .is_pane_user_watching(&local_pane, self.inner.cfg.gate.user_inactive_secs)
+                .await
+        } else {
+            false
+        };
+        if target_session.state != SessionState::Idle || user_watching {
+            self.push_session_inbox(&target_session.session_id, inbox_item);
+            let reason = if target_session.state == SessionState::Suspended {
+                format!("remote:{target_host}:not_awake")
+            } else if user_watching {
+                format!("remote:{target_host}:user_watching")
+            } else {
+                format!("remote:{target_host}:state_{:?}", target_session.state)
+            };
             return DeliveryReport {
                 level: DeliveryLevel::L0Inbox,
                 status: DeliveryStatus::Queued,
                 gate: None,
                 pane: Some(pane),
-                ack: Some(format!("remote:{target_host}:not_awake")),
+                ack: Some(reason),
+            };
+        }
+        let report = self
+            .deliver_handoff_tier2_inline_now(target_session, target_host, provider, packet)
+            .await;
+        if report.status == DeliveryStatus::Queued {
+            self.push_session_inbox(&target_session.session_id, inbox_item);
+        } else if report.status == DeliveryStatus::Delivered {
+            lock(&self.inner.idle_poke).reset(&target_session.session_id);
+        }
+        report
+    }
+
+    pub(crate) async fn deliver_handoff_tier2_inline_now(
+        &self,
+        target_session: &SessionRecord,
+        target_host: &HostId,
+        provider: &dyn crate::nodes::NodeProvider,
+        packet: &HandoffPacket,
+    ) -> DeliveryReport {
+        let Some(pane) = target_session.pane.clone() else {
+            return DeliveryReport {
+                level: DeliveryLevel::L0Inbox,
+                status: DeliveryStatus::Failed,
+                gate: None,
+                pane: None,
+                ack: Some("remote_no_pane".into()),
+            };
+        };
+        if target_session.state != SessionState::Idle {
+            return DeliveryReport {
+                level: DeliveryLevel::L0Inbox,
+                status: DeliveryStatus::Queued,
+                gate: None,
+                pane: Some(pane),
+                ack: Some(format!("remote:{target_host}:not_idle")),
             };
         }
         let core_key = Arc::as_ptr(&self.inner) as usize;
@@ -1618,7 +1730,7 @@ impl Core {
                 );
                 DeliveryReport {
                     level: DeliveryLevel::L0Inbox,
-                    status: DeliveryStatus::Failed,
+                    status: DeliveryStatus::Queued,
                     gate: None,
                     pane: Some(pane),
                     ack: Some(format!("remote_err:{}", e.message)),
@@ -1627,16 +1739,25 @@ impl Core {
         }
     }
 
-    fn mark_handoff_delivered(&self, handoff_id: &HandoffId) {
-        let mut st = lock(&self.inner.state);
-        if let Some(h) = st.handoffs.get_mut(handoff_id) {
-            if h.status == HandoffStatus::Pending {
-                h.status = HandoffStatus::Delivered;
-                h.updated_ms = Some(id::now_ms());
+    pub(crate) fn mark_handoff_delivered(&self, handoff_id: &HandoffId) {
+        let updated = {
+            let mut st = lock(&self.inner.state);
+            if let Some(h) = st.handoffs.get_mut(handoff_id) {
+                if h.status == HandoffStatus::Pending {
+                    h.status = HandoffStatus::Delivered;
+                    h.updated_ms = Some(id::now_ms());
+                    Some(h.clone())
+                } else {
+                    None
+                }
+            } else {
+                None
             }
+        };
+        if let Some(pkt) = updated {
+            self.persist_handoff_to_disk(&pkt, None);
+            self.mark_dirty();
         }
-        drop(st);
-        self.mark_dirty();
     }
 
     /// Receive a Hub->Peer handoff deposit (`POST /api/peer/handoffs/deliver`), atomically
@@ -1682,23 +1803,25 @@ impl Core {
         let mut inbox_item = req.inbox_item;
         inbox_item.handoff_id = Some(packet.id.clone());
 
-        let updated_target = {
+        let (already_queued, existing_target) = {
             let mut st = lock(&self.inner.state);
             st.handoffs
                 .entry(packet.id.clone())
                 .or_insert_with(|| packet.clone());
-            let already_queued = st
+            let already = st
                 .inbox
                 .get(&req.target_session_id)
                 .is_some_and(|entries| entries.iter().any(|e| e.item.id == inbox_item.id));
-            if !already_queued {
-                st.push_inbox(&req.target_session_id, inbox_item);
-            }
-            st.sessions.get(&req.target_session_id).cloned()
+            let sess = st.sessions.get(&req.target_session_id).cloned();
+            (already, sess)
         };
-        self.mark_dirty();
-        if let Some(s) = updated_target {
-            self.publish_session(s);
+        if !already_queued {
+            self.push_session_inbox(&req.target_session_id, inbox_item);
+        } else {
+            self.mark_dirty();
+            if let Some(s) = existing_target {
+                self.publish_session(s);
+            }
         }
 
         let wake_line = req
@@ -1928,11 +2051,15 @@ impl Core {
         if !from.is_local_host() {
             return;
         }
+        self.persist_handoff_to_disk(packet, from.git_root.as_deref());
+    }
+
+    fn persist_handoff_to_disk(&self, packet: &HandoffPacket, fallback_root: Option<&str>) {
         if let Some(root) = packet
             .repo
             .as_ref()
             .map(|r| r.root.clone())
-            .or_else(|| from.git_root.clone())
+            .or_else(|| fallback_root.map(str::to_string))
         {
             if Path::new(&root).is_dir() {
                 let path = paths::project_dir(Path::new(&root))
@@ -1957,23 +2084,27 @@ impl Core {
         status: HandoffStatus,
         note: Option<String>,
     ) -> Result<serde_json::Value, ApiError> {
+        self.reject_superseded_ended_caller(sid)?;
         if !matches!(status, HandoffStatus::Acked | HandoffStatus::Done) {
             return Err(ApiError::bad_request("status must be acked or done"));
         }
-        let mut st = lock(&self.inner.state);
-        let h = st
-            .handoffs
-            .get_mut(hid)
-            .ok_or_else(|| ApiError::not_found(format!("handoff {hid}")))?;
-        if h.to.session_id.as_ref().is_some_and(|t| t != sid) {
-            return Err(ApiError::new(
-                ErrorCode::Conflict,
-                "handoff is addressed to another session",
-            ));
-        }
-        h.status = status;
-        h.updated_ms = Some(id::now_ms());
-        drop(st);
+        let updated = {
+            let mut st = lock(&self.inner.state);
+            let h = st
+                .handoffs
+                .get_mut(hid)
+                .ok_or_else(|| ApiError::not_found(format!("handoff {hid}")))?;
+            if h.to.session_id.as_ref().is_some_and(|t| t != sid) {
+                return Err(ApiError::new(
+                    ErrorCode::Conflict,
+                    "handoff is addressed to another session",
+                ));
+            }
+            h.status = status;
+            h.updated_ms = Some(id::now_ms());
+            h.clone()
+        };
+        self.persist_handoff_to_disk(&updated, None);
         self.mark_dirty();
         self.audit(
             "handoff",
@@ -1991,6 +2122,7 @@ impl Core {
         sid: &SessionId,
         payload: ArtifactPayload,
     ) -> Result<serde_json::Value, ApiError> {
+        self.reject_superseded_ended_caller(sid)?;
         let session = lock(&self.inner.state)
             .sessions
             .get(sid)
@@ -3239,6 +3371,133 @@ mod tests {
         assert!(!inline.contains("ack_handoff"));
         assert!(inline.contains("[starfane handoff H-123]"));
         assert!(inline.contains("dirty: src/main.rs, Cargo.toml"));
+    }
+
+    #[test]
+    fn mark_handoff_delivered_and_ack_sync_disk_and_reject_superseded_ended_caller() {
+        let dir = std::env::temp_dir().join(format!(
+            "starfane-handoff-disk-{}",
+            starfane_proto::id::new_id("T")
+        ));
+        let repo = dir.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let core = Core::new(&crate::DaemonConfig {
+            state_dir: dir.join("state"),
+            socket: dir.join("state/starfaned.sock"),
+            config: crate::config::StarfaneConfig::default(),
+            web_dir: None,
+            foreground: true,
+        })
+        .unwrap();
+
+        let mk_sess = |id: &str, pane: &str, state: SessionState| SessionRecord {
+            session_id: SessionId::new(id),
+            agent: AgentKind::Claude,
+            custom_agent: None,
+            pane: Some(PaneId::new(pane)),
+            pane_resolution: PaneResolution::Env,
+            cwd: Some(repo.to_string_lossy().into_owned()),
+            git_root: Some(repo.to_string_lossy().into_owned()),
+            model: None,
+            effort: None,
+            state,
+            state_since_ms: 10,
+            last_event_id: None,
+            last_event_ms: 10,
+            last_message: None,
+            last_error: None,
+            parent_session_id: None,
+            is_subagent: false,
+            subagent_count: 0,
+            active_subagents: 0,
+            stage: None,
+            unread_inbox: 0,
+            confidence: Confidence::Exact,
+            tmux_target: Some("work:0.0".into()),
+            tmux_label: None,
+            discovered_only: false,
+            transcript_path: None,
+            metrics: None,
+            host_id: None,
+            host_display_name: None,
+            mux_kind: None,
+            resume_id: None,
+            suspended_at_ms: None,
+            recovery: None,
+        };
+
+        let s_old = mk_sess("s-old", "%1", SessionState::Ended);
+        let s_new = mk_sess("s-new", "%1", SessionState::Idle);
+        let s_to = mk_sess("s-to", "%2", SessionState::Idle);
+        {
+            let mut st = lock(&core.inner.state);
+            st.sessions.insert(s_old.session_id.clone(), s_old.clone());
+            st.sessions.insert(s_new.session_id.clone(), s_new.clone());
+            st.sessions.insert(s_to.session_id.clone(), s_to.clone());
+        }
+
+        // Ended caller whose pane is now owned by a live session must return Conflict("...session...").
+        let err = core
+            .reject_superseded_ended_caller(&s_old.session_id)
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::Conflict);
+        assert!(err.message.contains("session"));
+        core.reject_superseded_ended_caller(&s_new.session_id)
+            .unwrap();
+
+        let hid = HandoffId::new("H-DISK-1");
+        let pkt = HandoffPacket {
+            v: PROTO_VERSION,
+            id: hid.clone(),
+            pipeline_id: None,
+            from: AuthorRef {
+                agent: AgentKind::Claude,
+                session_id: s_new.session_id.clone(),
+                model: None,
+            },
+            to: HandoffTarget {
+                session_id: Some(s_to.session_id.clone()),
+                ..Default::default()
+            },
+            intent: HandoffIntent::Review,
+            mode: AccessMode::ReadOnly,
+            repo: Some(RepoState {
+                root: repo.to_string_lossy().into_owned(),
+                branch: Some("main".into()),
+                base: None,
+                head: None,
+                dirty: Vec::new(),
+            }),
+            summary: "Check sync".into(),
+            body_md: "Please check".into(),
+            self_test: None,
+            todo: Vec::new(),
+            refs: Vec::new(),
+            diff: None,
+            status: HandoffStatus::Pending,
+            created_ms: 1,
+            updated_ms: Some(1),
+        };
+        core.store_handoff(&pkt, &s_new);
+        let disk_path = starfane_proto::paths::project_dir(&repo)
+            .join("handoffs")
+            .join(format!("{hid}.json"));
+        let disk_pending: HandoffPacket =
+            serde_json::from_slice(&std::fs::read(&disk_path).unwrap()).unwrap();
+        assert_eq!(disk_pending.status, HandoffStatus::Pending);
+
+        core.mark_handoff_delivered(&hid);
+        let disk_delivered: HandoffPacket =
+            serde_json::from_slice(&std::fs::read(&disk_path).unwrap()).unwrap();
+        assert_eq!(disk_delivered.status, HandoffStatus::Delivered);
+
+        core.ack_handoff(&s_to.session_id, &hid, HandoffStatus::Done, None)
+            .unwrap();
+        let disk_done: HandoffPacket =
+            serde_json::from_slice(&std::fs::read(&disk_path).unwrap()).unwrap();
+        assert_eq!(disk_done.status, HandoffStatus::Done);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

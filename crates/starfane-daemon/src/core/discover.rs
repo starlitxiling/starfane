@@ -6234,6 +6234,19 @@ pub(crate) fn pick_idle_auto_suspend_candidates(
             continue;
         }
 
+        // Guard 9: never suspend an idle session with undelivered inbox work or unconfirmed delivery.
+        let has_undelivered_inbox = st
+            .inbox
+            .get(&s.session_id)
+            .is_some_and(|entries| entries.iter().any(|e| !e.delivered));
+        let has_unconfirmed = st
+            .unconfirmed
+            .iter()
+            .any(|a| a.session_id.as_ref() == Some(&s.session_id));
+        if has_undelivered_inbox || has_unconfirmed {
+            continue;
+        }
+
         // Guard 4: idle >= threshold on both state_since_ms and last_event_ms.
         let eff_idle_mins = match (global_mins, auto_mins) {
             (0, a) => a,
@@ -9029,6 +9042,107 @@ esc to cancel                         auto · Gemini 4 Neon · high
         let picked_node_only_strs: Vec<&str> =
             picked_node_only.iter().map(SessionId::as_str).collect();
         assert_eq!(picked_node_only_strs, vec!["ok-ssh-fast"]);
+    }
+
+    #[test]
+    fn pick_idle_auto_suspend_candidates_skips_unread_inbox_and_unconfirmed_delivery() {
+        let now_ms = 5_000_000_000u64;
+        let old_ts = now_ms - 60 * 60_000;
+        let mut st = State::default();
+        let mut cfg = crate::config::StarfaneConfig::default();
+        cfg.discovery.auto_suspend_idle_mins = 30;
+        cfg.discovery.auto_spawned_idle_suspend_mins = 10;
+        cfg.discovery.auto_spawned_max_awake_idle_per_host = 1;
+        let remote_kinds = HashMap::new();
+        let retry_after = HashMap::new();
+
+        // Eligible baseline auto_spawned session (newest -> stays within cap=1 LRU).
+        let fresh_auto = mk_auto_suspend_session(
+            "auto-fresh-ok",
+            AgentKind::Claude,
+            None,
+            Some("%1"),
+            SessionState::Idle,
+            now_ms - 30_000,
+            now_ms - 30_000,
+            Some("r-fresh"),
+        );
+        st.mark_auto_spawned(&fresh_auto.session_id, fresh_auto.pane.as_ref());
+        st.sessions
+            .insert(fresh_auto.session_id.clone(), fresh_auto);
+
+        // Timed + LRU candidate protected ONLY because it has an undelivered inbox item.
+        let inbox_auto = mk_auto_suspend_session(
+            "auto-with-inbox",
+            AgentKind::Claude,
+            None,
+            Some("%2"),
+            SessionState::Idle,
+            old_ts,
+            old_ts,
+            Some("r-inbox"),
+        );
+        st.mark_auto_spawned(&inbox_auto.session_id, inbox_auto.pane.as_ref());
+        st.sessions
+            .insert(inbox_auto.session_id.clone(), inbox_auto);
+        st.push_inbox(
+            &SessionId::new("auto-with-inbox"),
+            InboxItem {
+                id: "H-1".into(),
+                kind: InboxKind::Handoff,
+                from: None,
+                created_ms: now_ms - 1000,
+                title: "Pending review".into(),
+                body_md: "Review me".into(),
+                stage: None,
+                artifact: None,
+                handoff_id: Some(HandoffId::new("H-1")),
+                review_id: None,
+            },
+        );
+
+        // LRU-exceeding candidate (`now_ms - 60_000` < timed 10m, but exceeds cap=1)
+        // protected ONLY because it has an unconfirmed delivery entry.
+        let unconf_auto = mk_auto_suspend_session(
+            "auto-with-unconfirmed",
+            AgentKind::Claude,
+            None,
+            Some("%3"),
+            SessionState::Idle,
+            now_ms - 60_000,
+            now_ms - 60_000,
+            Some("r-unconf"),
+        );
+        st.mark_auto_spawned(&unconf_auto.session_id, unconf_auto.pane.as_ref());
+        st.sessions
+            .insert(unconf_auto.session_id.clone(), unconf_auto);
+        st.unconfirmed.push(AttentionItem {
+            kind: attention::DELIVERY_UNCONFIRMED.into(),
+            title: "Unconfirmed".into(),
+            pipeline_id: None,
+            session_id: Some(SessionId::new("auto-with-unconfirmed")),
+            review_id: None,
+            since_ms: now_ms - 2_000,
+        });
+
+        // Ordinary LRU excess without inbox/unconfirmed MUST still be picked.
+        let lru_auto = mk_auto_suspend_session(
+            "auto-lru-victim",
+            AgentKind::Claude,
+            None,
+            Some("%4"),
+            SessionState::Idle,
+            now_ms - 45_000,
+            now_ms - 45_000,
+            Some("r-victim"),
+        );
+        st.mark_auto_spawned(&lru_auto.session_id, lru_auto.pane.as_ref());
+        st.sessions.insert(lru_auto.session_id.clone(), lru_auto);
+
+        let picked =
+            pick_idle_auto_suspend_candidates(&st, &cfg, &remote_kinds, &retry_after, now_ms);
+        let picked_strs: Vec<&str> = picked.iter().map(SessionId::as_str).collect();
+        assert_eq!(picked_strs, vec!["auto-lru-victim"]);
     }
 
     #[tokio::test]

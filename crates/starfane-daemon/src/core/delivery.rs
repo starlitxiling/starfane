@@ -4,7 +4,7 @@
 use super::state::{BindPurpose, PendingBind, State};
 use super::{lock, util, Core};
 use starfane_proto::*;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex, OnceLock, Weak};
@@ -39,6 +39,121 @@ pub(crate) fn acquire_pane_inject_lock(
 /// (safely inside `validate_interactive_text`'s 4000-char bracketed-paste limit).
 const LONG_TEXT_CHAR_THRESHOLD: usize = 2400;
 const LONG_TEXT_LINE_THRESHOLD: usize = 40;
+pub(crate) const IDLE_POKE_MIN_AGE_MS: u64 = 4_000;
+pub(crate) const MAX_IDLE_POKE_ATTEMPTS: u32 = 6;
+pub(crate) const MAX_HANDOFF_IDLE_POKE_AGE_MS: u64 = 15 * 60 * 1000;
+const IDLE_POKE_BACKOFF_MS: [u64; 6] = [4_000, 8_000, 16_000, 32_000, 32_000, 32_000];
+
+#[derive(Debug, Clone)]
+pub(crate) struct IdlePokeBackoff {
+    pub(crate) state_since_ms: u64,
+    pub(crate) pending_count: usize,
+    pub(crate) attempts: u32,
+    pub(crate) next_try_ms: u64,
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct IdlePokeTracker {
+    in_flight: HashSet<SessionId>,
+    backoff: HashMap<SessionId, IdlePokeBackoff>,
+}
+
+impl IdlePokeTracker {
+    pub(crate) fn try_acquire_in_flight(&mut self, sid: &SessionId) -> bool {
+        self.in_flight.insert(sid.clone())
+    }
+
+    pub(crate) fn release_in_flight(&mut self, sid: &SessionId) {
+        self.in_flight.remove(sid);
+    }
+
+    pub(crate) fn reset(&mut self, sid: &SessionId) {
+        self.backoff.remove(sid);
+    }
+
+    pub(crate) fn is_due(
+        &mut self,
+        sid: &SessionId,
+        state_since_ms: u64,
+        pending_count: usize,
+        now_ms: u64,
+    ) -> bool {
+        if self.in_flight.contains(sid) {
+            return false;
+        }
+        self.is_backoff_due(sid, state_since_ms, pending_count, now_ms)
+    }
+
+    pub(crate) fn is_backoff_due(
+        &mut self,
+        sid: &SessionId,
+        state_since_ms: u64,
+        pending_count: usize,
+        now_ms: u64,
+    ) -> bool {
+        if let Some(b) = self.backoff.get(sid) {
+            if b.state_since_ms != state_since_ms || b.pending_count != pending_count {
+                self.backoff.remove(sid);
+                return true;
+            }
+            if b.attempts >= MAX_IDLE_POKE_ATTEMPTS {
+                return false;
+            }
+            return now_ms >= b.next_try_ms;
+        }
+        true
+    }
+
+    pub(crate) fn record_queued_attempt(
+        &mut self,
+        sid: &SessionId,
+        state_since_ms: u64,
+        pending_count: usize,
+        now_ms: u64,
+    ) {
+        let prev_attempts = self
+            .backoff
+            .get(sid)
+            .filter(|b| b.state_since_ms == state_since_ms && b.pending_count == pending_count)
+            .map(|b| b.attempts)
+            .unwrap_or(0);
+        let attempts = prev_attempts.saturating_add(1);
+        let idx = ((attempts - 1) as usize).min(IDLE_POKE_BACKOFF_MS.len() - 1);
+        let next_try_ms = now_ms.saturating_add(IDLE_POKE_BACKOFF_MS[idx]);
+        self.backoff.insert(
+            sid.clone(),
+            IdlePokeBackoff {
+                state_since_ms,
+                pending_count,
+                attempts,
+                next_try_ms,
+            },
+        );
+    }
+}
+
+struct InFlightPokeGuard {
+    core: Core,
+    sid: SessionId,
+}
+
+impl InFlightPokeGuard {
+    fn acquire(core: &Core, sid: &SessionId) -> Option<Self> {
+        if !lock(&core.inner.idle_poke).try_acquire_in_flight(sid) {
+            return None;
+        }
+        Some(Self {
+            core: core.clone(),
+            sid: sid.clone(),
+        })
+    }
+}
+
+impl Drop for InFlightPokeGuard {
+    fn drop(&mut self) {
+        lock(&self.core.inner.idle_poke).release_in_flight(&self.sid);
+    }
+}
 
 fn has_disallowed_control(s: &str) -> bool {
     s.chars()
@@ -645,25 +760,21 @@ impl Core {
             allow
         };
         let item_id = id::new_id("M");
-        {
-            let mut st = lock(&self.inner.state);
-            st.push_inbox(
-                &session_id,
-                InboxItem {
-                    id: item_id.clone(),
-                    kind: InboxKind::Message,
-                    from: None,
-                    created_ms: id::now_ms(),
-                    title: util::sanitize_line(&text, 60),
-                    body_md: text.clone(),
-                    stage: None,
-                    artifact: None,
-                    handoff_id: None,
-                    review_id: None,
-                },
-            );
-        }
-        self.mark_dirty();
+        self.push_session_inbox(
+            &session_id,
+            InboxItem {
+                id: item_id.clone(),
+                kind: InboxKind::Message,
+                from: None,
+                created_ms: id::now_ms(),
+                title: util::sanitize_line(&text, 60),
+                body_md: text.clone(),
+                stage: None,
+                artifact: None,
+                handoff_id: None,
+                review_id: None,
+            },
+        );
         let max = self.inner.cfg.gate.max_pointer_len;
         let single = util::sanitize_line(&text, max);
         // Short single-line human messages are delivered verbatim; long ones as a pointer.
@@ -1334,6 +1445,9 @@ impl Core {
                             if rep.status == DeliveryStatus::Delivered {
                                 self.mark_inbox_poked(session_id);
                             } else if rep.status == DeliveryStatus::Unconfirmed {
+                                // Bytes were already sent into the PTY: stop auto-poking so
+                                // subsequent sweeps never re-inject or spam DeliveryUnconfirmed.
+                                self.mark_inbox_poked(session_id);
                                 self.add_unconfirmed(&session, line);
                             }
                             rep
@@ -1353,6 +1467,9 @@ impl Core {
                         }
                     };
                 }
+                let core_key = Arc::as_ptr(&self.inner) as usize;
+                let pane_lock = acquire_pane_inject_lock(core_key, &pane);
+                let _pane_guard = pane_lock.lock().await;
                 let gate = self.check_gate(&session, &pane).await;
                 if gate.passed {
                     let ack = self.register_ack(session_id);
@@ -1394,6 +1511,7 @@ impl Core {
                             if acked {
                                 self.mark_inbox_poked(session_id);
                             } else {
+                                self.mark_inbox_poked(session_id);
                                 self.add_unconfirmed(&session, line);
                             }
                             return DeliveryReport {
@@ -1570,20 +1688,144 @@ impl Core {
     /// Stale ad-hoc `InboxKind::Message` items older than 10 minutes are expired from auto-poking
     /// so previously retyped prompts are never unexpectedly replayed later.
     pub(crate) async fn poke_pending_inbox(&self, session_id: &SessionId) {
-        const MAX_MESSAGE_POKE_AGE_MS: u64 = 10 * 60 * 1000;
+        let core = self.clone();
+        let sid = session_id.clone();
+        tokio::spawn(async move {
+            // Brief settle after Stop/TurnComplete so TUI finishes redrawing its idle prompt
+            // before `check_gate` inspects `cursor_line`.
+            tokio::time::sleep(Duration::from_millis(400)).await;
+            let status = core.poke_pending_inbox_now(&sid, false).await;
+            log::debug!("idle poke {sid}: {status:?}");
+        });
+    }
+
+    pub(crate) async fn sweep_pending_idle_inbox(&self) {
         let now_ms = id::now_ms();
-        let (pending_count, direct_msg, first_title, expired_any) = {
+        let candidates: Vec<(SessionId, u64, usize)> = {
             let mut st = lock(&self.inner.state);
+            let mut dirty = false;
+            let unconfirmed_sids: HashSet<SessionId> = st
+                .unconfirmed
+                .iter()
+                .filter_map(|a| a.session_id.clone())
+                .collect();
+            let sids: Vec<SessionId> = st.inbox.keys().cloned().collect();
+            let mut out = Vec::new();
+            for sid in sids {
+                if unconfirmed_sids.contains(&sid) {
+                    continue;
+                }
+                let Some(s) = st.sessions.get(&sid).cloned() else {
+                    continue;
+                };
+                if s.is_subagent || s.state != SessionState::Idle {
+                    continue;
+                }
+                if s.is_local_host() && s.discovered_only {
+                    continue;
+                }
+                if let Some(entries) = st.inbox.get_mut(&sid) {
+                    for e in entries.iter_mut() {
+                        if !e.delivered
+                            && e.poke_pending
+                            && e.item.kind != InboxKind::Message
+                            && now_ms.saturating_sub(e.item.created_ms.max(s.state_since_ms))
+                                > MAX_HANDOFF_IDLE_POKE_AGE_MS
+                        {
+                            e.poke_pending = false;
+                            dirty = true;
+                        }
+                    }
+                    let pending_entries: Vec<&super::state::InboxEntry> = entries
+                        .iter()
+                        .filter(|e| !e.delivered && e.poke_pending)
+                        .collect();
+                    let latest_created = pending_entries
+                        .iter()
+                        .map(|e| e.item.created_ms)
+                        .max()
+                        .unwrap_or(0);
+                    if !pending_entries.is_empty()
+                        && now_ms.saturating_sub(latest_created.max(s.state_since_ms))
+                            >= IDLE_POKE_MIN_AGE_MS
+                    {
+                        out.push((sid, s.state_since_ms, pending_entries.len()));
+                    }
+                }
+            }
+            if dirty {
+                drop(st);
+                self.mark_dirty();
+            }
+            out
+        };
+        if candidates.is_empty() {
+            return;
+        }
+        let due_sids: Vec<SessionId> = {
+            let mut tracker = lock(&self.inner.idle_poke);
+            candidates
+                .into_iter()
+                .filter(|(sid, state_since_ms, pending_count)| {
+                    tracker.is_due(sid, *state_since_ms, *pending_count, now_ms)
+                })
+                .map(|(sid, _, _)| sid)
+                .collect()
+        };
+        for sid in due_sids {
+            let status = self.poke_pending_inbox_now(&sid, true).await;
+            log::debug!("idle inbox sweep {sid}: {status:?}");
+        }
+    }
+
+    pub(crate) async fn poke_pending_inbox_now(
+        &self,
+        session_id: &SessionId,
+        from_sweep: bool,
+    ) -> Option<DeliveryStatus> {
+        const MAX_MESSAGE_POKE_AGE_MS: u64 = 10 * 60 * 1000;
+        let _flight_guard = InFlightPokeGuard::acquire(self, session_id)?;
+        let now_ms = id::now_ms();
+
+        let (
+            session,
+            pending_count,
+            direct_msg,
+            first_title,
+            poked_handoff_ids,
+            tier2_packet,
+            expired_any,
+            min_age_unmet,
+        ) = {
+            let mut st = lock(&self.inner.state);
+            let session = st.sessions.get(session_id).cloned()?;
+            if session.is_subagent || session.state != SessionState::Idle {
+                return None;
+            }
+            if from_sweep && session.is_local_host() && session.discovered_only {
+                return None;
+            }
+            if st
+                .unconfirmed
+                .iter()
+                .any(|a| a.session_id.as_ref() == Some(session_id))
+            {
+                return None;
+            }
             let mut expired_any = false;
             if let Some(entries) = st.inbox.get_mut(session_id) {
                 for e in entries.iter_mut() {
-                    if !e.delivered
-                        && e.poke_pending
-                        && e.item.kind == InboxKind::Message
-                        && now_ms.saturating_sub(e.item.created_ms) > MAX_MESSAGE_POKE_AGE_MS
-                    {
-                        e.poke_pending = false;
-                        expired_any = true;
+                    if !e.delivered && e.poke_pending {
+                        let msg_expired = e.item.kind == InboxKind::Message
+                            && now_ms.saturating_sub(e.item.created_ms) > MAX_MESSAGE_POKE_AGE_MS;
+                        let handoff_expired = from_sweep
+                            && e.item.kind != InboxKind::Message
+                            && now_ms.saturating_sub(e.item.created_ms.max(session.state_since_ms))
+                                > MAX_HANDOFF_IDLE_POKE_AGE_MS;
+                        if msg_expired || handoff_expired {
+                            e.poke_pending = false;
+                            expired_any = true;
+                        }
                     }
                 }
             }
@@ -1596,10 +1838,19 @@ impl Core {
                         .collect()
                 })
                 .unwrap_or_default();
+            let latest_created = pending.iter().map(|e| e.item.created_ms).max().unwrap_or(0);
+            let min_age_unmet = from_sweep
+                && !pending.is_empty()
+                && now_ms.saturating_sub(latest_created.max(session.state_since_ms))
+                    < IDLE_POKE_MIN_AGE_MS;
             let first_title = pending
                 .first()
                 .map(|e| e.item.title.clone())
                 .unwrap_or_default();
+            let poked_handoff_ids: Vec<HandoffId> = pending
+                .iter()
+                .filter_map(|e| e.item.handoff_id.clone())
+                .collect();
             let direct = if pending.len() == 1 && pending[0].item.kind == InboxKind::Message {
                 let body = pending[0].item.body_md.trim();
                 let is_short_plain = !body.is_empty()
@@ -1615,14 +1866,41 @@ impl Core {
             } else {
                 None
             };
-            (pending.len(), direct, first_title, expired_any)
+            let tier2_packet = if !session.is_local_host() {
+                poked_handoff_ids
+                    .first()
+                    .and_then(|hid| st.handoffs.get(hid).cloned())
+            } else {
+                None
+            };
+            (
+                session,
+                pending.len(),
+                direct,
+                first_title,
+                poked_handoff_ids,
+                tier2_packet,
+                expired_any,
+                min_age_unmet,
+            )
         };
         if expired_any {
             self.mark_dirty();
         }
-        if pending_count == 0 {
-            return;
+        if pending_count == 0 || min_age_unmet {
+            return None;
         }
+        if from_sweep
+            && !lock(&self.inner.idle_poke).is_backoff_due(
+                session_id,
+                session.state_since_ms,
+                pending_count,
+                now_ms,
+            )
+        {
+            return None;
+        }
+
         let (direct_id, line) = match direct_msg {
             Some((id, text)) => (Some(id), text),
             None => (
@@ -1640,22 +1918,108 @@ impl Core {
                 },
             ),
         };
-        let core = self.clone();
-        let sid = session_id.clone();
-        tokio::spawn(async move {
-            // Brief settle after Stop/TurnComplete so TUI finishes redrawing its idle prompt
-            // before `check_gate` inspects `cursor_line`.
-            tokio::time::sleep(Duration::from_millis(400)).await;
-            let report = core
-                .deliver_line(&sid, &line, &[DeliveryLevel::L2Inject])
-                .await;
-            if report.status == DeliveryStatus::Delivered {
+
+        let mut tier2_inline_handoff_id: Option<HandoffId> = None;
+        let report = if !session.is_local_host() {
+            let host_id = HostId::new(session.effective_host_id());
+            let provider = self.inner.remote_nodes.get(&host_id).cloned()?;
+            if provider.kind() == HostKind::Peer {
+                // Peer hosts manage their own local session delivery and inbox sweeps.
+                return None;
+            }
+            let pane = session.pane.as_ref()?;
+            let (_, local_pane_str) = starfane_tmux::split_host_prefix(pane.as_str());
+            let local_pane = PaneId::new(local_pane_str);
+            if provider
+                .is_pane_user_watching(&local_pane, self.inner.cfg.gate.user_inactive_secs)
+                .await
+            {
+                DeliveryReport {
+                    level: DeliveryLevel::L0Inbox,
+                    status: DeliveryStatus::Queued,
+                    gate: None,
+                    pane: Some(pane.clone()),
+                    ack: Some("remote_user_watching".into()),
+                }
+            } else if let Some(packet) = tier2_packet {
+                tier2_inline_handoff_id = Some(packet.id.clone());
+                self.deliver_handoff_tier2_inline_now(
+                    &session,
+                    &host_id,
+                    provider.as_ref(),
+                    &packet,
+                )
+                .await
+            } else {
+                self.deliver_line(session_id, &line, &[DeliveryLevel::L2Inject])
+                    .await
+            }
+        } else {
+            self.deliver_line(session_id, &line, &[DeliveryLevel::L2Inject])
+                .await
+        };
+
+        match report.status {
+            DeliveryStatus::Delivered => {
                 if let Some(id) = direct_id {
-                    core.consume_delivered_message(&sid, &id);
+                    self.consume_delivered_message(session_id, &id);
+                }
+                if let Some(t2_hid) = tier2_inline_handoff_id {
+                    let updated = {
+                        let mut st = lock(&self.inner.state);
+                        if let Some(entries) = st.inbox.get_mut(session_id) {
+                            for e in entries.iter_mut() {
+                                if e.item.handoff_id.as_ref() == Some(&t2_hid) {
+                                    e.delivered = true;
+                                    e.poke_pending = false;
+                                }
+                            }
+                        }
+                        st.recount_unread(session_id);
+                        st.sessions.get(session_id).cloned()
+                    };
+                    self.mark_dirty();
+                    if let Some(s) = updated {
+                        self.publish_session(s);
+                    }
+                    self.mark_handoff_delivered(&t2_hid);
+                } else {
+                    for hid in &poked_handoff_ids {
+                        self.mark_handoff_delivered(hid);
+                    }
+                }
+                lock(&self.inner.idle_poke).reset(session_id);
+            }
+            DeliveryStatus::Queued => {
+                if from_sweep {
+                    lock(&self.inner.idle_poke).record_queued_attempt(
+                        session_id,
+                        session.state_since_ms,
+                        pending_count,
+                        id::now_ms(),
+                    );
                 }
             }
-            log::debug!("idle poke {sid}: {:?}", report.status);
-        });
+            DeliveryStatus::Unconfirmed => {
+                if let Some(t2_hid) = tier2_inline_handoff_id {
+                    {
+                        let mut st = lock(&self.inner.state);
+                        if let Some(entries) = st.inbox.get_mut(session_id) {
+                            for e in entries.iter_mut() {
+                                if e.item.handoff_id.as_ref() == Some(&t2_hid) {
+                                    e.poke_pending = false;
+                                }
+                            }
+                        }
+                    }
+                    self.mark_dirty();
+                    self.add_unconfirmed(&session, &line);
+                }
+                lock(&self.inner.idle_poke).reset(session_id);
+            }
+            DeliveryStatus::Failed => {}
+        }
+        Some(report.status)
     }
 
     /// L4: spawn a new interactive session in a tmux window.
@@ -2169,6 +2533,175 @@ mod tests {
             prepare_dispatch_payload(&dir, "check [粘贴 #1]", &atts_esc).unwrap();
         assert!(p_esc.is_some());
         assert!(!ptr_esc.chars().any(char::is_control));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn idle_poke_tracker_enforces_backoff_single_flight_and_resets_on_state_change() {
+        let mut tracker = IdlePokeTracker::default();
+        let sid = SessionId::new("s-poke");
+
+        assert!(tracker.try_acquire_in_flight(&sid));
+        assert!(!tracker.try_acquire_in_flight(&sid));
+        assert!(!tracker.is_due(&sid, 100, 1, 10_000));
+        tracker.release_in_flight(&sid);
+        assert!(tracker.is_due(&sid, 100, 1, 10_000));
+
+        // Exponential backoff progression across 4s, 8s, 16s, 32s and cap at MAX_IDLE_POKE_ATTEMPTS=6.
+        tracker.record_queued_attempt(&sid, 100, 1, 10_000);
+        assert!(!tracker.is_due(&sid, 100, 1, 13_999));
+        assert!(tracker.is_due(&sid, 100, 1, 14_000));
+
+        tracker.record_queued_attempt(&sid, 100, 1, 14_000);
+        assert!(!tracker.is_due(&sid, 100, 1, 21_999));
+        assert!(tracker.is_due(&sid, 100, 1, 22_000));
+
+        for _ in 2..MAX_IDLE_POKE_ATTEMPTS {
+            tracker.record_queued_attempt(&sid, 100, 1, 22_000);
+        }
+        assert!(!tracker.is_due(&sid, 100, 1, 999_999));
+
+        // Advancing state_since_ms or pending_count resets capped backoff immediately.
+        assert!(tracker.is_due(&sid, 101, 1, 22_001));
+        tracker.record_queued_attempt(&sid, 101, 1, 30_000);
+        assert!(!tracker.is_due(&sid, 101, 1, 31_000));
+        assert!(tracker.is_due(&sid, 101, 2, 31_000));
+    }
+
+    #[tokio::test]
+    async fn sweep_pending_idle_inbox_skips_discovered_only_and_unconfirmed_without_breaking_auto_spawned_quiet(
+    ) {
+        let dir = std::env::temp_dir().join(format!(
+            "starfane-sweep-guards-{}",
+            starfane_proto::id::new_id("T")
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut cfg = crate::DaemonConfig {
+            state_dir: dir.join("state"),
+            socket: dir.join("state/starfaned.sock"),
+            config: crate::config::StarfaneConfig::default(),
+            web_dir: None,
+            foreground: true,
+        };
+        cfg.config.paths.tmux = "/usr/bin/false".into();
+        cfg.config.zellij.enabled = false;
+        let core = Core::new(&cfg).unwrap();
+        let mut notice_rx = core.subscribe_im_notices();
+
+        let now_ms = id::now_ms();
+        let make_idle = |id: &str, discovered_only: bool| SessionRecord {
+            session_id: SessionId::new(id),
+            agent: AgentKind::Claude,
+            custom_agent: None,
+            pane: Some(PaneId::new(format!("%{id}"))),
+            pane_resolution: PaneResolution::Env,
+            cwd: Some("/tmp".into()),
+            git_root: Some("/tmp".into()),
+            model: None,
+            effort: None,
+            state: SessionState::Idle,
+            state_since_ms: now_ms - 20_000,
+            last_event_id: None,
+            last_event_ms: now_ms - 20_000,
+            last_message: None,
+            last_error: None,
+            parent_session_id: None,
+            is_subagent: false,
+            subagent_count: 0,
+            active_subagents: 0,
+            stage: None,
+            unread_inbox: 0,
+            confidence: Confidence::Exact,
+            tmux_target: Some("starfane-sessions:1.0".into()),
+            tmux_label: None,
+            discovered_only,
+            transcript_path: None,
+            metrics: None,
+            host_id: None,
+            host_display_name: None,
+            mux_kind: None,
+            resume_id: Some(id.into()),
+            suspended_at_ms: None,
+            recovery: None,
+        };
+
+        let s_disc = make_idle("disc-local", true);
+        let s_unconf = make_idle("unconf-local", false);
+        let mut s_auto = make_idle("auto-hooked", false);
+        s_auto.state_since_ms = now_ms - 5_000;
+        {
+            let mut st = lock(&core.inner.state);
+            st.sessions
+                .insert(s_disc.session_id.clone(), s_disc.clone());
+            st.sessions
+                .insert(s_unconf.session_id.clone(), s_unconf.clone());
+            st.sessions
+                .insert(s_auto.session_id.clone(), s_auto.clone());
+            st.mark_auto_spawned(&s_auto.session_id, s_auto.pane.as_ref());
+            st.unconfirmed.push(AttentionItem {
+                kind: attention::DELIVERY_UNCONFIRMED.into(),
+                title: "already injected".into(),
+                pipeline_id: None,
+                session_id: Some(s_unconf.session_id.clone()),
+                review_id: None,
+                since_ms: now_ms - 5_000,
+            });
+        }
+        for sid in [&s_disc.session_id, &s_unconf.session_id, &s_auto.session_id] {
+            core.push_session_inbox(
+                sid,
+                InboxItem {
+                    id: format!("M-{sid}"),
+                    kind: InboxKind::Message,
+                    from: None,
+                    created_ms: now_ms - 10_000,
+                    title: "hello".into(),
+                    body_md: "run check".into(),
+                    stage: None,
+                    artifact: None,
+                    handoff_id: None,
+                    review_id: None,
+                },
+            );
+        }
+
+        // discovered_only & unconfirmed must NOT enter backoff table or get re-injected!
+        core.sweep_pending_idle_inbox().await;
+        assert!(core
+            .poke_pending_inbox_now(&s_disc.session_id, true)
+            .await
+            .is_none());
+        assert!(core
+            .poke_pending_inbox_now(&s_unconf.session_id, true)
+            .await
+            .is_none());
+
+        // Red line: auto_spawned session with unread/poked inbox stays silent on TurnComplete!
+        assert!(
+            core.enqueue_away_turn_complete_at(
+                s_auto,
+                crate::notice::Notice {
+                    key: "k-auto".into(),
+                    kind: crate::notice::NoticeKind::TurnComplete,
+                    title: "done".into(),
+                    body_md: "ok".into(),
+                    pipeline_id: None,
+                    session_id: Some(SessionId::new("auto-hooked")),
+                    review_id: None,
+                    actions: Vec::new(),
+                    binding_form: Vec::new(),
+                    reply_session: None,
+                    target_chat_override: None,
+                    interactive_prompt: None,
+                },
+                now_ms,
+                5,
+            )
+            .is_none(),
+            "auto_spawned TurnComplete must remain quiet after inbox queueing"
+        );
+        assert!(notice_rx.try_recv().is_err());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -337,7 +337,7 @@ impl Core {
         );
         match candidate {
             Some(sid) => {
-                lock(&self.inner.state).push_inbox(&sid, item);
+                self.push_session_inbox(&sid, item);
                 if let Some(r) = lock(&self.inner.state).reviews.get_mut(rid) {
                     r.falsifier_session = Some(sid.clone());
                 }
@@ -373,16 +373,14 @@ impl Core {
                 };
                 match self.spawn_session(plan).await {
                     Ok((token, _pane)) => {
-                        {
-                            let mut st = lock(&self.inner.state);
-                            let key = st
-                                .binds
+                        let key = {
+                            let st = lock(&self.inner.state);
+                            st.binds
                                 .get(&token)
                                 .and_then(|b| b.session_id.clone())
-                                .unwrap_or_else(|| Core::inbox_key_for_bind(&token));
-                            st.push_inbox(&key, item);
-                        }
-                        self.mark_dirty();
+                                .unwrap_or_else(|| Core::inbox_key_for_bind(&token))
+                        };
+                        self.push_session_inbox(&key, item);
                     }
                     Err(e) => {
                         log::warn!("no falsifier available for {rid}: {}", e.message);
