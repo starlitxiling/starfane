@@ -387,6 +387,7 @@ export const APP = {
   collectUserPrompts: () => [],
   collectSessionLinkedDocs: () => ({ docs: [], sig: '' }),
   jumpToPrompt: () => {},
+  scrollToTimelineElement: () => false,
   loadAll: async () => {},
   syncStateSilent: async () => {},
   loadSessionOutput: () => {},

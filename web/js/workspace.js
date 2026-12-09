@@ -599,8 +599,36 @@ function setOutlineActive(rail, activeIdx) {
   const prevEl = rail._activeIdx && rail._itemByIdx ? rail._itemByIdx.get(rail._activeIdx) : null;
   if (prevEl) prevEl.classList.remove('active');
   const nextEl = want && rail._itemByIdx ? rail._itemByIdx.get(want) : null;
-  if (nextEl) nextEl.classList.add('active');
+  if (nextEl) {
+    nextEl.classList.add('active');
+    const listEl = nextEl.closest('.outline-list');
+    if (listEl && listEl.clientHeight > 0) {
+      const listRect = listEl.getBoundingClientRect();
+      const itemRect = nextEl.getBoundingClientRect();
+      if (itemRect.top < listRect.top + 4) {
+        listEl.scrollTop = Math.max(0, listEl.scrollTop + (itemRect.top - listRect.top) - 6);
+      } else if (itemRect.bottom > listRect.bottom - 4) {
+        listEl.scrollTop += (itemRect.bottom - listRect.bottom) + 6;
+      }
+    }
+  }
   rail._activeIdx = want;
+}
+
+let activeJump = null;
+let jumpTokenSeq = 0;
+
+function isJumpActive() {
+  return Boolean(activeJump || Date.now() < UI.jumpLockUntil);
+}
+
+function cancelActiveJump({ clearLock = false } = {}) {
+  const cur = activeJump;
+  if (cur) {
+    activeJump = null;
+    cur.cleanup();
+  }
+  if (clearLock) UI.jumpLockUntil = 0;
 }
 
 /**
@@ -731,10 +759,10 @@ export function collectUserPrompts(s) {
 }
 
 function scrollViewportToBottom(vp) {
-  if (!vp) return;
+  if (!vp || isJumpActive()) return;
   vp.scrollTop = vp.scrollHeight;
   requestAnimationFrame(() => {
-    if (!vp.isConnected) return;
+    if (!vp.isConnected || isJumpActive()) return;
     vp.scrollTop = vp.scrollHeight;
     syncScrollLatestBtn(vp);
   });
@@ -1964,7 +1992,10 @@ function syncOutputViewport(vp, s) {
   const hStatus = isRemoteHost(hid) ? (S.hosts.get(hid)?.status || 'online') : 'online';
   const baseErrSig = `${s.state}:${hashStr(s.last_error || '')}:${recoverySigOf(s)}:${UI.busy.has(`ack:${s.session_id}`) ? 1 : 0}:${hStatus}:${UI.busy.has(`probe-host:${hid}`) ? 1 : 0}:${lang}`;
   const optSig = mode === 'reading' ? optimisticSigOf(s.session_id, lang) : '';
-  if (vp.dataset.sid && vp.dataset.sid !== s.session_id) APP.closeFileLinkPopover?.();
+  if (vp.dataset.sid && vp.dataset.sid !== s.session_id) {
+    APP.closeFileLinkPopover?.();
+    cancelActiveJump();
+  }
   const sameView = vp.dataset.sid === s.session_id && vp.dataset.mode === mode;
   const isTranscript = mode === 'reading' && tr?.state === 'ok' && tr.source === 'transcript' && tr.messages.length > 0;
   const forceBottom = UI.forceScrollBottomSid === s.session_id;
@@ -1998,9 +2029,10 @@ function syncOutputViewport(vp, s) {
         return;
       }
       const onlyTailChanged = tv.errSig === errSig && tv.historySig === historySig && tv.messagesSig === messagesSig && tv.optSig === optSig;
+      const jumping = isJumpActive();
       if (onlyTailChanged) {
         const isTailOpen = Boolean(tv.tailDetails?.open);
-        const atBottom = isTailOpen && (vp.scrollHeight - vp.scrollTop - vp.clientHeight < 64);
+        const atBottom = !jumping && isTailOpen && (vp.scrollHeight - vp.scrollTop - vp.clientHeight < 64);
         patchLiveTail(tv, s, tailSrc.rawText, autoOpenTail, tailSig);
         if ((atBottom && tv.tailDetails?.open) || forceBottom) {
           vp.scrollTop = vp.scrollHeight;
@@ -2009,7 +2041,7 @@ function syncOutputViewport(vp, s) {
       }
       const prevHeight = vp.scrollHeight;
       const prevTop = vp.scrollTop;
-      const atBottom = prevHeight - prevTop - vp.clientHeight < 64;
+      const atBottom = !jumping && (prevHeight - prevTop - vp.clientHeight < 64);
       const expandingReading = UI.loadingEarlierSid === s.session_id;
       if (tv.errSig !== errSig) {
         tv.errSig = errSig;
@@ -2040,9 +2072,11 @@ function syncOutputViewport(vp, s) {
       if (expandingReading) {
         UI.loadingEarlierSid = null;
         vp.scrollTop = Math.max(0, prevTop + (vp.scrollHeight - prevHeight));
+      } else if (jumping && !forceBottom) {
+        // Preserve active outline/search jump target during concurrent streaming updates.
       } else if (atBottom || forceBottom) {
         scrollViewportToBottom(vp);
-      } else {
+      } else if (vp.scrollTop !== prevTop) {
         vp.scrollTop = prevTop;
       }
       syncScrollLatestBtn(vp);
@@ -2070,7 +2104,7 @@ function syncOutputViewport(vp, s) {
     if (vp.className !== 'term-viewport') vp.className = 'term-viewport';
     vp.replaceChildren(nextTv.root);
     if (UI.loadingEarlierSid === s.session_id) UI.loadingEarlierSid = null;
-    scrollViewportToBottom(vp);
+    if (!isJumpActive() || forceBottom) scrollViewportToBottom(vp);
     syncScrollLatestBtn(vp);
     return;
   }
@@ -2085,7 +2119,8 @@ function syncOutputViewport(vp, s) {
   const prevHeight = sameView ? vp.scrollHeight : 0;
   const wasLoading = sameView && Boolean(vp.dataset.sig?.includes(':loading:'));
   const prevTop = sameView ? vp.scrollTop : 0;
-  const atBottom = !sameView || wasLoading || forceBottom || (prevHeight - prevTop - vp.clientHeight < 64);
+  const jumpingNonTr = isJumpActive();
+  const atBottom = !jumpingNonTr && (!sameView || wasLoading || forceBottom || (prevHeight - prevTop - vp.clientHeight < 64));
   const expandingRaw = sameView && pane && UI.loadingEarlierPane === pane && mode === 'raw';
   const built = buildOutputBody(s);
   vp._tv = null;
@@ -2098,32 +2133,196 @@ function syncOutputViewport(vp, s) {
   if (expandingRaw) {
     UI.loadingEarlierPane = null;
     vp.scrollTop = Math.max(0, prevTop + (vp.scrollHeight - prevHeight));
-  } else if (atBottom) {
+  } else if (jumpingNonTr && !forceBottom) {
+    // Preserve active outline/search jump target.
+  } else if (atBottom || forceBottom) {
     scrollViewportToBottom(vp);
-  } else {
+  } else if (vp.scrollTop !== prevTop) {
     vp.scrollTop = prevTop;
   }
   syncScrollLatestBtn(vp);
 }
 
+export function scrollToTimelineElement(target, { align = 'start', flash = true, flashMs = 1250, activeUserIdx = null } = {}) {
+  const vp = UI.wsShell?.vp || target?.closest?.('.term-viewport');
+  if (!vp || !target || !target.isConnected) return false;
+
+  cancelActiveJump();
+  const token = ++jumpTokenSeq;
+  UI.jumpLockUntil = Date.now() + 1400;
+
+  const targetChunk = target.closest('.timeline-chunk');
+  const prevChunk = targetChunk?.previousElementSibling?.classList?.contains('timeline-chunk')
+    ? targetChunk.previousElementSibling
+    : null;
+  const jumpChunks = [targetChunk, prevChunk].filter(Boolean);
+  for (const ch of jumpChunks) ch.classList.add('is-jump-target');
+
+  let rafId = 0;
+  let timerId = 0;
+  let flashTimerId = 0;
+  let scrollendHandler = null;
+  let disposed = false;
+  let flashed = false;
+
+  const onUserInterrupt = () => cancelActiveJump({ clearLock: true });
+  const interruptEvents = ['wheel', 'touchstart', 'pointerdown'];
+  for (const ev of interruptEvents) vp.addEventListener(ev, onUserInterrupt, { passive: true, once: true });
+
+  const cleanup = () => {
+    if (disposed) return;
+    disposed = true;
+    if (rafId) { cancelAnimationFrame(rafId); rafId = 0; }
+    if (timerId) { clearTimeout(timerId); timerId = 0; }
+    if (scrollendHandler) {
+      vp.removeEventListener('scrollend', scrollendHandler);
+      scrollendHandler = null;
+    }
+    for (const ev of interruptEvents) vp.removeEventListener(ev, onUserInterrupt);
+    for (const ch of jumpChunks) ch.classList.remove('is-jump-target');
+  };
+
+  activeJump = { token, cleanup };
+
+  const triggerFlash = () => {
+    if (!flash || flashed || !target.isConnected) return;
+    flashed = true;
+    target.classList.remove('turn-flash');
+    void target.offsetWidth;
+    target.classList.add('turn-flash');
+    flashTimerId = setTimeout(() => {
+      flashTimerId = 0;
+      target.classList.remove('turn-flash');
+    }, flashMs);
+  };
+
+  const computeWantTop = () => {
+    const vpRect = vp.getBoundingClientRect();
+    const tRect = target.getBoundingClientRect();
+    const isMob = window.innerWidth <= 768;
+    const pad = align === 'center'
+      ? Math.max(20, Math.min(vp.clientHeight * 0.32, (vp.clientHeight - tRect.height) / 2))
+      : (isMob ? 14 : 20);
+    const raw = vp.scrollTop + (tRect.top - vpRect.top) - pad;
+    const maxScroll = Math.max(0, vp.scrollHeight - vp.clientHeight);
+    return Math.max(0, Math.min(maxScroll, raw));
+  };
+
+  const finishJump = () => {
+    if (disposed || activeJump?.token !== token) return;
+    triggerFlash();
+    activeJump = null;
+    cleanup();
+    if (activeUserIdx != null && UI.wsShell?.rail) {
+      setOutlineActive(UI.wsShell.rail, activeUserIdx);
+    }
+    UI.jumpLockUntil = Date.now() + 180;
+    syncScrollLatestBtn(vp);
+  };
+
+  const startConvergence = () => {
+    if (disposed || activeJump?.token !== token) return;
+    const convStart = Date.now();
+    let ticks = 0;
+    let stableFrames = 0;
+    const convergeStep = () => {
+      if (disposed || activeJump?.token !== token || !vp.isConnected || !target.isConnected) {
+        cancelActiveJump();
+        return;
+      }
+      UI.jumpLockUntil = Date.now() + 400;
+      const wantTop = computeWantTop();
+      const err = wantTop - vp.scrollTop;
+      ticks++;
+      if (Math.abs(err) > 2) {
+        vp.scrollTop = wantTop;
+        stableFrames = 0;
+      } else {
+        stableFrames++;
+      }
+      if (stableFrames >= 2 || ticks >= 10 || (Date.now() - convStart) >= 450) {
+        finishJump();
+        return;
+      }
+      rafId = requestAnimationFrame(convergeStep);
+    };
+    rafId = requestAnimationFrame(convergeStep);
+  };
+
+  const initialWantTop = computeWantTop();
+  const initialDist = Math.abs(initialWantTop - vp.scrollTop);
+  const longDistThreshold = Math.max(800, vp.clientHeight * 2.2);
+
+  if (initialDist <= 2) {
+    startConvergence();
+  } else if (initialDist > longDistThreshold) {
+    vp.scrollTop = initialWantTop;
+    startConvergence();
+  } else {
+    let smoothDone = false;
+    const enterConverge = () => {
+      if (smoothDone || disposed || activeJump?.token !== token) return;
+      smoothDone = true;
+      if (timerId) { clearTimeout(timerId); timerId = 0; }
+      if (rafId) { cancelAnimationFrame(rafId); rafId = 0; }
+      if (scrollendHandler) {
+        vp.removeEventListener('scrollend', scrollendHandler);
+        scrollendHandler = null;
+      }
+      startConvergence();
+    };
+    scrollendHandler = () => enterConverge();
+    vp.addEventListener('scrollend', scrollendHandler, { passive: true, once: true });
+    vp.scrollTo({ top: initialWantTop, behavior: 'smooth' });
+    timerId = setTimeout(enterConverge, 600);
+    let lastTop = vp.scrollTop;
+    let stillFrames = 0;
+    const animStart = Date.now();
+    const watchSmooth = () => {
+      if (smoothDone || disposed || activeJump?.token !== token) return;
+      UI.jumpLockUntil = Date.now() + 500;
+      const curTop = vp.scrollTop;
+      if (Date.now() - animStart > 100 && Math.abs(curTop - lastTop) < 0.5) {
+        stillFrames++;
+        if (stillFrames >= 2) {
+          enterConverge();
+          return;
+        }
+      } else {
+        stillFrames = 0;
+      }
+      lastTop = curTop;
+      rafId = requestAnimationFrame(watchSmooth);
+    };
+    rafId = requestAnimationFrame(watchSmooth);
+  }
+  return true;
+}
+
 export function jumpToPrompt(userIdx) {
-  if (UI.outputMode !== 'reading') { UI.outputMode = 'reading'; APP.rerender(); }
-  UI.jumpLockUntil = Date.now() + 700;
+  UI.jumpLockUntil = Date.now() + 1400;
+  if (UI.outputMode !== 'reading') {
+    UI.outputMode = 'reading';
+    APP.rerender();
+  }
   if (UI.wsShell?.rail) setOutlineActive(UI.wsShell.rail, userIdx);
   else {
     for (const it of document.querySelectorAll('.outline-item[data-turn-idx]')) {
       it.classList.toggle('active', it.dataset.turnIdx === String(userIdx));
     }
   }
-  requestAnimationFrame(() => {
-    const target = document.getElementById(`turn-u-${userIdx}`);
-    if (!target) return;
-    target.scrollIntoView({ behavior: 'smooth', block: 'center' });
-    target.classList.remove('turn-flash');
-    void target.offsetWidth;
-    target.classList.add('turn-flash');
-    setTimeout(() => target.classList.remove('turn-flash'), 1250);
-  });
+  const tryLocate = (attempt = 0) => {
+    const scope = UI.wsShell?.vp || document;
+    const target = scope.querySelector(`#turn-u-${userIdx}`) || document.getElementById(`turn-u-${userIdx}`);
+    if (target && target.isConnected) {
+      scrollToTimelineElement(target, { align: 'start', flash: true, activeUserIdx: userIdx });
+      return;
+    }
+    if (attempt < 6) {
+      requestAnimationFrame(() => tryLocate(attempt + 1));
+    }
+  };
+  requestAnimationFrame(() => tryLocate(0));
 }
 
 function setOutlineCollapsed(val) {
@@ -3068,6 +3267,7 @@ export function createWorkspaceShell() {
     type: 'button',
     class: 'scroll-latest-btn',
     onclick: () => {
+      cancelActiveJump({ clearLock: true });
       const s = currentSession();
       const isRaw = !s || s.agent === 'shell' || UI.outputMode === 'raw';
       const tr = s && !isRaw ? S.transcripts.get(s.session_id) : null;
@@ -3520,6 +3720,17 @@ export function createWorkspaceShell() {
     title: L('上传图片或截图（支持粘贴与拖拽）', 'Upload image or screenshot (supports paste & drag-drop)'),
     onclick: () => imgInput.click(),
   }, L('图片', 'Image'));
+  const escDeskLbl = span('comp-esc-desk', 'Esc');
+  const escMobLbl = span('comp-esc-mob', 'Esc');
+  const escBtn = h('button', {
+    type: 'button',
+    class: 'btn ghost sm comp-esc-btn ws-hidden',
+    'aria-label': L('向终端发送 Esc', 'Send Esc to terminal'),
+    title: L('向终端发送 Esc 键（中断生成 / 退出终端菜单或模式）', 'Send Esc key to terminal (interrupt / exit TUI menu or mode)'),
+    onclick: () => {
+      if (comp.sid) sendSessionKeyApi(comp.sid, 'Escape');
+    },
+  }, escDeskLbl, escMobLbl);
   const sendDeskLbl = span('comp-send-desk', L('发送', 'Send'));
   const sendBtn = h('button', {
     type: 'button',
@@ -3572,10 +3783,19 @@ export function createWorkspaceShell() {
       APP.rerender();
     },
   }, L('两速查错', 'Debug'));
-  const mobToolsBar = h('div', { class: 'comp-mob-tools ws-hidden' }, mobToolSlash, mobToolImg, mobToolFeature, mobToolDebug);
+  const mobToolEsc = h('button', {
+    type: 'button',
+    class: 'btn ghost xs ws-hidden',
+    onclick: () => {
+      UI.mobileComposerToolsOpen = false;
+      if (comp.sid) sendSessionKeyApi(comp.sid, 'Escape');
+      APP.rerender();
+    },
+  }, L('发送 Esc', 'Send Esc'));
+  const mobToolsBar = h('div', { class: 'comp-mob-tools ws-hidden' }, mobToolEsc, mobToolSlash, mobToolImg, mobToolFeature, mobToolDebug);
   const backdrop = h('div', { class: 'composer-backdrop', 'aria-hidden': 'true' });
   const taWrap = h('div', { class: 'composer-ta-wrap' }, backdrop, ta);
-  const directRow = h('div', { class: 'composer-direct-row' }, mobMoreBtn, taWrap, h('div', { class: 'composer-actions' }, imgInput, slashBtn, imgBtn, sendBtn));
+  const directRow = h('div', { class: 'composer-direct-row' }, mobMoreBtn, taWrap, h('div', { class: 'composer-actions' }, imgInput, slashBtn, escBtn, imgBtn, sendBtn));
   const pipeSlot = h('div', { class: 'stack-sm ws-hidden' });
   const readonlyHint = h('div', { class: 'comp-readonly ws-hidden' });
   const suspendBanner = h('div', { class: 'comp-suspend-banner ws-hidden' });
@@ -3608,7 +3828,7 @@ export function createWorkspaceShell() {
   });
   const promptBarSlot = h('div', { class: 'prompt-dock-wrap ws-hidden' });
   const dock = h('div', { class: 'composer-dock' }, card);
-  const comp = { dock, card, slashEl, fileSuggestEl, readonlyHint, suspendBanner, modeBar, modeBtns, modeHint, deliveryAlertEl, renderDeliveryAlert, attachBar, mobToolsBar, mobMoreBtn, mobToolSlash, mobToolImg, mobToolFeature, mobToolDebug, directRow, taWrap, backdrop, ta, slashBtn, imgBtn, sendBtn, sendDeskLbl, pipeSlot, sid: null, agent: null, hostId: 'local', lastSel: null, hintState: null, activeSlashMatch: null, syncTaMetrics, syncSlashHighlight: () => syncComposerSlashHighlight(comp) };
+  const comp = { dock, card, slashEl, fileSuggestEl, readonlyHint, suspendBanner, modeBar, modeBtns, modeHint, deliveryAlertEl, renderDeliveryAlert, attachBar, mobToolsBar, mobMoreBtn, mobToolEsc, mobToolSlash, mobToolImg, mobToolFeature, mobToolDebug, directRow, taWrap, backdrop, ta, slashBtn, escBtn, escDeskLbl, escMobLbl, imgBtn, sendBtn, sendDeskLbl, pipeSlot, sid: null, agent: null, hostId: 'local', lastSel: null, hintState: null, activeSlashMatch: null, syncTaMetrics, syncSlashHighlight: () => syncComposerSlashHighlight(comp) };
   ta._syncSlashHighlight = comp.syncSlashHighlight;
   if (typeof ResizeObserver === 'function') {
     new ResizeObserver(() => syncComposerBackdropScroll(comp)).observe(ta);
@@ -4335,12 +4555,17 @@ export function patchWorkspace(W) {
         : (effCompMode === 'direct' ? L('输入 / 命令 · @ 引用文件 · Cmd+Enter 发送', '/ commands · @ files · Cmd+Enter to send') : L('可选模板 · 留空使用默认配置', 'Optional routing · Leave blank for defaults'))));
     C.hintState = { isCritical: isCriticalHint, isShell, mode: effCompMode, text: hintText };
   }
+  const canSendEsc = Boolean(s.pane && !readOnlyMsg && s.state !== 'suspended');
+  const isWorkingNow = s.state === 'working';
+  const escBusy = UI.busy.has(`key:${s.session_id}`);
   const showMobTools = Boolean(UI.mobileComposerToolsOpen && effCompMode === 'direct' && !readOnlyMsg);
   C.card.classList.toggle('is-mob-tools-open', showMobTools);
   C.mobMoreBtn.classList.toggle('is-open', showMobTools);
   C.mobMoreBtn.setAttribute('aria-expanded', showMobTools ? 'true' : 'false');
   C.mobMoreBtn.disabled = !!readOnlyMsg;
   C.mobToolsBar.classList.toggle('ws-hidden', !showMobTools);
+  C.mobToolEsc.classList.toggle('ws-hidden', !canSendEsc);
+  C.mobToolEsc.disabled = escBusy || !canSendEsc;
   C.mobToolSlash.classList.toggle('ws-hidden', isShell);
   C.mobToolFeature.classList.toggle('ws-hidden', isShell);
   C.mobToolDebug.classList.toggle('ws-hidden', isShell);
@@ -4397,6 +4622,18 @@ export function patchWorkspace(W) {
     syncComposerSlashHighlight(C);
     C.slashBtn.classList.toggle('ws-hidden', isShell);
     C.slashBtn.disabled = !!readOnlyMsg;
+    C.escBtn.classList.toggle('ws-hidden', !canSendEsc);
+    C.escBtn.classList.toggle('is-working', canSendEsc && isWorkingNow);
+    C.escBtn.disabled = escBusy || !canSendEsc;
+    const wantEscDesk = escBusy ? L('发送中…', 'Sending…') : (isWorkingNow ? L('中断 Esc', 'Stop Esc') : 'Esc');
+    const wantEscMob = escBusy ? '…' : 'Esc';
+    const wantEscTitle = isWorkingNow
+      ? L('向当前终端发送 Esc 中断生成（可用于停止输出或解锁 /rewind）', 'Send Esc to the terminal to interrupt generation')
+      : L('向当前终端发送 Esc 键（退出终端菜单或模式）', 'Send Esc key to terminal (exit TUI menu or mode)');
+    if (C.escDeskLbl.textContent !== wantEscDesk) C.escDeskLbl.textContent = wantEscDesk;
+    if (C.escMobLbl.textContent !== wantEscMob) C.escMobLbl.textContent = wantEscMob;
+    C.escBtn.setAttribute('aria-label', wantEscDesk);
+    C.escBtn.title = wantEscTitle;
     C.imgBtn.disabled = !!readOnlyMsg;
     C.sendBtn.classList.remove('is-busy');
     C.sendBtn.classList.toggle('is-sending', sending);

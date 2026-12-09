@@ -290,6 +290,9 @@ function flashMessageElement(target) {
     if (summary) summary.click();
     details.open = true;
   }
+  if (APP.scrollToTimelineElement?.(target, { align: 'center', flash: true, flashMs: 1400 })) {
+    return true;
+  }
   target.scrollIntoView({ behavior: 'smooth', block: 'center' });
   target.classList.remove('turn-flash');
   void target.offsetWidth;

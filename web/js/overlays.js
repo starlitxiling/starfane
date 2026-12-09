@@ -90,6 +90,7 @@ import {
   resumeSessionApi,
   resumeSyncApi,
   rewindSessionApi,
+  sendSessionKeyApi,
   startMigrateSessionApi,
   suspendSessionApi,
   updateDiscoveryPolicyApi,
@@ -4066,6 +4067,7 @@ function computeRewindModalSig() {
     UI.rewindNotifyAgent ? 1 : 0,
     UI.rewindErr || '',
     UI.busy.has(`rewind:${sid}`) ? 1 : 0,
+    UI.busy.has(`key:${sid}`) ? 1 : 0,
     st?.state || 'idle',
     st?.err || '',
     st?.data?.is_git_repo ? 1 : 0,
@@ -4102,6 +4104,18 @@ function rewindModalBody() {
   const isWorking = s?.state === 'working';
   const isEnded = s?.state === 'ended';
   const isSuspended = s?.state === 'suspended';
+  const keyBusy = UI.busy.has(`key:${sid}`);
+  const canSendEsc = Boolean(isWorking && s?.pane && !s.is_subagent && !isEnded && !isSuspended);
+  const renderWorkingEscBanner = (msg) => h('div', { class: `rewind-tier-warn${canSendEsc ? ' has-action' : ''}` },
+    span('rewind-tier-warn-msg', msg),
+    canSendEsc
+      ? btn(keyBusy ? L('发送 Esc 中…', 'Sending Esc…') : L('发送 Esc 中断', 'Send Esc'), {
+        cls: 'xs rewind-esc-btn',
+        disabled: busy || keyBusy,
+        title: L('向当前终端发送 Esc 中断生成；会话停止后下方回溯按钮将自动解锁', 'Send Esc to the terminal pane to interrupt generation; rewind actions unlock automatically once idle'),
+        onclick: () => sendSessionKeyApi(sid, 'Escape'),
+      })
+      : null);
 
   let sel = items.find((c) => UI.rewindCheckpointId && c.id === UI.rewindCheckpointId)
     || items.find((c) => UI.rewindTurnIndex != null && c.turn_index === UI.rewindTurnIndex)
@@ -4137,7 +4151,7 @@ function rewindModalBody() {
     content = errorBanner(L(`读取检查点失败：${entry.err}`, `Failed to load checkpoints: ${entry.err}`), L('重试', 'Retry'), () => loadCheckpoints(sid));
   } else if (!items.length) {
     const canQuickNativeTui = inplaceKind === 'native_tui' && s.pane && !isEnded && !isSuspended && !isWorking;
-    content = emptyState(
+    const emptyBody = emptyState(
       L('暂无可回溯的轮次记录', 'No Rewind Points Yet'),
       L('发送消息后会自动记录各轮检查点与 Git 代码快照；如果会话已经在终端内有多轮对话，也可以直接唤起原生 /rewind。',
         'Prompts sent through Starfane automatically capture Git tree snapshots and turn checkpoints.'),
@@ -4147,6 +4161,11 @@ function rewindModalBody() {
         onclick: () => rewindSessionApi(sid, { strategy: 'inplace', mode: 'conversation' }),
       }) : null,
     );
+    content = isWorking && canSendEsc
+      ? h('div', { class: 'stack-sm' },
+        renderWorkingEscBanner(L('当前会话仍在生成中，请先按 Esc 中断停止后再唤起原生 /rewind。', 'Session is actively working; interrupt with Esc before opening native /rewind.')),
+        emptyBody)
+      : emptyBody;
   } else {
     const listEl = h('div', { class: 'rewind-list', role: 'listbox', 'aria-label': L('历史检查点', 'Checkpoints') },
       ...items.map((ck) => {
@@ -4214,7 +4233,9 @@ function rewindModalBody() {
           : null,
         filesPreview,
         inplaceBlockedMsg
-          ? h('div', { class: 'rewind-tier-warn' }, inplaceBlockedMsg)
+          ? (isWorking
+            ? renderWorkingEscBanner(inplaceBlockedMsg)
+            : h('div', { class: 'rewind-tier-warn' }, inplaceBlockedMsg))
           : null,
         supportsInplace
           ? h('div', { class: 'rewind-tier is-primary' },

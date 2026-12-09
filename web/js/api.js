@@ -1975,6 +1975,7 @@ export async function sendSessionKeysApi(sessionId, { keys = [], text = null, su
   const btnBusyKey = busyTag ? `key:${sid}:${busyTag}` : (cleanKeys.length === 1 && !cleanText ? `key:${sid}:${cleanKeys[0]}` : '');
   if (UI.busy.has(busyKey)) return undefined;
   const initialPane = S.sessions.get(sid)?.pane || null;
+  const isInterrupt = cleanKeys.some((k) => k === 'Escape' || k === 'C-c');
   UI.busy.add(busyKey);
   if (btnBusyKey) UI.busy.add(btnBusyKey);
   APP.schedule();
@@ -1987,17 +1988,32 @@ export async function sendSessionKeysApi(sessionId, { keys = [], text = null, su
       };
     const res = await api('POST', `/api/sessions/${enc(sid)}/key`, payload);
     toast(toastLabel || keySentToastLabel(cleanKeys[0] || '', cleanKeys, cleanText), 'ok');
-    const refreshAfterKey = () => {
-      syncStateSilent();
+    let reloadedCk = false;
+    const refreshAfterKey = async () => {
+      await syncStateSilent();
       const latest = S.sessions.get(sid);
       if (latest && latest.state !== 'ended') {
         loadSessionOutput(latest, { silent: true, forcePreview: true, force: true });
       } else if (initialPane) {
         loadPreview(initialPane, { mode: pvModeOf(initialPane), silent: true, force: true });
       }
+      if (isInterrupt && !reloadedCk && UI.modal === 'rewind' && UI.rewindSessionId === sid && latest && latest.state !== 'working') {
+        reloadedCk = true;
+        loadCheckpoints(sid);
+      }
     };
     setTimeout(refreshAfterKey, 140);
     setTimeout(refreshAfterKey, 550);
+    if (isInterrupt) {
+      setTimeout(async () => {
+        await refreshAfterKey();
+        if (S.sessions.get(sid)?.state === 'working') {
+          setTimeout(() => {
+            if (S.sessions.get(sid)?.state === 'working') refreshAfterKey();
+          }, 1150);
+        }
+      }, 1450);
+    }
     return res;
   } catch (e) {
     if (e instanceof ApiError && e.status === 403) {
@@ -2022,7 +2038,12 @@ export async function sendSessionKeysApi(sessionId, { keys = [], text = null, su
 export async function sendSessionKeyApi(sessionId, key) {
   const k = String(key || '').trim();
   if (!k) return undefined;
-  return sendSessionKeysApi(sessionId, { keys: [k], busyTag: k, toastLabel: keySentToastLabel(k) });
+  const sid = String(sessionId || '').trim();
+  const wasWorking = sid ? S.sessions.get(sid)?.state === 'working' : false;
+  const toastLabel = k === 'Escape' && wasWorking
+    ? L('已发送 Esc 中断，等待会话停止…', 'Sent Esc interrupt, waiting for idle…')
+    : keySentToastLabel(k);
+  return sendSessionKeysApi(sid, { keys: [k], busyTag: k, toastLabel });
 }
 
 export async function closeSessionApi(sessionId, { isSplitPane = false } = {}) {

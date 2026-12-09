@@ -2068,20 +2068,51 @@ impl Core {
             }),
         );
 
+        let is_interrupt = keys.iter().any(|k| matches!(k.as_str(), "Escape" | "C-c"));
         let core_refresh = self.clone();
         let refresh_host = host_id;
+        let refresh_sid = session_id.clone();
+        let refresh_pane = pane.clone();
         tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(120)).await;
-            if refresh_host.as_str() == LOCAL_HOST_ID {
-                core_refresh.sync_discovered_panes().await;
-            } else {
-                if let Some(lp) = refresh_local_pane {
-                    core_refresh
-                        .sync_remote_host_dirty_panes(&refresh_host, &[lp])
-                        .await;
+            let run_pass = |invalidate_local: bool| {
+                let core_refresh = core_refresh.clone();
+                let refresh_host = refresh_host.clone();
+                let refresh_pane = refresh_pane.clone();
+                let refresh_local_pane = refresh_local_pane.clone();
+                async move {
+                    if refresh_host.as_str() == LOCAL_HOST_ID {
+                        if invalidate_local {
+                            lock(&core_refresh.inner.discovery_cache)
+                                .invalidate_tail_cache(&refresh_pane);
+                        }
+                        core_refresh.sync_discovered_panes().await;
+                    } else {
+                        if let Some(lp) = refresh_local_pane {
+                            core_refresh
+                                .sync_remote_host_dirty_panes(&refresh_host, &[lp])
+                                .await;
+                        }
+                        if let Some(wake) = core_refresh.inner.remote_wake.get(&refresh_host) {
+                            wake.notify_one();
+                        }
+                    }
                 }
-                if let Some(wake) = core_refresh.inner.remote_wake.get(&refresh_host) {
-                    wake.notify_one();
+            };
+
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            run_pass(false).await;
+
+            if is_interrupt {
+                for wait_ms in [650u64, 900u64] {
+                    tokio::time::sleep(Duration::from_millis(wait_ms)).await;
+                    let still_working = lock(&core_refresh.inner.state)
+                        .sessions
+                        .get(&refresh_sid)
+                        .is_some_and(|s| s.state == SessionState::Working);
+                    if !still_working {
+                        break;
+                    }
+                    run_pass(true).await;
                 }
             }
         });
@@ -6263,6 +6294,7 @@ mod push_tests {
         push_tx_slot: Mutex<Option<mpsc::UnboundedSender<HostPushSignal>>>,
         full_syncs: AtomicUsize,
         dirty_syncs: Mutex<Vec<Vec<PaneId>>>,
+        sent_keys: Mutex<Vec<(SessionId, PaneId, Vec<String>)>>,
     }
 
     impl MockPushProvider {
@@ -6273,6 +6305,7 @@ mod push_tests {
                 push_tx_slot: Mutex::new(None),
                 full_syncs: AtomicUsize::new(0),
                 dirty_syncs: Mutex::new(Vec::new()),
+                sent_keys: Mutex::new(Vec::new()),
             }
         }
 
@@ -6491,6 +6524,21 @@ mod push_tests {
             _local_pane: &'a PaneId,
         ) -> BoxFuture<'a, Result<serde_json::Value, ApiError>> {
             Box::pin(async { Err(ApiError::internal("unused")) })
+        }
+        fn send_keys_and_text<'a>(
+            &'a self,
+            remote_session: &'a SessionId,
+            local_pane: &'a PaneId,
+            keys: &'a [String],
+            _text: Option<&'a str>,
+            _submit_text: bool,
+        ) -> BoxFuture<'a, Result<(), ApiError>> {
+            self.sent_keys.lock().unwrap().push((
+                remote_session.clone(),
+                local_pane.clone(),
+                keys.to_vec(),
+            ));
+            Box::pin(async { Ok(()) })
         }
         fn close_pane<'a>(
             &'a self,
@@ -8232,6 +8280,48 @@ mod push_tests {
         assert!(
             rx.try_recv().is_err(),
             "federated subagent error must not emit Hub notification"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn send_session_key_escape_allows_working_and_schedules_followup_refresh() {
+        let dir = std::env::temp_dir().join(format!("starfane-core-esc-{}", id::new_id("T")));
+        let provider = Arc::new(MockPushProvider::new("esc-host", HostKind::Ssh));
+        let (core, _hid, wake) = build_core_with_mock_provider(&dir, provider.clone());
+
+        let working_rec = provider.mk_session("tmux-%1", "%1", SessionState::Working);
+        let sid = working_rec.session_id.clone();
+        lock(&core.inner.state)
+            .sessions
+            .insert(sid.clone(), working_rec);
+
+        let res = core
+            .send_session_key(&sid, "Escape")
+            .await
+            .expect("Escape must succeed while session is working");
+        assert_eq!(res["sent"], serde_json::json!(true));
+        assert_eq!(res["key"], serde_json::json!("Escape"));
+        assert_eq!(
+            provider.sent_keys.lock().unwrap().as_slice(),
+            &[(
+                SessionId::new("tmux-%1"),
+                PaneId::new("%1"),
+                vec!["Escape".to_string()],
+            )]
+        );
+
+        // Initial 120ms + follow-up 650ms pass should run while session remains Working.
+        tokio::select! {
+            _ = wake.notified() => {}
+            _ = tokio::time::sleep(Duration::from_secs(2)) => panic!("timed out waiting for initial post-Escape refresh"),
+        }
+        tokio::time::sleep(Duration::from_millis(800)).await;
+        let dirty_calls = provider.dirty_syncs.lock().unwrap().len();
+        assert!(
+            dirty_calls >= 2,
+            "expected follow-up dirty syncs for Escape interrupt while Working, got {dirty_calls}"
         );
 
         let _ = std::fs::remove_dir_all(&dir);

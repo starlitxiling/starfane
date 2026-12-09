@@ -79,6 +79,7 @@ import {
   mountOrPatchWorkspace,
   notifyOutputUpdated,
   patchTelemetryStrip,
+  scrollToTimelineElement,
   syncScrollLatestBtn,
   updateOutputClock,
 } from './js/workspace.js';
@@ -511,6 +512,7 @@ Object.assign(APP, {
   collectUserPrompts,
   collectSessionLinkedDocs,
   jumpToPrompt,
+  scrollToTimelineElement,
   loadAll,
   syncStateSilent,
   loadSessionOutput,
