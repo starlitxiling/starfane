@@ -2394,7 +2394,7 @@ html.is-focus-mode{--mob-nav-h:0px}
 .app-shell.is-focus-mode > .view.full-h{height:var(--app-h)}
 .app-shell.is-focus-mode .ws-grid{grid-template-columns:minmax(0,1fr)}
 .app-shell.is-focus-mode .ws-sidebar,.app-shell.is-focus-mode .ws-side-resizer,.app-shell.is-focus-mode .ws-side-backdrop,.app-shell.is-focus-mode .ws-mob-menu-btn,.app-shell.is-focus-mode .outline-rail,.app-shell.is-focus-mode .outline-reopen-btn,.app-shell.is-focus-mode .ws-corner-dock{display:none !important}
-.app-shell.is-focus-mode .ws-head-left > .tag,.app-shell.is-focus-mode .ws-telemetry,.app-shell.is-focus-mode .ws-git-diff-btn,.app-shell.is-focus-mode .ws-rewind-btn,.app-shell.is-focus-mode .ws-ports-wrap,.app-shell.is-focus-mode .ws-head-susp-btn,.app-shell.is-focus-mode .ws-head-wake-btn{display:none !important}
+.app-shell.is-focus-mode .ws-head-left > .tag,.app-shell.is-focus-mode .ws-telemetry,.app-shell.is-focus-mode .ws-git-diff-btn,.app-shell.is-focus-mode .ws-rewind-btn,.app-shell.is-focus-mode .ws-ports-btn,.app-shell.is-focus-mode .ws-ports-wrap:not(:has(.ports-pop)),.app-shell.is-focus-mode .ws-head-susp-btn,.app-shell.is-focus-mode .ws-head-wake-btn{display:none !important}
 .app-shell.is-focus-mode .ws-docs-mob-btn:not(.ws-hidden),.app-shell.is-focus-mode .ws-outline-mob-btn:not(.ws-hidden){display:inline-flex;align-items:center;gap:4px}
 .app-shell.is-focus-mode .ws-chat-head{flex-wrap:nowrap;min-height:44px;padding:6px 20px;gap:12px;background:rgba(250,249,246,0.90);backdrop-filter:blur(10px);border-bottom-color:var(--border-subtle)}
 .app-shell.is-focus-mode .ws-head-left{min-width:0;flex:1 1 0;gap:10px;flex-wrap:nowrap;overflow:hidden}
@@ -2412,6 +2412,8 @@ html.is-focus-mode{--mob-nav-h:0px}
 .app-shell.is-focus-mode .composer-card[data-mode="direct"]:not(.has-critical-hint) .mode-bar{display:none}
 .app-shell.is-focus-mode .composer-dock{padding:6px 24px 16px}
 .app-shell.is-focus-mode .composer-card{border-color:var(--border);box-shadow:0 2px 12px rgba(24,24,27,0.035)}
+.theme-mob-extra{display:none}
+.drawer-ports-has{color:var(--green);background:var(--green-soft)}
 @media (min-width:769px) and (max-width:1180px){
   .ws-head-right .ws-focus-btn{min-height:32px;height:32px;padding:0 8px;font-size:12px;flex-shrink:0}
 }
@@ -2419,16 +2421,33 @@ html.is-focus-mode{--mob-nav-h:0px}
   .ws-focus-btn .ws-lbl-desk{display:none}
 }
 @media (max-width:768px){
-  .ws-head-right .ws-focus-btn{min-height:34px;height:34px;min-width:30px;padding:0 5px;border-color:transparent;background:transparent;font-size:11px;gap:3px}
+  .topbar{gap:6px;padding:calc(4px + env(safe-area-inset-top,0px)) 10px 4px;overflow-x:clip}
+  .brand{gap:5px;min-width:0}
+  .top-tools{gap:5px;flex-shrink:0}
+  .conn-pill.is-live{width:14px}
+  .topbar .btn.sm.top-usage-btn{height:30px;min-height:30px;padding:0 8px;font-size:11.5px}
+  .topbar .btn.sm.top-theme-btn{width:30px;min-width:30px;height:30px;min-height:30px}
+  .topbar .mute-wrap > .btn.sm{height:30px;min-height:30px;padding:0 8px;font-size:11.5px;gap:4px}
+  .topbar .mute-wrap > .btn.sm.mute-pill-icon-only{width:30px;min-width:30px;padding:0}
+  .topbar .btn.sm.top-net-btn,.topbar .btn.sm.top-pair-btn{display:none !important}
+  .theme-mob-extra{display:flex;flex-direction:column;gap:3px;margin-top:4px;padding-top:6px;border-top:1px solid var(--border)}
+  .ws-chat-head{min-height:48px;padding:5px 10px;gap:6px}
+  .ws-head-mob-title{overflow:hidden}
+  .ws-mob-sub-row{overflow:hidden;white-space:nowrap}
+  .ws-mob-ctx{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .ws-head-right{gap:3px}
+  .ws-head-right .ws-git-diff-btn,.ws-head-right .ws-rewind-btn,.ws-head-right .ws-docs-mob-btn,.ws-head-right .ws-ports-btn,.ws-head-right .ws-ports-wrap:not(:has(.ports-pop)){display:none !important}
+  .ws-head-right .ws-outline-mob-btn,.ws-head-right .ws-mob-mode-btn,.ws-head-right .ws-head-info-btn,.ws-head-right .ws-focus-btn{min-width:32px;height:34px;min-height:34px;padding:0 6px;border-color:transparent;background:transparent}
+  .ws-head-right .ws-focus-btn{font-size:11px;gap:3px}
   .ws-head-right .ws-focus-btn.on,.app-shell.is-focus-mode .ws-focus-btn.on{height:32px;min-height:32px;padding:0 9px;font-size:11.5px;border-color:var(--border-strong);background:var(--bg-subtle);color:var(--ink-2)}
   .ws-focus-exit-desk{display:none}
   .ws-focus-exit-mob{display:inline}
   .ws-focus-conn-pill{padding:3px 7px;font-size:11px}
   .app-shell.is-focus-mode .ws-chat-head{padding:calc(5px + env(safe-area-inset-top,0px)) 10px 5px;min-height:calc(46px + env(safe-area-inset-top,0px));gap:4px}
-  .app-shell.is-focus-mode .ws-head-right{gap:2px}
-  .app-shell.is-focus-mode .ws-head-right .ws-docs-mob-btn,.app-shell.is-focus-mode .ws-head-right .ws-outline-mob-btn,.app-shell.is-focus-mode .ws-head-right .ws-mob-mode-btn,.app-shell.is-focus-mode .ws-head-right .ws-head-info-btn{height:34px;min-height:34px;min-width:31px;padding:0 5px}
+  .app-shell.is-focus-mode .ws-head-right{gap:3px}
   .app-shell.is-focus-mode .composer-dock{padding:6px 12px calc(12px + env(safe-area-inset-bottom,0px))}
 }
+:root[data-theme="dark"] .drawer-ports-has{color:#6EE79E;background:rgba(74,222,128,0.14)}
 :root[data-theme="dark"] .app-shell.is-focus-mode .ws-chat-head{background:rgba(20,20,19,0.90);border-bottom-color:var(--border-subtle)}
 :root[data-theme="dark"] .app-shell.is-focus-mode .ws-head-right .ws-docs-mob-btn:hover,:root[data-theme="dark"] .app-shell.is-focus-mode .ws-head-right .ws-outline-mob-btn:hover,:root[data-theme="dark"] .app-shell.is-focus-mode .ws-head-right .ws-head-info-btn:hover{background:rgba(255,252,245,0.07);color:var(--ink)}
 :root[data-theme="dark"] .app-shell.is-focus-mode .ws-focus-btn.on{background:transparent;border-color:rgba(255,252,245,0.18);color:var(--ink-2)}

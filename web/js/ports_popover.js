@@ -336,6 +336,11 @@ export function togglePortsPopover(sessionId) {
   fetchSessionPorts(sid, { refresh: false });
 }
 
+export function getSessionPortsCount(sessionId) {
+  const entry = portsStateMap.get(sessionId);
+  return Array.isArray(entry?.data?.ports) ? entry.data.ports.length : 0;
+}
+
 export function buildPortsHeaderControl(s) {
   ensureDismissListeners();
   const sid = s.session_id;

@@ -821,7 +821,28 @@ function buildThemePopover() {
       span('theme-opt-lbl', opt.label),
       span('theme-opt-sub', opt.sub)),
     active ? span('theme-opt-check', '✓') : null);
-  }));
+  }),
+  h('div', { class: 'theme-mob-extra' },
+    h('button', {
+      type: 'button',
+      role: 'menuitem',
+      class: 'theme-opt',
+      onclick: () => { UI.themeMenu = false; openNetOverlayModal(); APP.rerender(); },
+    },
+    span('theme-opt-ico', netBridgeIcon()),
+    h('span', { class: 'theme-opt-txt' },
+      span('theme-opt-lbl', L('组网与远控接入', 'Network & Remote Bridge')),
+      span('theme-opt-sub', L('Tailscale / EasyTier / 远控', 'Overlays & remote bridges')))),
+    h('button', {
+      type: 'button',
+      role: 'menuitem',
+      class: 'theme-opt',
+      onclick: () => { UI.themeMenu = false; openMobilePairModal(); APP.rerender(); },
+    },
+    span('theme-opt-ico', qrMiniIcon(14)),
+    h('span', { class: 'theme-opt-txt' },
+      span('theme-opt-lbl', L('扫码配对其他设备', 'Pair Another Device')),
+      span('theme-opt-sub', L('二维码与 6 位短码配对', 'QR & 6-digit pairing code'))))));
 }
 
 export function syncConnTitle() {

@@ -97,6 +97,7 @@ import {
 } from './api.js';
 import { expandAttachmentToInput, queueParse, removeAttachment } from './composer.js';
 import { openGitDiffModal } from './git_diff.js';
+import { getSessionPortsCount, togglePortsPopover } from './ports_popover.js';
 import { mdProse, renderMarkdown } from './markdown.js';
 import {
   APP,
@@ -936,6 +937,8 @@ function drawerSession(s) {
   const suspendable = canSuspendSession(s);
   const resumable = canResumeSession(s);
   const isSplit = closable && siblingSplitPanesOf(s).length > 0;
+  const portsCnt = getSessionPortsCount(s.session_id);
+  const docsCnt = (APP.collectSessionLinkedDocs?.(s)?.docs || []).length;
   return h('div', { class: 'stack' },
     h('div', { class: 'drawer-controls' },
       s.pane ? focusBtn(s.session_id, 'sm') : null,
@@ -955,6 +958,16 @@ function drawerSession(s) {
         cls: 'ghost sm',
         title: L('打开时空回溯 (/rewind)', 'Open Rewind Timeline (/rewind)'),
         onclick: () => { closeDrawer(); openRewindModal(s.session_id); },
+      }) : null,
+      btn(portsCnt > 0 ? L(`端口 · ${portsCnt}`, `Ports · ${portsCnt}`) : L('开发端口', 'Ports'), {
+        cls: `ghost sm${portsCnt > 0 ? ' drawer-ports-has' : ''}`,
+        title: L('查看该会话监听中的开发端口与预览入口', 'Inspect dev ports & preview URLs for this session'),
+        onclick: () => { closeDrawer(); togglePortsPopover(s.session_id); },
+      }),
+      docsCnt > 0 ? btn(L(`关联文档 · ${docsCnt}`, `Docs · ${docsCnt}`), {
+        cls: 'ghost sm',
+        title: L(`查看本对话关联的 ${docsCnt} 个文档`, `View ${docsCnt} linked docs in this conversation`),
+        onclick: () => openDrawer('docs', { sessionId: s.session_id }),
       }) : null,
       (s.state === 'error' || s.state === 'needs_permission' || s.state === 'needs_input' || s.last_error)
         ? btn(L('清除异常状态', 'Clear error state'), { cls: 'sm danger', busyKey: `ack:${s.session_id}`, onclick: () => APP.ackSessionError(s) }) : null,
