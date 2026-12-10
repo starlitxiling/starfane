@@ -758,6 +758,64 @@ async fn curl_http_json(
         validate_header_value("Host header", h)?;
     }
 
+    let mut headers: Vec<(String, String)> = Vec::new();
+    if let Some(h) = host_override.map(str::trim).filter(|s| !s.is_empty()) {
+        headers.push(("Host".into(), h.to_string()));
+    }
+    if let Some(tok) = token {
+        headers.push(("Authorization".into(), format!("Bearer {tok}")));
+    }
+    let body_bytes = if let Some(val) = body {
+        let origin_host = host_override
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                url.strip_prefix("https://")
+                    .and_then(|rest| rest.split('/').next())
+                    .filter(|h| !h.is_empty())
+            });
+        if let Some(oh) = origin_host {
+            headers.push(("Origin".into(), format!("https://{oh}")));
+        }
+        headers.push(("Content-Type".into(), "application/json".into()));
+        Some(
+            serde_json::to_vec(val)
+                .map_err(|e| PeerHttpError::Transport(format!("encode body: {e}")))?,
+        )
+    } else {
+        None
+    };
+
+    match crate::http_client::shared_http_client()
+        .request_bytes(
+            method,
+            url,
+            &headers,
+            body_bytes.as_deref(),
+            timeout,
+            MAX_PEER_RESPONSE_BYTES as usize,
+            true,
+        )
+        .await
+    {
+        Ok(resp) => {
+            if !(200..300).contains(&resp.status) {
+                return Err(PeerHttpError::Http {
+                    status: resp.status,
+                    body: resp.body_lossy().trim().to_string(),
+                });
+            }
+            return serde_json::from_slice(&resp.body)
+                .map_err(|e| PeerHttpError::Transport(format!("parse HTTP JSON: {e}")));
+        }
+        Err(ref e) if e.is_tls_cert_error() => {
+            // Fall back to `curl` only when OS trust store has a private/self-signed CA.
+        }
+        Err(e) => {
+            return Err(PeerHttpError::Transport(e.to_string()));
+        }
+    }
+
     let mut cfg_stdin = format!("url = \"{}\"\n", curl_escape_config_val(url));
     if let Some(h) = host_override.map(str::trim).filter(|s| !s.is_empty()) {
         cfg_stdin.push_str(&format!(

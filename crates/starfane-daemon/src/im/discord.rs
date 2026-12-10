@@ -16,6 +16,7 @@ use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
 use starfane_proto::ApiError;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::broadcast;
 use tokio_tungstenite::tungstenite::Message;
@@ -112,27 +113,47 @@ async fn discord_rest(
     bot_token: &str,
     payload: Option<&Value>,
 ) -> Result<Value, ApiError> {
-    let resp = curl_http_request(
-        method,
-        url,
-        payload,
-        Some(bot_token),
-        Some("Bot"),
-        &BTreeMap::new(),
-    )
-    .await?;
-    if !(200..300).contains(&resp.status) {
-        return Err(ApiError::internal(format!(
-            "Discord {method} {url} HTTP {}: {}",
-            resp.status,
-            truncate_chars(&resp.body, 250)
-        )));
+    for attempt in 0..2 {
+        let resp = curl_http_request(
+            method,
+            url,
+            payload,
+            Some(bot_token),
+            Some("Bot"),
+            &BTreeMap::new(),
+        )
+        .await?;
+        if resp.status == 429 && attempt == 0 {
+            let retry_ms = resp
+                .retry_after_secs
+                .map(|s| s.saturating_mul(1000))
+                .or_else(|| {
+                    serde_json::from_str::<Value>(&resp.body)
+                        .ok()
+                        .and_then(|v| v.get("retry_after").and_then(Value::as_f64))
+                        .filter(|s| s.is_finite() && *s > 0.0)
+                        .map(|s| (s * 1000.0).ceil() as u64)
+                })
+                .unwrap_or(1_000)
+                .clamp(200, 5_000);
+            log::warn!("discord {method} {url} hit 429; backing off {retry_ms}ms");
+            tokio::time::sleep(Duration::from_millis(retry_ms)).await;
+            continue;
+        }
+        if !(200..300).contains(&resp.status) {
+            return Err(ApiError::internal(format!(
+                "Discord {method} {url} HTTP {}: {}",
+                resp.status,
+                truncate_chars(&resp.body, 250)
+            )));
+        }
+        if resp.body.trim().is_empty() {
+            return Ok(Value::Null);
+        }
+        return serde_json::from_str(&resp.body)
+            .map_err(|e| ApiError::internal(format!("parse Discord JSON: {e}")));
     }
-    if resp.body.trim().is_empty() {
-        return Ok(Value::Null);
-    }
-    serde_json::from_str(&resp.body)
-        .map_err(|e| ApiError::internal(format!("parse Discord JSON: {e}")))
+    unreachable!()
 }
 
 async fn fetch_gateway_url(api_base: &str, bot_token: &str) -> Result<String, ApiError> {
@@ -630,8 +651,102 @@ pub(crate) async fn run_adapter(
     let mut seen_set = HashSet::with_capacity(MAX_MSG_DEDUPE);
     let mut forum_tags: HashMap<String, String> = HashMap::new();
 
+    let forum_tags_cache: Arc<tokio::sync::RwLock<HashMap<String, String>>> =
+        Arc::new(tokio::sync::RwLock::new(HashMap::new()));
+    let outbound_handle = {
+        let out_disp = dispatcher.clone();
+        let out_api = api_base.clone();
+        let out_tags = Arc::clone(&forum_tags_cache);
+        let mut out_shut = dispatcher.core.subscribe_shutdown();
+        let out_sem = Arc::new(tokio::sync::Semaphore::new(4));
+        let out_locks: Arc<std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> =
+            Arc::new(std::sync::Mutex::new(HashMap::new()));
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = out_shut.changed() => break,
+                    msg = rx.recv() => match msg {
+                        Ok(outbound) => {
+                            let Ok(permit) = Arc::clone(&out_sem).acquire_owned().await else {
+                                break;
+                            };
+                            let Some(tok) = resolve_secret_with_file(
+                                &out_disp.cfg.bot_token,
+                                &out_disp.cfg.bot_token_env,
+                                out_disp.cfg.env_file.as_deref(),
+                            ) else {
+                                continue;
+                            };
+                            let tkey = outbound
+                                .notice
+                                .pipeline_id
+                                .as_ref()
+                                .map(ToString::to_string)
+                                .or_else(|| {
+                                    outbound
+                                        .notice
+                                        .reply_session
+                                        .as_ref()
+                                        .map(|r| r.session_id.to_string())
+                                })
+                                .unwrap_or_else(|| outbound.notice.key.clone());
+                            let tlock = {
+                                let mut map = out_locks.lock().unwrap_or_else(|p| p.into_inner());
+                                if map.len() > 256 {
+                                    map.retain(|_, v| Arc::strong_count(v) > 1);
+                                }
+                                Arc::clone(
+                                    map.entry(tkey)
+                                        .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
+                                )
+                            };
+                            let d = out_disp.clone();
+                            let api = out_api.clone();
+                            let tags = Arc::clone(&out_tags);
+                            tokio::spawn(async move {
+                                let _permit = permit;
+                                let _tguard = tlock.lock().await;
+                                let snapshot_tags = {
+                                    let cur = tags.read().await;
+                                    if cur.is_empty() {
+                                        drop(cur);
+                                        if let Some(fid) = d
+                                            .cfg
+                                            .forum_channel_id
+                                            .as_deref()
+                                            .map(str::trim)
+                                            .filter(|s| !s.is_empty())
+                                        {
+                                            let fetched = ensure_forum_tags(&api, &tok, fid).await;
+                                            if !fetched.is_empty() {
+                                                *tags.write().await = fetched.clone();
+                                            }
+                                            fetched
+                                        } else {
+                                            HashMap::new()
+                                        }
+                                    } else {
+                                        cur.clone()
+                                    }
+                                };
+                                deliver_outbound_notice(&d, &api, &tok, &snapshot_tags, &outbound)
+                                    .await;
+                            });
+                        }
+                        Err(broadcast::error::RecvError::Lagged(n)) => {
+                            log::warn!("discord {} outbound lagged ({n})", out_disp.cfg.id);
+                        }
+                        Err(broadcast::error::RecvError::Closed) => break,
+                    }
+                }
+            }
+        })
+    };
+    let in_sem = Arc::new(tokio::sync::Semaphore::new(6));
+
     loop {
         if *shut.borrow() {
+            outbound_handle.abort();
             return;
         }
         let Some(bot_token) = resolve_secret_with_file(
@@ -644,7 +759,10 @@ pub(crate) async fn run_adapter(
                 dispatcher.cfg.id
             );
             tokio::select! {
-                _ = shut.changed() => return,
+                _ = shut.changed() => {
+                    outbound_handle.abort();
+                    return;
+                }
                 _ = tokio::time::sleep(Duration::from_secs(10)) => continue,
             }
         };
@@ -658,6 +776,9 @@ pub(crate) async fn run_adapter(
                 .filter(|s| !s.is_empty())
             {
                 forum_tags = ensure_forum_tags(&api_base, &bot_token, fid).await;
+                if !forum_tags.is_empty() {
+                    *forum_tags_cache.write().await = forum_tags.clone();
+                }
             }
         }
 
@@ -676,7 +797,10 @@ pub(crate) async fn run_adapter(
                             e.message
                         );
                         tokio::select! {
-                            _ = shut.changed() => return,
+                            _ = shut.changed() => {
+                                outbound_handle.abort();
+                                return;
+                            }
                             _ = tokio::time::sleep(Duration::from_secs(backoff_secs)) => {}
                         }
                         backoff_secs = (backoff_secs * 2).min(30);
@@ -695,7 +819,10 @@ pub(crate) async fn run_adapter(
                 log::warn!("discord {} WS connect failed: {e}", dispatcher.cfg.id);
                 resume.session_id = None;
                 tokio::select! {
-                    _ = shut.changed() => return,
+                    _ = shut.changed() => {
+                        outbound_handle.abort();
+                        return;
+                    }
                     _ = tokio::time::sleep(Duration::from_secs(backoff_secs)) => {}
                 }
                 backoff_secs = (backoff_secs * 2).min(30);
@@ -710,19 +837,9 @@ pub(crate) async fn run_adapter(
         loop {
             tokio::select! {
                 _ = shut.changed() => {
+                    outbound_handle.abort();
                     let _ = ws_tx.close().await;
                     return;
-                }
-                msg = rx.recv() => {
-                    match msg {
-                        Ok(outbound) => {
-                            deliver_outbound_notice(&dispatcher, &api_base, &bot_token, &forum_tags, &outbound).await;
-                        }
-                        Err(broadcast::error::RecvError::Lagged(n)) => {
-                            log::warn!("discord {} outbound lagged ({n})", dispatcher.cfg.id);
-                        }
-                        Err(broadcast::error::RecvError::Closed) => return,
-                    }
                 }
                 _ = async {
                     if let Some(ref mut iv) = heartbeat_interval {
@@ -825,17 +942,46 @@ pub(crate) async fn run_adapter(
                                         );
                                         continue;
                                     }
-                                    handle_discord_dispatch(
-                                        &dispatcher,
-                                        &api_base,
-                                        &bot_token,
-                                        &forum_tags,
-                                        resume.bot_user_id.as_deref(),
-                                        event_name,
-                                        d,
-                                        &mut seen,
-                                        &mut seen_set,
-                                    ).await;
+                                    if event_name == "MESSAGE_CREATE" {
+                                        if d["author"]["bot"].as_bool() == Some(true) {
+                                            continue;
+                                        }
+                                        let Some(msg_id) = d.get("id").and_then(Value::as_str) else {
+                                            continue;
+                                        };
+                                        if !seen_set.insert(msg_id.to_string()) {
+                                            continue;
+                                        }
+                                        seen.push_back(msg_id.to_string());
+                                        while seen.len() > MAX_MSG_DEDUPE {
+                                            if let Some(old) = seen.pop_front() {
+                                                seen_set.remove(&old);
+                                            }
+                                        }
+                                    }
+                                    let sem = Arc::clone(&in_sem);
+                                    let d_disp = dispatcher.clone();
+                                    let api_c = api_base.clone();
+                                    let tok_c = bot_token.clone();
+                                    let tags_c = forum_tags.clone();
+                                    let bot_uid = resume.bot_user_id.clone();
+                                    let ev_name = event_name.to_string();
+                                    let d_val = d.clone();
+                                    tokio::spawn(async move {
+                                        let Ok(_permit) = sem.acquire_owned().await else {
+                                            return;
+                                        };
+                                        handle_discord_dispatch(
+                                            &d_disp,
+                                            &api_c,
+                                            &tok_c,
+                                            &tags_c,
+                                            bot_uid.as_deref(),
+                                            &ev_name,
+                                            &d_val,
+                                        )
+                                        .await;
+                                    });
                                 }
                                 _ => {}
                             }
@@ -868,25 +1014,11 @@ async fn handle_discord_dispatch(
     bot_user_id: Option<&str>,
     event_name: &str,
     d: &Value,
-    seen: &mut VecDeque<String>,
-    seen_set: &mut HashSet<String>,
 ) {
     match event_name {
         "MESSAGE_CREATE" => {
             if d["author"]["bot"].as_bool() == Some(true) {
                 return;
-            }
-            let Some(msg_id) = d.get("id").and_then(Value::as_str) else {
-                return;
-            };
-            if !seen_set.insert(msg_id.to_string()) {
-                return;
-            }
-            seen.push_back(msg_id.to_string());
-            while seen.len() > MAX_MSG_DEDUPE {
-                if let Some(old) = seen.pop_front() {
-                    seen_set.remove(&old);
-                }
             }
             let user_id = d["author"]["id"].as_str().unwrap_or("");
             if user_id.is_empty() || bot_user_id == Some(user_id) {

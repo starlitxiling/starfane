@@ -15,7 +15,8 @@ use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
 use starfane_proto::{ApiError, SessionId};
 use starfane_tmux::ParsedInteractivePrompt;
-use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::broadcast;
 use tokio_tungstenite::tungstenite::Message;
@@ -136,35 +137,45 @@ async fn chat_post_message(
     if let Some(b) = blocks {
         payload["blocks"] = json!(b);
     }
-    let resp = curl_http_request(
-        "POST",
-        &url,
-        Some(&payload),
-        Some(bot_token),
-        Some("Bearer"),
-        &BTreeMap::new(),
-    )
-    .await?;
-    if !(200..300).contains(&resp.status) {
-        return Err(ApiError::internal(format!(
-            "Slack chat.postMessage HTTP {}: {}",
-            resp.status,
-            truncate_chars(&resp.body, 200)
-        )));
-    }
-    let v: Value = serde_json::from_str(&resp.body)
-        .map_err(|e| ApiError::internal(format!("parse chat.postMessage JSON: {e}")))?;
-    if v.get("ok").and_then(Value::as_bool) != Some(true) {
-        let err = v
-            .get("error")
+    for attempt in 0..2 {
+        let resp = curl_http_request(
+            "POST",
+            &url,
+            Some(&payload),
+            Some(bot_token),
+            Some("Bearer"),
+            &BTreeMap::new(),
+        )
+        .await?;
+        if resp.status == 429 && attempt == 0 {
+            let secs = resp.retry_after_secs.unwrap_or(1).clamp(1, 5);
+            log::warn!("slack chat.postMessage hit 429; backing off {secs}s");
+            tokio::time::sleep(Duration::from_secs(secs)).await;
+            continue;
+        }
+        if !(200..300).contains(&resp.status) {
+            return Err(ApiError::internal(format!(
+                "Slack chat.postMessage HTTP {}: {}",
+                resp.status,
+                truncate_chars(&resp.body, 200)
+            )));
+        }
+        let v: Value = serde_json::from_str(&resp.body)
+            .map_err(|e| ApiError::internal(format!("parse chat.postMessage JSON: {e}")))?;
+        if v.get("ok").and_then(Value::as_bool) != Some(true) {
+            let err = v
+                .get("error")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown_error");
+            return Err(ApiError::internal(format!("Slack chat.postMessage: {err}")));
+        }
+        return Ok(v
+            .get("ts")
             .and_then(Value::as_str)
-            .unwrap_or("unknown_error");
-        return Err(ApiError::internal(format!("Slack chat.postMessage: {err}")));
+            .unwrap_or("")
+            .to_string());
     }
-    Ok(v.get("ts")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_string())
+    unreachable!()
 }
 
 async fn chat_update(
@@ -184,32 +195,41 @@ async fn chat_update(
     if let Some(b) = blocks {
         payload["blocks"] = json!(b);
     }
-    let resp = curl_http_request(
-        "POST",
-        &url,
-        Some(&payload),
-        Some(bot_token),
-        Some("Bearer"),
-        &BTreeMap::new(),
-    )
-    .await?;
-    if !(200..300).contains(&resp.status) {
-        return Err(ApiError::internal(format!(
-            "Slack chat.update HTTP {}: {}",
-            resp.status,
-            truncate_chars(&resp.body, 200)
-        )));
+    for attempt in 0..2 {
+        let resp = curl_http_request(
+            "POST",
+            &url,
+            Some(&payload),
+            Some(bot_token),
+            Some("Bearer"),
+            &BTreeMap::new(),
+        )
+        .await?;
+        if resp.status == 429 && attempt == 0 {
+            let secs = resp.retry_after_secs.unwrap_or(1).clamp(1, 5);
+            log::warn!("slack chat.update hit 429; backing off {secs}s");
+            tokio::time::sleep(Duration::from_secs(secs)).await;
+            continue;
+        }
+        if !(200..300).contains(&resp.status) {
+            return Err(ApiError::internal(format!(
+                "Slack chat.update HTTP {}: {}",
+                resp.status,
+                truncate_chars(&resp.body, 200)
+            )));
+        }
+        let v: Value = serde_json::from_str(&resp.body)
+            .map_err(|e| ApiError::internal(format!("parse chat.update JSON: {e}")))?;
+        if v.get("ok").and_then(Value::as_bool) != Some(true) {
+            let err = v
+                .get("error")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown_error");
+            return Err(ApiError::internal(format!("Slack chat.update: {err}")));
+        }
+        return Ok(());
     }
-    let v: Value = serde_json::from_str(&resp.body)
-        .map_err(|e| ApiError::internal(format!("parse chat.update JSON: {e}")))?;
-    if v.get("ok").and_then(Value::as_bool) != Some(true) {
-        let err = v
-            .get("error")
-            .and_then(Value::as_str)
-            .unwrap_or("unknown_error");
-        return Err(ApiError::internal(format!("Slack chat.update: {err}")));
-    }
-    Ok(())
+    unreachable!()
 }
 
 pub(crate) fn build_slack_notice_blocks(
@@ -424,8 +444,81 @@ pub(crate) async fn run_adapter(
     let mut seen = VecDeque::with_capacity(MAX_ENVELOPE_DEDUPE);
     let mut seen_set = HashSet::with_capacity(MAX_ENVELOPE_DEDUPE);
 
+    let outbound_handle = {
+        let out_disp = dispatcher.clone();
+        let out_api = api_base.clone();
+        let mut out_shut = dispatcher.core.subscribe_shutdown();
+        let out_sem = Arc::new(tokio::sync::Semaphore::new(4));
+        let out_locks: Arc<std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> =
+            Arc::new(std::sync::Mutex::new(HashMap::new()));
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = out_shut.changed() => break,
+                    msg = rx.recv() => match msg {
+                        Ok(outbound) => {
+                            let Ok(permit) = Arc::clone(&out_sem).acquire_owned().await else {
+                                break;
+                            };
+                            let Some(tok) = resolve_secret_with_file(
+                                &out_disp.cfg.bot_token,
+                                &out_disp.cfg.bot_token_env,
+                                out_disp.cfg.env_file.as_deref(),
+                            ) else {
+                                continue;
+                            };
+                            let ch = out_disp
+                                .cfg
+                                .channel
+                                .as_deref()
+                                .unwrap_or("")
+                                .trim()
+                                .to_string();
+                            let tkey = outbound
+                                .notice
+                                .pipeline_id
+                                .as_ref()
+                                .map(ToString::to_string)
+                                .or_else(|| {
+                                    outbound
+                                        .notice
+                                        .reply_session
+                                        .as_ref()
+                                        .map(|r| r.session_id.to_string())
+                                })
+                                .unwrap_or_else(|| outbound.notice.key.clone());
+                            let tlock = {
+                                let mut map = out_locks.lock().unwrap_or_else(|p| p.into_inner());
+                                if map.len() > 256 {
+                                    map.retain(|_, v| Arc::strong_count(v) > 1);
+                                }
+                                Arc::clone(
+                                    map.entry(tkey)
+                                        .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
+                                )
+                            };
+                            let d = out_disp.clone();
+                            let api = out_api.clone();
+                            tokio::spawn(async move {
+                                let _permit = permit;
+                                let _tguard = tlock.lock().await;
+                                deliver_outbound_notice(&d, &api, &tok, &ch, &outbound).await;
+                            });
+                        }
+                        Err(broadcast::error::RecvError::Lagged(n)) => {
+                            log::warn!("slack {} outbound channel lagged ({n})", out_disp.cfg.id);
+                        }
+                        Err(broadcast::error::RecvError::Closed) => break,
+                    }
+                }
+            }
+        })
+    };
+    let in_sem = Arc::new(tokio::sync::Semaphore::new(6));
+
     loop {
         if *shut.borrow() {
+            outbound_handle.abort();
             return;
         }
         let env_file = dispatcher.cfg.env_file.as_deref();
@@ -439,7 +532,10 @@ pub(crate) async fn run_adapter(
                 dispatcher.cfg.id
             );
             tokio::select! {
-                _ = shut.changed() => return,
+                _ = shut.changed() => {
+                    outbound_handle.abort();
+                    return;
+                }
                 _ = tokio::time::sleep(Duration::from_secs(10)) => continue,
             }
         };
@@ -453,7 +549,10 @@ pub(crate) async fn run_adapter(
                 dispatcher.cfg.id
             );
             tokio::select! {
-                _ = shut.changed() => return,
+                _ = shut.changed() => {
+                    outbound_handle.abort();
+                    return;
+                }
                 _ = tokio::time::sleep(Duration::from_secs(10)) => continue,
             }
         };
@@ -480,7 +579,10 @@ pub(crate) async fn run_adapter(
                         e.message
                     );
                     tokio::select! {
-                        _ = shut.changed() => return,
+                        _ = shut.changed() => {
+                            outbound_handle.abort();
+                            return;
+                        }
                         _ = tokio::time::sleep(Duration::from_secs(backoff_secs)) => {}
                     }
                     backoff_secs = (backoff_secs * 2).min(30);
@@ -497,7 +599,10 @@ pub(crate) async fn run_adapter(
             Err(e) => {
                 log::warn!("slack {} WS connect failed: {e}", dispatcher.cfg.id);
                 tokio::select! {
-                    _ = shut.changed() => return,
+                    _ = shut.changed() => {
+                        outbound_handle.abort();
+                        return;
+                    }
                     _ = tokio::time::sleep(Duration::from_secs(backoff_secs)) => {}
                 }
                 backoff_secs = (backoff_secs * 2).min(30);
@@ -515,19 +620,9 @@ pub(crate) async fn run_adapter(
         loop {
             tokio::select! {
                 _ = shut.changed() => {
+                    outbound_handle.abort();
                     let _ = ws_tx.close().await;
                     return;
-                }
-                msg = rx.recv() => {
-                    match msg {
-                        Ok(outbound) => {
-                            deliver_outbound_notice(&dispatcher, &api_base, &bot_token, &channel, &outbound).await;
-                        }
-                        Err(broadcast::error::RecvError::Lagged(n)) => {
-                            log::warn!("slack {} outbound channel lagged ({n})", dispatcher.cfg.id);
-                        }
-                        Err(broadcast::error::RecvError::Closed) => return,
-                    }
                 }
                 frame = ws_rx.next() => {
                     match frame {
@@ -559,15 +654,20 @@ pub(crate) async fn run_adapter(
                             if env_type == "hello" {
                                 continue;
                             }
-                            handle_slack_envelope(
-                                &dispatcher,
-                                &api_base,
-                                &bot_token,
-                                &channel,
-                                bot_user_id.as_deref(),
-                                env_type,
-                                &env,
-                            ).await;
+                            let sem = Arc::clone(&in_sem);
+                            let d = dispatcher.clone();
+                            let api = api_base.clone();
+                            let tok = bot_token.clone();
+                            let ch = channel.clone();
+                            let uid = bot_user_id.clone();
+                            let et = env_type.to_string();
+                            let e_val = env.clone();
+                            tokio::spawn(async move {
+                                let Ok(_permit) = sem.acquire_owned().await else {
+                                    return;
+                                };
+                                handle_slack_envelope(&d, &api, &tok, &ch, uid.as_deref(), &et, &e_val).await;
+                            });
                         }
                         Some(Ok(Message::Ping(p))) => {
                             let _ = ws_tx.send(Message::Pong(p)).await;

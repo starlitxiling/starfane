@@ -1528,8 +1528,14 @@ pub(crate) fn ensure_rustls_provider() {
 pub(crate) fn parse_ws_host_port(ws_url: &str) -> Option<(&str, u16)> {
     let rest = ws_url
         .strip_prefix("wss://")
+        .or_else(|| ws_url.strip_prefix("https://"))
         .map(|s| (true, s))
-        .or_else(|| ws_url.strip_prefix("ws://").map(|s| (false, s)))?;
+        .or_else(|| {
+            ws_url
+                .strip_prefix("ws://")
+                .or_else(|| ws_url.strip_prefix("http://"))
+                .map(|s| (false, s))
+        })?;
     let default_port = if rest.0 { 443 } else { 80 };
     let authority = rest.1.split(['/', '?']).next()?;
     let host_port = authority
@@ -1602,7 +1608,7 @@ pub(crate) fn parse_http_proxy_addr(raw: &str) -> Option<(String, u16)> {
     }
 }
 
-fn resolve_http_proxy_for_url(ws_url: &str) -> Option<(String, u16)> {
+pub(crate) fn resolve_http_proxy_for_url(ws_url: &str) -> Option<(String, u16)> {
     let (host, _) = parse_ws_host_port(ws_url)?;
     let no_proxy = std::env::var("NO_PROXY")
         .or_else(|_| std::env::var("no_proxy"))

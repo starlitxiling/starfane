@@ -10,6 +10,7 @@ pub mod config;
 pub mod core;
 pub mod db;
 pub mod feishu_diag;
+pub(crate) mod http_client;
 pub mod im;
 pub mod lark;
 pub mod mcp;

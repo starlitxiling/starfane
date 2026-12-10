@@ -34,7 +34,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, Mutex as AsyncMutex, RwLock, Semaphore};
 
 /// Event keys consumed via `lark-cli event consume`.
 pub const MESSAGE_EVENT: &str = "im.message.receive_v1";
@@ -3218,33 +3218,42 @@ pub fn authorize(
     }
 }
 
-/// Bounded "seen" set for nonces and message ids.
-#[derive(Debug)]
-pub struct Dedupe {
-    cap: usize,
+#[derive(Debug, Default)]
+struct DedupeInner {
     set: HashSet<String>,
     order: VecDeque<String>,
+}
+
+/// Bounded "seen" set for nonces and message ids.
+#[derive(Debug, Clone)]
+pub struct Dedupe {
+    cap: usize,
+    inner: Arc<std::sync::Mutex<DedupeInner>>,
 }
 
 impl Dedupe {
     pub fn new(cap: usize) -> Self {
         Dedupe {
             cap: cap.max(1),
-            set: HashSet::new(),
-            order: VecDeque::new(),
+            inner: Arc::new(std::sync::Mutex::new(DedupeInner::default())),
         }
     }
 
     /// `true` if `key` was not seen before (and is now remembered).
     pub fn insert(&mut self, key: String) -> bool {
-        if self.set.contains(&key) {
+        self.insert_shared(key)
+    }
+
+    pub(crate) fn insert_shared(&self, key: String) -> bool {
+        let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        if guard.set.contains(&key) {
             return false;
         }
-        self.set.insert(key.clone());
-        self.order.push_back(key);
-        while self.order.len() > self.cap {
-            if let Some(old) = self.order.pop_front() {
-                self.set.remove(&old);
+        guard.set.insert(key.clone());
+        guard.order.push_back(key);
+        while guard.order.len() > self.cap {
+            if let Some(old) = guard.order.pop_front() {
+                guard.set.remove(&old);
             }
         }
         true
@@ -4359,26 +4368,47 @@ async fn consume_forever(
 // ===========================================================================
 
 #[derive(Debug, Default)]
-struct PagedOutputs {
+struct PagedOutputsInner {
     entries: HashMap<String, PagedOutputEntry>,
     order: VecDeque<String>,
 }
 
+#[derive(Debug, Clone, Default)]
+struct PagedOutputs {
+    inner: Arc<std::sync::Mutex<PagedOutputsInner>>,
+}
+
 impl PagedOutputs {
-    fn insert(&mut self, id: String, entry: PagedOutputEntry) {
-        if !self.entries.contains_key(&id) {
-            self.order.push_back(id.clone());
+    fn insert(&self, id: String, entry: PagedOutputEntry) {
+        let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        if !guard.entries.contains_key(&id) {
+            guard.order.push_back(id.clone());
         }
-        self.entries.insert(id, entry);
-        while self.order.len() > MAX_PAGED_OUTPUTS {
-            if let Some(old) = self.order.pop_front() {
-                self.entries.remove(&old);
+        guard.entries.insert(id, entry);
+        while guard.order.len() > MAX_PAGED_OUTPUTS {
+            if let Some(old) = guard.order.pop_front() {
+                guard.entries.remove(&old);
             }
         }
     }
 
-    fn get(&self, id: &str) -> Option<&PagedOutputEntry> {
-        self.entries.get(id)
+    fn get(&self, id: &str) -> Option<PagedOutputEntry> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .entries
+            .get(id)
+            .cloned()
+    }
+
+    #[cfg(test)]
+    fn front_id(&self) -> Option<String> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .order
+            .front()
+            .cloned()
     }
 }
 
@@ -4391,6 +4421,79 @@ struct TopicAnchorSpec<'a> {
     now: u64,
 }
 
+#[derive(Clone, Default)]
+struct LarkDispatchCoordinator {
+    pipeline_create_gate: Arc<RwLock<()>>,
+    thread_locks: Arc<std::sync::Mutex<HashMap<String, Arc<AsyncMutex<()>>>>>,
+    anchor_seq: Arc<std::sync::Mutex<HashMap<String, u64>>>,
+}
+
+impl LarkDispatchCoordinator {
+    fn bump_anchor_seq(&self, thread_key: &str) -> u64 {
+        let mut map = self.anchor_seq.lock().unwrap_or_else(|p| p.into_inner());
+        if map.len() > 1024 {
+            let max_v = map.values().copied().max().unwrap_or(0);
+            map.retain(|_, v| max_v.saturating_sub(*v) < 512);
+        }
+        let entry = map.entry(thread_key.to_string()).or_insert(0);
+        *entry = entry.saturating_add(1);
+        *entry
+    }
+
+    fn latest_anchor_seq(&self, thread_key: &str) -> u64 {
+        self.anchor_seq
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(thread_key)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    fn lock_for_thread(&self, key: &str) -> Arc<AsyncMutex<()>> {
+        let mut map = self.thread_locks.lock().unwrap_or_else(|p| p.into_inner());
+        if map.len() > 256 {
+            map.retain(|_, v| Arc::strong_count(v) > 1);
+        }
+        Arc::clone(
+            map.entry(key.to_string())
+                .or_insert_with(|| Arc::new(AsyncMutex::new(()))),
+        )
+    }
+
+    fn prepare_outbound(
+        &self,
+        cfg: &FeishuConfig,
+        notice: &Notice,
+    ) -> (String, Option<(String, u64)>) {
+        if let Some(pid) = notice.pipeline_id.as_ref() {
+            return (format!("pipe:{pid}"), None);
+        }
+        if let Some(ch) = notice
+            .target_chat_override
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return (format!("chat:{ch}"), None);
+        }
+        if cfg.topic_mode {
+            if let Some(target) = notice.reply_session.as_ref() {
+                let thread_key = crate::core::compute_thread_key(
+                    cfg.thread_scope,
+                    target.host_id.as_deref().unwrap_or("local"),
+                    target.pane_id.as_ref(),
+                    target.tmux_target.as_deref(),
+                    &target.session_id,
+                );
+                let seq = self.bump_anchor_seq(&thread_key);
+                return (thread_key.clone(), Some((thread_key, seq)));
+            }
+        }
+        (format!("notice:{}", notice.key), None)
+    }
+}
+
+#[derive(Clone)]
 struct Adapter {
     core: Core,
     lark: Arc<LarkCli>,
@@ -4496,7 +4599,7 @@ fn format_unconfirmed_confirmation(
 
 impl Adapter {
     async fn resolve_delivery_plan(
-        &mut self,
+        &self,
         notice: &Notice,
         mention_in_card: bool,
     ) -> TopicDeliveryPlan {
@@ -4697,6 +4800,7 @@ impl Adapter {
         &self,
         spec: &TopicAnchorSpec<'_>,
         notice_key: &str,
+        skip_anchor_patch: bool,
     ) -> Result<String, String> {
         let resume_id = self.core.session_resume_id(&spec.target.session_id);
         let host_id = spec
@@ -4723,7 +4827,10 @@ impl Adapter {
             let needs_patch = entry.anchor_sig != spec.sig
                 || entry.active_session_id != spec.target.session_id
                 || entry.pane_id != spec.target.pane_id;
-            if needs_patch && spec.now.saturating_sub(entry.created_ms) < MAX_ANCHOR_PATCH_AGE_MS {
+            if needs_patch
+                && !skip_anchor_patch
+                && spec.now.saturating_sub(entry.created_ms) < MAX_ANCHOR_PATCH_AGE_MS
+            {
                 match self
                     .lark
                     .patch_card(&entry.root_message_id, spec.card)
@@ -4870,7 +4977,38 @@ impl Adapter {
         });
     }
 
+    #[cfg(test)]
     async fn on_notice(&mut self, notice: Notice) {
+        self.on_notice_with_coord(notice, None, None).await;
+    }
+
+    async fn deliver_notice_coordinated(
+        &self,
+        notice: Notice,
+        coord: &LarkDispatchCoordinator,
+        prep: (String, Option<(String, u64)>),
+    ) {
+        let _pipe_guard = if notice.pipeline_id.is_some() {
+            Some(coord.pipeline_create_gate.read().await)
+        } else {
+            None
+        };
+        let tlock = coord.lock_for_thread(&prep.0);
+        let _tguard = tlock.lock().await;
+        self.on_notice_with_coord(
+            notice,
+            Some(coord),
+            prep.1.as_ref().map(|(k, s)| (k.as_str(), *s)),
+        )
+        .await;
+    }
+
+    async fn on_notice_with_coord(
+        &self,
+        notice: Notice,
+        coord: Option<&LarkDispatchCoordinator>,
+        anchor_ticket: Option<(&str, u64)>,
+    ) {
         let now = starfane_proto::id::now_ms();
         if is_muted(self.core.feishu_muted_until(), now) {
             log::debug!("feishu: muted, skipping notice {}", notice.key);
@@ -4943,7 +5081,19 @@ impl Adapter {
                     sig: &anchor_sig,
                     now,
                 };
-                let anchor_mid = match self.ensure_topic_anchor(&spec, &notice.key).await {
+                let skip_anchor_patch = coord
+                    .zip(anchor_ticket)
+                    .is_some_and(|(c, (tk, my_seq))| c.latest_anchor_seq(tk) > my_seq);
+                if skip_anchor_patch {
+                    log::debug!(
+                        "feishu: coalescing superseded anchor PATCH for {}",
+                        spec.thread_key
+                    );
+                }
+                let anchor_mid = match self
+                    .ensure_topic_anchor(&spec, &notice.key, skip_anchor_patch)
+                    .await
+                {
                     Ok(mid) => mid,
                     Err(e) => {
                         log::warn!(
@@ -5170,9 +5320,9 @@ impl Adapter {
         }
     }
 
-    async fn on_event(&mut self, ev: Inbound) {
+    async fn on_event_coordinated(&self, ev: Inbound, coord: Option<&LarkDispatchCoordinator>) {
         match ev.key {
-            MESSAGE_EVENT => self.on_message(&ev.payload).await,
+            MESSAGE_EVENT => self.on_message_coordinated(&ev.payload, coord).await,
             CARD_EVENT => self.on_card(&ev.payload).await,
             other => log::warn!("feishu: unexpected event key {other}"),
         }
@@ -5186,7 +5336,16 @@ impl Adapter {
         );
     }
 
-    async fn on_message(&mut self, payload: &Value) {
+    #[cfg(test)]
+    async fn on_message(&self, payload: &Value) {
+        self.on_message_coordinated(payload, None).await;
+    }
+
+    async fn on_message_coordinated(
+        &self,
+        payload: &Value,
+        coord: Option<&LarkDispatchCoordinator>,
+    ) {
         let Some(msg) = extract_message(payload) else {
             log::warn!(
                 "feishu: unparseable message event (has_event={}, has_message_id={})",
@@ -5198,7 +5357,7 @@ impl Adapter {
         if matches!(msg.sender_type.as_deref(), Some("app" | "bot")) {
             return;
         }
-        if !self.seen.insert(format!("m:{}", msg.message_id)) {
+        if !self.seen.insert_shared(format!("m:{}", msg.message_id)) {
             log::debug!("feishu: duplicate message {}", msg.message_id);
             return;
         }
@@ -5280,10 +5439,14 @@ impl Adapter {
                     if !text.is_empty() {
                         self.forward_quote_reply(target, text).await
                     } else {
-                        self.exec_text(cmd, &msg, ctx_pipeline, Some(target)).await
+                        self.exec_text(cmd, &msg, ctx_pipeline, Some(target), coord)
+                            .await
                     }
                 }
-                (Ok(cmd), ctx_sess) => self.exec_text(cmd, &msg, ctx_pipeline, ctx_sess).await,
+                (Ok(cmd), ctx_sess) => {
+                    self.exec_text(cmd, &msg, ctx_pipeline, ctx_sess, coord)
+                        .await
+                }
                 (Err(_), Some(target)) if !text.is_empty() => {
                     self.forward_quote_reply(target, text).await
                 }
@@ -5755,11 +5918,12 @@ impl Adapter {
     }
 
     async fn exec_text(
-        &mut self,
+        &self,
         cmd: TextCommand,
         msg: &InboundMessage,
         ctx: Option<PipelineId>,
         ctx_session: Option<&SessionReplyTarget>,
+        coord: Option<&LarkDispatchCoordinator>,
     ) -> Result<String, String> {
         let pick = |explicit: Option<PipelineId>| {
             explicit
@@ -5783,7 +5947,7 @@ impl Adapter {
                 goal,
                 utterance,
             } => {
-                self.start_pipeline(playbook, &project, &goal, utterance, msg)
+                self.start_pipeline(playbook, &project, &goal, utterance, msg, coord)
                     .await
             }
             TextCommand::Reply { target, text } => {
@@ -6023,12 +6187,13 @@ impl Adapter {
     }
 
     async fn start_pipeline(
-        &mut self,
+        &self,
         playbook: PlaybookKind,
         project: &str,
         goal: &str,
         utterance: Option<String>,
         msg: &InboundMessage,
+        coord: Option<&LarkDispatchCoordinator>,
     ) -> Result<String, String> {
         let root = self.core.find_project(project).map_err(api_msg)?;
         let text = match &utterance {
@@ -6075,6 +6240,10 @@ impl Adapter {
                 operator: Some(msg.sender_open_id.clone()),
             },
         };
+        let _create_guard = match coord {
+            Some(c) => Some(c.pipeline_create_gate.write().await),
+            None => None,
+        };
         let spec = self.run_cmd(DaemonCommand::CreatePipeline { req }).await?;
         let pid = spec
             .get("id")
@@ -6094,7 +6263,7 @@ impl Adapter {
         Ok(out)
     }
 
-    async fn on_card(&mut self, payload: &Value) {
+    async fn on_card(&self, payload: &Value) {
         let Some(action) = extract_card_action(payload) else {
             log::warn!(
                 "feishu: unparseable card action (has_event={}, action_tag={:?})",
@@ -6161,7 +6330,7 @@ impl Adapter {
         } else {
             format!("n:{}", value.nonce)
         };
-        if !self.seen.insert(dedupe_key) {
+        if !self.seen.insert_shared(dedupe_key) {
             log::info!("feishu: duplicate card nonce {} ignored", value.nonce);
             return;
         }
@@ -6680,7 +6849,7 @@ impl Adapter {
             .await;
             return;
         };
-        let Some(page_card) = build_paged_output_card(entry, page_id, page_num, &mut new_nonce)
+        let Some(page_card) = build_paged_output_card(&entry, page_id, page_num, &mut new_nonce)
         else {
             self.reply_for_card(
                 action,
@@ -6793,34 +6962,51 @@ pub async fn run(core: Core) {
         ));
     }
     drop(tx);
-    let mut adapter = Adapter {
+    let adapter = Adapter {
         core,
         lark,
         cfg,
         seen: Dedupe::new(DEDUPE_CAPACITY),
         paged_outputs: PagedOutputs::default(),
     };
-    let mut events_open = true;
-    loop {
-        // Notices and inbound events are handled sequentially so a pipeline
-        // created from Feishu records its thread before its first card is sent.
-        tokio::select! {
-            n = recv_notice(&mut notices) => match n {
-                Some(n) => adapter.on_notice(n).await,
-                None => {
-                    log::warn!("feishu: notice channel closed");
-                    notices = None;
-                }
-            },
-            ev = events.recv(), if events_open => match ev {
-                Some(ev) => adapter.on_event(ev).await,
-                None => {
-                    log::warn!("feishu: all event consumers stopped");
-                    events_open = false;
-                }
-            },
+    let coord = LarkDispatchCoordinator::default();
+    let out_sem = Arc::new(Semaphore::new(4));
+    let in_sem = Arc::new(Semaphore::new(6));
+
+    let inbound_adapter = adapter.clone();
+    let inbound_coord = coord.clone();
+    let inbound_task = tokio::spawn(async move {
+        while let Some(ev) = events.recv().await {
+            let sem = Arc::clone(&in_sem);
+            let a = inbound_adapter.clone();
+            let c = inbound_coord.clone();
+            tokio::spawn(async move {
+                let Ok(_permit) = sem.acquire_owned().await else {
+                    return;
+                };
+                a.on_event_coordinated(ev, Some(&c)).await;
+            });
         }
-    }
+        log::warn!("feishu: all event consumers stopped");
+    });
+
+    let outbound_task = tokio::spawn(async move {
+        while let Some(n) = recv_notice(&mut notices).await {
+            let Ok(permit) = Arc::clone(&out_sem).acquire_owned().await else {
+                break;
+            };
+            let a = adapter.clone();
+            let c = coord.clone();
+            let prep = c.prepare_outbound(&a.cfg, &n);
+            tokio::spawn(async move {
+                let _permit = permit;
+                a.deliver_notice_coordinated(n, &c, prep).await;
+            });
+        }
+        log::warn!("feishu: notice channel closed");
+    });
+
+    let _ = tokio::join!(inbound_task, outbound_task);
 }
 
 #[cfg(test)]
@@ -7415,6 +7601,8 @@ mod tests {
                 total_output_tokens: None,
                 total_cache_read_tokens: None,
                 recent_turns: Vec::new(),
+                recent_turn_count: 0,
+                valid_ttft_turn_count: 0,
                 source: "transcript".into(),
                 updated_ms: 1000,
             }),
@@ -8581,10 +8769,8 @@ echo "{{\"data\":{{\"message_id\":\"om_t_${{n}}\"}}}}"
         adapter2.on_notice(n_web).await;
         let page_id = adapter2
             .paged_outputs
-            .order
-            .front()
-            .expect("page entry stored")
-            .clone();
+            .front_id()
+            .expect("page entry stored");
         adapter2
             .on_card(&json!({
                 "event_id": "ev_pg_2",
@@ -8691,8 +8877,7 @@ echo "{{\"data\":{{\"message_id\":\"om_t_${{n}}\"}}}}"
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn unbound_group_topic_reply_returns_friendly_guidance() {
-        let (dir, log_file, _, _core, mut adapter) =
-            setup_mock_topic_adapter("unbound-topic", |_| {});
+        let (dir, log_file, _, _core, adapter) = setup_mock_topic_adapter("unbound-topic", |_| {});
         let payload = json!({
             "message_id": "om_unbound_q1",
             "chat_id": "oc_topic_main",
@@ -9805,7 +9990,7 @@ esac
 
         let diag = core.feishu_diagnostics();
         let lark = Arc::new(LarkCli::new(&fcfg).with_diagnostics(diag.clone()));
-        let mut adapter = Adapter {
+        let adapter = Adapter {
             core: core.clone(),
             lark,
             cfg: fcfg,
@@ -10544,5 +10729,85 @@ echo "{{\"data\":{{\"message_id\":\"om_msg_${{n}}\"}}}}"
             build_topic_delivery_plan(&notice, OverflowMode::Web, "", None, &[], &mut next_nonce);
         let plan_json = serde_json::to_string(&plan.primary_card).unwrap();
         assert!(plan_json.contains("\"op\":\"recovery_continue\""));
+    }
+
+    #[tokio::test]
+    async fn topic_anchor_patch_coalescing_skips_superseded_patches() {
+        let (dir, log_file, _, core, adapter) = setup_mock_topic_adapter("coalesce-patch", |_| {});
+        let sid = SessionId::new("coal-s1");
+        let pane = PaneId::new("%51");
+        let mut target = crate::notice::SessionReplyTarget::basic(
+            sid.clone(),
+            Some(pane.clone()),
+            Some("coal-pane".into()),
+            AgentKind::Codex,
+        );
+        target.host_id = Some("local".into());
+        target.tmux_target = Some("main:0.0".into());
+        let thread_key = crate::core::compute_thread_key(
+            adapter.cfg.thread_scope,
+            "local",
+            Some(&pane),
+            target.tmux_target.as_deref(),
+            &sid,
+        );
+        core.upsert_notifier_thread(NotifierThreadEntry {
+            notifier_id: "feishu".into(),
+            thread_key: thread_key.clone(),
+            chat_id: adapter.cfg.chat_id.clone(),
+            root_message_id: "om_anchor_1".into(),
+            external_thread_id: None,
+            active_session_id: sid.clone(),
+            pane_id: Some(pane.clone()),
+            tmux_target: Some("main:0.0".into()),
+            resume_id: None,
+            anchor_sig: "initial-sig".into(),
+            created_ms: starfane_proto::id::now_ms(),
+            updated_ms: starfane_proto::id::now_ms(),
+        });
+
+        let mk_notice = |key: &str, kind: NoticeKind, title: &str| Notice {
+            key: key.into(),
+            kind,
+            title: title.into(),
+            body_md: "ok".into(),
+            pipeline_id: None,
+            session_id: Some(sid.clone()),
+            review_id: None,
+            actions: vec![],
+            binding_form: vec![],
+            reply_session: Some(target.clone()),
+            target_chat_override: None,
+            interactive_prompt: None,
+        };
+        let n1 = mk_notice("n-1", NoticeKind::Blocked, "approval needed");
+        let n2 = mk_notice("n-2", NoticeKind::TurnComplete, "turn done");
+
+        let coord = LarkDispatchCoordinator::default();
+        let prep1 = coord.prepare_outbound(&adapter.cfg, &n1);
+        let prep2 = coord.prepare_outbound(&adapter.cfg, &n2);
+        // Both prep reservations happen before delivery, so prep1 sees a newer ticket (prep2).
+        adapter.deliver_notice_coordinated(n1, &coord, prep1).await;
+        adapter.deliver_notice_coordinated(n2, &coord, prep2).await;
+
+        let calls = std::fs::read_to_string(&log_file).unwrap();
+        let patch_count = calls
+            .lines()
+            .filter(|l| l.contains("messages patch"))
+            .count();
+        let reply_count = calls
+            .lines()
+            .filter(|l| l.contains("+messages-reply"))
+            .count();
+        assert_eq!(
+            patch_count, 1,
+            "superseded anchor patch must be coalesced to 1 PATCH:\n{calls}"
+        );
+        assert_eq!(
+            reply_count, 2,
+            "both reply cards must still be delivered in order:\n{calls}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

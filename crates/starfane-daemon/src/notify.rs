@@ -19,7 +19,6 @@ use starfane_proto::{AgentKind, ApiError};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 
 pub const DEFAULT_FEISHU_NOTIFIER_ID: &str = "feishu-default";
@@ -2333,20 +2332,13 @@ impl MacosNotifier {
 }
 
 // ---------------------------------------------------------------------------
-// Zero-dependency async HTTP POST via `curl -K -` stdin (keeps tokens out of `ps`)
+// Shared async HTTP/HTTPS Keep-Alive transport (replaces per-request `curl`)
 // ---------------------------------------------------------------------------
 
 pub(crate) struct HttpResponse {
     pub(crate) status: u16,
     pub(crate) body: String,
-}
-
-fn curl_escape_config_val(s: &str) -> String {
-    s.replace('\\', "\\\\")
-        .replace('"', "\\\"")
-        .replace('\n', "\\n")
-        .replace('\r', "\\r")
-        .replace('\t', "\\t")
+    pub(crate) retry_after_secs: Option<u64>,
 }
 
 pub(crate) async fn curl_http_post(
@@ -2395,7 +2387,7 @@ pub(crate) async fn curl_http_request(
         ));
     }
 
-    let mut cfg_stdin = format!("url = \"{}\"\n", curl_escape_config_val(url));
+    let mut headers: Vec<(String, String)> = Vec::new();
     let mut has_content_type = false;
     for (k, v) in extra_headers {
         let hk = k.trim();
@@ -2407,88 +2399,55 @@ pub(crate) async fn curl_http_request(
         if hk.eq_ignore_ascii_case("content-type") {
             has_content_type = true;
         }
-        cfg_stdin.push_str(&format!(
-            "header = \"{}: {}\"\n",
-            curl_escape_config_val(hk),
-            curl_escape_config_val(v)
-        ));
+        headers.push((hk.to_string(), v.clone()));
     }
     if payload.is_some() && !has_content_type {
-        cfg_stdin.push_str("header = \"Content-Type: application/json; charset=utf-8\"\n");
+        headers.push((
+            "Content-Type".to_string(),
+            "application/json; charset=utf-8".to_string(),
+        ));
     }
     if let Some(sec) = auth_secret {
         let scheme = auth_scheme.unwrap_or("Bearer").trim();
         if scheme.contains([':', '\r', '\n', '\0']) {
             return Err(ApiError::bad_request("invalid auth scheme"));
         }
-        cfg_stdin.push_str(&format!(
-            "header = \"Authorization: {scheme} {}\"\n",
-            curl_escape_config_val(sec)
-        ));
+        headers.push(("Authorization".to_string(), format!("{scheme} {sec}")));
     }
-    if let Some(body_val) = payload {
-        let body = serde_json::to_string(body_val)
-            .map_err(|e| ApiError::internal(format!("serialize payload: {e}")))?;
-        cfg_stdin.push_str(&format!(
-            "data-raw = \"{}\"\n",
-            curl_escape_config_val(&body)
-        ));
-    }
-
-    let mut child = Command::new("curl")
-        .args([
-            "-sS",
-            "--max-time",
-            "12",
-            "-X",
-            clean_method,
-            "-w",
-            "\n%{http_code}",
-            "-K",
-            "-",
-        ])
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .map_err(|e| ApiError::internal(format!("spawn curl: {e}")))?;
-
-    let write_res = if let Some(mut stdin) = child.stdin.take() {
-        let res = stdin.write_all(cfg_stdin.as_bytes()).await;
-        let _ = stdin.shutdown().await;
-        res
+    let body_bytes = if let Some(body_val) = payload {
+        Some(
+            serde_json::to_vec(body_val)
+                .map_err(|e| ApiError::internal(format!("serialize payload: {e}")))?,
+        )
     } else {
-        Ok(())
+        None
     };
 
-    let out = child
-        .wait_with_output()
+    let resp = crate::http_client::shared_http_client()
+        .request_bytes(
+            clean_method,
+            url,
+            &headers,
+            body_bytes.as_deref(),
+            std::time::Duration::from_secs(12),
+            crate::http_client::default_max_body_bytes(),
+            true,
+        )
         .await
-        .map_err(|e| ApiError::internal(format!("wait curl: {e}")))?;
-    if !out.status.success() {
-        return Err(ApiError::internal(format!(
-            "HTTP transport error: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        )));
-    }
-    write_res.map_err(|e| ApiError::internal(format!("write curl stdin: {e}")))?;
+        .map_err(|e| match e {
+            crate::http_client::HttpClientError::BadInput(m)
+            | crate::http_client::HttpClientError::TooLarge(m) => ApiError::bad_request(m),
+            other => ApiError::internal(format!("HTTP transport error: {other}")),
+        })?;
 
-    let full = String::from_utf8_lossy(&out.stdout);
-    let (body_part, code_part) = full.rsplit_once('\n').unwrap_or(("", full.as_ref()));
-    let status = code_part.trim().parse::<u16>().map_err(|_| {
-        ApiError::internal(format!(
-            "curl returned unparseable HTTP status: {:?}",
-            code_part.trim()
-        ))
-    })?;
     Ok(HttpResponse {
-        status,
-        body: body_part.to_string(),
+        status: resp.status,
+        body: resp.body_lossy(),
+        retry_after_secs: resp.retry_after_secs,
     })
 }
 
-/// Download raw binary bytes via `curl -K -` (keeping bearer secrets out of argv)
-/// into a unique temporary file capped at `max_bytes`.
+/// Download raw binary bytes via shared HTTP Keep-Alive pool cleanly capped at `max_bytes`.
 pub(crate) async fn curl_download_bytes(
     url: &str,
     auth_bearer: Option<&str>,
@@ -2510,120 +2469,19 @@ pub(crate) async fn curl_download_bytes(
         return Err(ApiError::bad_request("max_bytes must be positive"));
     }
 
-    struct TempDirCleanup(PathBuf);
-    impl Drop for TempDirCleanup {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-
-    let tmp_dir =
-        std::env::temp_dir().join(format!("starfane-dl-{}", starfane_proto::id::new_id("DL")));
-    tokio::fs::create_dir_all(&tmp_dir)
+    crate::http_client::shared_http_client()
+        .download_bytes(
+            url,
+            auth_bearer,
+            max_bytes,
+            std::time::Duration::from_secs(30),
+        )
         .await
-        .map_err(|e| ApiError::internal(format!("create temp download dir: {e}")))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        tokio::fs::set_permissions(&tmp_dir, std::fs::Permissions::from_mode(0o700))
-            .await
-            .map_err(|e| ApiError::internal(format!("chmod temp download dir: {e}")))?;
-    }
-    let _cleanup = TempDirCleanup(tmp_dir.clone());
-    let tmp_path = tmp_dir.join("payload.bin");
-
-    let mut cfg_stdin = format!(
-        "url = \"{}\"\noutput = \"{}\"\n",
-        curl_escape_config_val(url),
-        curl_escape_config_val(&tmp_path.to_string_lossy()),
-    );
-    if let Some(sec) = auth_bearer {
-        let trimmed = sec.trim();
-        if !trimmed.is_empty() {
-            cfg_stdin.push_str(&format!(
-                "header = \"Authorization: Bearer {}\"\n",
-                curl_escape_config_val(trimmed)
-            ));
-        }
-    }
-
-    let max_size_str = max_bytes.to_string();
-    let mut child = Command::new("curl")
-        .args([
-            "-sS",
-            "-L",
-            "--max-redirs",
-            "5",
-            "--max-time",
-            "30",
-            "--max-filesize",
-            &max_size_str,
-            "-w",
-            "%{http_code}",
-            "-K",
-            "-",
-        ])
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .map_err(|e| ApiError::internal(format!("spawn curl: {e}")))?;
-
-    let write_res = if let Some(mut stdin) = child.stdin.take() {
-        let res = stdin.write_all(cfg_stdin.as_bytes()).await;
-        let _ = stdin.shutdown().await;
-        res
-    } else {
-        Ok(())
-    };
-
-    let out = child
-        .wait_with_output()
-        .await
-        .map_err(|e| ApiError::internal(format!("wait curl: {e}")))?;
-    if !out.status.success() {
-        return Err(ApiError::internal(format!(
-            "download failed: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        )));
-    }
-    write_res.map_err(|e| ApiError::internal(format!("write curl stdin: {e}")))?;
-
-    let code_raw = String::from_utf8_lossy(&out.stdout);
-    let status = code_raw.trim().parse::<u16>().map_err(|_| {
-        ApiError::internal(format!(
-            "curl returned unparseable HTTP status: {:?}",
-            code_raw.trim()
-        ))
-    })?;
-    if !(200..300).contains(&status) {
-        return Err(ApiError::internal(format!(
-            "attachment download returned HTTP {status}"
-        )));
-    }
-
-    let meta = tokio::fs::metadata(&tmp_path)
-        .await
-        .map_err(|e| ApiError::internal(format!("stat downloaded attachment: {e}")))?;
-    if meta.len() == 0 {
-        return Err(ApiError::internal("downloaded attachment is empty"));
-    }
-    if meta.len() > max_bytes as u64 {
-        return Err(ApiError::bad_request(format!(
-            "downloaded attachment too large ({} bytes, max {max_bytes})",
-            meta.len()
-        )));
-    }
-    let bytes = tokio::fs::read(&tmp_path)
-        .await
-        .map_err(|e| ApiError::internal(format!("read downloaded attachment: {e}")))?;
-    if bytes.is_empty() || bytes.len() > max_bytes {
-        return Err(ApiError::bad_request(format!(
-            "invalid downloaded attachment size: {} bytes (max {max_bytes})",
-            bytes.len()
-        )));
-    }
-    Ok(bytes)
+        .map_err(|e| match e {
+            crate::http_client::HttpClientError::BadInput(m)
+            | crate::http_client::HttpClientError::TooLarge(m) => ApiError::bad_request(m),
+            other => ApiError::internal(other.to_string()),
+        })
 }
 
 #[cfg(test)]
