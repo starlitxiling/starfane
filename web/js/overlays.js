@@ -75,6 +75,7 @@ import {
   loadModels,
   loadPreview,
   loadQuotaCache,
+  loadSessionMetricsApi,
   loadSessionOutput,
   loadSyncOverview,
   loadTmuxSessions,
@@ -83,6 +84,7 @@ import {
   pauseHostRetryApi,
   pauseSyncApi,
   probeHostApi,
+  refreshAllQuota,
   refreshQuota,
   refreshReview,
   renameHostApi,
@@ -816,13 +818,25 @@ function drawerOutline(s, prompts) {
   return h('div', { class: 'stack-sm' }, docsSection, filterInp, listEl);
 }
 
-function drawerMetricsCard(m) {
+const hydratedMetricsReqKey = new Map();
+
+function drawerMetricsCard(m, s = null) {
   const pctVal = ctxPctOf(m);
   const tpsVal = tpsOf(m);
   const ttftVal = ttftOf(m);
   const avgTtftVal = isFin(m?.avg_ttft_ms) && m.avg_ttft_ms > 0 ? m.avg_ttft_ms : null;
   const turns = Array.isArray(m?.recent_turns) ? m.recent_turns : [];
-  const validCnt = turns.filter((t) => isFin(t?.ttft_ms) && t.ttft_ms > 0).length;
+  const expectedTurns = turns.length > 0 ? turns.length : (isFin(m?.recent_turn_count) ? m.recent_turn_count : 0);
+  const validCnt = turns.length > 0
+    ? turns.filter((t) => isFin(t?.ttft_ms) && t.ttft_ms > 0).length
+    : (isFin(m?.valid_ttft_turn_count) ? m.valid_ttft_turn_count : 0);
+  if (s?.session_id && turns.length === 0 && expectedTurns > 0) {
+    const reqKey = `${m?.updated_ms || 0}:${expectedTurns}`;
+    if (hydratedMetricsReqKey.get(s.session_id) !== reqKey) {
+      hydratedMetricsReqKey.set(s.session_id, reqKey);
+      loadSessionMetricsApi(s.session_id);
+    }
+  }
   const hasUsed = isFin(m?.context_used_tokens);
   const hasWin = isFin(m?.context_window_tokens) && m.context_window_tokens > 0;
   let ctxVal = '—';
@@ -879,7 +893,11 @@ function drawerMetricsCard(m) {
                 h('td', null, hasTps ? `${t.tps.toFixed(1)} tok/s` : '—'),
                 h('td', { class: 'muted' }, `${outText} / ${durText}`));
             })))))
-    : null;
+    : (expectedTurns > 0
+      ? h('div', { class: 'turn-metrics-wrap' },
+        h('div', { class: 'muted', style: 'font-size:12px;padding:6px 2px' },
+          L(`正在加载最近 ${expectedTurns} 轮首字与速度明细…`, `Loading ${expectedTurns} recent turn metrics…`)))
+      : null);
   return h('div', { class: 'metrics-card' },
     h('div', { class: 'sec-h', style: 'margin:0' }, L('性能与上下文', 'Performance & Context')),
     kvGrid([
@@ -1106,7 +1124,7 @@ function drawerSession(s) {
             : L(`立即重新探测主机 ${hostDisplayName(hid, s)}`, `Probe and reconnect host ${hostDisplayName(hid, s)} now`),
           onclick: () => probeHostApi(hid),
         }))) : null,
-    drawerMetricsCard(s.metrics),
+    drawerMetricsCard(s.metrics, s),
     kvGrid([
       [L('所属主机', 'Host'), h('span', { class: 'row', style: 'gap:6px' },
         h('strong', null, hostDisplayName(hid, s)),
@@ -2028,8 +2046,8 @@ function quotaTabBody() {
     hostErr
       ? errorBanner(
         L(`查询「${hostDisplayName(hid)}」额度失败：${hostErr}`, `Failed to query quota on "${hostDisplayName(hid)}": ${hostErr}`),
-        L('重试', 'Retry'),
-        () => refreshQuota(hid, 'agy'),
+        L('重试全部', 'Retry All'),
+        () => refreshAllQuota(hid),
       )
       : null,
     cardsEl);
@@ -2067,14 +2085,25 @@ function usageModalBody() {
   if (activeTab === 'quota') {
     const hid = S.quotaHost || 'local';
     const snap = S.quotaByHost.get(hid);
-    const loadingAny = isQuotaHostLoading(hid);
-    const agyRep = (snap?.agents || []).find((a) => a?.agent === 'agy');
+    const agents = Array.isArray(snap?.agents) ? snap.agents : [];
+    const totalCount = agents.length || USAGE_AGENT_ORDER.length;
+    const busyCount = agents.length
+      ? agents.filter((a) => a?.agent && isQuotaAgentLoading(hid, a.agent)).length
+      : (S.quotaLoading.has(`${hid}:all`)
+        ? totalCount
+        : [...S.quotaLoading].filter((k) => k.startsWith(`${hid}:`)).length);
+    const loadingAny = busyCount > 0 || isQuotaHostLoading(hid);
+    const hasIdleSupported = !agents.length || agents.some((a) => a?.supported && a?.status === 'idle');
+    const doneCount = Math.max(0, totalCount - busyCount);
     const headBtnLabel = loadingAny
-      ? L('查询中…', 'Querying…')
-      : !agyRep || agyRep.status === 'idle'
-        ? L('立即查询额度', 'Query Quota')
-        : L('刷新额度', 'Refresh Quota');
-    const headBtnCls = !agyRep || agyRep.status === 'idle' ? 'primary sm' : 'sm';
+      ? L(`查询中 (${doneCount}/${totalCount})…`, `Querying (${doneCount}/${totalCount})…`)
+      : hasIdleSupported
+        ? L(`一键查询全部 (${totalCount})`, `Query All (${totalCount})`)
+        : L(`一键刷新全部 (${totalCount})`, `Refresh All (${totalCount})`);
+    const headBtnCls = hasIdleSupported ? 'primary sm' : 'sm';
+    const okAgents = agents.filter((a) => a?.status === 'ok');
+    const anyLive = okAgents.some((a) => !a.cached);
+    const allCached = okAgents.length > 0 && !anyLive;
     return h('div', { class: 'modal-shell usage-modal' },
       h('div', { class: 'sheet-handle', 'aria-hidden': 'true' }),
       h('div', { class: 'modal-head' },
@@ -2085,17 +2114,21 @@ function usageModalBody() {
           btn(headBtnLabel, {
             cls: headBtnCls,
             disabled: loadingAny,
-            onclick: () => refreshQuota(hid, null),
+            title: L(
+              '并发查询当前主机全部 4 个 Agent（AGY · Codex · DSH · Claude）的账户额度',
+              'Query all 4 agents (AGY, Codex, DSH, Claude) concurrently on this host',
+            ),
+            onclick: () => refreshAllQuota(hid),
           }),
           btn(L('关闭', 'Close'), { cls: 'ghost sm', onclick: closeModal }))),
       h('div', { class: 'modal-body stack' }, quotaTabBody()),
       h('div', { class: 'modal-foot' },
         snap?.updated_ms
           ? h('span', { class: 'muted tabular', style: 'font-size:12px;margin-right:auto' }, L(
-            agyRep?.cached
+            allCached
               ? `进程内存缓存 · 上次查询 ${clock(snap.updated_ms)}（${ago(snap.updated_ms)}）`
               : `最近实时查询 ${clock(snap.updated_ms)}（${ago(snap.updated_ms)}）`,
-            agyRep?.cached
+            allCached
               ? `In-memory cache · queried ${clock(snap.updated_ms)} (${ago(snap.updated_ms)})`
               : `Queried live ${clock(snap.updated_ms)} (${ago(snap.updated_ms)})`,
           ))

@@ -1033,25 +1033,59 @@ export function renderTop() {
 
   if (TOP.quotaBtn) {
     const qSnap = S.quotaByHost.get('local');
-    const agyRep = (qSnap?.agents || []).find((a) => a?.agent === 'agy');
-    const remPcts = [];
-    if (agyRep?.status === 'ok') {
-      for (const g of (agyRep.groups || [])) {
+    const findMinBucket = (rep) => {
+      if (rep?.status !== 'ok') return null;
+      let best = null;
+      for (const g of (rep.groups || [])) {
         for (const b of (g?.buckets || [])) {
-          if (!b?.disabled && isFin(b?.remaining_pct)) remPcts.push(b.remaining_pct);
+          if (!b?.disabled && isFin(b?.remaining_pct)) {
+            if (!best || b.remaining_pct < best.pct) {
+              best = {
+                pct: b.remaining_pct,
+                group: g?.name || '',
+                win: b?.window === '5h' ? '5h' : b?.window === 'weekly' ? L('周限额', 'Weekly') : (b?.name || b?.window || ''),
+              };
+            }
+          }
         }
       }
-    }
-    const minRem = remPcts.length ? Math.round(Math.min(...remPcts)) : null;
-    const anyLoading = [...S.quotaLoading].some((k) => k.endsWith(':all') || k.endsWith(':agy'));
+      return best;
+    };
+    const agyRep = (qSnap?.agents || []).find((a) => a?.agent === 'agy');
+    const codexRep = (qSnap?.agents || []).find((a) => a?.agent === 'codex');
+    const dshRep = (qSnap?.agents || []).find((a) => a?.agent === 'dsh');
+    const agyBest = findMinBucket(agyRep);
+    const codexBest = findMinBucket(codexRep);
+    const primary = agyBest
+      ? { agentLabel: 'AGY', ...agyBest }
+      : (codexBest ? { agentLabel: 'Codex', ...codexBest } : null);
+    const minRem = primary ? Math.round(primary.pct) : null;
+    const anyLoading = [...S.quotaLoading].some((k) => k.startsWith('local:'));
     TOP.quotaBtn.textContent = anyLoading
       ? L('查额中…', 'Quota…')
       : minRem != null
         ? L(`额度 ${minRem}%`, `Quota ${minRem}%`)
         : L('额度', 'Quota');
-    TOP.quotaBtn.title = minRem != null
-      ? L(`本机 AGY 最低剩余额度 ${minRem}% · 点击按需查看或刷新各主机 Agent 额度`, `Lowest remaining AGY quota ${minRem}% — click to inspect or refresh`)
-      : L('按需查询各主机 Agent 账号额度（不后台轮询）', 'On-demand agent account quota inspector (no background polling)');
+    const parts = [];
+    if (agyBest) {
+      const agyRound = Math.round(agyBest.pct);
+      const srcDesc = [agyBest.group, agyBest.win].filter(Boolean).join(' · ');
+      parts.push(L(
+        `AGY 最低剩余 ${agyRound}%${srcDesc ? `（${srcDesc}）` : ''} [按 AGY 全部启用配额窗口最小值]`,
+        `AGY min remaining ${agyRound}%${srcDesc ? ` (${srcDesc})` : ''} [min across active AGY windows]`,
+      ));
+    }
+    if (codexBest) {
+      const codexDesc = [codexBest.group, codexBest.win].filter(Boolean).join(' · ');
+      parts.push(`Codex ${Math.round(codexBest.pct)}%${codexDesc ? ` (${codexDesc})` : ''}`);
+    }
+    if (dshRep?.status === 'ok' && isFin(dshRep?.wallet?.total_balance)) {
+      const cur = dshRep.wallet.currency || 'CNY';
+      parts.push(`DSH ${dshRep.wallet.total_balance.toFixed(2)} ${cur}`);
+    }
+    TOP.quotaBtn.title = parts.length
+      ? `${parts.join(' · ')} · ${L('点击查看或一键查询全部 Agent 额度', 'Click to view or query all 4 agents')}`
+      : L('按需查询各主机 4 个 Agent 账号额度（不后台轮询）', 'On-demand 4-agent quota inspector (no background polling)');
   }
 
   if (TOP.netBtn) {

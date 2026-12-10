@@ -27,6 +27,7 @@ import {
   applyDiscoveryState,
   applyNotifiersSnapshot,
   autoSpawnedSig,
+  bumpSessionsRev,
   discoveryPolicySig,
   normalizeDiscoveryPolicy,
   currentSession,
@@ -40,16 +41,20 @@ import {
   hostDisplayName,
   hostOf,
   hostStatusLabel,
+  hydrateSessions,
   isRemoteWebClient,
   markPendingRewindHandoff,
   migrateSessionSelection,
   pickDefaultSession,
+  preserveHydratedMetrics,
+  pruneStaleSessionCaches,
   pvKeyOf,
   pvModeOf,
   pvReqSeq,
   reconcileOptimisticTurns,
   recordHubRttSample,
   removeOptimisticTurn,
+  sessionRecordEqual,
   setLiveTailEntry,
   setPreviewEntry,
   setTranscriptEntry,
@@ -100,6 +105,14 @@ export function authHeaders() {
 
 export async function api(method, path, body, opts = {}) {
   const ctl = new AbortController();
+  const extSig = opts?.signal;
+  const onExtAbort = extSig ? () => ctl.abort() : null;
+  if (extSig) {
+    if (extSig.aborted) {
+      throw new ApiError('aborted', L('请求已取消', 'Request aborted'), 0);
+    }
+    extSig.addEventListener('abort', onExtAbort, { once: true });
+  }
   const timeoutMs = Number.isFinite(opts?.timeoutMs) && opts.timeoutMs > 0
     ? opts.timeoutMs
     : REQUEST_TIMEOUT_MS;
@@ -118,9 +131,13 @@ export async function api(method, path, body, opts = {}) {
       body: body !== undefined ? JSON.stringify(body) : undefined,
     });
   } catch (e) {
+    if (extSig?.aborted) {
+      throw new ApiError('aborted', L('请求已取消', 'Request aborted'), 0);
+    }
     throw new ApiError('unavailable', e.name === 'AbortError' ? L('请求超时', 'Request timed out') : L(`无法连接本地 daemon（${e.message}）`, `Cannot connect to local daemon (${e.message})`), 0);
   } finally {
     clearTimeout(timer);
+    if (extSig && onExtAbort) extSig.removeEventListener('abort', onExtAbort);
   }
   let env = null;
   try { env = await res.json(); } catch { env = null; }
@@ -163,7 +180,7 @@ export async function act(key, fn, ok) {
 
 export function sessionsDiffSig(map) {
   return [...map.values()]
-    .map((s) => `${s.session_id}|${s.host_id || 'local'}|${s.host_display_name || ''}|${s.mux_kind || ''}|${s.state}|${s.state_since_ms || 0}|${s.tmux_label || ''}|${s.tmux_target || ''}|${s.pane || ''}|${s.model || ''}|${s.effort || ''}|${s.resume_id || ''}|${s.suspended_at_ms || 0}|${s.last_message || ''}|${s.last_error || ''}|${s.recovery?.status || ''}:${s.recovery?.attempt || 0}:${s.recovery?.max_retries || 0}:${s.recovery?.next_retry_ms || 0}:${s.recovery?.detail || ''}|${s.transcript_path || ''}|${s.last_event_ms || 0}|${s.subagent_count || 0}|${s.metrics?.context_used_pct ?? ''}|${s.metrics?.tps ?? ''}|${s.metrics?.ttft_ms ?? ''}|${s.metrics?.avg_ttft_ms ?? ''}|${s.metrics?.total_input_tokens ?? ''}|${s.metrics?.total_output_tokens ?? ''}|${s.metrics?.total_cache_read_tokens ?? ''}|${s.metrics?.recent_turns?.length || 0}|${s.metrics?.recent_turns?.at(-1)?.ts_ms || 0}`)
+    .map((s) => `${s.session_id}|${s.host_id || 'local'}|${s.host_display_name || ''}|${s.mux_kind || ''}|${s.state}|${s.state_since_ms || 0}|${s.tmux_label || ''}|${s.tmux_target || ''}|${s.pane || ''}|${s.model || ''}|${s.effort || ''}|${s.resume_id || ''}|${s.suspended_at_ms || 0}|${s.last_message || ''}|${s.last_error || ''}|${s.recovery?.status || ''}:${s.recovery?.attempt || 0}:${s.recovery?.max_retries || 0}:${s.recovery?.next_retry_ms || 0}:${s.recovery?.detail || ''}|${s.transcript_path || ''}|${s.last_event_ms || 0}|${s.subagent_count || 0}|${s.metrics?.context_used_pct ?? ''}|${s.metrics?.tps ?? ''}|${s.metrics?.ttft_ms ?? ''}|${s.metrics?.avg_ttft_ms ?? ''}|${s.metrics?.total_input_tokens ?? ''}|${s.metrics?.total_output_tokens ?? ''}|${s.metrics?.total_cache_read_tokens ?? ''}|${s.metrics?.recent_turn_count ?? s.metrics?.recent_turns?.length ?? 0}|${s.metrics?.recent_turns?.at(-1)?.ts_ms || 0}`)
     .sort()
     .join('\n');
 }
@@ -238,7 +255,9 @@ export async function syncStateSilent({ refreshActive = false } = {}) {
     for (const s of st.sessions || []) {
       if (!s || !s.session_id) continue;
       if (s.state === 'ended' && (s.discovered_only || !UI.showEnded)) continue;
-      nextSessions.set(s.session_id, s);
+      const old = S.sessions.get(s.session_id);
+      const merged = preserveHydratedMetrics(old, s);
+      nextSessions.set(merged.session_id, (old && sessionRecordEqual(old, merged)) ? old : merged);
     }
     for (const [id, old] of S.sessions.entries()) {
       if (old.is_subagent && old.parent_session_id && nextSessions.has(old.parent_session_id) && !nextSessions.has(id)) {
@@ -291,7 +310,10 @@ export async function syncStateSilent({ refreshActive = false } = {}) {
         if (old && old.state !== s.state) sessionStateChangedAt.set(id, stateChangedAt);
       }
       S.sessions = nextSessions;
+      bumpSessionsRev();
+      pruneStaleSessionCaches();
       S.pipelines = nextPipelines;
+      S.pipelinesRev = (S.pipelinesRev + 1) | 0;
       S.attention = nextAttn;
       S.agentPolicies = nextPolicies;
       S.autoSpawnedIds = nextAutoSet;
@@ -334,55 +356,84 @@ export async function syncStateSilent({ refreshActive = false } = {}) {
   }
 }
 
-export async function loadAll() {
+let loadAllInFlight = false;
+let loadAllPromise = null;
+export function loadAll() {
+  if (loadAllPromise) return loadAllPromise;
   const wasLoaded = S.loaded;
+  loadAllInFlight = true;
   S.lastLoad = Date.now();
-  try {
-    const st = await api('GET', '/api/state');
-    if (checkUiHash(st?.ui_hash)) return;
-    if (setLang(st.lang)) S.slashCmds.clear();
-    S.version = st.version || S.version;
-    if (typeof st?.uptime_ms === 'number') S.uptimeMs = st.uptime_ms;
-    S.lastSeq = st.event_seq || 0;
-    S.sessions = new Map();
-    S.pipelines = new Map();
-    if (Array.isArray(st.hosts)) upsertHosts(st.hosts);
-    S.agentPolicies = st.agent_policies && typeof st.agent_policies === 'object' ? st.agent_policies : {};
-    S.customAgents = Array.isArray(st.custom_agents) ? st.custom_agents : [];
-    applyDiscoveryState(st);
-    applyTerminalFontConfig(st.terminal_font || '', !!st.has_user_term_font);
-    (st.sessions || []).forEach(upsertSession);
-    (st.pipelines || []).forEach(upsertPipeline);
-    S.attention = st.attention || [];
-    S.todayUsage = st.today_usage || null;
-    applyQuotaSnapshots(st.quota_snapshots);
-    if (typeof st.memory_count === 'number') S.memoryActiveCount = st.memory_count;
-    if (st.memory_sync && typeof st.memory_sync === 'object') S.memorySync = st.memory_sync;
-    applyNotifiersSnapshot(st);
-    S.loaded = true;
-    S.loadError = null;
-    S.authNeeded = false;
-    pickDefaultSession();
-    if (wasLoaded && UI.view === 'workspace') {
-      const cur = currentSession();
-      if (cur && cur.state !== 'ended') {
-        loadSessionOutput(cur, { silent: true, force: true });
+  loadAllPromise = (async () => {
+    try {
+      const st = await api('GET', '/api/state');
+      S.lastLoad = Date.now();
+      if (checkUiHash(st?.ui_hash)) return;
+      if (setLang(st.lang)) S.slashCmds.clear();
+      S.version = st.version || S.version;
+      if (typeof st?.uptime_ms === 'number') S.uptimeMs = st.uptime_ms;
+      S.lastSeq = st.event_seq || 0;
+      S.pipelines = new Map();
+      S.pipelinesRev = (S.pipelinesRev + 1) | 0;
+      if (Array.isArray(st.hosts)) upsertHosts(st.hosts);
+      S.agentPolicies = st.agent_policies && typeof st.agent_policies === 'object' ? st.agent_policies : {};
+      S.customAgents = Array.isArray(st.custom_agents) ? st.custom_agents : [];
+      applyDiscoveryState(st);
+      applyTerminalFontConfig(st.terminal_font || '', !!st.has_user_term_font);
+      hydrateSessions(st.sessions || []);
+      (st.pipelines || []).forEach(upsertPipeline);
+      S.attention = st.attention || [];
+      S.todayUsage = st.today_usage || null;
+      applyQuotaSnapshots(st.quota_snapshots);
+      if (typeof st.memory_count === 'number') S.memoryActiveCount = st.memory_count;
+      if (st.memory_sync && typeof st.memory_sync === 'object') S.memorySync = st.memory_sync;
+      applyNotifiersSnapshot(st);
+      S.loaded = true;
+      S.loadError = null;
+      S.authNeeded = false;
+      pickDefaultSession();
+      if (wasLoaded && UI.view === 'workspace') {
+        const cur = currentSession();
+        if (cur && cur.state !== 'ended') {
+          loadSessionOutput(cur, { silent: true, force: true });
+        }
       }
+      if (!Array.isArray(st.notifiers) && !Array.isArray(st.details)) {
+        loadNotifiers({ silent: true });
+      }
+      loadSyncOverview({ silent: true });
+      loadHostBackupsStatus({ silent: true });
+    } catch (e) {
+      S.loadError = errText(e);
+    } finally {
+      loadAllInFlight = false;
+      loadAllPromise = null;
     }
-    if (!Array.isArray(st.notifiers) && !Array.isArray(st.details)) {
-      loadNotifiers({ silent: true });
-    }
-    loadSyncOverview({ silent: true });
-    loadHostBackupsStatus({ silent: true });
-  } catch (e) {
-    S.loadError = errText(e);
-  }
-  APP.schedule();
+    APP.schedule();
+  })();
+  return loadAllPromise;
 }
 
 const trInFlight = new Set();
 const pvInFlight = new Set();
+const trAbortCtrls = new Map();
+const pvAbortCtrls = new Map();
 const trPrefetchInFlight = new Map();
+
+export function abortInactiveOutputLoads(keepSid, keepPane) {
+  for (const [sid, ctl] of trAbortCtrls.entries()) {
+    if (sid !== keepSid) {
+      ctl.abort();
+      trAbortCtrls.delete(sid);
+    }
+  }
+  for (const [key, ctl] of pvAbortCtrls.entries()) {
+    const pane = key.split(':')[0];
+    if (pane && pane !== keepPane) {
+      ctl.abort();
+      pvAbortCtrls.delete(key);
+    }
+  }
+}
 const pvPrefetchInFlight = new Map();
 const trPendingRefetch = new Set();
 const pvPendingRefetch = new Map();
@@ -1110,9 +1161,14 @@ export async function loadTranscript(sessionId, { silent = false, limit, all = f
     });
     if (!silent) APP.schedule();
   }
+  if (!prefetch) {
+    trAbortCtrls.get(sessionId)?.abort();
+  }
+  const reqAbort = !prefetch ? new AbortController() : null;
+  if (reqAbort) trAbortCtrls.set(sessionId, reqAbort);
   try {
     const q = effectiveAll ? { all: 1 } : { limit: lim };
-    const data = await api('GET', `/api/sessions/${enc(sessionId)}/transcript${qs(q)}`);
+    const data = await api('GET', `/api/sessions/${enc(sessionId)}/transcript${qs(q)}`, undefined, reqAbort ? { signal: reqAbort.signal } : {});
     if (trReqSeq.get(sessionId) !== seq) return;
     const latestPrev = S.transcripts.get(sessionId) || prev;
     const msgs = Array.isArray(data?.messages) ? data.messages : [];
@@ -1137,6 +1193,7 @@ export async function loadTranscript(sessionId, { silent = false, limit, all = f
       const cur = S.sessions.get(sessionId);
       if (JSON.stringify(cur.metrics || null) !== JSON.stringify(data.metrics)) {
         S.sessions.set(sessionId, { ...cur, metrics: data.metrics });
+        bumpSessionsRev();
         APP.patchTelemetryStrip(sessionId);
       }
     }
@@ -1268,6 +1325,7 @@ export async function loadTranscript(sessionId, { silent = false, limit, all = f
       if (!silent && !prefetch) APP.schedule();
     }
   } catch (e) {
+    if (e?.code === 'aborted' || e?.name === 'AbortError') return;
     if (trReqSeq.get(sessionId) !== seq) return;
     if (UI.loadingEarlierSid === sessionId) UI.loadingEarlierSid = null;
     const isActive = currentSession()?.session_id === sessionId;
@@ -1302,6 +1360,7 @@ export async function loadTranscript(sessionId, { silent = false, limit, all = f
     });
     if (changed) APP.notifyOutputUpdated(sessionId);
   } finally {
+    if (reqAbort && trAbortCtrls.get(sessionId) === reqAbort) trAbortCtrls.delete(sessionId);
     if (trReqSeq.get(sessionId) === seq) {
       trInFlight.delete(sessionId);
       trPrefetchInFlight.delete(sessionId);
@@ -1435,9 +1494,14 @@ export async function loadPreview(paneId, { lines, mode, silent = false, prefetc
     });
     if (!silent) APP.schedule();
   }
+  if (!prefetch) {
+    pvAbortCtrls.get(key)?.abort();
+  }
+  const reqAbort = !prefetch ? new AbortController() : null;
+  if (reqAbort) pvAbortCtrls.set(key, reqAbort);
   try {
     const query = isAll ? { all: 1 } : { lines: Number(effMode) || PREVIEW_LINES };
-    const data = await api('GET', `/api/panes/${enc(paneId)}/preview${qs(query)}`);
+    const data = await api('GET', `/api/panes/${enc(paneId)}/preview${qs(query)}`, undefined, reqAbort ? { signal: reqAbort.signal } : {});
     if (pvReqSeq.get(key) !== seq) return;
     const latestPrev = S.previews.get(key) || prev;
     const text = data?.text ?? '';
@@ -1482,6 +1546,7 @@ export async function loadPreview(paneId, { lines, mode, silent = false, prefetc
       APP.schedulePassive();
     }
   } catch (e) {
+    if (e?.code === 'aborted' || e?.name === 'AbortError') return;
     if (pvReqSeq.get(key) !== seq) return;
     const cur = currentSession();
     const isActivePane = effMode === pvModeOf(paneId) && cur?.pane === paneId;
@@ -1514,6 +1579,7 @@ export async function loadPreview(paneId, { lines, mode, silent = false, prefetc
       else APP.schedulePassive();
     }
   } finally {
+    if (reqAbort && pvAbortCtrls.get(key) === reqAbort) pvAbortCtrls.delete(key);
     if (pvReqSeq.get(key) === seq) {
       pvInFlight.delete(key);
       pvPrefetchInFlight.delete(key);
@@ -1782,36 +1848,55 @@ export async function loadQuotaCache(hostId = S.quotaHost) {
 }
 
 /** Explicit user-initiated quota query (`POST /api/quota/refresh`). Never called automatically. */
-export async function refreshQuota(hostId = S.quotaHost, agent = null) {
+export async function refreshQuota(hostId = S.quotaHost, agent = null, { suppressHostErr = false } = {}) {
   const hid = String(hostId || 'local').trim() || 'local';
   const agKey = agent ? String(agent).trim().toLowerCase() : 'all';
   const busyKey = `${hid}:${agKey}`;
   if (S.quotaLoading.has(busyKey)) return undefined;
   S.quotaLoading.add(busyKey);
-  S.quotaErrByHost.delete(hid);
+  if (!suppressHostErr) S.quotaErrByHost.delete(hid);
   APP.schedule();
   try {
     const body = agent ? { host_id: hid, agent: agKey } : { host_id: hid };
     const res = await api('POST', '/api/quota/refresh', body);
     const merged = mergeQuotaSnapshot(S.quotaByHost.get(hid), res, hid);
     S.quotaByHost.set(hid, merged);
-    S.quotaErrByHost.delete(hid);
+    if (!suppressHostErr) S.quotaErrByHost.delete(hid);
     return merged;
   } catch (e) {
     if (e instanceof ApiError && e.status === 403) {
       const msg = L('当前控制台处于只读模式，无法刷新账号额度', 'Console is read-only — cannot refresh quota');
       S.quotaErrByHost.set(hid, msg);
-      toast(msg, 'warn');
+      if (!suppressHostErr) toast(msg, 'warn');
     } else {
       const msg = errText(e);
-      S.quotaErrByHost.set(hid, msg);
-      toast(L(`查询额度失败：${msg}`, `Quota query failed: ${msg}`), 'err');
+      if (!suppressHostErr) {
+        S.quotaErrByHost.set(hid, msg);
+        toast(L(`查询额度失败：${msg}`, `Quota query failed: ${msg}`), 'err');
+      }
     }
     return undefined;
   } finally {
     S.quotaLoading.delete(busyKey);
     APP.schedule();
   }
+}
+
+/** Query all 4 quota agents (`agy`, `codex`, `dsh`, `claude`) concurrently with progressive UI updates. */
+export async function refreshAllQuota(hostId = S.quotaHost) {
+  const hid = String(hostId || 'local').trim() || 'local';
+  S.quotaErrByHost.delete(hid);
+  const results = await Promise.allSettled(
+    QUOTA_AGENT_ORDER.map((ag) => refreshQuota(hid, ag, { suppressHostErr: true })),
+  );
+  const anyOk = results.some((r) => r.status === 'fulfilled' && r.value);
+  if (!anyOk) {
+    const msg = S.quotaErrByHost.get(hid) || L('全部 Agent 额度查询失败', 'Failed to query quota across all agents');
+    S.quotaErrByHost.set(hid, msg);
+    toast(msg, 'err');
+  }
+  APP.schedule();
+  return S.quotaByHost.get(hid);
 }
 
 /** Explicitly redeem a Codex rate-limit reset voucher (`POST /api/quota/reset-credit`). Never called automatically. */
@@ -1926,6 +2011,7 @@ export async function renameHostApi(hostId, displayName) {
         S.sessions.set(sid, { ...s, host_display_name: rec.display_name || displayName });
       }
     }
+    bumpSessionsRev();
     APP.closeModal();
     APP.schedule();
     return rec;
@@ -2099,6 +2185,7 @@ export async function closeSessionApi(sessionId, { isSplitPane = false } = {}) {
           }
         }
       }
+      bumpSessionsRev();
     }
     if (S.attention.length) {
       S.attention = S.attention.filter((a) => a.session_id !== sessionId);
@@ -2245,6 +2332,7 @@ function handleOutputEvent(d) {
     if (JSON.stringify(s.metrics || null) !== JSON.stringify(d.metrics)) {
       s = { ...s, metrics: d.metrics };
       S.sessions.set(sid, s);
+      bumpSessionsRev();
       APP.patchTelemetryStrip(sid);
       metricsChanged = true;
     }
@@ -2388,7 +2476,7 @@ function handleEvent(type, d) {
         const restarted = prevUptimeMs != null && typeof d.uptime_ms === 'number' && d.uptime_ms < prevUptimeMs;
         if (document.hidden) {
           if (restarted || !S.loaded) pendingFullReloadOnVisible = true;
-        } else if (restarted || !S.loaded || (Date.now() - S.lastLoad > 1500)) {
+        } else if ((restarted || !S.loaded || (Date.now() - S.lastLoad > 1500)) && !loadAllInFlight) {
           loadAll();
         }
       }
@@ -2544,7 +2632,7 @@ function openLeaderEventSource() {
     S.lastSseAt = Date.now();
     broadcastConnState();
     broadcastLeaderState();
-    if (!uiReloading && !document.hidden && (Date.now() - S.lastLoad > 1500)) loadAll();
+    if (!uiReloading && !document.hidden && !loadAllInFlight && (Date.now() - S.lastLoad > 1500)) loadAll();
     APP.schedule();
   };
   es.onerror = () => {
@@ -2911,7 +2999,7 @@ export async function pollHealth({ fromRecovery = false } = {}) {
         connectSSE();
       }
       if (S.conn === 'live') stopFastRecovery();
-      if (!S.loaded) loadAll();
+      if (!S.loaded && !loadAllInFlight) loadAll();
     }
   } catch {
     if (!S.restarting) S.healthFails++;
@@ -3005,6 +3093,33 @@ export function pollActivePreview() {
   if (intervalMs > 0 && lastActivity && (now - lastActivity) < Math.max(0, intervalMs - POLL_JITTER_SLOP_MS)) return;
   sessionPollAt.set(s.session_id, now);
   loadSessionOutput(s, { silent: true });
+}
+
+const metricsInFlight = new Map();
+
+export async function loadSessionMetricsApi(sid) {
+  if (!sid) return null;
+  if (metricsInFlight.has(sid)) return metricsInFlight.get(sid);
+  const p = (async () => {
+    try {
+      const m = await api('GET', `/api/sessions/${enc(sid)}/metrics`);
+      if (m && typeof m === 'object') {
+        const cur = S.sessions.get(sid);
+        if (cur) {
+          S.sessions.set(sid, { ...cur, metrics: m });
+          bumpSessionsRev();
+          APP.schedule();
+        }
+      }
+      return m;
+    } catch {
+      return null;
+    } finally {
+      metricsInFlight.delete(sid);
+    }
+  })();
+  metricsInFlight.set(sid, p);
+  return p;
 }
 
 export async function migratePreflightApi(sessionId, body) {
