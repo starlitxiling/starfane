@@ -197,10 +197,22 @@ function buildToc(tocEl, headings) {
     }),
   );
 
+  const hdrEl = document.querySelector('.mdp-hdr');
+  const headingEls = headings
+    .map((hd) => ({ id: hd.id, el: document.getElementById(hd.id) }))
+    .filter((item) => item.el);
+  let lastActiveId = null;
   const setActiveToc = (activeId) => {
-    for (const [id, el] of linkById.entries()) {
-      el.classList.toggle('is-active', id === activeId);
+    if (activeId === lastActiveId) return;
+    if (lastActiveId !== null) {
+      const prevEl = linkById.get(lastActiveId);
+      if (prevEl) prevEl.classList.remove('is-active');
+    } else {
+      for (const el of linkById.values()) el.classList.remove('is-active');
     }
+    const nextEl = linkById.get(activeId);
+    if (nextEl) nextEl.classList.add('is-active');
+    lastActiveId = activeId;
   };
 
   tocEl.replaceChildren(
@@ -217,13 +229,21 @@ function buildToc(tocEl, headings) {
     if (spyRaf) return;
     spyRaf = requestAnimationFrame(() => {
       spyRaf = 0;
-      let curId = headings[0].id;
-      const spyTop = (document.querySelector('.mdp-hdr')?.getBoundingClientRect().height || 64) + 32;
-      for (const hd of headings) {
-        const el = document.getElementById(hd.id);
-        if (el && el.getBoundingClientRect().top <= spyTop) curId = hd.id;
+      if (!headingEls.length) return;
+      const spyTop = (hdrEl?.getBoundingClientRect().height || 64) + 32;
+      let lo = 0;
+      let hi = headingEls.length - 1;
+      let bestIdx = 0;
+      while (lo <= hi) {
+        const mid = (lo + hi) >>> 1;
+        if (headingEls[mid].el.getBoundingClientRect().top <= spyTop) {
+          bestIdx = mid;
+          lo = mid + 1;
+        } else {
+          hi = mid - 1;
+        }
       }
-      setActiveToc(curId);
+      setActiveToc(headingEls[bestIdx].id);
     });
   }, { passive: true });
 

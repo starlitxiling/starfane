@@ -328,17 +328,20 @@ export function expandAttachmentToInput(sid, attId) {
   removeAttachment(sid, attId, { keepToken: true });
 }
 
-function readFileAsBase64(file) {
-  return new Promise((resolve, reject) => {
-    const fr = new FileReader();
-    fr.onload = () => {
-      const res = String(fr.result || '');
-      const idx = res.indexOf(',');
-      resolve(idx >= 0 ? res.slice(idx + 1) : res);
-    };
-    fr.onerror = () => reject(new Error(L('读取图片文件失败', 'Failed to read image file')));
-    fr.readAsDataURL(file);
-  });
+async function readFileAsBase64(file) {
+  try {
+    const buf = await file.arrayBuffer();
+    const bytes = new Uint8Array(buf);
+    const CHUNK = 12288;
+    const parts = [];
+    for (let i = 0; i < bytes.length; i += CHUNK) {
+      const slice = bytes.subarray(i, Math.min(i + CHUNK, bytes.length));
+      parts.push(btoa(String.fromCharCode(...slice)));
+    }
+    return parts.join('');
+  } catch {
+    throw new Error(L('读取图片文件失败', 'Failed to read image file'));
+  }
 }
 
 export async function uploadImageFiles(sid, files, opts = {}) {

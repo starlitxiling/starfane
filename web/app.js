@@ -3,6 +3,7 @@ import { HEALTH_POLL_MS, PREVIEW_POLL_MS, TICK_MS, TOKEN_KEY, VIEWS } from './js
 import { L, getLang } from './js/i18n.js';
 import { $, emptyState, errorBanner, h, skeleton } from './js/dom.js';
 import {
+  abortInactiveOutputLoads,
   broadcastSessionSeen,
   checkSseLeadership,
   connectSSE,
@@ -397,6 +398,8 @@ function computeDocumentTitle(alerts) {
   return `${alerts ? `(${alerts}) ` : ''}${baseTitle}`;
 }
 
+let topDirtyWhileFocus = false;
+
 function rerender() {
   if (composing) { dirtyWhileComposing = true; return; }
   dirtyWhileHidden = false;
@@ -420,13 +423,20 @@ function rerender() {
   const modalScrollEl = modalEl?.open ? (modalEl.querySelector('.modal-body') || modalEl) : null;
   const modalTop = modalScrollEl ? modalScrollEl.scrollTop : 0;
 
+  const activeFocus = Boolean(UI.focusMode && UI.view === 'workspace' && (!S.loaded || currentSession()));
   const alerts = alertCount();
-  const topSig = computeTopSig(alerts);
-  if (topSig !== lastTopSig || !UI.topShell) {
-    lastTopSig = topSig;
-    renderTop();
+  if (activeFocus) {
+    topDirtyWhileFocus = true;
   } else {
-    syncConnTitle();
+    const topSig = computeTopSig(alerts);
+    if (topSig !== lastTopSig || topDirtyWhileFocus || !UI.topShell) {
+      topDirtyWhileFocus = false;
+      lastTopSig = topSig;
+      renderTop();
+    } else {
+      topDirtyWhileFocus = false;
+      syncConnTitle();
+    }
   }
   renderView();
   if (UI.drawer || lastDrawerMounted) {
@@ -491,13 +501,16 @@ function openSession(id) {
   UI.mobileSessionsOpen = false;
   UI.mobileComposerToolsOpen = false;
   const s = S.sessions.get(id);
+  abortInactiveOutputLoads(id, s?.pane || null);
   if (s) loadSessionOutput(s, { silent: false });
   const wantHash = workspaceHash(id, UI.focusMode);
-  if (UI.view !== 'workspace' || location.hash !== wantHash) {
-    go('workspace', id);
+  if (UI.view === 'workspace') {
+    if (location.hash !== wantHash) history.pushState(null, '', wantHash);
+    rerender();
     syncWebSeen();
   } else {
-    rerender();
+    go('workspace', id);
+    syncWebSeen();
   }
 }
 
@@ -635,6 +648,7 @@ document.addEventListener('click', (e) => {
   if (UI.mobileComposerToolsOpen && !clickedInside(e, '.composer-card')) { UI.mobileComposerToolsOpen = false; schedule(); }
 });
 window.addEventListener('hashchange', route);
+window.addEventListener('popstate', route);
 document.addEventListener('keydown', (e) => {
   if (e.key === 'Escape' && UI.themeMenu) { UI.themeMenu = false; schedule(); return; }
   if (e.key === 'Escape' && UI.muteMenu) { UI.muteMenu = false; schedule(); return; }
@@ -775,9 +789,15 @@ async function boot() {
     pollHealth();
   }, HEALTH_POLL_MS);
   setInterval(pollActivePreview, PREVIEW_POLL_MS);
+  let lastLeaderSafetySyncAt = Date.now();
   setInterval(() => {
     if (document.hidden) return;
-    syncStateSilent();
+    const now = Date.now();
+    const sseHealthy = connState() === 'live' && (now - (S.lastSseAt || 0)) < 45_000;
+    if (!sseHealthy || (isSseLeader() && (now - lastLeaderSafetySyncAt) >= 120_000)) {
+      lastLeaderSafetySyncAt = now;
+      syncStateSilent();
+    }
     if (UI.view === 'workspace' && !UI.drawer && !muted() && computeTopSig(alertCount()) === lastTopSig) return;
     const sel = window.getSelection?.();
     if (sel && !sel.isCollapsed && $('.term-viewport')?.contains(sel.anchorNode)) return;
@@ -792,10 +812,11 @@ async function boot() {
       clearWebSeenDwell();
     }
   });
-  for (const evName of ['pointerdown', 'keydown', 'wheel', 'touchstart']) {
+  for (const evName of ['pointerdown', 'keydown', 'touchstart']) {
     window.addEventListener(evName, markUserActivity, { passive: true, capture: true });
   }
   window.addEventListener('mousemove', markMouseActivity, { passive: true, capture: true });
+  window.addEventListener('wheel', markMouseActivity, { passive: true, capture: true });
 
   let lastFocusRefreshAt = Date.now();
   document.addEventListener('visibilitychange', () => {

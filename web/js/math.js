@@ -9,8 +9,13 @@ const MATH_SLOT_PREFIX = '\uE000M';
 const MATH_SLOT_SUFFIX = '\uE001';
 const MATH_ESC_DOLLAR = '\uE000ESC$\uE001';
 
+const EAGER_MATH_PER_TICK = 24;
+
 let katexLoadPromise = null;
 const pendingNodes = [];
+let eagerCountInTick = 0;
+let eagerResetScheduled = false;
+let mathObserver = null;
 
 const GREEK_FALLBACK = {
   alpha: 'α', beta: 'β', gamma: 'γ', delta: 'δ', epsilon: 'ε', varepsilon: 'ε',
@@ -57,15 +62,71 @@ function katexOptions(displayMode) {
     throwOnError: false,
     strict: false,
     trust: false,
-    output: 'htmlAndMathml',
+    output: 'html',
   };
+}
+
+function ensureMathObserver() {
+  if (mathObserver || typeof IntersectionObserver === 'undefined') return mathObserver;
+  mathObserver = new IntersectionObserver((entries) => {
+    for (let i = 0; i < entries.length; i++) {
+      const entry = entries[i];
+      if (!entry.isIntersecting) continue;
+      const el = entry.target;
+      mathObserver.unobserve(el);
+      if (typeof window === 'undefined' || !window.katex?.render) continue;
+      if (!el.classList.contains('is-pending')) continue;
+      const spec = el._mathSpec;
+      const tex = spec ? spec.tex : (el.dataset?.tex || '');
+      const display = spec ? spec.display : el.classList.contains('md-math-block');
+      renderKatexInto(el, tex, display);
+    }
+  }, { rootMargin: '600px 0px' });
+  return mathObserver;
+}
+
+function noteEagerMathSlot() {
+  eagerCountInTick++;
+  if (!eagerResetScheduled) {
+    eagerResetScheduled = true;
+    queueMicrotask(() => {
+      eagerCountInTick = 0;
+      eagerResetScheduled = false;
+    });
+  }
 }
 
 function renderKatexInto(el, tex, display) {
   if (!el || typeof window === 'undefined' || !window.katex?.render) return false;
+  if (mathObserver) mathObserver.unobserve(el);
+  el._mathSpec = null;
   el.classList.remove('is-pending');
+  el.setAttribute('aria-label', tex);
   window.katex.render(tex, el, katexOptions(display));
   return true;
+}
+
+/**
+ * Synchronously hydrate any lazy-deferred KaTeX formulas inside `rootEl` (e.g., before outline jump).
+ */
+export function hydrateMathInElement(rootEl) {
+  if (!rootEl || typeof window === 'undefined' || !window.katex?.render) return 0;
+  let count = 0;
+  if (rootEl.classList?.contains('md-math') && rootEl.classList.contains('is-pending')) {
+    const spec = rootEl._mathSpec;
+    const tex = spec ? spec.tex : (rootEl.dataset?.tex || '');
+    const display = spec ? spec.display : rootEl.classList.contains('md-math-block');
+    if (renderKatexInto(rootEl, tex, display)) count++;
+  }
+  const nodes = rootEl.querySelectorAll ? rootEl.querySelectorAll('.md-math.is-pending') : [];
+  for (let i = 0; i < nodes.length; i++) {
+    const el = nodes[i];
+    const spec = el._mathSpec;
+    const tex = spec ? spec.tex : (el.dataset?.tex || '');
+    const display = spec ? spec.display : el.classList.contains('md-math-block');
+    if (renderKatexInto(el, tex, display)) count++;
+  }
+  return count;
 }
 
 function flushPendingMath() {
@@ -77,9 +138,22 @@ function flushPendingMath() {
     && (vp.scrollHeight - vp.scrollTop - vp.clientHeight < 64),
   );
   const batch = pendingNodes.splice(0, pendingNodes.length);
-  for (const item of batch) {
-    if (!item?.el?.isConnected) continue;
-    renderKatexInto(item.el, item.tex, item.display);
+  const connected = [];
+  for (let i = 0; i < batch.length; i++) {
+    if (batch[i]?.el?.isConnected) connected.push(batch[i]);
+  }
+  const obs = typeof IntersectionObserver !== 'undefined' && connected.length > EAGER_MATH_PER_TICK
+    ? ensureMathObserver()
+    : null;
+  const eagerStart = obs ? Math.max(0, connected.length - EAGER_MATH_PER_TICK) : 0;
+  for (let i = 0; i < connected.length; i++) {
+    const item = connected[i];
+    if (i < eagerStart && obs) {
+      item.el._mathSpec = { tex: item.tex, display: item.display };
+      obs.observe(item.el);
+    } else {
+      renderKatexInto(item.el, item.tex, item.display);
+    }
   }
   if (vp && shouldStickBottom) {
     requestAnimationFrame(() => {
@@ -170,11 +244,27 @@ export function renderMathNode(tex, display = false) {
   });
 
   if (typeof window !== 'undefined' && window.katex?.render) {
-    renderKatexInto(mathEl, cleanTex, display);
+    if (eagerCountInTick < EAGER_MATH_PER_TICK || typeof IntersectionObserver === 'undefined') {
+      noteEagerMathSlot();
+      renderKatexInto(mathEl, cleanTex, display);
+    } else {
+      mathEl.classList.add('is-pending');
+      mathEl.textContent = prettyMathFallback(cleanTex);
+      mathEl._mathSpec = { tex: cleanTex, display: Boolean(display) };
+      ensureMathObserver().observe(mathEl);
+    }
   } else {
     mathEl.classList.add('is-pending');
     mathEl.textContent = prettyMathFallback(cleanTex);
+    mathEl._mathSpec = { tex: cleanTex, display: Boolean(display) };
     if (typeof document !== 'undefined') {
+      if (pendingNodes.length > 64) {
+        let w = 0;
+        for (let i = 0; i < pendingNodes.length; i++) {
+          if (pendingNodes[i]?.el?.isConnected) pendingNodes[w++] = pendingNodes[i];
+        }
+        pendingNodes.length = w;
+      }
       pendingNodes.push({ el: mathEl, tex: cleanTex, display: Boolean(display) });
       ensureKatexLoaded();
     }

@@ -4,7 +4,7 @@ import { GLYPH_MODE_KEY, TERM_CHUNK_LINES, TERM_WRAP_KEY } from './constants.js'
 import { h } from './dom.js';
 import { L } from './i18n.js';
 import { parseUnicodeQrMatrix, renderQrCodeBlock } from './markdown.js';
-import { APP, S, UI } from './store.js';
+import { APP, S, UI, hashStr } from './store.js';
 
 let cachedNerdSupport = null;
 let cachedCharWidth = null;
@@ -27,10 +27,11 @@ function syncTermMonoCss() {
   document.documentElement.style.setProperty('--term-mono', parts.join(', '));
 }
 
+let fontsReprobeTimer = 0;
 function bindFontsReadyReprobe() {
   if (fontsReadyBound || typeof document === 'undefined' || !document.fonts) return;
   fontsReadyBound = true;
-  const reprobe = () => {
+  const runProbe = () => {
     const prev = cachedNerdSupport;
     cachedNerdSupport = null;
     cachedCharWidth = null;
@@ -38,9 +39,24 @@ function bindFontsReadyReprobe() {
       APP.schedule();
     }
   };
-  document.fonts.ready.then(reprobe).catch(() => {});
+  const scheduleReprobe = (ev) => {
+    const faces = ev?.fontfaces;
+    if (
+      Array.isArray(faces)
+      && faces.length > 0
+      && faces.every((f) => String(f?.family || '').replace(/["']/g, '').startsWith('KaTeX_'))
+    ) {
+      return;
+    }
+    if (fontsReprobeTimer) clearTimeout(fontsReprobeTimer);
+    fontsReprobeTimer = setTimeout(() => {
+      fontsReprobeTimer = 0;
+      runProbe();
+    }, 150);
+  };
+  document.fonts.ready.then(runProbe).catch(() => {});
   if (typeof document.fonts.addEventListener === 'function') {
-    document.fonts.addEventListener('loadingdone', reprobe);
+    document.fonts.addEventListener('loadingdone', scheduleReprobe);
   }
 }
 
@@ -93,7 +109,7 @@ export function measureTermCharWidth() {
   try {
     const stack = resolveComputedTermFont();
     const canvas = document.createElement('canvas');
-    const ctx = canvas.getContext('2d');
+    const ctx = canvas.getContext('2d', { willReadFrequently: true });
     if (ctx) {
       ctx.font = `13px ${stack}`;
       const w = ctx.measureText('00000000000000000000').width / 20;
@@ -335,6 +351,116 @@ function appendTextChunks(out, lines, chunkClass) {
   for (let i = 0; i < lines.length; i += TERM_CHUNK_LINES) {
     const slice = lines.slice(i, i + TERM_CHUNK_LINES).join('\n');
     out.push(h('pre', { class: chunkClass }, slice));
+  }
+}
+
+function buildRawTerminalSegments(text) {
+  const str = String(text || '');
+  const lines = str.split('\n');
+  const hasBlockQr = /[▄▀]/.test(str) || /█{16}/.test(str);
+  const segs = [];
+  if (!hasBlockQr) {
+    for (let i = 0; i < lines.length; i += TERM_CHUNK_LINES) {
+      const slice = lines.slice(i, i + TERM_CHUNK_LINES).join('\n');
+      segs.push({ type: 'text', key: hashStr(slice), text: slice });
+    }
+    return segs;
+  }
+
+  const textBuf = [];
+  const flushText = () => {
+    if (!textBuf.length) return;
+    for (let i = 0; i < textBuf.length; i += TERM_CHUNK_LINES) {
+      const slice = textBuf.slice(i, i + TERM_CHUNK_LINES).join('\n');
+      segs.push({ type: 'text', key: hashStr(slice), text: slice });
+    }
+    textBuf.length = 0;
+  };
+  let i = 0;
+  while (i < lines.length) {
+    if (/^[█▀▄ \u00a0]+$/.test(lines[i]) && /[█▀▄]/.test(lines[i])) {
+      let j = i;
+      while (j < lines.length && /^[█▀▄ \u00a0]+$/.test(lines[j])) {
+        if (!lines[j].trim() && j > i) break;
+        j++;
+      }
+      const blockText = lines.slice(i, j).join('\n');
+      if (j - i >= 10 && parseUnicodeQrMatrix(blockText)) {
+        flushText();
+        segs.push({ type: 'qr', key: `qr:${hashStr(blockText)}`, text: blockText });
+        i = j;
+        continue;
+      }
+    }
+    textBuf.push(lines[i]);
+    i++;
+  }
+  flushText();
+  if (!segs.length) segs.push({ type: 'text', key: hashStr(''), text: '' });
+  return segs;
+}
+
+function createRawSegmentNode(seg) {
+  if (seg.type === 'qr') {
+    const qr = renderQrCodeBlock(seg.text, 'qr');
+    if (qr) {
+      qr.classList.add('term-qr-wrap');
+      return qr;
+    }
+  }
+  return h('pre', { class: 'term-pre term-chunk' }, seg.text);
+}
+
+/**
+ * Create a persistent raw terminal shell that updates 200-line `.term-chunk` blocks in place.
+ */
+export function createRawTerminalView() {
+  const container = h('div', { class: 'term-chunks' });
+  return {
+    root: h('div', { class: 'term-scroll' }, container),
+    container,
+    items: [],
+  };
+}
+
+/**
+ * Reconcile raw terminal text against an existing `RawTerminalView`, keeping unchanged `<pre>`
+ * chunk nodes untouched and updating appended/tail `<pre>.textContent` in place.
+ */
+export function patchRawTerminalView(rv, text) {
+  if (!rv) return;
+  const segments = buildRawTerminalSegments(text);
+  const existingLen = rv.items.length;
+  const sharedLen = Math.min(existingLen, segments.length);
+
+  for (let i = 0; i < sharedLen; i++) {
+    const item = rv.items[i];
+    const seg = segments[i];
+    if (item.type === seg.type && item.key === seg.key) continue;
+    if (item.type === 'text' && seg.type === 'text') {
+      item.el.textContent = seg.text;
+      item.key = seg.key;
+      continue;
+    }
+    const nextEl = createRawSegmentNode(seg);
+    item.el.replaceWith(nextEl);
+    rv.items[i] = { type: seg.type, key: seg.key, el: nextEl };
+  }
+
+  if (segments.length > existingLen) {
+    const frag = document.createDocumentFragment();
+    for (let i = existingLen; i < segments.length; i++) {
+      const seg = segments[i];
+      const nextEl = createRawSegmentNode(seg);
+      frag.appendChild(nextEl);
+      rv.items.push({ type: seg.type, key: seg.key, el: nextEl });
+    }
+    rv.container.appendChild(frag);
+  } else if (existingLen > segments.length) {
+    for (let i = segments.length; i < existingLen; i++) {
+      rv.items[i].el.remove();
+    }
+    rv.items.length = segments.length;
   }
 }
 

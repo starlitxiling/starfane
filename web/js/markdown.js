@@ -716,88 +716,93 @@ export function renderMarkdown(src, opts = null) {
       i++;
       continue;
     }
-    const singleDollarBlock = line.match(/^\s*\$\$(.+?)\$\$\s*$/);
-    if (singleDollarBlock && singleDollarBlock[1].trim() && !singleDollarBlock[1].includes('$$')) {
-      flushPara();
-      root.appendChild(renderMathNode(singleDollarBlock[1].trim(), true));
-      i++;
-      continue;
-    }
-    const openDollarBlock = line.match(/^\s*\$\$(.*)$/);
-    if (openDollarBlock && !openDollarBlock[1].includes('$$')) {
-      let closeRow = -1;
-      let closeHead = '';
-      for (let k = i + 1; k < lines.length; k++) {
-        const cm = lines[k].match(/^(.*?)(?<!\\)\$\$\s*$/);
-        if (cm) {
-          closeRow = k;
-          closeHead = cm[1];
-          break;
-        }
-      }
-      if (closeRow >= 0) {
-        const tex = [openDollarBlock[1], ...lines.slice(i + 1, closeRow), closeHead].join('\n').trim();
-        if (tex) {
-          flushPara();
-          root.appendChild(renderMathNode(tex, true));
-          i = closeRow + 1;
-          continue;
-        }
-      }
-    }
-    const singleBracketBlock = line.match(/^\s*\\\[(.+?)\\\]\s*$/);
-    if (singleBracketBlock && singleBracketBlock[1].trim() && !/^\d{1,3}$/.test(singleBracketBlock[1].trim())) {
-      flushPara();
-      root.appendChild(renderMathNode(singleBracketBlock[1].trim(), true));
-      i++;
-      continue;
-    }
-    const openBracketBlock = line.match(/^\s*\\\[\s*(.*)$/);
-    if (openBracketBlock && !openBracketBlock[1].includes('\\]')) {
-      let closeRow = -1;
-      let closeHead = '';
-      for (let k = i + 1; k < lines.length; k++) {
-        const cm = lines[k].match(/^(.*?)\\\]\s*$/);
-        if (cm && !cm[1].endsWith('\\')) {
-          closeRow = k;
-          closeHead = cm[1];
-          break;
-        }
-      }
-      if (closeRow >= 0) {
-        const tex = [openBracketBlock[1], ...lines.slice(i + 1, closeRow), closeHead].join('\n').trim();
-        if (tex) {
-          flushPara();
-          root.appendChild(renderMathNode(tex, true));
-          i = closeRow + 1;
-          continue;
-        }
-      }
-    }
-    const beginEnvMatch = line.match(
-      /^\s*\\begin\{(equation\*?|align\*?|aligned|alignat\*?|gather\*?|gathered|cases|dcases|rcases|pmatrix|bmatrix|Bmatrix|vmatrix|Vmatrix|matrix|smallmatrix|split|multline\*?|array|subarray|CD)\}(.*)$/,
-    );
-    if (beginEnvMatch) {
-      const envName = beginEnvMatch[1];
-      const escapedEnv = envName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-      const openRe = new RegExp(`\\\\begin\\{${escapedEnv}\\}`, 'g');
-      const closeRe = new RegExp(`\\\\end\\{${escapedEnv}\\}`, 'g');
-      let envDepth = (line.match(openRe) || []).length - (line.match(closeRe) || []).length;
-      let endRow = i;
-      while (envDepth > 0 && endRow + 1 < lines.length) {
-        endRow++;
-        envDepth += (lines[endRow].match(openRe) || []).length;
-        envDepth -= (lines[endRow].match(closeRe) || []).length;
-      }
-      if (envDepth <= 0) {
+    const firstCh = line.trimStart()[0];
+    if (firstCh === '$') {
+      const singleDollarBlock = line.match(/^\s*\$\$(.+?)\$\$\s*$/);
+      if (singleDollarBlock && singleDollarBlock[1].trim() && !singleDollarBlock[1].includes('$$')) {
         flushPara();
-        const tex = lines.slice(i, endRow + 1).join('\n').trim();
-        root.appendChild(renderMathNode(tex, true));
-        i = endRow + 1;
+        root.appendChild(renderMathNode(singleDollarBlock[1].trim(), true));
+        i++;
         continue;
       }
+      const openDollarBlock = line.match(/^\s*\$\$(.*)$/);
+      if (openDollarBlock && !openDollarBlock[1].includes('$$')) {
+        let closeRow = -1;
+        let closeHead = '';
+        for (let k = i + 1; k < lines.length; k++) {
+          const cm = lines[k].match(/^(.*?)(?<!\\)\$\$\s*$/);
+          if (cm) {
+            closeRow = k;
+            closeHead = cm[1];
+            break;
+          }
+        }
+        if (closeRow >= 0) {
+          const tex = [openDollarBlock[1], ...lines.slice(i + 1, closeRow), closeHead].join('\n').trim();
+          if (tex) {
+            flushPara();
+            root.appendChild(renderMathNode(tex, true));
+            i = closeRow + 1;
+            continue;
+          }
+        }
+      }
     }
-    if (opts?.docMode) {
+    if (firstCh === '\\') {
+      const singleBracketBlock = line.match(/^\s*\\\[(.+?)\\\]\s*$/);
+      if (singleBracketBlock && singleBracketBlock[1].trim() && !/^\d{1,3}$/.test(singleBracketBlock[1].trim())) {
+        flushPara();
+        root.appendChild(renderMathNode(singleBracketBlock[1].trim(), true));
+        i++;
+        continue;
+      }
+      const openBracketBlock = line.match(/^\s*\\\[\s*(.*)$/);
+      if (openBracketBlock && !openBracketBlock[1].includes('\\]')) {
+        let closeRow = -1;
+        let closeHead = '';
+        for (let k = i + 1; k < lines.length; k++) {
+          const cm = lines[k].match(/^(.*?)\\\]\s*$/);
+          if (cm && !cm[1].endsWith('\\')) {
+            closeRow = k;
+            closeHead = cm[1];
+            break;
+          }
+        }
+        if (closeRow >= 0) {
+          const tex = [openBracketBlock[1], ...lines.slice(i + 1, closeRow), closeHead].join('\n').trim();
+          if (tex) {
+            flushPara();
+            root.appendChild(renderMathNode(tex, true));
+            i = closeRow + 1;
+            continue;
+          }
+        }
+      }
+      const beginEnvMatch = line.match(
+        /^\s*\\begin\{(equation\*?|align\*?|aligned|alignat\*?|gather\*?|gathered|cases|dcases|rcases|pmatrix|bmatrix|Bmatrix|vmatrix|Vmatrix|matrix|smallmatrix|split|multline\*?|array|subarray|CD)\}(.*)$/,
+      );
+      if (beginEnvMatch) {
+        const envName = beginEnvMatch[1];
+        const escapedEnv = envName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        const openRe = new RegExp(`\\\\begin\\{${escapedEnv}\\}`, 'g');
+        const closeRe = new RegExp(`\\\\end\\{${escapedEnv}\\}`, 'g');
+        let envDepth = (line.match(openRe) || []).length - (line.match(closeRe) || []).length;
+        let endRow = i;
+        while (envDepth > 0 && endRow + 1 < lines.length) {
+          endRow++;
+          envDepth += (lines[endRow].match(openRe) || []).length;
+          envDepth -= (lines[endRow].match(closeRe) || []).length;
+        }
+        if (envDepth <= 0) {
+          flushPara();
+          const tex = lines.slice(i, endRow + 1).join('\n').trim();
+          root.appendChild(renderMathNode(tex, true));
+          i = endRow + 1;
+          continue;
+        }
+      }
+    }
+    if (opts?.docMode && firstCh === '<') {
       const singleAlign = line.match(/^\s*<(p|div)\s+align=["']?(center|right|left)["']?\s*>(.*)<\/\1>\s*$/i);
       if (singleAlign) {
         flushPara();
@@ -827,13 +832,14 @@ export function renderMarkdown(src, opts = null) {
         }
       }
     }
-    if (/^\s*(?:---+|\*\*\*+|___+|<hr\s*\/?>)\s*$/i.test(line)) {
+    if ((firstCh === '-' || firstCh === '*' || firstCh === '_' || firstCh === '<')
+      && /^\s*(?:---+|\*\*\*+|___+|<hr\s*\/?>)\s*$/i.test(line)) {
       flushPara();
       root.appendChild(h('hr', { class: 'md-hr' }));
       i++;
       continue;
     }
-    const hd = line.match(/^\s*(#{1,6})\s+(.*)$/);
+    const hd = firstCh === '#' ? line.match(/^\s*(#{1,6})\s+(.*)$/) : null;
     if (hd) {
       flushPara();
       const lvl = hd[1].length;
@@ -863,7 +869,7 @@ export function renderMarkdown(src, opts = null) {
       root.appendChild(tbl);
       continue;
     }
-    if (/^\s*>\s?/.test(line)) {
+    if (firstCh === '>' && /^\s*>\s?/.test(line)) {
       flushPara();
       const qLines = [];
       while (i < lines.length && /^\s*>\s?/.test(lines[i])) {
@@ -873,7 +879,9 @@ export function renderMarkdown(src, opts = null) {
       root.appendChild(h('blockquote', { class: 'md-quote' }, renderMarkdown(qLines.join('\n'), opts)));
       continue;
     }
-    const listMatch = line.match(/^(\s*)(?:([-*+])|(\d+)\.)\s+(.*)$/);
+    const listMatch = (firstCh === '-' || firstCh === '*' || firstCh === '+' || (firstCh >= '0' && firstCh <= '9'))
+      ? line.match(/^(\s*)(?:([-*+])|(\d+)\.)\s+(.*)$/)
+      : null;
     if (listMatch) {
       flushPara();
       const baseIndent = listMatch[1].length;

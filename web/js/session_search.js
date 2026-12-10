@@ -110,8 +110,11 @@ export function syncSearchModeUi(W) {
   ftBtn.title = L('跨主机搜索全部会话聊天正文（快捷键 ⌘K / Ctrl+K）', 'Full-text search across all hosts (⌘K / Ctrl+K)');
 
   W.sideSearch.placeholder = isFt
-    ? L('搜索所有会话正文… (⌘K · Esc 返回)', 'Search all session transcripts… (Esc to exit)')
-    : L('搜索主机、会话、窗口或目录… (⌘K 全文)', 'Search host, session, or path… (⌘K full-text)');
+    ? L('全文搜索聊天… (Esc 返回)', 'Search transcripts… (Esc)')
+    : L('搜索会话 / 目录… (⌘K)', 'Search sessions… (⌘K)');
+  W.sideSearch.title = isFt
+    ? L('搜索所有会话聊天正文（⌘K / Esc 返回名称过滤）', 'Search all session transcripts (⌘K / Esc to return)')
+    : L('搜索主机、会话、窗口或工作目录（⌘K 切换全文搜索）', 'Search host, session, window, or directory (⌘K full-text)');
 }
 
 export function triggerFullTextSearch(rawQuery, { immediate = false } = {}) {

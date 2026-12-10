@@ -362,7 +362,9 @@ export function patchTelemetryStripEl(el, s) {
 
   if (ttftVal != null) {
     const ttftTipParts = [];
-    const turnCnt = Array.isArray(m?.recent_turns) ? m.recent_turns.length : 0;
+    const turnCnt = (Array.isArray(m?.recent_turns) && m.recent_turns.length)
+      ? m.recent_turns.length
+      : (isFin(m?.recent_turn_count) ? m.recent_turn_count : 0);
     ttftTipParts.push(L(`最近首字延迟：${fmtMs(ttftVal)}`, `Latest TTFT: ${fmtMs(ttftVal)}`));
     if (isFin(m?.avg_ttft_ms) && m.avg_ttft_ms > 0) {
       ttftTipParts.push(L(`平均首字延迟：${fmtMs(m.avg_ttft_ms)}`, `Average TTFT: ${fmtMs(m.avg_ttft_ms)}`));

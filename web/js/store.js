@@ -164,8 +164,10 @@ export const S = {
   es: null,
   reconnectTimer: 0,
   sessions: new Map(),
+  sessionsRev: 0,
   hosts: new Map(),
   pipelines: new Map(),
+  pipelinesRev: 0,
   attention: [],
   models: null,
   modelsByHost: new Map(),
@@ -1323,14 +1325,90 @@ export function notifyTopSig() {
 
 export const connState = () => (S.restarting ? 'restarting' : (S.healthFails >= 2 ? 'down' : S.conn));
 
+const EMPTY_ARR = Object.freeze([]);
+let derivedSessionsCache = null;
+let alertCountCache = null;
+
+export function bumpSessionsRev() {
+  S.sessionsRev = (S.sessionsRev + 1) | 0;
+}
+
+function shallowPlainObjEqual(x, y) {
+  if (x === y) return true;
+  if (!x || !y || typeof x !== 'object' || typeof y !== 'object') return false;
+  if (Array.isArray(x) || Array.isArray(y)) {
+    if (!Array.isArray(x) || !Array.isArray(y) || x.length !== y.length) return false;
+    for (let i = 0; i < x.length; i++) {
+      if (x[i] !== y[i] && JSON.stringify(x[i]) !== JSON.stringify(y[i])) return false;
+    }
+    return true;
+  }
+  const ka = Object.keys(x);
+  const kb = Object.keys(y);
+  if (ka.length !== kb.length) return false;
+  for (let i = 0; i < ka.length; i++) {
+    const k = ka[i];
+    if (x[k] !== y[k]) return false;
+  }
+  return true;
+}
+
+export function sessionRecordEqual(a, b) {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  const ka = Object.keys(a);
+  const kb = Object.keys(b);
+  if (ka.length !== kb.length) return false;
+  for (let i = 0; i < ka.length; i++) {
+    const k = ka[i];
+    const va = a[k];
+    const vb = b[k];
+    if (va === vb) continue;
+    if (k === 'metrics') {
+      if (JSON.stringify(va || null) !== JSON.stringify(vb || null)) return false;
+    } else if (va && vb && typeof va === 'object' && typeof vb === 'object') {
+      if (!shallowPlainObjEqual(va, vb)) return false;
+    } else {
+      return false;
+    }
+  }
+  return true;
+}
+
+function getDerivedSessions() {
+  const rev = S.sessionsRev;
+  const showEnded = Boolean(UI.showEnded);
+  if (derivedSessionsCache && derivedSessionsCache.rev === rev && derivedSessionsCache.showEnded === showEnded) {
+    return derivedSessionsCache;
+  }
+  const roots = [];
+  const subsByParent = new Map();
+  for (const s of S.sessions.values()) {
+    if (s.is_subagent) {
+      const pid = s.parent_session_id;
+      if (pid) {
+        let arr = subsByParent.get(pid);
+        if (!arr) {
+          arr = [];
+          subsByParent.set(pid, arr);
+        }
+        arr.push(s);
+      }
+    } else if (showEnded || s.state !== 'ended') {
+      roots.push(s);
+    }
+  }
+  roots.sort((a, b) => (STATE_PRIO[a.state] ?? 5) - (STATE_PRIO[b.state] ?? 5) || (b.last_event_ms || 0) - (a.last_event_ms || 0));
+  derivedSessionsCache = { rev, showEnded, roots, subsByParent };
+  return derivedSessionsCache;
+}
+
 export function rootSessions() {
-  return [...S.sessions.values()]
-    .filter((s) => !s.is_subagent && (UI.showEnded || s.state !== 'ended'))
-    .sort((a, b) => (STATE_PRIO[a.state] ?? 5) - (STATE_PRIO[b.state] ?? 5) || (b.last_event_ms || 0) - (a.last_event_ms || 0));
+  return getDerivedSessions().roots;
 }
 
 export function subagentsOf(parentId) {
-  return [...S.sessions.values()].filter((s) => s.is_subagent && s.parent_session_id === parentId);
+  return getDerivedSessions().subsByParent.get(parentId) || EMPTY_ARR;
 }
 
 export function currentSession() {
@@ -1393,7 +1471,24 @@ export function inboxItems() {
   return items.sort((a, b) => (prio[a.kind] ?? 9) - (prio[b.kind] ?? 9) || (a.since || 0) - (b.since || 0));
 }
 
-export const alertCount = () => inboxItems().length;
+export function alertCount() {
+  if (
+    alertCountCache
+    && alertCountCache.sessionsRev === S.sessionsRev
+    && alertCountCache.pipelinesRev === S.pipelinesRev
+    && alertCountCache.attnRef === S.attention
+  ) {
+    return alertCountCache.count;
+  }
+  const count = inboxItems().length;
+  alertCountCache = {
+    sessionsRev: S.sessionsRev,
+    pipelinesRev: S.pipelinesRev,
+    attnRef: S.attention,
+    count,
+  };
+  return count;
+}
 
 export function knownProjects(hostId = null) {
   const scopeHost = hostId != null && String(hostId).trim() ? String(hostId).trim() : null;
@@ -1472,37 +1567,109 @@ export function migrateSessionSelection(oldId, newId) {
   }
 }
 
-export function upsertSession(s) {
-  if (!s || !s.session_id) return;
-  const prev = S.sessions.get(s.session_id);
-  if (!s.is_subagent && !s.discovered_only && s.pane && s.state !== 'ended') {
-    for (const [oldId, old] of S.sessions.entries()) {
-      if (oldId !== s.session_id && old.discovered_only && old.pane === s.pane) {
-        S.sessions.delete(oldId);
-        migrateSessionSelection(oldId, s.session_id);
+export function preserveHydratedMetrics(prev, next) {
+  if (!prev?.metrics?.recent_turns?.length || !next?.metrics) return next;
+  if (Array.isArray(next.metrics.recent_turns) && next.metrics.recent_turns.length > 0) return next;
+  const prevUpd = prev.metrics.updated_ms || 0;
+  const nextUpd = next.metrics.updated_ms || 0;
+  const prevCnt = prev.metrics.recent_turn_count || prev.metrics.recent_turns.length;
+  const nextCnt = next.metrics.recent_turn_count || 0;
+  if (prevUpd === nextUpd && prevCnt === nextCnt) {
+    return {
+      ...next,
+      metrics: {
+        ...next.metrics,
+        recent_turns: prev.metrics.recent_turns,
+        recent_turn_count: prevCnt,
+        valid_ttft_turn_count: prev.metrics.valid_ttft_turn_count ?? next.metrics.valid_ttft_turn_count,
+      },
+    };
+  }
+  return next;
+}
+
+let lastSessionCachePruneAt = 0;
+
+/**
+ * Throttled (<= 1x per 30s) cleanup of vanished session entries in transient frontend maps.
+ * Preserves any non-empty user text drafts or active attachments/selection.
+ */
+export function pruneStaleSessionCaches(force = false) {
+  const now = Date.now();
+  if (!force && now - lastSessionCachePruneAt < 30000) return 0;
+  lastSessionCachePruneAt = now;
+  let removed = 0;
+  const keepSid = UI.selSession;
+  for (const sid of S.transcripts.keys()) {
+    if (sid !== keepSid && !S.sessions.has(sid)) {
+      S.transcripts.delete(sid);
+      removed++;
+    }
+  }
+  for (const sid of S.liveTails.keys()) {
+    if (sid !== keepSid && !S.sessions.has(sid)) {
+      S.liveTails.delete(sid);
+      removed++;
+    }
+  }
+  for (const sid of UI.optimisticTurns.keys()) {
+    if (sid !== keepSid && !S.sessions.has(sid)) {
+      UI.optimisticTurns.delete(sid);
+      removed++;
+    }
+  }
+  for (const [sid, atts] of UI.attachments.entries()) {
+    if (sid !== keepSid && !S.sessions.has(sid) && (!Array.isArray(atts) || atts.length === 0)) {
+      UI.attachments.delete(sid);
+      removed++;
+    }
+  }
+  for (const [dk, val] of UI.drafts.entries()) {
+    if (!val && dk.startsWith('ws:msg:')) {
+      const sid = dk.slice(7);
+      if (sid !== keepSid && !S.sessions.has(sid)) {
+        UI.drafts.delete(dk);
+        removed++;
       }
     }
   }
-  if (s.state === 'ended' && (s.discovered_only || !UI.showEnded)) {
-    S.sessions.delete(s.session_id);
-    if (UI.selSession === s.session_id) {
-      const pane = s.pane || prev?.pane;
+  return removed;
+}
+
+export function upsertSession(s) {
+  if (!s || !s.session_id) return;
+  const prev = S.sessions.get(s.session_id);
+  const merged = preserveHydratedMetrics(prev, s);
+  if (!merged.is_subagent && !merged.discovered_only && merged.pane && merged.state !== 'ended') {
+    for (const [oldId, old] of S.sessions.entries()) {
+      if (oldId !== merged.session_id && old.discovered_only && old.pane === merged.pane) {
+        S.sessions.delete(oldId);
+        migrateSessionSelection(oldId, merged.session_id);
+      }
+    }
+  }
+  if (merged.state === 'ended' && (merged.discovered_only || !UI.showEnded)) {
+    S.sessions.delete(merged.session_id);
+    if (UI.selSession === merged.session_id) {
+      const pane = merged.pane || prev?.pane;
       const repl = pane ? [...S.sessions.values()].find((x) => !x.is_subagent && x.state !== 'ended' && x.pane === pane) : null;
       if (repl) {
-        migrateSessionSelection(s.session_id, repl.session_id);
+        migrateSessionSelection(merged.session_id, repl.session_id);
         APP.loadSessionOutput(repl, { silent: false });
       } else {
         UI.selSession = null;
       }
     }
+    bumpSessionsRev();
     return;
   }
-  S.sessions.set(s.session_id, s);
-  if (UI.selSession === s.session_id && s.state === 'ended' && !UI.showEnded) {
-    const pane = s.pane || prev?.pane;
-    const repl = pane ? [...S.sessions.values()].find((x) => !x.is_subagent && x.state !== 'ended' && x.session_id !== s.session_id && x.pane === pane) : null;
+  S.sessions.set(merged.session_id, (prev && sessionRecordEqual(prev, merged)) ? prev : merged);
+  bumpSessionsRev();
+  if (UI.selSession === merged.session_id && merged.state === 'ended' && !UI.showEnded) {
+    const pane = merged.pane || prev?.pane;
+    const repl = pane ? [...S.sessions.values()].find((x) => !x.is_subagent && x.state !== 'ended' && x.session_id !== merged.session_id && x.pane === pane) : null;
     if (repl) {
-      migrateSessionSelection(s.session_id, repl.session_id);
+      migrateSessionSelection(merged.session_id, repl.session_id);
       APP.loadSessionOutput(repl, { silent: false });
     } else {
       UI.selSession = null;
@@ -1510,8 +1677,46 @@ export function upsertSession(s) {
   }
 }
 
+export function hydrateSessions(list) {
+  const arr = Array.isArray(list) ? list : [];
+  const livePaneOwner = new Map();
+  for (let i = 0; i < arr.length; i++) {
+    const s = arr[i];
+    if (s && s.session_id && !s.is_subagent && !s.discovered_only && s.pane && s.state !== 'ended') {
+      livePaneOwner.set(s.pane, s.session_id);
+    }
+  }
+  const next = new Map();
+  for (let i = 0; i < arr.length; i++) {
+    const s = arr[i];
+    if (!s || !s.session_id) continue;
+    const owner = (s.discovered_only && s.pane) ? livePaneOwner.get(s.pane) : null;
+    if (owner && owner !== s.session_id) {
+      if (UI.selSession === s.session_id) migrateSessionSelection(s.session_id, owner);
+      continue;
+    }
+    if (s.state === 'ended' && (s.discovered_only || !UI.showEnded)) continue;
+    const old = S.sessions.get(s.session_id);
+    const merged = preserveHydratedMetrics(old, s);
+    next.set(merged.session_id, (old && sessionRecordEqual(old, merged)) ? old : merged);
+  }
+  const prevSel = UI.selSession;
+  if (prevSel && !next.has(prevSel)) {
+    const oldRec = S.sessions.get(prevSel);
+    const owner = oldRec?.pane ? livePaneOwner.get(oldRec.pane) : null;
+    if (owner && next.has(owner)) migrateSessionSelection(prevSel, owner);
+    else UI.selSession = null;
+  }
+  S.sessions = next;
+  bumpSessionsRev();
+  pruneStaleSessionCaches();
+}
+
 export function upsertPipeline(p) {
-  if (p && p.id) S.pipelines.set(p.id, p);
+  if (p && p.id) {
+    S.pipelines.set(p.id, p);
+    S.pipelinesRev = (S.pipelinesRev + 1) | 0;
+  }
   return p;
 }
 

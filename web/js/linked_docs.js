@@ -5,6 +5,7 @@ import { S, pvKeyOf } from './store.js';
 
 const SVG_NS = 'http://www.w3.org/2000/svg';
 const MAX_LINKED_DOCS = 20;
+const msgDocsCache = new WeakMap();
 const FEISHU_BLOCKED_HOSTS = new Set(['accounts', 'open', 'passport', 'login', 'applink', 'sf3-cn', 'lf3-cn']);
 const YUQUE_BLOCKED_HOSTS = new Set(['accounts', 'passport', 'cdn', 'open']);
 const NOTION_SKIP_PREFIXES = new Set([
@@ -556,9 +557,12 @@ export function collectSessionLinkedDocs(session) {
   if (hit && hit.key === cacheKey) return hit.val;
 
   const map = new Map();
-  const mergeDoc = (doc, strength = 2) => {
+  const mergeDoc = (doc, strength = 2, turnIdxOverride = null) => {
     if (!doc?.url || !doc?.token) return;
     const k = docDedupKey(doc);
+    const docTurnIdx = turnIdxOverride !== null
+      ? turnIdxOverride
+      : (Number.isFinite(doc.last_turn_idx) ? doc.last_turn_idx : 0);
     const prev = map.get(k);
     if (!prev) {
       map.set(k, {
@@ -568,14 +572,14 @@ export function collectSessionLinkedDocs(session) {
         kind: doc.kind || 'doc',
         token: doc.token,
         title: doc.title || null,
-        last_turn_idx: Number.isFinite(doc.last_turn_idx) ? doc.last_turn_idx : 0,
+        last_turn_idx: docTurnIdx,
         mention_count: Number.isFinite(doc.mention_count) ? doc.mention_count : 1,
         resolvable: Boolean(doc.resolvable),
         _strength: doc.title ? strength : 0,
       });
       return;
     }
-    prev.last_turn_idx = Math.max(prev.last_turn_idx, Number.isFinite(doc.last_turn_idx) ? doc.last_turn_idx : 0);
+    prev.last_turn_idx = Math.max(prev.last_turn_idx, docTurnIdx);
     prev.mention_count += Number.isFinite(doc.mention_count) ? doc.mention_count : 1;
     if (doc.resolvable) prev.resolvable = true;
     if (!prev.provider_label && doc.provider_label) prev.provider_label = doc.provider_label;
@@ -592,13 +596,19 @@ export function collectSessionLinkedDocs(session) {
   // (never double-counting mentions or overriding server exclusions); on older Peers, scan loaded messages.
   if (Array.isArray(tr?.messages)) {
     const startSeq = Number.isFinite(tr.startSeq) ? tr.startSeq : 0;
+    const lang = getLang();
     for (let i = 0; i < tr.messages.length; i++) {
       const m = tr.messages[i];
       const tIdx = startSeq + i;
       if (hasServerDocs && tIdx < baseLen) continue;
       if (m?.role === 'system' || m?.kind === 'plan') continue;
       if (m?.text) {
-        for (const d of extractLinkedDocsFromText(m.text, tIdx)) mergeDoc(d, d.strength);
+        let cached = msgDocsCache.get(m);
+        if (!cached || cached.text !== m.text || cached.lang !== lang) {
+          cached = { text: m.text, lang, docs: extractLinkedDocsFromText(m.text, 0) };
+          msgDocsCache.set(m, cached);
+        }
+        for (const d of cached.docs) mergeDoc(d, d.strength, tIdx);
       }
     }
   }

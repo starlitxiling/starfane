@@ -158,6 +158,14 @@ export function maybeAutoProbeSessionPorts(s) {
   if (!s || !s.session_id || s.state === 'ended' || s.state === 'suspended') return;
   if (typeof document !== 'undefined' && document.visibilityState !== 'visible') return;
   const sid = s.session_id;
+  if (!openPortsSid) {
+    if (UI.focusMode) return;
+    if (typeof document !== 'undefined') {
+      const escapedSid = typeof CSS !== 'undefined' && typeof CSS.escape === 'function' ? CSS.escape(sid) : sid;
+      const btn = document.querySelector(`.ws-ports-btn[data-sid="${escapedSid}"]`);
+      if (btn && btn.offsetParent === null) return;
+    }
+  }
   const entry = portsStateMap.get(sid);
   const now = Date.now();
   if (entry && (entry.loading || (now - entry.ts) < AUTO_PROBE_INTERVAL_MS)) return;

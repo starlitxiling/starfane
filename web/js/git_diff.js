@@ -13,6 +13,7 @@ const sessionComments = new Map();
 
 let dialogEl = null;
 let keyListenerBound = false;
+let dialogView = null;
 
 const modalState = {
   open: false,
@@ -162,12 +163,18 @@ function ensureDialogMounted() {
   dialogEl.addEventListener('cancel', (e) => {
     if (modalState.editingKey) {
       e.preventDefault();
+      const prevKey = modalState.editingKey;
       modalState.editingKey = null;
       modalState.draftText = '';
-      renderGitDiffDialog();
+      patchGitDiffCommentUI([prevKey]);
       return;
     }
+    if (dialogView?.scrollRaf) {
+      cancelAnimationFrame(dialogView.scrollRaf);
+      dialogView.scrollRaf = 0;
+    }
     modalState.open = false;
+    dialogView = null;
   });
   document.body.appendChild(dialogEl);
 
@@ -186,6 +193,11 @@ export function closeGitDiffModal() {
   modalState.open = false;
   modalState.editingKey = null;
   modalState.draftText = '';
+  if (dialogView?.scrollRaf) {
+    cancelAnimationFrame(dialogView.scrollRaf);
+    dialogView.scrollRaf = 0;
+  }
+  dialogView = null;
   if (dialogEl) {
     if (typeof dialogEl.close === 'function' && dialogEl.open) {
       try {
@@ -269,17 +281,285 @@ export function openGitDiffModal(sessionId) {
   fetchGitDiff(sid, { preserveSelection: sameSession });
 }
 
+function buildGitDiffFooter(sid, d, commentsMap) {
+  const commentCount = commentsMap.size;
+  return h('div', { class: `gdiff-foot${commentCount > 0 ? ' has-cmts' : ''}` },
+    h('div', { class: 'gdiff-foot-info' },
+      commentCount > 0
+        ? [
+          span('tag gdiff-foot-badge tabular', L(`已选 ${commentCount} 条批注`, `${commentCount} comment${commentCount > 1 ? 's' : ''} staged`)),
+          btn(L('清空批注', 'Clear all'), {
+            cls: 'ghost xs danger',
+            disabled: modalState.sending,
+            onclick: () => {
+              const keys = [...commentsMap.keys()];
+              if (modalState.editingKey) keys.push(modalState.editingKey);
+              commentsMap.clear();
+              modalState.editingKey = null;
+              modalState.draftText = '';
+              patchGitDiffCommentUI(keys);
+            },
+          }),
+        ]
+        : (d?.is_git_repo && Array.isArray(d.files) && d.files.length > 0
+          ? span('muted gdiff-foot-hint', L('点击任意代码行右侧「+ 批注」或行号可添加多文件行级审查意见并一键回传给 Agent', 'Click "+ Note" or a line number to attach inline review comments and send them back to the session'))
+          : span('muted gdiff-foot-hint', L('当前无未提交代码差异可供批注', 'No uncommitted diff lines to annotate')))),
+    h('div', { class: 'gdiff-foot-acts' },
+      commentCount > 0 ? btn(L('填入输入框', 'Insert into Composer'), {
+        cls: 'sm',
+        disabled: modalState.sending,
+        onclick: () => handleInsertIntoComposer(),
+      }) : null,
+      commentCount > 0 ? btn(
+        modalState.sending
+          ? L('发送中…', 'Sending…')
+          : L('一键发送批注给当前会话', 'Send Review to Session'),
+        {
+          cls: 'primary sm',
+          disabled: modalState.sending,
+          onclick: () => handleSendAllComments(),
+        },
+      ) : btn(L('关闭', 'Close'), {
+        cls: 'sm',
+        onclick: () => closeGitDiffModal(),
+      })),
+  );
+}
+
+const DIFF_WINDOW_THRESHOLD_LINES = 400;
+const DIFF_CHUNK_ROWS = 48;
+const DIFF_HUNK_HDR_HEIGHT = 28;
+const DIFF_MOUNT_OVERSCAN_PX = 1600;
+const DIFF_UNMOUNT_OVERSCAN_PX = 2600;
+
+function chunkHasPinnedComments(chunk, commentsMap) {
+  for (let i = 0; i < chunk.items.length; i++) {
+    const cKey = chunk.items[i].cKey;
+    if (cKey && (commentsMap.has(cKey) || modalState.editingKey === cKey)) return true;
+  }
+  return false;
+}
+
+function createDiffSlotElement(cKey, fileObj, lineObj, existingCmt, isEditing) {
+  const slotEl = document.createElement('div');
+  slotEl.className = 'gdiff-cmt-slot';
+  slotEl.dataset.cmtKey = cKey;
+  if (isEditing) {
+    slotEl.appendChild(renderInlineCommentEditor(fileObj, lineObj, existingCmt));
+  } else if (existingCmt) {
+    slotEl.appendChild(renderSavedCommentCard(existingCmt, fileObj, lineObj));
+  }
+  return slotEl;
+}
+
+function mountDiffChunk(chunk, commentsMap, viewRefs) {
+  if (chunk.mounted) return;
+  const frag = document.createDocumentFragment();
+  const items = chunk.items;
+  const noteText = L('✎ 已批注', '✎ Note');
+  const addText = L('+ 批注', '+ Note');
+  const noteTitle = L('编辑此行批注', 'Edit comment on this line');
+  const addTitle = L('在此行添加批注', 'Add review comment on this line');
+
+  for (let i = 0; i < items.length; i++) {
+    const it = items[i];
+    if (it.t === 'h') {
+      const hdrEl = document.createElement('div');
+      hdrEl.className = 'gdiff-hunk-hdr mono';
+      hdrEl.textContent = it.header;
+      frag.appendChild(hdrEl);
+      continue;
+    }
+
+    const ln = it.lineObj;
+    const cKey = it.cKey;
+    const existingCmt = cKey ? commentsMap.get(cKey) : null;
+    const isEditing = Boolean(cKey && modalState.editingKey === cKey);
+
+    const lineEl = document.createElement('div');
+    lineEl.className = `gdiff-line is-${ln.kind}${existingCmt ? ' has-cmt' : ''}`;
+    if (cKey) lineEl.dataset.cmtKey = cKey;
+
+    const oldSpan = document.createElement('span');
+    oldSpan.className = 'gdiff-ln gdiff-ln-old tabular';
+    if (it.oldText) oldSpan.textContent = it.oldText;
+
+    const newSpan = document.createElement('span');
+    newSpan.className = 'gdiff-ln gdiff-ln-new tabular';
+    if (it.newText) newSpan.textContent = it.newText;
+
+    const pfxSpan = document.createElement('span');
+    pfxSpan.className = 'gdiff-prefix';
+    pfxSpan.textContent = it.prefix;
+
+    const codeSpan = document.createElement('span');
+    codeSpan.className = 'gdiff-code';
+    codeSpan.textContent = it.contentText;
+
+    lineEl.append(oldSpan, newSpan, pfxSpan, codeSpan);
+
+    let addBtn = null;
+    if (cKey) {
+      addBtn = document.createElement('button');
+      addBtn.type = 'button';
+      addBtn.className = `gdiff-line-cmt-btn${existingCmt ? ' has-cmt' : ''}`;
+      addBtn.title = existingCmt ? noteTitle : addTitle;
+      addBtn.setAttribute('aria-label', L(`批注 ${it.fileObj.path}:${it.lineNo}`, `Comment on ${it.fileObj.path}:${it.lineNo}`));
+      addBtn.textContent = existingCmt ? noteText : addText;
+      lineEl.appendChild(addBtn);
+    }
+
+    frag.appendChild(lineEl);
+
+    if (cKey) {
+      let slotEl = null;
+      if (isEditing || existingCmt) {
+        slotEl = createDiffSlotElement(cKey, it.fileObj, ln, existingCmt, isEditing);
+        frag.appendChild(slotEl);
+      }
+      viewRefs.mountedLines.set(cKey, {
+        fileObj: it.fileObj,
+        lineObj: ln,
+        lineEl,
+        addBtn,
+        slotEl,
+      });
+    }
+  }
+
+  chunk.box.replaceChildren(frag);
+  chunk.box.style.minHeight = '';
+  chunk.mounted = true;
+}
+
+function unmountDiffChunk(chunk, commentsMap, viewRefs, measuredHeight = 0) {
+  if (!chunk.mounted || chunkHasPinnedComments(chunk, commentsMap)) return;
+  const h = measuredHeight > 0 ? measuredHeight : chunk.box.offsetHeight;
+  if (h > 0) chunk.estH = h;
+  const items = chunk.items;
+  for (let i = 0; i < items.length; i++) {
+    const cKey = items[i].cKey;
+    if (cKey) viewRefs.mountedLines.delete(cKey);
+  }
+  chunk.box.style.minHeight = `${chunk.estH}px`;
+  chunk.box.replaceChildren();
+  chunk.mounted = false;
+}
+
+function syncVisibleDiffChunks(viewRefs) {
+  if (!viewRefs?.streamEl?.isConnected || !viewRefs.useWindowing) return;
+  const sRect = viewRefs.streamEl.getBoundingClientRect();
+  if (sRect.height <= 0) return;
+  const mountTop = sRect.top - DIFF_MOUNT_OVERSCAN_PX;
+  const mountBot = sRect.bottom + DIFF_MOUNT_OVERSCAN_PX;
+  const unmountTop = sRect.top - DIFF_UNMOUNT_OVERSCAN_PX;
+  const unmountBot = sRect.bottom + DIFF_UNMOUNT_OVERSCAN_PX;
+  const commentsMap = getCommentsMap(modalState.sessionId);
+  const chunks = viewRefs.chunks;
+  const toMount = [];
+  const toUnmount = [];
+
+  for (let i = 0; i < chunks.length; i++) {
+    const chunk = chunks[i];
+    const r = chunk.box.getBoundingClientRect();
+    if (!chunk.mounted) {
+      if ((r.bottom >= mountTop && r.top <= mountBot) || chunkHasPinnedComments(chunk, commentsMap)) {
+        toMount.push(chunk);
+      }
+    } else if (r.bottom < unmountTop || r.top > unmountBot) {
+      toUnmount.push({ chunk, height: Math.round(r.height) });
+    }
+  }
+
+  for (let i = 0; i < toUnmount.length; i++) {
+    unmountDiffChunk(toUnmount[i].chunk, commentsMap, viewRefs, toUnmount[i].height);
+  }
+  for (let i = 0; i < toMount.length; i++) {
+    mountDiffChunk(toMount[i], commentsMap, viewRefs);
+  }
+}
+
+function patchGitDiffCommentUI(affectedKeys = []) {
+  if (!dialogEl || !modalState.open || !dialogView?.streamEl?.isConnected) {
+    renderGitDiffDialog();
+    return;
+  }
+  const sid = modalState.sessionId;
+  const commentsMap = getCommentsMap(sid);
+  const uniqueKeys = [...new Set(affectedKeys.filter(Boolean))];
+  const affectedFiles = new Set();
+
+  for (let i = 0; i < uniqueKeys.length; i++) {
+    const cKey = uniqueKeys[i];
+    const meta = dialogView.lineMeta.get(cKey);
+    if (!meta) continue;
+    affectedFiles.add(meta.fileObj.path);
+    if (meta.chunk && !meta.chunk.mounted) {
+      mountDiffChunk(meta.chunk, commentsMap, dialogView);
+    }
+    const lv = dialogView.mountedLines.get(cKey);
+    if (!lv) continue;
+    const existingCmt = commentsMap.get(cKey) || null;
+    const isEditing = modalState.editingKey === cKey;
+    lv.lineEl.classList.toggle('has-cmt', Boolean(existingCmt));
+    if (lv.addBtn) {
+      lv.addBtn.classList.toggle('has-cmt', Boolean(existingCmt));
+      lv.addBtn.textContent = existingCmt ? L('✎ 已批注', '✎ Note') : L('+ 批注', '+ Note');
+      lv.addBtn.title = existingCmt ? L('编辑此行批注', 'Edit comment on this line') : L('在此行添加批注', 'Add review comment on this line');
+    }
+    if (isEditing || existingCmt) {
+      if (!lv.slotEl || !lv.slotEl.isConnected) {
+        lv.slotEl = createDiffSlotElement(cKey, lv.fileObj, lv.lineObj, existingCmt, isEditing);
+        lv.lineEl.after(lv.slotEl);
+      } else if (isEditing) {
+        lv.slotEl.replaceChildren(renderInlineCommentEditor(lv.fileObj, lv.lineObj, existingCmt));
+      } else {
+        lv.slotEl.replaceChildren(renderSavedCommentCard(existingCmt, lv.fileObj, lv.lineObj));
+      }
+    } else if (lv.slotEl) {
+      lv.slotEl.remove();
+      lv.slotEl = null;
+    }
+  }
+
+  for (const filePath of affectedFiles) {
+    let fCount = 0;
+    for (const c of commentsMap.values()) {
+      if (c.file === filePath) fCount++;
+    }
+    const cardRef = dialogView.fileCards.get(filePath);
+    if (cardRef?.cmtBadgeEl) {
+      cardRef.cmtBadgeEl.classList.toggle('ws-hidden', fCount === 0);
+      if (fCount > 0) {
+        cardRef.cmtBadgeEl.textContent = L(`${fCount} 批注`, `${fCount} note${fCount > 1 ? 's' : ''}`);
+      }
+    }
+    const navRef = dialogView.navItems.get(filePath);
+    if (navRef?.dotEl) {
+      navRef.dotEl.classList.toggle('ws-hidden', fCount === 0);
+      if (fCount > 0) navRef.dotEl.textContent = String(fCount);
+    }
+  }
+
+  if (dialogView.footerSlot) {
+    dialogView.footerSlot.replaceChildren(buildGitDiffFooter(sid, modalState.data, commentsMap));
+  }
+  syncHeaderDiffBadge();
+}
+
 function startEditingComment(fileObj, lineObj) {
   const side = lineObj.kind === 'del' ? 'old' : 'new';
   const line = side === 'old' ? lineObj.old_lineno : lineObj.new_lineno;
   if (!line) return;
   const key = makeCommentKey(fileObj.path, side, line);
   const existing = getCommentsMap(modalState.sessionId).get(key);
+  const prevKey = modalState.editingKey;
   modalState.editingKey = key;
   modalState.draftText = existing ? existing.comment : '';
-  renderGitDiffDialog();
+  patchGitDiffCommentUI([prevKey, key]);
   requestAnimationFrame(() => {
-    const ta = dialogEl?.querySelector('.gdiff-cmt-ta');
+    const ta = dialogView?.mountedLines.get(key)?.slotEl?.querySelector('.gdiff-cmt-ta')
+      || dialogEl?.querySelector('.gdiff-cmt-ta');
     if (ta) {
       ta.focus();
       ta.setSelectionRange(ta.value.length, ta.value.length);
@@ -298,6 +578,7 @@ function saveInlineComment(fileObj, lineObj) {
   const line = side === 'old' ? lineObj.old_lineno : lineObj.new_lineno;
   const key = makeCommentKey(fileObj.path, side, line);
   const map = getCommentsMap(sid);
+  const prevKey = modalState.editingKey;
   map.set(key, {
     key,
     file: fileObj.path,
@@ -310,8 +591,7 @@ function saveInlineComment(fileObj, lineObj) {
   });
   modalState.editingKey = null;
   modalState.draftText = '';
-  syncHeaderDiffBadge();
-  renderGitDiffDialog();
+  patchGitDiffCommentUI([prevKey, key]);
 }
 
 function removeInlineComment(key) {
@@ -321,8 +601,7 @@ function removeInlineComment(key) {
     modalState.editingKey = null;
     modalState.draftText = '';
   }
-  syncHeaderDiffBadge();
-  renderGitDiffDialog();
+  patchGitDiffCommentUI([key]);
 }
 
 async function handleSendAllComments() {
@@ -396,9 +675,10 @@ function renderInlineCommentEditor(fileObj, lineObj, existing) {
       } else if (e.key === 'Escape') {
         e.preventDefault();
         e.stopPropagation();
+        const prevKey = modalState.editingKey;
         modalState.editingKey = null;
         modalState.draftText = '';
-        renderGitDiffDialog();
+        patchGitDiffCommentUI([prevKey]);
       }
     },
   });
@@ -415,9 +695,10 @@ function renderInlineCommentEditor(fileObj, lineObj, existing) {
       btn(L('取消', 'Cancel'), {
         cls: 'ghost xs',
         onclick: () => {
+          const prevKey = modalState.editingKey;
           modalState.editingKey = null;
           modalState.draftText = '';
-          renderGitDiffDialog();
+          patchGitDiffCommentUI([prevKey]);
         },
       }),
       btn(existing ? L('更新批注', 'Update') : L('添加批注', 'Add comment'), {
@@ -449,24 +730,31 @@ function renderSavedCommentCard(cmt, fileObj, lineObj) {
   );
 }
 
-function renderDiffFileCard(fileObj, commentsMap) {
+function buildDiffFileCard(fileObj, commentsMap, viewRefs, lineH) {
   const meta = statusBadgeMeta(fileObj.status);
-  const fileCommentCount = [...commentsMap.values()].filter((c) => c.file === fileObj.path).length;
+  let fileCommentCount = 0;
+  for (const c of commentsMap.values()) {
+    if (c.file === fileObj.path) fileCommentCount++;
+  }
   const copyPathBtn = h('button', {
     type: 'button',
     class: 'btn ghost xs gdiff-copy-path',
+    'data-path': fileObj.path,
     title: L('复制相对路径', 'Copy relative path'),
-    onclick: (e) => copyText(fileObj.path, e.currentTarget),
   }, L('复制路径', 'Copy path'));
+
+  const cmtBadgeEl = span(
+    `tag gdiff-file-cmt-cnt${fileCommentCount > 0 ? '' : ' ws-hidden'}`,
+    fileCommentCount > 0 ? L(`${fileCommentCount} 批注`, `${fileCommentCount} note${fileCommentCount > 1 ? 's' : ''}`) : '',
+  );
+  viewRefs.fileCards.set(fileObj.path, { cmtBadgeEl });
 
   const header = h('div', { class: 'gdiff-file-head' },
     h('div', { class: 'gdiff-file-title-row' },
       span(`gdiff-status-badge ${meta.cls}`, meta.code),
       h('span', { class: 'gdiff-file-path mono', title: fileObj.path },
         fileObj.old_path ? `${fileObj.old_path} → ${fileObj.path}` : fileObj.path),
-      fileCommentCount > 0
-        ? span('tag gdiff-file-cmt-cnt', L(`${fileCommentCount} 批注`, `${fileCommentCount} note${fileCommentCount > 1 ? 's' : ''}`))
-        : null),
+      cmtBadgeEl),
     h('div', { class: 'gdiff-file-stats' },
       fileObj.insertions > 0 ? span('gdiff-stat-add tabular', `+${fileObj.insertions}`) : null,
       fileObj.deletions > 0 ? span('gdiff-stat-del tabular', `-${fileObj.deletions}`) : null,
@@ -474,6 +762,7 @@ function renderDiffFileCard(fileObj, commentsMap) {
   );
 
   let body;
+  let truncNote = null;
   if (fileObj.binary) {
     body = h('div', { class: 'gdiff-file-note muted' },
       L('二进制文件改动（不支持行内文本对比）', 'Binary file changed (text diff unavailable)'));
@@ -483,64 +772,128 @@ function renderDiffFileCard(fileObj, commentsMap) {
         ? L('未跟踪文件超出总预览体积上限，已省略正文', 'Untracked file omitted due to preview size cap')
         : L('仅文件状态/重命名变更（无正文行差异）', 'Metadata or rename change only (no line changes)'));
   } else {
-    const rows = [];
+    const flat = [];
     for (const hunk of fileObj.hunks) {
-      rows.push(h('div', { class: 'gdiff-hunk-hdr mono' }, hunk.header));
+      flat.push({ t: 'h', header: hunk.header });
       for (const ln of (hunk.lines || [])) {
         const side = ln.kind === 'del' ? 'old' : 'new';
         const lineNo = side === 'old' ? ln.old_lineno : ln.new_lineno;
         const cKey = lineNo ? makeCommentKey(fileObj.path, side, lineNo) : '';
-        const existingCmt = cKey ? commentsMap.get(cKey) : null;
-        const isEditing = Boolean(cKey && modalState.editingKey === cKey);
-        const prefix = ln.kind === 'add' ? '+' : (ln.kind === 'del' ? '-' : ' ');
-
-        const addBtn = lineNo ? h('button', {
-          type: 'button',
-          class: `gdiff-line-cmt-btn${existingCmt ? ' has-cmt' : ''}`,
-          title: existingCmt ? L('编辑此行批注', 'Edit comment on this line') : L('在此行添加批注', 'Add review comment on this line'),
-          'aria-label': L(`批注 ${fileObj.path}:${lineNo}`, `Comment on ${fileObj.path}:${lineNo}`),
-          onclick: () => startEditingComment(fileObj, ln),
-        }, existingCmt ? L('✎ 已批注', '✎ Note') : L('+ 批注', '+ Note')) : null;
-
-        rows.push(
-          h('div', {
-            class: `gdiff-line is-${ln.kind}${existingCmt ? ' has-cmt' : ''}${modalState.wrapLines ? ' is-wrap' : ''}`,
-          },
-          h('span', {
-            class: 'gdiff-ln gdiff-ln-old tabular',
-            onclick: lineNo ? () => startEditingComment(fileObj, ln) : null,
-          }, ln.old_lineno != null ? String(ln.old_lineno) : ''),
-          h('span', {
-            class: 'gdiff-ln gdiff-ln-new tabular',
-            onclick: lineNo ? () => startEditingComment(fileObj, ln) : null,
-          }, ln.new_lineno != null ? String(ln.new_lineno) : ''),
-          h('span', { class: 'gdiff-prefix' }, prefix),
-          h('span', { class: 'gdiff-code' }, ln.content || ' '),
-          addBtn),
-        );
-
-        if (isEditing) {
-          rows.push(renderInlineCommentEditor(fileObj, ln, existingCmt));
-        } else if (existingCmt) {
-          rows.push(renderSavedCommentCard(existingCmt, fileObj, ln));
-        }
+        const item = {
+          t: 'l',
+          fileObj,
+          lineObj: ln,
+          lineNo,
+          cKey,
+          prefix: ln.kind === 'add' ? '+' : (ln.kind === 'del' ? '-' : ' '),
+          oldText: ln.old_lineno != null ? String(ln.old_lineno) : '',
+          newText: ln.new_lineno != null ? String(ln.new_lineno) : '',
+          contentText: ln.content || ' ',
+        };
+        flat.push(item);
       }
     }
-    if (fileObj.truncated) {
-      rows.push(h('div', { class: 'gdiff-file-note warn' },
-        L('该文件差异较长，已截断显示前部内容', 'File diff truncated to keep viewer responsive')));
+
+    const inner = document.createElement('div');
+    inner.className = 'gdiff-hunks-inner';
+    for (let i = 0; i < flat.length; i += DIFF_CHUNK_ROWS) {
+      const slice = flat.slice(i, i + DIFF_CHUNK_ROWS);
+      let baseEstH = 0;
+      for (let j = 0; j < slice.length; j++) {
+        baseEstH += slice[j].t === 'h' ? DIFF_HUNK_HDR_HEIGHT : lineH;
+      }
+      const box = document.createElement('div');
+      box.className = 'gdiff-chunk-box';
+      if (viewRefs.useWindowing) box.style.minHeight = `${baseEstH}px`;
+      const chunk = { box, items: slice, baseEstH, estH: baseEstH, mounted: false };
+      for (let j = 0; j < slice.length; j++) {
+        const it = slice[j];
+        if (it.cKey) {
+          viewRefs.lineMeta.set(it.cKey, { fileObj, lineObj: it.lineObj, chunk });
+        }
+      }
+      if (!viewRefs.useWindowing) {
+        mountDiffChunk(chunk, commentsMap, viewRefs);
+      }
+      inner.appendChild(box);
+      viewRefs.chunks.push(chunk);
     }
-    body = h('div', { class: 'gdiff-hunks' }, rows);
+
+    const hunksWrap = document.createElement('div');
+    hunksWrap.className = 'gdiff-hunks';
+    hunksWrap.appendChild(inner);
+    body = hunksWrap;
+
+    if (fileObj.truncated) {
+      truncNote = h('div', { class: 'gdiff-file-note warn' },
+        L('该文件差异较长，已截断显示前部内容', 'File diff truncated to keep viewer responsive'));
+    }
   }
 
   return h('section', {
     class: 'gdiff-file-card',
     'data-file-path': fileObj.path,
-  }, header, body);
+  }, header, body, truncNote);
+}
+
+function populateDiffStream(streamEl, visibleFiles, commentsMap, viewRefs) {
+  if (viewRefs.scrollRaf) {
+    cancelAnimationFrame(viewRefs.scrollRaf);
+    viewRefs.scrollRaf = 0;
+  }
+  viewRefs.chunks = [];
+  viewRefs.mountedLines.clear();
+  viewRefs.lineMeta.clear();
+  viewRefs.fileCards.clear();
+
+  let totalLines = 0;
+  for (let i = 0; i < visibleFiles.length; i++) {
+    const hunks = visibleFiles[i]?.hunks || [];
+    for (let j = 0; j < hunks.length; j++) {
+      totalLines += (hunks[j]?.lines || []).length;
+    }
+  }
+  viewRefs.useWindowing = totalLines > DIFF_WINDOW_THRESHOLD_LINES;
+
+  const isMob = typeof window !== 'undefined' && window.innerWidth <= 768;
+  const lineH = isMob ? 20 : 21;
+  const frag = document.createDocumentFragment();
+  for (let i = 0; i < visibleFiles.length; i++) {
+    frag.appendChild(buildDiffFileCard(visibleFiles[i], commentsMap, viewRefs, lineH));
+  }
+  streamEl.replaceChildren(frag);
+  if (viewRefs.useWindowing) {
+    syncVisibleDiffChunks(viewRefs);
+  }
+}
+
+function selectGitDiffFile(nextPath) {
+  const pathStr = nextPath || '';
+  if (!dialogView?.streamEl?.isConnected || !Array.isArray(modalState.data?.files)) {
+    modalState.selectedFile = pathStr;
+    renderGitDiffDialog();
+    return;
+  }
+  modalState.selectedFile = pathStr;
+  if (dialogView.allNavBtn) {
+    dialogView.allNavBtn.classList.toggle('is-active', !pathStr);
+  }
+  for (const [fPath, navRef] of dialogView.navItems.entries()) {
+    navRef.btnEl?.classList.toggle('is-active', pathStr === fPath);
+  }
+  const files = modalState.data.files;
+  const visibleFiles = pathStr ? files.filter((f) => f.path === pathStr) : files;
+  const commentsMap = getCommentsMap(modalState.sessionId);
+  dialogView.streamEl.scrollTop = 0;
+  populateDiffStream(dialogView.streamEl, visibleFiles, commentsMap, dialogView);
 }
 
 function renderGitDiffDialog() {
   if (!dialogEl || !modalState.open) return;
+  if (dialogView?.scrollRaf) {
+    cancelAnimationFrame(dialogView.scrollRaf);
+    dialogView.scrollRaf = 0;
+  }
   const sid = modalState.sessionId;
   const s = S.sessions.get(sid);
   const hid = s ? hostOf(s) : 'local';
@@ -548,7 +901,19 @@ function renderGitDiffDialog() {
   const sessTitle = s ? sessionLabel(s) : sid;
   const d = modalState.data;
   const commentsMap = getCommentsMap(sid);
-  const commentCount = commentsMap.size;
+  const viewRefs = {
+    streamEl: null,
+    footerSlot: null,
+    wrapBtn: null,
+    allNavBtn: null,
+    useWindowing: false,
+    scrollRaf: 0,
+    chunks: [],
+    mountedLines: new Map(),
+    lineMeta: new Map(),
+    fileCards: new Map(),
+    navItems: new Map(),
+  };
 
   const ctxSelect = h('select', {
     class: 'inp sm gdiff-ctx-sel',
@@ -564,9 +929,26 @@ function renderGitDiffDialog() {
     cls: modalState.wrapLines ? 'primary sm' : 'sm',
     onclick: () => {
       modalState.wrapLines = !modalState.wrapLines;
-      renderGitDiffDialog();
+      if (dialogView?.streamEl?.isConnected) {
+        dialogView.streamEl.classList.toggle('is-wrap', modalState.wrapLines);
+        wrapBtn.classList.toggle('primary', modalState.wrapLines);
+        wrapBtn.textContent = modalState.wrapLines ? L('自动换行：开', 'Wrap: On') : L('自动换行', 'Wrap');
+        if (!modalState.wrapLines && dialogView.chunks) {
+          for (let i = 0; i < dialogView.chunks.length; i++) {
+            const ch = dialogView.chunks[i];
+            if (!ch.mounted) {
+              ch.estH = ch.baseEstH;
+              ch.box.style.minHeight = `${ch.baseEstH}px`;
+            }
+          }
+        }
+        syncVisibleDiffChunks(dialogView);
+      } else {
+        renderGitDiffDialog();
+      }
     },
   });
+  viewRefs.wrapBtn = wrapBtn;
 
   const refreshBtn = btn(L('刷新', 'Refresh'), {
     cls: 'sm',
@@ -633,92 +1015,83 @@ function renderGitDiffDialog() {
     const allBtn = h('button', {
       type: 'button',
       class: `gdiff-file-nav-item${!modalState.selectedFile ? ' is-active' : ''}`,
-      onclick: () => {
-        modalState.selectedFile = '';
-        renderGitDiffDialog();
-      },
+      onclick: () => selectGitDiffFile(''),
     },
     span('gdiff-file-nav-name', L(`全部变更文件 (${files.length})`, `All changed files (${files.length})`)));
+    viewRefs.allNavBtn = allBtn;
 
     const fileItems = files.map((f) => {
       const meta = statusBadgeMeta(f.status);
-      const fCmts = [...commentsMap.values()].filter((c) => c.file === f.path).length;
+      let fCmts = 0;
+      for (const c of commentsMap.values()) {
+        if (c.file === f.path) fCmts++;
+      }
       const isAct = modalState.selectedFile === f.path;
-      return h('button', {
+      const dotEl = span(`gdiff-nav-cmt-dot tabular${fCmts > 0 ? '' : ' ws-hidden'}`, fCmts > 0 ? String(fCmts) : '');
+      const btnEl = h('button', {
         type: 'button',
         class: `gdiff-file-nav-item${isAct ? ' is-active' : ''}`,
         title: f.path,
-        onclick: () => {
-          modalState.selectedFile = isAct ? '' : f.path;
-          renderGitDiffDialog();
-        },
+        onclick: () => selectGitDiffFile(modalState.selectedFile === f.path ? '' : f.path),
       },
       span(`gdiff-status-badge ${meta.cls}`, meta.code),
       span('gdiff-file-nav-name mono trunc', f.path),
-      fCmts > 0 ? span('gdiff-nav-cmt-dot tabular', String(fCmts)) : null,
+      dotEl,
       span('gdiff-file-nav-nums tabular',
         f.insertions > 0 ? span('gdiff-stat-add', `+${f.insertions}`) : null,
         f.deletions > 0 ? span('gdiff-stat-del', `-${f.deletions}`) : null));
+      viewRefs.navItems.set(f.path, { btnEl, dotEl });
+      return btnEl;
     });
 
     const sidebar = h('aside', { class: 'gdiff-sidebar', 'aria-label': L('变更文件列表', 'Changed files') },
       allBtn,
       fileItems);
 
-    const diffStream = h('div', { class: 'gdiff-stream' },
-      visibleFiles.map((f) => renderDiffFileCard(f, commentsMap)));
+    const diffStream = h('div', { class: `gdiff-stream${modalState.wrapLines ? ' is-wrap' : ''}` });
+    diffStream.addEventListener('click', (e) => {
+      const copyBtn = e.target.closest('.gdiff-copy-path');
+      if (copyBtn && diffStream.contains(copyBtn)) {
+        const p = copyBtn.dataset.path;
+        if (p) copyText(p, copyBtn);
+        return;
+      }
+      const trigger = e.target.closest('.gdiff-ln, .gdiff-line-cmt-btn');
+      if (!trigger || !diffStream.contains(trigger)) return;
+      const lineEl = trigger.closest('.gdiff-line');
+      const cKey = lineEl?.dataset?.cmtKey;
+      if (!cKey || !dialogView) return;
+      const meta = dialogView.lineMeta.get(cKey);
+      if (meta) startEditingComment(meta.fileObj, meta.lineObj);
+    });
+    diffStream.addEventListener('scroll', () => {
+      if (!viewRefs.useWindowing || viewRefs.scrollRaf) return;
+      viewRefs.scrollRaf = requestAnimationFrame(() => {
+        viewRefs.scrollRaf = 0;
+        syncVisibleDiffChunks(viewRefs);
+      });
+    }, { passive: true });
+    viewRefs.streamEl = diffStream;
 
     mainBody = h('div', { class: 'gdiff-split' }, sidebar, diffStream);
+    viewRefs.pendingVisibleFiles = visibleFiles;
   }
 
-  const footer = h('div', { class: `gdiff-foot${commentCount > 0 ? ' has-cmts' : ''}` },
-    h('div', { class: 'gdiff-foot-info' },
-      commentCount > 0
-        ? [
-          span('tag gdiff-foot-badge tabular', L(`已选 ${commentCount} 条批注`, `${commentCount} comment${commentCount > 1 ? 's' : ''} staged`)),
-          btn(L('清空批注', 'Clear all'), {
-            cls: 'ghost xs danger',
-            disabled: modalState.sending,
-            onclick: () => {
-              commentsMap.clear();
-              modalState.editingKey = null;
-              modalState.draftText = '';
-              syncHeaderDiffBadge();
-              renderGitDiffDialog();
-            },
-          }),
-        ]
-        : (d?.is_git_repo && Array.isArray(d.files) && d.files.length > 0
-          ? span('muted gdiff-foot-hint', L('点击任意代码行右侧「+ 批注」或行号可添加多文件行级审查意见并一键回传给 Agent', 'Click "+ Note" or a line number to attach inline review comments and send them back to the session'))
-          : span('muted gdiff-foot-hint', L('当前无未提交代码差异可供批注', 'No uncommitted diff lines to annotate')))),
-    h('div', { class: 'gdiff-foot-acts' },
-      commentCount > 0 ? btn(L('填入输入框', 'Insert into Composer'), {
-        cls: 'sm',
-        disabled: modalState.sending,
-        onclick: () => handleInsertIntoComposer(),
-      }) : null,
-      commentCount > 0 ? btn(
-        modalState.sending
-          ? L('发送中…', 'Sending…')
-          : L('一键发送批注给当前会话', 'Send Review to Session'),
-        {
-          cls: 'primary sm',
-          disabled: modalState.sending,
-          onclick: () => handleSendAllComments(),
-        },
-      ) : btn(L('关闭', 'Close'), {
-        cls: 'sm',
-        onclick: () => closeGitDiffModal(),
-      })),
-  );
+  const footerSlot = h('div', { class: 'gdiff-foot-slot' }, buildGitDiffFooter(sid, d, commentsMap));
+  viewRefs.footerSlot = footerSlot;
+  dialogView = viewRefs;
 
   dialogEl.replaceChildren(
     h('div', { class: 'gdiff-shell' },
       h('div', { class: 'sheet-handle', 'aria-hidden': 'true' }),
       topBar,
       mainBody,
-      footer),
+      footerSlot),
   );
+  if (viewRefs.streamEl && viewRefs.pendingVisibleFiles) {
+    populateDiffStream(viewRefs.streamEl, viewRefs.pendingVisibleFiles, commentsMap, viewRefs);
+    delete viewRefs.pendingVisibleFiles;
+  }
 }
 
 export function buildGitDiffHeaderButton(s) {

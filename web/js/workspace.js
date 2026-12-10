@@ -115,6 +115,7 @@ import {
   addOptimisticTurn,
   agentDisplayName,
   base,
+  bumpSessionsRev,
   canSwitchSessionModel,
   clearPendingRewindHandoff,
   connState,
@@ -163,7 +164,9 @@ import {
   updateOptimisticTurnStatus,
   upsertSession,
 } from './store.js';
+import { hydrateMathInElement } from './math.js';
 import {
+  createRawTerminalView,
   cycleGlyphMode,
   detectNerdFontSupport,
   effectiveGlyphMode,
@@ -171,6 +174,7 @@ import {
   formatTerminalText,
   measureTermCharWidth,
   parseTerminalTurns,
+  patchRawTerminalView,
   renderChunkedTerminal,
   toggleTermWrap,
 } from './terminal.js';
@@ -653,7 +657,8 @@ export function updateOutputClock(sessionId) {
 function telemetrySigOf(s) {
   const m = s?.metrics;
   if (!m) return `${s?.session_id || ''}:none:${getLang()}`;
-  return `${s.session_id}:${m.source || ''}:${m.context_used_pct ?? ''}:${m.context_used_tokens ?? ''}:${m.context_window_tokens ?? ''}:${m.tps ?? ''}:${m.ttft_ms ?? ''}:${m.avg_ttft_ms ?? ''}:${m.recent_turns?.length || 0}:${m.recent_turns?.at(-1)?.ts_ms || 0}:${m.total_input_tokens ?? ''}:${m.total_output_tokens ?? ''}:${m.total_cache_read_tokens ?? ''}:${m.last_output_tokens ?? ''}:${m.last_duration_ms ?? ''}:${getLang()}`;
+  const turnCnt = m.recent_turn_count ?? m.recent_turns?.length ?? 0;
+  return `${s.session_id}:${m.source || ''}:${m.context_used_pct ?? ''}:${m.context_used_tokens ?? ''}:${m.context_window_tokens ?? ''}:${m.tps ?? ''}:${m.ttft_ms ?? ''}:${m.avg_ttft_ms ?? ''}:${turnCnt}:${m.recent_turns?.at(-1)?.ts_ms || 0}:${m.total_input_tokens ?? ''}:${m.total_output_tokens ?? ''}:${m.total_cache_read_tokens ?? ''}:${m.last_output_tokens ?? ''}:${m.last_duration_ms ?? ''}:${getLang()}`;
 }
 
 export function patchTelemetryStrip(sessionId) {
@@ -675,21 +680,25 @@ function setOutlineActive(rail, activeIdx) {
   if (!rail) return;
   const want = activeIdx != null ? String(activeIdx) : '';
   if (rail._activeIdx === want) return;
+  // Read-All before Write-All to avoid forced synchronous layout thrashing.
   const prevEl = rail._activeIdx && rail._itemByIdx ? rail._itemByIdx.get(rail._activeIdx) : null;
-  if (prevEl) prevEl.classList.remove('active');
   const nextEl = want && rail._itemByIdx ? rail._itemByIdx.get(want) : null;
+  const listEl = nextEl ? nextEl.closest('.outline-list') : null;
+  let nextScrollTop = null;
+  if (nextEl && listEl && listEl.clientHeight > 0) {
+    const curScrollTop = listEl.scrollTop;
+    const listRect = listEl.getBoundingClientRect();
+    const itemRect = nextEl.getBoundingClientRect();
+    if (itemRect.top < listRect.top + 4) {
+      nextScrollTop = Math.max(0, curScrollTop + (itemRect.top - listRect.top) - 6);
+    } else if (itemRect.bottom > listRect.bottom - 4) {
+      nextScrollTop = curScrollTop + (itemRect.bottom - listRect.bottom) + 6;
+    }
+  }
+  if (prevEl) prevEl.classList.remove('active');
   if (nextEl) {
     nextEl.classList.add('active');
-    const listEl = nextEl.closest('.outline-list');
-    if (listEl && listEl.clientHeight > 0) {
-      const listRect = listEl.getBoundingClientRect();
-      const itemRect = nextEl.getBoundingClientRect();
-      if (itemRect.top < listRect.top + 4) {
-        listEl.scrollTop = Math.max(0, listEl.scrollTop + (itemRect.top - listRect.top) - 6);
-      } else if (itemRect.bottom > listRect.bottom - 4) {
-        listEl.scrollTop += (itemRect.bottom - listRect.bottom) + 6;
-      }
-    }
+    if (nextScrollTop !== null && listEl) listEl.scrollTop = nextScrollTop;
   }
   rail._activeIdx = want;
 }
@@ -711,14 +720,13 @@ function cancelActiveJump({ clearLock = false } = {}) {
 }
 
 /**
- * Chunk-first outline scroll spy: checks outer `.timeline-chunk` bounding boxes via binary search
- * so off-screen `content-visibility: auto` chunks are NEVER de-virtualized on scroll, and updates
- * active classes in O(1) via `rail._itemByIdx`.
+ * Pure read phase of outline scroll spy: checks outer `.timeline-chunk` bounding boxes via binary
+ * search so off-screen `content-visibility: auto` chunks are NEVER de-virtualized on scroll.
  */
-export function syncOutlineSpy(vp) {
-  if (!vp || Date.now() < UI.jumpLockUntil) return;
+function computeOutlineSpyActiveIdx(vp) {
+  if (!vp || Date.now() < UI.jumpLockUntil) return null;
   const rail = UI.wsShell?.rail;
-  if (!rail || !rail.isConnected || !rail._itemByIdx?.size) return;
+  if (!rail || !rail.isConnected || !rail._itemByIdx?.size) return null;
   const vpRect = vp.getBoundingClientRect();
   const anchorY = vpRect.top + Math.min(160, vpRect.height * 0.35);
   const tv = vp._tv;
@@ -753,11 +761,18 @@ export function syncOutlineSpy(vp) {
             else break;
           }
         }
+      } else if (hitEntry?.userTurnIdxs?.length) {
+        const rect = hitEntry.el.getBoundingClientRect();
+        activeIdx = rect.bottom <= anchorY
+          ? hitEntry.userTurnIdxs[hitEntry.userTurnIdxs.length - 1]
+          : hitEntry.userTurnIdxs[0];
       }
       for (let c = hit - 1; activeIdx == null && c >= 0; c--) {
         const prevEntry = tv.chunkMap.get(order[c]);
         if (prevEntry?.userTurns?.length) {
           activeIdx = prevEntry.userTurns[prevEntry.userTurns.length - 1].idx;
+        } else if (prevEntry?.userTurnIdxs?.length) {
+          activeIdx = prevEntry.userTurnIdxs[prevEntry.userTurnIdxs.length - 1];
         }
       }
     }
@@ -768,30 +783,53 @@ export function syncOutlineSpy(vp) {
           activeIdx = entry.userTurns[0].idx;
           break;
         }
+        if (entry?.userTurnIdxs?.length) {
+          activeIdx = entry.userTurnIdxs[0];
+          break;
+        }
       }
     }
-    if (activeIdx != null) setOutlineActive(rail, activeIdx);
-    return;
+    return activeIdx;
   }
   const items = [...rail.querySelectorAll('.outline-item[data-turn-idx]')];
-  if (!items.length) return;
+  if (!items.length) return null;
   let activeIdx = items[0].dataset.turnIdx;
   for (const it of items) {
     const el = document.getElementById(`turn-u-${it.dataset.turnIdx}`);
     if (!el) continue;
     if (el.getBoundingClientRect().top <= anchorY) activeIdx = it.dataset.turnIdx;
   }
-  setOutlineActive(rail, activeIdx);
+  return activeIdx;
+}
+
+export function syncOutlineSpy(vp) {
+  const activeIdx = computeOutlineSpyActiveIdx(vp);
+  if (activeIdx != null && UI.wsShell?.rail) setOutlineActive(UI.wsShell.rail, activeIdx);
 }
 
 export function syncScrollLatestBtn(vp) {
   if (!vp) return;
   const b = UI.wsShell?.latestBtn || $('.scroll-latest-btn');
-  if (b) {
-    const dist = vp.scrollHeight - vp.scrollTop - vp.clientHeight;
-    b.classList.toggle('show', dist > 120);
+  const dist = b ? (vp.scrollHeight - vp.scrollTop - vp.clientHeight) : 0;
+  const nextActiveIdx = computeOutlineSpyActiveIdx(vp);
+  if (b) b.classList.toggle('show', dist > 120);
+  if (nextActiveIdx != null && UI.wsShell?.rail) setOutlineActive(UI.wsShell.rail, nextActiveIdx);
+}
+
+const termTurnsCache = new Map();
+
+function parseTerminalTurnsCached(text, hash, agent) {
+  if (!text || !String(text).trim()) return [];
+  const key = `${agent || ''}:${hash || hashStr(text)}`;
+  const hit = termTurnsCache.get(key);
+  if (hit) return hit;
+  const parsed = parseTerminalTurns(text, agent);
+  if (termTurnsCache.size >= 16) {
+    const oldest = termTurnsCache.keys().next().value;
+    if (oldest !== undefined) termTurnsCache.delete(oldest);
   }
-  syncOutlineSpy(vp);
+  termTurnsCache.set(key, parsed);
+  return parsed;
 }
 
 const promptCache = new Map();
@@ -809,7 +847,7 @@ function collectUserPromptsCached(s) {
 
   let msgs = [];
   if (useTr) msgs = tr.messages;
-  else if (pv?.text?.trim()) msgs = parseTerminalTurns(pv.text, s.agent);
+  else if (pv?.text?.trim()) msgs = parseTerminalTurnsCached(pv.text, pv.hash, s.agent);
 
   const out = [];
   let uIdx = 0;
@@ -933,19 +971,26 @@ function syncOutlineRail(W, s, effectiveMode) {
     }
   }
 
+  const lang = getLang();
   const railExpanded = docsRailExpanded.has(s.session_id) ? 1 : 0;
-  const railSig = `${s.session_id}|${effectiveMode}|${UI.outlineCollapsed ? 1 : 0}|${getLang()}|${cached.sig}|d:${docsCached.sig}|rx:${railExpanded}`;
-  if (W.railSig !== railSig || (!UI.outlineCollapsed && prompts.length > 0 && effectiveMode === 'reading' && !W.rail?.isConnected)) {
-    W.railSig = railSig;
-    const showReopen = effectiveMode === 'reading' && prompts.length > 0 && UI.outlineCollapsed;
-    W.reopenBtn.classList.toggle('ws-hidden', !showReopen);
-    if (showReopen) {
-      W.reopenBtn.dataset.cnt = String(prompts.length);
-      W.reopenBtn.textContent = L(`« 目录 (${prompts.length})`, `« Outline (${prompts.length})`);
-    }
+  const showRail = effectiveMode === 'reading' && prompts.length > 0 && !UI.outlineCollapsed;
+  const showReopen = effectiveMode === 'reading' && prompts.length > 0 && UI.outlineCollapsed;
+  W.reopenBtn.classList.toggle('ws-hidden', !showReopen);
+  if (showReopen) {
+    W.reopenBtn.dataset.cnt = String(prompts.length);
+    W.reopenBtn.textContent = L(`« 目录 (${prompts.length})`, `« Outline (${prompts.length})`);
+  }
+  const railSig = showRail
+    ? `${s.session_id}|${effectiveMode}|${lang}|${cached.sig}|d:${docsCached.sig}|rx:${railExpanded}`
+    : '';
+  if (!showRail) {
     if (W.rail) { W.rail.remove(); W.rail = null; }
-    const nextRail = outlineRailPane(s, prompts, linkedDocs);
-    if (nextRail) { W.rail = nextRail; W.bodySplit.appendChild(nextRail); }
+    W.railSig = '';
+  } else if (W.railSig !== railSig || !W.rail?.isConnected) {
+    W.railSig = railSig;
+    if (!W.rail) W.rail = createOutlineRailShell();
+    patchOutlineRail(W.rail, s, prompts, linkedDocs, docsCached.sig, cached.sig, railExpanded, lang);
+    if (W.rail.parentNode !== W.bodySplit) W.bodySplit.appendChild(W.rail);
   }
 
   const railOpen = effectiveMode === 'reading' && prompts.length > 0 && !UI.outlineCollapsed;
@@ -1591,6 +1636,9 @@ function renderMessageCard(s, msg, absSeq, userIdx = null, hasLaterAssistantInTu
   }
 
   const turnIdxEl = isUser && userIdx != null ? span('turn-idx', `#${userIdx}`) : null;
+  const sessionMeSlot = (!isUser && !msg.model)
+    ? h('span', { class: 'mono muted msg-model-lbl', hidden: !meLabel }, meLabel || '')
+    : null;
   cardEl = h('article', {
     class: `msg-card ${isUser ? 'user' : 'assistant'}${delCls}`,
     id: isUser && userIdx != null ? `turn-u-${userIdx}` : null,
@@ -1603,7 +1651,7 @@ function renderMessageCard(s, msg, absSeq, userIdx = null, hasLaterAssistantInTu
       : h('span', { class: 'row' },
         h('i', { class: `dot agent-dot-${s.agent || 'x'}` }),
         span(`tag a-${agCls}`, agentName),
-        cardMeLabel ? span('mono muted msg-model-lbl', cardMeLabel) : null,
+        sessionMeSlot || (cardMeLabel ? span('mono muted msg-model-lbl', cardMeLabel) : null),
         buildDelegationPill(delegation)),
     h('span', { class: 'row' }, makeQuoteBtn(), msg.ts_ms ? span('tabular dim', clock(msg.ts_ms)) : null)),
   msg.text
@@ -1619,7 +1667,79 @@ function renderMessageCard(s, msg, absSeq, userIdx = null, hasLaterAssistantInTu
     h('summary', null, L(`调用了 ${tools.length} 个工具`, `Used ${tools.length} tool${tools.length === 1 ? '' : 's'}`)),
     h('div', { class: 'msg-tool-list' }, tools.map((t) => span('tag mono', t)))) : null);
   if (turnIdxEl) cardEl._turnIdxEl = turnIdxEl;
+  if (sessionMeSlot) cardEl._sessionMeSlot = sessionMeSlot;
   return cardEl;
+}
+
+const MAX_CACHED_TIMELINE_VIEWS = 6;
+const TIMELINE_VIEW_CACHE = new Map();
+const PROGRESSIVE_CHUNK_THRESHOLD = 4;
+const PROGRESSIVE_TAIL_CHUNKS = 2;
+const CHUNK_HYDRATE_BUDGET_MS = 6;
+
+function estimateChunkHeightPx(specs) {
+  let sum = 24;
+  for (let i = 0; i < specs.length; i++) {
+    const m = specs[i].msg;
+    const len = String(m?.text || '').length;
+    sum += 120 + Math.min(1400, Math.ceil(len / 55) * 22) + (m?.tools?.length ? 60 : 0);
+  }
+  return Math.max(240, Math.min(8000, sum));
+}
+
+const timelineChunkResizeObserver = typeof ResizeObserver !== 'undefined'
+  ? new ResizeObserver((entries) => {
+    for (let i = 0; i < entries.length; i++) {
+      const rec = entries[i];
+      const el = rec.target;
+      if (!el.isConnected || el.dataset.hydrated === '0') continue;
+      const h = rec.borderBoxSize?.[0]?.blockSize || rec.contentRect?.height || 0;
+      if (h > 40 && Math.abs(h - (el._measuredH || 0)) >= 8) {
+        el._measuredH = h;
+        el.style.containIntrinsicSize = `auto ${Math.round(h)}px`;
+      }
+    }
+  })
+  : null;
+
+function cancelTimelineHydration(tv) {
+  if (tv?.hydrateRafId) {
+    cancelAnimationFrame(tv.hydrateRafId);
+    tv.hydrateRafId = 0;
+  }
+}
+
+function unobserveTimelineChunks(tv) {
+  if (!timelineChunkResizeObserver || !tv?.chunkMap) return;
+  for (const entry of tv.chunkMap.values()) {
+    timelineChunkResizeObserver.unobserve(entry.el);
+  }
+}
+
+function parkActiveTimelineView(vp) {
+  const tv = vp?._tv;
+  if (!tv || !tv.sid) return;
+  cancelTimelineHydration(tv);
+  const scrollTop = Math.max(0, vp.scrollTop || 0);
+  const atBottom = (vp.scrollHeight - scrollTop - vp.clientHeight) < 64;
+  TIMELINE_VIEW_CACHE.delete(tv.sid);
+  TIMELINE_VIEW_CACHE.set(tv.sid, {
+    tv,
+    scrollTop,
+    atBottom,
+    lang: getLang(),
+    showSystemWakes: Boolean(UI.showSystemWakes),
+  });
+  while (TIMELINE_VIEW_CACHE.size > MAX_CACHED_TIMELINE_VIEWS) {
+    const oldest = TIMELINE_VIEW_CACHE.keys().next().value;
+    if (oldest == null) break;
+    const evicted = TIMELINE_VIEW_CACHE.get(oldest);
+    if (evicted?.tv) {
+      cancelTimelineHydration(evicted.tv);
+      unobserveTimelineChunks(evicted.tv);
+    }
+    TIMELINE_VIEW_CACHE.delete(oldest);
+  }
 }
 
 function renderTimelineCards(s, list, startSeq = 0) {
@@ -1774,6 +1894,7 @@ function createTimelineView(sid) {
     tailSlot,
     chunkMap: new Map(),
     chunkOrder: [],
+    hydrateRafId: 0,
     errSig: '',
     historySig: '',
     messagesSig: '',
@@ -1783,11 +1904,95 @@ function createTimelineView(sid) {
     tailDetails: null,
     tailSummary: null,
     tailPre: null,
+    pendingTailText: null,
     prevAutoOpenTail: false,
   };
 }
 
+function hydrateChunkSpecs(entry, specs, s, ctx) {
+  const nextCardsMap = new Map();
+  const desiredCards = [];
+  const userTurns = [];
+  for (let j = 0; j < specs.length; j++) {
+    const sp = specs[j];
+    let cardEl = entry.cards.get(sp.absSeq);
+    if (cardEl && cardEl._cardSig === sp.cardSig) {
+      if (sp.userIdx != null && cardEl._userIdx !== sp.userIdx) {
+        cardEl.id = `turn-u-${sp.userIdx}`;
+        if (cardEl._turnIdxEl) cardEl._turnIdxEl.textContent = `#${sp.userIdx}`;
+        cardEl._userIdx = sp.userIdx;
+      }
+      if (cardEl._sessionMeSlot) {
+        const wantMe = ctx.meLabel || '';
+        if (cardEl._sessionMeSlot.textContent !== wantMe) cardEl._sessionMeSlot.textContent = wantMe;
+        cardEl._sessionMeSlot.hidden = !wantMe;
+      }
+    } else {
+      cardEl = renderMessageCard(s, sp.msg, sp.absSeq, sp.userIdx, sp.hasLater, ctx);
+      cardEl._cardSig = sp.cardSig;
+      cardEl._absSeq = sp.absSeq;
+      cardEl._userIdx = sp.userIdx;
+    }
+    nextCardsMap.set(sp.absSeq, cardEl);
+    desiredCards.push(cardEl);
+    if (sp.userIdx != null) userTurns.push({ idx: sp.userIdx, el: cardEl });
+  }
+  entry.cards = nextCardsMap;
+  entry.userTurns = userTurns;
+  entry.hydrated = true;
+  entry.pendingSpecs = null;
+  entry.pendingSession = null;
+  entry.pendingCtx = null;
+  entry.el.dataset.hydrated = '1';
+  if (entry.el.style.minHeight) entry.el.style.minHeight = '';
+  syncChildrenMinimal(entry.el, desiredCards);
+  if (timelineChunkResizeObserver && entry.el.isConnected) {
+    timelineChunkResizeObserver.observe(entry.el);
+  }
+}
+
+function hydrateChunkNow(entry) {
+  if (!entry || entry.hydrated || !entry.pendingSpecs || !entry.pendingSession || !entry.pendingCtx) return false;
+  hydrateChunkSpecs(entry, entry.pendingSpecs, entry.pendingSession, entry.pendingCtx);
+  return true;
+}
+
+function scheduleDeferredChunkHydration(tv) {
+  if (!tv || tv.hydrateRafId) return;
+  const hasUnhydrated = tv.chunkOrder.some((cid) => {
+    const entry = tv.chunkMap.get(cid);
+    return entry && !entry.hydrated;
+  });
+  if (!hasUnhydrated) return;
+
+  const step = () => {
+    tv.hydrateRafId = 0;
+    if (!tv.root?.isConnected) return;
+    const t0 = typeof performance !== 'undefined' ? performance.now() : Date.now();
+    let hydratedAny = false;
+    for (let i = tv.chunkOrder.length - 1; i >= 0; i--) {
+      const entry = tv.chunkMap.get(tv.chunkOrder[i]);
+      if (!entry || entry.hydrated) continue;
+      hydrateChunkNow(entry);
+      hydratedAny = true;
+      const elapsed = (typeof performance !== 'undefined' ? performance.now() : Date.now()) - t0;
+      if (elapsed >= CHUNK_HYDRATE_BUDGET_MS) break;
+    }
+    if (hydratedAny) {
+      for (let i = tv.chunkOrder.length - 1; i >= 0; i--) {
+        const entry = tv.chunkMap.get(tv.chunkOrder[i]);
+        if (entry && !entry.hydrated) {
+          scheduleDeferredChunkHydration(tv);
+          return;
+        }
+      }
+    }
+  };
+  tv.hydrateRafId = requestAnimationFrame(step);
+}
+
 function reconcileTimelineChunks(tv, s, tr) {
+  cancelTimelineHydration(tv);
   const list = tr.messages;
   const startSeq = Number.isFinite(tr.startSeq) ? tr.startSeq : 0;
   const n = list.length;
@@ -1808,7 +2013,7 @@ function reconcileTimelineChunks(tv, s, tr) {
     canQuoteBase: !s.is_subagent && s.state !== 'ended',
   };
   const lang = getLang();
-  const cardCtxSig = `${ctx.canQuoteBase ? 1 : 0}|${sessionAgentId(s)}|${ctx.meLabel}|${UI.showSystemWakes ? 1 : 0}|${lang}`;
+  const cardCtxSig = `${ctx.canQuoteBase ? 1 : 0}|${sessionAgentId(s)}|${UI.showSystemWakes ? 1 : 0}|${lang}`;
   const chunkSpecs = new Map();
   const chunkOrder = [];
   let uIdx = 0;
@@ -1833,49 +2038,70 @@ function reconcileTimelineChunks(tv, s, tr) {
 
   for (const [cid, entry] of [...tv.chunkMap.entries()]) {
     if (!chunkSpecs.has(cid)) {
+      if (timelineChunkResizeObserver) timelineChunkResizeObserver.unobserve(entry.el);
       entry.el.remove();
       tv.chunkMap.delete(cid);
     }
   }
 
+  const useProgressive = chunkOrder.length > PROGRESSIVE_CHUNK_THRESHOLD;
+  const eagerFromIdx = Math.max(0, chunkOrder.length - PROGRESSIVE_TAIL_CHUNKS);
   const desiredChunkEls = [];
+  let hasDeferred = false;
+
   for (let ci = 0; ci < chunkOrder.length; ci++) {
     const cid = chunkOrder[ci];
     const specs = chunkSpecs.get(cid);
     let entry = tv.chunkMap.get(cid);
+    const isNew = !entry;
     if (!entry) {
-      entry = { el: h('div', { class: 'timeline-chunk', 'data-chunk-id': String(cid) }), cards: new Map(), userTurns: [] };
+      entry = {
+        el: h('div', { class: 'timeline-chunk', 'data-chunk-id': String(cid) }),
+        cards: new Map(),
+        userTurns: [],
+        userTurnIdxs: [],
+        hydrated: false,
+        pendingSpecs: null,
+        pendingSession: null,
+        pendingCtx: null,
+      };
       tv.chunkMap.set(cid, entry);
     }
-    const nextCardsMap = new Map();
-    const desiredCards = [];
-    const userTurns = [];
+    const turnIdxs = [];
     for (let j = 0; j < specs.length; j++) {
-      const sp = specs[j];
-      let cardEl = entry.cards.get(sp.absSeq);
-      if (cardEl && cardEl._cardSig === sp.cardSig) {
-        if (sp.userIdx != null && cardEl._userIdx !== sp.userIdx) {
-          cardEl.id = `turn-u-${sp.userIdx}`;
-          if (cardEl._turnIdxEl) cardEl._turnIdxEl.textContent = `#${sp.userIdx}`;
-          cardEl._userIdx = sp.userIdx;
-        }
-      } else {
-        cardEl = renderMessageCard(s, sp.msg, sp.absSeq, sp.userIdx, sp.hasLater, ctx);
-        cardEl._cardSig = sp.cardSig;
-        cardEl._absSeq = sp.absSeq;
-        cardEl._userIdx = sp.userIdx;
-      }
-      nextCardsMap.set(sp.absSeq, cardEl);
-      desiredCards.push(cardEl);
-      if (sp.userIdx != null) userTurns.push({ idx: sp.userIdx, el: cardEl });
+      if (specs[j].userIdx != null) turnIdxs.push(specs[j].userIdx);
     }
-    entry.cards = nextCardsMap;
-    entry.userTurns = userTurns;
-    syncChildrenMinimal(entry.el, desiredCards);
+    entry.userTurnIdxs = turnIdxs;
+
+    const shouldHydrateNow = !useProgressive || ci >= eagerFromIdx || (!isNew && entry.hydrated);
+    if (shouldHydrateNow) {
+      if (!entry.el._measuredH) {
+        const estH = estimateChunkHeightPx(specs);
+        entry.el.style.containIntrinsicSize = `auto ${estH}px`;
+      }
+      hydrateChunkSpecs(entry, specs, s, ctx);
+    } else {
+      const estH = estimateChunkHeightPx(specs);
+      entry.hydrated = false;
+      entry.pendingSpecs = specs;
+      entry.pendingSession = s;
+      entry.pendingCtx = ctx;
+      entry.el.dataset.hydrated = '0';
+      entry.el.style.containIntrinsicSize = `auto ${estH}px`;
+      entry.el.style.minHeight = `${estH}px`;
+      hasDeferred = true;
+    }
     desiredChunkEls.push(entry.el);
   }
   tv.chunkOrder = chunkOrder;
   syncChildrenMinimal(tv.chunksEl, desiredChunkEls);
+  if (timelineChunkResizeObserver) {
+    for (let ci = 0; ci < chunkOrder.length; ci++) {
+      const entry = tv.chunkMap.get(chunkOrder[ci]);
+      if (entry?.hydrated) timelineChunkResizeObserver.observe(entry.el);
+    }
+  }
+  if (hasDeferred) scheduleDeferredChunkHydration(tv);
 }
 
 function patchLiveTail(tv, s, rawTailText, autoOpenTail, tailSig) {
@@ -1888,6 +2114,7 @@ function patchLiveTail(tv, s, rawTailText, autoOpenTail, tailSig) {
       tv.tailDetails = null;
       tv.tailSummary = null;
       tv.tailPre = null;
+      tv.pendingTailText = null;
       tv.tailKey = '';
     }
     tv.prevAutoOpenTail = autoOpenTail;
@@ -1898,24 +2125,37 @@ function patchLiveTail(tv, s, rawTailText, autoOpenTail, tailSig) {
     `Live terminal tail (${paneDisplayId(s) || 'pane'} · last ${LIVE_TAIL_LINES} lines)`,
   );
   if (tv.tailDetails && tv.tailKey === tailKey && tv.tailDetails.isConnected) {
-    // In-place textContent patch: zero rebuild of timeline message cards or <details> element!
+    // In-place patch: skip DOM text mutation when collapsed until user opens <details>.
     if (tv.tailSummary.textContent !== summaryLabel) tv.tailSummary.textContent = summaryLabel;
-    if (tv.tailPre.textContent !== tailText) tv.tailPre.textContent = tailText;
     if (autoOpenTail && !tv.prevAutoOpenTail && !tv.tailDetails.open) tv.tailDetails.open = true;
+    if (tv.tailDetails.open) {
+      tv.pendingTailText = null;
+      if (tv.tailPre.textContent !== tailText) tv.tailPre.textContent = tailText;
+    } else {
+      tv.pendingTailText = tailText;
+    }
     tv.prevAutoOpenTail = autoOpenTail;
     return;
   }
+  const openInit = UI.open.has(tailKey) || autoOpenTail;
   const summaryEl = h('summary', null, summaryLabel);
-  const preEl = h('pre', { class: 'term-pre' }, tailText);
+  const preEl = h('pre', { class: 'term-pre' }, openInit ? tailText : '');
   const detailsEl = h('details', {
     class: 'live-tail',
     'data-k': tailKey,
-    open: UI.open.has(tailKey) || autoOpenTail,
+    open: openInit,
   }, summaryEl, preEl);
+  detailsEl.addEventListener('toggle', () => {
+    if (detailsEl.open && tv.pendingTailText != null && tv.tailPre === preEl) {
+      preEl.textContent = tv.pendingTailText;
+      tv.pendingTailText = null;
+    }
+  });
   tv.tailSlot.replaceChildren(detailsEl);
   tv.tailDetails = detailsEl;
   tv.tailSummary = summaryEl;
   tv.tailPre = preEl;
+  tv.pendingTailText = openInit ? null : tailText;
   tv.tailKey = tailKey;
   tv.prevAutoOpenTail = autoOpenTail;
 }
@@ -2079,7 +2319,7 @@ export function buildOutputBody(s) {
     return { sig: `read:empty:${pane}:${curPvMode}:${errSig}:${lang}`, sourceLabel: L('终端 Markdown', 'Terminal Markdown'), node: h('div', { class: 'timeline' }, alertBanner, emptyState(L('终端暂无可见输出', 'No visible terminal output'), s.last_message || L('向下方输入框发送一条消息试试。', 'Try sending a message from the composer below.'))) };
   }
   const pendingHandoff = hasPendingRewindHandoff(s);
-  const turns = parseTerminalTurns(pv.text, s.agent);
+  const turns = parseTerminalTurnsCached(pv.text, pv.hash, s.agent);
   if (turns.length) clearPendingRewindHandoff(s);
   const pendingBanner = pendingHandoff && !turns.length
     ? h('div', { class: 'stale-banner' },
@@ -2111,13 +2351,44 @@ export function buildOutputBody(s) {
   };
 }
 
+function createRawShellView(sid, pane) {
+  const alertSlot = h('div', { class: 'raw-slot raw-alert-slot' });
+  const toolbarSlot = h('div', { class: 'raw-slot raw-toolbar-slot' });
+  const staleSlot = h('div', { class: 'raw-slot raw-stale-slot' });
+  const olderSlot = h('div', { class: 'raw-slot raw-older-slot' });
+  const rv = createRawTerminalView();
+  const keybarSlot = h('div', { class: 'raw-slot raw-keybar-slot' });
+  const root = h('div', { class: 'raw-shell stack-sm' }, alertSlot, toolbarSlot, staleSlot, olderSlot, rv.root, keybarSlot);
+  return {
+    sid,
+    pane,
+    root,
+    alertSlot,
+    toolbarSlot,
+    staleSlot,
+    olderSlot,
+    rv,
+    keybarSlot,
+    errSig: '',
+    toolbarSig: '',
+    staleSig: '',
+    olderSig: '',
+    textSig: '',
+    keybarSig: '',
+    actualLines: 0,
+    termCols: 80,
+  };
+}
+
 /**
  * Signature-first, decoupled output viewport synchronizer:
  * - In structured transcript mode, `.timeline-chunks`, `.timeline-optimistic-slot`, and `.live-tail`
  *   are completely decoupled; tail ticks patch `<pre>.textContent` in-place with ZERO `.msg-card`
  *   destruction or Markdown parsing.
  * - Message updates reconcile only changed/appended/prepended cards inside 20-card `.timeline-chunk`s.
- * - In raw/fallback modes, computes signature BEFORE building any DOM so unchanged renders are O(1).
+ * - In raw terminal mode, `vp._rv` keeps persistent shell and patches 200-line `.term-chunk` blocks
+ *   in place without destroying unchanged chunks.
+ * - In fallback modes, computes signature BEFORE building any DOM so unchanged renders are O(1).
  */
 function syncOutputViewport(vp, s) {
   const mode = s.agent === 'shell' ? 'raw' : UI.outputMode;
@@ -2142,6 +2413,7 @@ function syncOutputViewport(vp, s) {
   if (forceBottom) UI.forceScrollBottomSid = null;
 
   if (isTranscript) {
+    vp._rv = null;
     clearPendingRewindHandoff(s);
     const autoOpenTail = sessionNeedsLiveTail(s, tr);
     const tailOpen = UI.open.has(`tail:${s.session_id}`) || autoOpenTail;
@@ -2223,7 +2495,59 @@ function syncOutputViewport(vp, s) {
       return;
     }
 
-    // Fresh mount of persistent TimelineView (session switch, raw->reading, or loading->ready).
+    // Fresh mount or LRU-cached TimelineView reuse (session switch, raw->reading, or loading->ready).
+    if (vp._tv && vp._tv.sid !== s.session_id) parkActiveTimelineView(vp);
+    const cachedEntry = TIMELINE_VIEW_CACHE.get(s.session_id);
+    if (cachedEntry && cachedEntry.lang === lang && cachedEntry.showSystemWakes === Boolean(UI.showSystemWakes)) {
+      TIMELINE_VIEW_CACHE.delete(s.session_id);
+      const cachedTv = cachedEntry.tv;
+      if (cachedTv.errSig !== errSig) {
+        cachedTv.errSig = errSig;
+        const nodes = renderAlertNodes();
+        if (nodes.length) cachedTv.alertSlot.replaceChildren(...nodes);
+        else cachedTv.alertSlot.replaceChildren();
+      }
+      if (cachedTv.historySig !== historySig) {
+        cachedTv.historySig = historySig;
+        const hb = buildHistoryBar(s, tr);
+        if (hb) cachedTv.historySlot.replaceChildren(hb);
+        else cachedTv.historySlot.replaceChildren();
+      }
+      if (cachedTv.messagesSig !== messagesSig) {
+        cachedTv.messagesSig = messagesSig;
+        reconcileTimelineChunks(cachedTv, s, tr);
+      }
+      if (cachedTv.optSig !== optSig) {
+        cachedTv.optSig = optSig;
+        const optCards = optSig ? renderOptimisticCards(s.session_id) : [];
+        if (optCards.length) cachedTv.optimisticSlot.replaceChildren(...optCards);
+        else cachedTv.optimisticSlot.replaceChildren();
+      }
+      if (cachedTv.tailSig !== tailSig) {
+        patchLiveTail(cachedTv, s, tailSrc.rawText, autoOpenTail, tailSig);
+      }
+      vp._tv = cachedTv;
+      vp.dataset.sid = s.session_id;
+      vp.dataset.mode = mode;
+      vp.dataset.sig = fullSig;
+      if (vp.className !== 'term-viewport') vp.className = 'term-viewport';
+      vp.replaceChildren(cachedTv.root);
+      if (timelineChunkResizeObserver) {
+        for (const entry of cachedTv.chunkMap.values()) {
+          if (entry.hydrated) timelineChunkResizeObserver.observe(entry.el);
+        }
+      }
+      scheduleDeferredChunkHydration(cachedTv);
+      if (UI.loadingEarlierSid === s.session_id) UI.loadingEarlierSid = null;
+      if (forceBottom || cachedEntry.atBottom) {
+        scrollViewportToBottom(vp);
+      } else if (!isJumpActive()) {
+        vp.scrollTop = cachedEntry.scrollTop;
+      }
+      syncScrollLatestBtn(vp);
+      return;
+    }
+
     const nextTv = createTimelineView(s.session_id);
     nextTv.errSig = errSig;
     const initAlerts = renderAlertNodes();
@@ -2249,12 +2573,19 @@ function syncOutputViewport(vp, s) {
     return;
   }
 
-  // Non-transcript path: compute cheap signature BEFORE building any DOM!
+  // Non-transcript path: preserve outgoing TimelineView in LRU cache before replacing!
+  if (vp._tv) {
+    parkActiveTimelineView(vp);
+    vp._tv = null;
+  }
   if (mode === 'raw' && pane && pv?.state === 'ok') {
     maybeAutoFitDetachedPane(pane, pv);
   }
-  const nextSig = computeNonTranscriptSig(s, mode, pane, curPvMode, pv, tr, glyphSig, baseErrSig, optSig, lang);
-  if (sameView && vp.dataset.sig === nextSig) {
+  const staleSig = pv?.staleErr ? hashStr(pv.staleErr) : '';
+  const rawBusySig = mode === 'raw' ? `${UI.busy.has(`key:${s.session_id}`) ? 1 : 0}` : '';
+  const nextSig = computeNonTranscriptSig(s, mode, pane, curPvMode, pv, tr, glyphSig, baseErrSig, optSig, lang)
+    + (rawBusySig ? `:${rawBusySig}` : '');
+  if (sameView && vp.dataset.sig === nextSig && (mode !== 'raw' || !pane || !pv?.text?.trim() || vp._rv?.root?.isConnected)) {
     if (forceBottom) scrollViewportToBottom(vp);
     return;
   }
@@ -2265,8 +2596,93 @@ function syncOutputViewport(vp, s) {
   const jumpingNonTr = isJumpActive();
   const atBottom = !jumpingNonTr && (!sameView || wasLoading || forceBottom || (prevHeight - prevTop - vp.clientHeight < 64));
   const expandingRaw = sameView && pane && UI.loadingEarlierPane === pane && mode === 'raw';
+
+  if (mode === 'raw' && pane && pv?.text?.trim()) {
+    let shell = vp._rv;
+    const reuseShell = Boolean(sameView && shell && shell.sid === s.session_id && shell.pane === pane && shell.root.isConnected);
+    if (!reuseShell) {
+      shell = createRawShellView(s.session_id, pane);
+      vp._rv = shell;
+      const wantCls = 'term-viewport raw-mode';
+      if (vp.className !== wantCls) vp.className = wantCls;
+      vp.replaceChildren(shell.root);
+    }
+    const rawCls = `raw-shell stack-sm${UI.termWrap ? ' is-wrap' : ''}`;
+    if (shell.root.className !== rawCls) shell.root.className = rawCls;
+
+    const textSig = `${pv.hash}:${glyphSig}`;
+    if (shell.textSig !== textSig) {
+      shell.textSig = textSig;
+      const cleanRaw = formatTerminalText(pv.text);
+      shell.actualLines = cleanRaw ? cleanRaw.split('\n').length : 0;
+      shell.termCols = estimateTerminalCols(cleanRaw, pv?.paneWidth);
+      patchRawTerminalView(shell.rv, cleanRaw);
+    } else if (pv?.paneWidth) {
+      shell.termCols = pv.paneWidth;
+    }
+
+    const maxCap = UI.focusMode ? 1380 : 1280;
+    const shellMaxPx = UI.termWrap
+      ? maxCap
+      : Math.min(maxCap, Math.max(700, Math.round(shell.termCols * measureTermCharWidth() + 92)));
+    const wantMaxProp = `${shellMaxPx}px`;
+    if (shell.root.style.getPropertyValue('--raw-shell-max') !== wantMaxProp) {
+      shell.root.style.setProperty('--raw-shell-max', wantMaxProp);
+    }
+
+    if (shell.errSig !== baseErrSig) {
+      shell.errSig = baseErrSig;
+      const ab = sessionAlertBanner(s);
+      if (ab) shell.alertSlot.replaceChildren(ab);
+      else shell.alertSlot.replaceChildren();
+    }
+    const toolbarSig = `${pane}:${curPvMode}:${shell.actualLines}:${pv?.totalLines || 0}:${pv?.paneWidth || 0}:${pv?.paneHeight || 0}:${pv?.canResize === true ? 1 : 0}:${pv?.paginated ? 1 : 0}:${staleSig}:${glyphSig}:${UI.busy.has(`resize:${pane}`) ? 1 : 0}:${S.previews.get(pvKey)?.state === 'loading' ? 1 : 0}:${lang}`;
+    if (shell.toolbarSig !== toolbarSig) {
+      shell.toolbarSig = toolbarSig;
+      shell.toolbarSlot.replaceChildren(buildRawToolbar(pane, curPvMode, shell.actualLines, pv));
+    }
+    if (shell.staleSig !== `${staleSig}:${pane}:${curPvMode}:${lang}`) {
+      shell.staleSig = `${staleSig}:${pane}:${curPvMode}:${lang}`;
+      const sb = pv?.staleErr
+        ? buildStaleBanner(s, pv.staleErr, () => loadPreview(pane, { mode: curPvMode, silent: false }))
+        : null;
+      if (sb) shell.staleSlot.replaceChildren(sb);
+      else shell.staleSlot.replaceChildren();
+    }
+    const olderSig = `${pane}:${pv?.state || ''}:${pv?.hasMore ? 1 : 0}:${pv?.nextBeforeLine || 0}:${UI.busy.has(`pvmore:${pane}`) ? 1 : 0}:${lang}`;
+    if (shell.olderSig !== olderSig) {
+      shell.olderSig = olderSig;
+      const ob = buildRawOlderBar(pane, pv);
+      if (ob) shell.olderSlot.replaceChildren(ob);
+      else shell.olderSlot.replaceChildren();
+    }
+    const keybarSig = `${s.session_id}:${pane}:${s.state}:${UI.busy.has(`key:${s.session_id}`) ? 1 : 0}:${lang}`;
+    if (shell.keybarSig !== keybarSig) {
+      shell.keybarSig = keybarSig;
+      const kb = buildRawKeybar(s);
+      if (kb) shell.keybarSlot.replaceChildren(kb);
+      else shell.keybarSlot.replaceChildren();
+    }
+
+    vp.dataset.sid = s.session_id;
+    vp.dataset.mode = mode;
+    vp.dataset.sig = nextSig;
+    if (expandingRaw) {
+      UI.loadingEarlierPane = null;
+      vp.scrollTop = Math.max(0, prevTop + (vp.scrollHeight - prevHeight));
+    } else if (jumpingNonTr && !forceBottom) {
+      // Preserve active outline/search jump target.
+    } else if (atBottom || forceBottom) {
+      scrollViewportToBottom(vp);
+    } else if (vp.scrollTop !== prevTop) {
+      vp.scrollTop = prevTop;
+    }
+    syncScrollLatestBtn(vp);
+    return;
+  }
+
+  vp._rv = null;
   const built = buildOutputBody(s);
-  vp._tv = null;
   vp.dataset.sid = s.session_id;
   vp.dataset.mode = mode;
   vp.dataset.sig = nextSig;
@@ -2299,7 +2715,10 @@ export function scrollToTimelineElement(target, { align = 'start', flash = true,
     ? targetChunk.previousElementSibling
     : null;
   const jumpChunks = [targetChunk, prevChunk].filter(Boolean);
-  for (const ch of jumpChunks) ch.classList.add('is-jump-target');
+  for (const ch of jumpChunks) {
+    ch.classList.add('is-jump-target');
+    hydrateMathInElement(ch);
+  }
 
   let rafId = 0;
   let timerId = 0;
@@ -2330,8 +2749,15 @@ export function scrollToTimelineElement(target, { align = 'start', flash = true,
   const triggerFlash = () => {
     if (!flash || flashed || !target.isConnected) return;
     flashed = true;
+    const reduced = window.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches;
+    if (!reduced && typeof target.animate === 'function') {
+      target.animate([
+        { boxShadow: '0 0 0 4px rgba(53,92,138,0.34)' },
+        { boxShadow: '0 0 0 0 rgba(53,92,138,0)' },
+      ], { duration: Math.min(flashMs, 1200), easing: 'ease-out' });
+      return;
+    }
     target.classList.remove('turn-flash');
-    void target.offsetWidth;
     target.classList.add('turn-flash');
     flashTimerId = setTimeout(() => {
       flashTimerId = 0;
@@ -2455,7 +2881,19 @@ export function jumpToPrompt(userIdx) {
     }
   }
   const tryLocate = (attempt = 0) => {
-    const scope = UI.wsShell?.vp || document;
+    const vp = UI.wsShell?.vp;
+    if (vp?._tv?.chunkOrder?.length) {
+      const order = vp._tv.chunkOrder;
+      for (let i = 0; i < order.length; i++) {
+        const entry = vp._tv.chunkMap.get(order[i]);
+        if (entry && entry.userTurnIdxs?.includes(userIdx)) {
+          if (i > 0) hydrateChunkNow(vp._tv.chunkMap.get(order[i - 1]));
+          hydrateChunkNow(entry);
+          break;
+        }
+      }
+    }
+    const scope = vp || document;
     const target = scope.querySelector(`#turn-u-${userIdx}`) || document.getElementById(`turn-u-${userIdx}`);
     if (target && target.isConnected) {
       scrollToTimelineElement(target, { align: 'start', flash: true, activeUserIdx: userIdx });
@@ -2474,58 +2912,64 @@ function setOutlineCollapsed(val) {
   APP.rerender();
 }
 
-function outlineRailPane(s, prompts, linkedDocs = []) {
-  if (UI.outputMode !== 'reading' || !prompts.length || UI.outlineCollapsed) return null;
-  const fk = `pjump:${s.session_id}`;
-  const isExpanded = docsRailExpanded.has(s.session_id);
-  const railDocs = Array.isArray(linkedDocs) ? linkedDocs : [];
-  const collapseRailBtn = btn('»', {
-    cls: 'ghost xs outline-collapse-btn',
-    'aria-label': railDocs.length ? L('收起右侧栏', 'Collapse right panel') : L('收起提问目录', 'Collapse outline'),
-    title: railDocs.length ? L('收起右侧栏（关联文档与提问目录）', 'Collapse right panel (docs & outline)') : L('收起提问目录', 'Collapse outline'),
-    onclick: () => setOutlineCollapsed(true),
+function createOutlineRailShell() {
+  const docsSlot = h('div', { class: 'linked-docs-rail-slot' });
+  const titleEl = span('outline-title', '');
+  const headCollapseSlot = h('span', { class: 'outline-head-collapse-slot' });
+  const filterInp = field('', {
+    class: 'inp sm',
+    type: 'search',
+    placeholder: L('过滤提问…', 'Filter prompts…'),
+    autocomplete: 'off',
   });
-  const shownDocs = isExpanded ? railDocs : railDocs.slice(0, 3);
-  const moreDocsBtn = railDocs.length > 3
-    ? btn(isExpanded ? L('精简', 'Less') : L(`+${railDocs.length - 3}`, `+${railDocs.length - 3}`), {
-      cls: 'ghost xs docs-rail-more-btn',
-      title: isExpanded ? L('只看最近 3 个文档', 'Show latest 3 docs') : L(`展开全部 ${railDocs.length} 个文档`, `Show all ${railDocs.length} docs`),
-      onclick: () => {
-        if (docsRailExpanded.has(s.session_id)) docsRailExpanded.delete(s.session_id);
-        else docsRailExpanded.add(s.session_id);
-        if (UI.wsShell) syncOutlineRail(UI.wsShell, s, UI.outputMode);
-      },
-    })
-    : null;
-  const docsSecEl = railDocs.length
-    ? h('div', { class: 'linked-docs-rail-sec', 'data-cnt': String(railDocs.length) },
-      h('div', { class: 'linked-docs-rail-head' },
-        h('span', { class: 'linked-docs-rail-label' },
-          docsStackIconSvg(13),
-          span('linked-docs-rail-title', L(`关联文档 · ${railDocs.length}`, `Linked Docs · ${railDocs.length}`))),
-        h('span', { class: 'linked-docs-rail-acts' }, moreDocsBtn, collapseRailBtn)),
-      h('div', { class: 'linked-docs-rail-list' }, ...shownDocs.map((d) => renderLinkedDocRow(d, { variant: 'rail' }))))
-    : null;
   const listEl = h('div', { class: 'outline-list' });
+  const railEl = h('aside', { class: 'outline-rail', 'aria-label': L('提问目录', 'Prompt Outline') },
+    docsSlot,
+    h('div', { class: 'outline-head' },
+      h('div', { class: 'outline-head-row' }, titleEl, headCollapseSlot),
+      filterInp),
+    listEl);
+
   const itemByIdx = new Map();
-  let railEl = null;
+  railEl._itemByIdx = itemByIdx;
+  railEl._activeIdx = '';
+  railEl._docsSlot = docsSlot;
+  railEl._titleEl = titleEl;
+  railEl._headCollapseSlot = headCollapseSlot;
+  railEl._filterInp = filterInp;
+  railEl._listEl = listEl;
+  railEl._sid = '';
+  railEl._fk = '';
+  railEl._docsKey = '';
+  railEl._listSig = '';
+
   const renderList = () => {
-    const q = draft(fk).trim().toLowerCase();
+    const st = railEl._renderState;
+    if (!st) return;
+    const { s, prompts, promptsSig, lang } = st;
+    const rawQ = railEl._fk ? draft(railEl._fk) : '';
+    const q = rawQ.trim().toLowerCase();
+    railEl._listSig = `${s.session_id}|${promptsSig}|${rawQ}|${lang}`;
     const filtered = q ? prompts.filter((p) => p.text.toLowerCase().includes(q) || `#${p.idx}`.includes(q)) : prompts;
+    const prevScroll = listEl.scrollTop;
+    const prevActive = railEl._activeIdx;
     itemByIdx.clear();
     if (!filtered.length) {
       listEl.replaceChildren(h('div', { class: 'muted', style: 'padding:12px;font-size:12px;text-align:center' }, L('无匹配提问', 'No matching prompts')));
-      if (railEl) railEl._activeIdx = '';
+      railEl._activeIdx = '';
       return;
     }
-    const frag = document.createDocumentFragment();
     const lastIdx = String(filtered[filtered.length - 1].idx);
+    const keepActive = prevActive && filtered.some((p) => String(p.idx) === prevActive)
+      ? prevActive
+      : lastIdx;
+    const frag = document.createDocumentFragment();
     for (let i = 0; i < filtered.length; i++) {
       const p = filtered[i];
       const idxStr = String(p.idx);
       const itemEl = h('button', {
         type: 'button',
-        class: `outline-item${i === filtered.length - 1 ? ' active' : ''}`,
+        class: `outline-item${idxStr === keepActive ? ' active' : ''}`,
         'data-turn-idx': idxStr,
         onclick: () => jumpToPrompt(p.idx),
       },
@@ -2548,25 +2992,84 @@ function outlineRailPane(s, prompts, linkedDocs = []) {
       frag.appendChild(wrapEl);
     }
     listEl.replaceChildren(frag);
-    if (railEl) railEl._activeIdx = lastIdx;
+    if (prevScroll) listEl.scrollTop = prevScroll;
+    railEl._activeIdx = keepActive;
   };
-  const filterInp = prompts.length > 6 ? (() => {
-    const inp = field(fk, { class: 'inp sm', type: 'search', placeholder: L('过滤提问…', 'Filter prompts…'), autocomplete: 'off' });
-    inp.addEventListener('input', renderList);
-    return inp;
-  })() : null;
-  railEl = h('aside', { class: 'outline-rail', 'aria-label': L('提问目录', 'Prompt Outline'), 'data-cnt': String(prompts.length) },
-    docsSecEl,
-    h('div', { class: 'outline-head' },
-      h('div', { class: 'outline-head-row' },
-        span('outline-title', L(`提问目录 · ${prompts.length}`, `Prompts · ${prompts.length}`)),
-        railDocs.length ? null : collapseRailBtn),
-      filterInp),
-    listEl);
-  railEl._itemByIdx = itemByIdx;
-  railEl._activeIdx = '';
-  renderList();
+
+  railEl._renderList = renderList;
+  filterInp.addEventListener('input', () => {
+    if (railEl._fk) UI.drafts.set(railEl._fk, filterInp.value);
+    renderList();
+  });
   return railEl;
+}
+
+function patchOutlineRail(rail, s, prompts, linkedDocs, docsSig, promptsSig, railExpanded, lang) {
+  const sid = s.session_id;
+  const fk = `pjump:${sid}`;
+  const isExpanded = Boolean(railExpanded);
+  const railDocs = Array.isArray(linkedDocs) ? linkedDocs : [];
+
+  rail.setAttribute('aria-label', L('提问目录', 'Prompt Outline'));
+  rail.dataset.cnt = String(prompts.length);
+
+  if (rail._sid !== sid) {
+    rail._sid = sid;
+    rail._fk = fk;
+    rail._activeIdx = '';
+    rail._filterInp.dataset.draft = fk;
+    rail._filterInp.value = draft(fk);
+  }
+  const wantPh = L('过滤提问…', 'Filter prompts…');
+  if (rail._filterInp.placeholder !== wantPh) rail._filterInp.placeholder = wantPh;
+  rail._filterInp.classList.toggle('ws-hidden', prompts.length <= 6);
+
+  const wantTitle = L(`提问目录 · ${prompts.length}`, `Prompts · ${prompts.length}`);
+  if (rail._titleEl.textContent !== wantTitle) rail._titleEl.textContent = wantTitle;
+
+  const docsKey = `${sid}|${docsSig}|${isExpanded ? 1 : 0}|${lang}`;
+  if (rail._docsKey !== docsKey) {
+    rail._docsKey = docsKey;
+    const buildCollapseBtn = () => btn('»', {
+      cls: 'ghost xs outline-collapse-btn',
+      'aria-label': railDocs.length ? L('收起右侧栏', 'Collapse right panel') : L('收起提问目录', 'Collapse outline'),
+      title: railDocs.length ? L('收起右侧栏（关联文档与提问目录）', 'Collapse right panel (docs & outline)') : L('收起提问目录', 'Collapse outline'),
+      onclick: () => setOutlineCollapsed(true),
+    });
+    if (railDocs.length) {
+      const shownDocs = isExpanded ? railDocs : railDocs.slice(0, 3);
+      const moreDocsBtn = railDocs.length > 3
+        ? btn(isExpanded ? L('精简', 'Less') : L(`+${railDocs.length - 3}`, `+${railDocs.length - 3}`), {
+          cls: 'ghost xs docs-rail-more-btn',
+          title: isExpanded ? L('只看最近 3 个文档', 'Show latest 3 docs') : L(`展开全部 ${railDocs.length} 个文档`, `Show all ${railDocs.length} docs`),
+          onclick: () => {
+            if (docsRailExpanded.has(sid)) docsRailExpanded.delete(sid);
+            else docsRailExpanded.add(sid);
+            if (UI.wsShell) syncOutlineRail(UI.wsShell, s, UI.outputMode);
+          },
+        })
+        : null;
+      rail._docsSlot.replaceChildren(
+        h('div', { class: 'linked-docs-rail-sec', 'data-cnt': String(railDocs.length) },
+          h('div', { class: 'linked-docs-rail-head' },
+            h('span', { class: 'linked-docs-rail-label' },
+              docsStackIconSvg(13),
+              span('linked-docs-rail-title', L(`关联文档 · ${railDocs.length}`, `Linked Docs · ${railDocs.length}`))),
+            h('span', { class: 'linked-docs-rail-acts' }, moreDocsBtn, buildCollapseBtn())),
+          h('div', { class: 'linked-docs-rail-list' }, ...shownDocs.map((d) => renderLinkedDocRow(d, { variant: 'rail' })))),
+      );
+      rail._headCollapseSlot.replaceChildren();
+    } else {
+      rail._docsSlot.replaceChildren();
+      rail._headCollapseSlot.replaceChildren(buildCollapseBtn());
+    }
+  }
+
+  rail._renderState = { s, prompts, promptsSig, lang };
+  const listSig = `${sid}|${promptsSig}|${draft(fk)}|${lang}`;
+  if (rail._listSig !== listSig) {
+    rail._renderList();
+  }
 }
 
 function reconcileKeyed(container, desiredNodes) {
@@ -2741,17 +3244,54 @@ function reconcileSidebarItem(W, s, group, splitWindowKeys, curId, lang, seenIte
 
   const sel = curId === s.session_id;
   const subs = subagentsOf(s.session_id).filter((c) => UI.showEnded || c.state !== 'ended');
-  const subCount = subs.length || s.subagent_count || 0;
   const subOpenKey = `subs:${s.session_id}`;
-  const childSelected = subs.some((c) => c.session_id === curId);
+  const childSelId = subs.find((c) => c.session_id === curId)?.session_id || '';
+  const childSelected = Boolean(childSelId);
   const subsOpen = childSelected || UI.open.has(subOpenKey);
+  const closable = canCloseSessionWindow(s);
+  const isSplit = Boolean(closable && splitWindowKeys && splitWindowKeys.has(windowGroupKeyOf(s)));
+  const isAutoSpawned = isAutoSpawnedSession(s);
+  const hostNameVal = S.hosts.get(hostOf(s))?.display_name || '';
+
+  if (
+    entry.cardSig
+    && entry.lastSessRef === s
+    && entry.lastSessionsRev === S.sessionsRev
+    && entry.lastSel === sel
+    && entry.lastLang === lang
+    && entry.lastGroup === (group || '')
+    && entry.lastIsSplit === isSplit
+    && entry.lastSubsOpen === subsOpen
+    && entry.lastChildSelId === childSelId
+    && entry.lastShowEnded === Boolean(UI.showEnded)
+    && entry.lastAutoSpawned === isAutoSpawned
+    && entry.lastHostName === hostNameVal
+    && entry.lastSyncRef === S.sync
+  ) {
+    if (subs.length && subsOpen) {
+      for (let i = 0; i < subs.length; i++) seenSubIds.add(subs[i].session_id);
+    }
+    return entry.rootEl;
+  }
+
+  entry.lastSessRef = s;
+  entry.lastSessionsRev = S.sessionsRev;
+  entry.lastSel = sel;
+  entry.lastLang = lang;
+  entry.lastGroup = group || '';
+  entry.lastIsSplit = isSplit;
+  entry.lastSubsOpen = subsOpen;
+  entry.lastChildSelId = childSelId;
+  entry.lastShowEnded = Boolean(UI.showEnded);
+  entry.lastAutoSpawned = isAutoSpawned;
+  entry.lastHostName = hostNameVal;
+  entry.lastSyncRef = S.sync;
+
+  const subCount = subs.length || s.subagent_count || 0;
   const pctVal = ctxPctOf(s.metrics);
   const tpsVal = tpsOf(s.metrics);
   const ttftVal = ttftOf(s.metrics);
   const mux = muxKindOf(s);
-  const isAutoSpawned = isAutoSpawnedSession(s);
-  const closable = canCloseSessionWindow(s);
-  const isSplit = Boolean(closable && splitWindowKeys && splitWindowKeys.has(windowGroupKeyOf(s)));
   const grp = sessionDisplayGrouping(s);
   const showComputeBadge = grp.isWorkspaceBound && grp.displayHostId !== grp.computeHostId;
   const computeHostLabel = showComputeBadge ? hostDisplayName(grp.computeHostId, s) : '';
@@ -3337,7 +3877,8 @@ export function createWorkspaceShell() {
   const sideSearch = h('input', {
     class: 'inp sm',
     type: 'search',
-    placeholder: L('搜索主机、会话、窗口或目录… (⌘K 全文)', 'Search host, session, or path… (⌘K full-text)'),
+    placeholder: L('搜索会话 / 目录… (⌘K)', 'Search sessions… (⌘K)'),
+    title: L('搜索主机、会话、窗口或工作目录（⌘K 切换全文搜索）', 'Search host, session, window, or directory (⌘K full-text)'),
     autocomplete: 'off',
     'data-draft': 'ws:filter',
     value: draft('ws:filter'),
@@ -3360,6 +3901,7 @@ export function createWorkspaceShell() {
         } catch { /* fallback */ }
       } else {
         for (const [id, s] of S.sessions.entries()) if (s.state === 'ended') S.sessions.delete(id);
+        bumpSessionsRev();
         pickDefaultSession();
       }
       APP.schedule();
@@ -4184,9 +4726,15 @@ export function createWorkspaceShell() {
     }
   });
   if (typeof window !== 'undefined' && window.addEventListener) {
+    let lastWasMob = window.innerWidth <= 768;
     window.addEventListener('resize', () => {
       if (!grid.isConnected) return;
       applySidebarWidth(savedW, { persist: false });
+      const nowMob = window.innerWidth <= 768;
+      if (nowMob !== lastWasMob) {
+        lastWasMob = nowMob;
+        APP.schedule();
+      }
     }, { passive: true });
   }
 
@@ -4260,206 +4808,215 @@ export function mountOrPatchWorkspace(el) {
 }
 
 export function patchWorkspace(W) {
-  const roots = rootSessions().filter((s) => UI.showEnded || s.state !== 'ended');
-  const q = draft('ws:filter').trim().toLowerCase();
-  const hayOf = (s) => {
-    const grp = sessionDisplayGrouping(s);
-    return [
-      hostOf(s), hostDisplayName(hostOf(s), s), grp.displayHostId, grp.displayGroup,
-      grp.sync?.local_path || '', grp.sync?.remote_path || '',
-      s.tmux_label, s.tmux_target,
-      s.pane, sessionAgentId(s), s.model, s.git_root, s.cwd, s.last_message, s.session_id,
-    ].join(' ').toLowerCase();
-  };
-  const match = (s) => (!UI.agentFilter || sessionAgentId(s) === UI.agentFilter)
-    && (!q || hayOf(s).includes(q) || subagentsOf(s.session_id).some((c) => hayOf(c).includes(q)));
-  const shown = roots.filter(match);
-
-  // Build Host -> Mux Session Group hierarchy.
-  const hostOrder = [];
-  const hostMap = new Map();
-  const ensureHostBucket = (hid) => {
-    if (!hostMap.has(hid)) {
-      hostMap.set(hid, { id: hid, groups: new Map(), total: 0 });
-      hostOrder.push(hid);
-    }
-    return hostMap.get(hid);
-  };
-  // Include all known hosts (so degraded/empty remote hosts stay visible & renameable).
-  for (const hRec of S.hosts.values()) {
-    if (!q || hRec.id.toLowerCase().includes(q) || (hRec.display_name || '').toLowerCase().includes(q)) {
-      if (S.hosts.size > 1 || hRec.id === 'local') ensureHostBucket(hRec.id);
-    }
-  }
-  for (const bk of S.hostBackups.values()) {
-    if (bk?.reboot_restore_recommended && (!q || bk.host_id.toLowerCase().includes(q) || (bk.display_name || '').toLowerCase().includes(q))) {
-      ensureHostBucket(bk.host_id);
-    }
-  }
-  for (const s of shown) {
-    const grp = sessionDisplayGrouping(s);
-    const hid = grp.displayHostId;
-    const hb = ensureHostBucket(hid);
-    const g = grp.displayGroup;
-    if (!hb.groups.has(g)) hb.groups.set(g, []);
-    hb.groups.get(g).push(s);
-    hb.total++;
-  }
-  if (!q && !UI.agentFilter) {
-    for (const hb of hostMap.values()) {
-      const hStatus = S.hosts.get(hb.id)?.status || 'online';
-      if ((hb.id === 'local' || hStatus !== 'offline' || hb.total > 0) && !hb.groups.has(AGENT_AUTO_TMUX_SESSION)) {
-        hb.groups.set(AGENT_AUTO_TMUX_SESSION, []);
-      }
-    }
-  }
-  hostOrder.sort((a, b) => {
-    if (a === 'local') return -1;
-    if (b === 'local') return 1;
-    return a.localeCompare(b);
-  });
-
   const active = currentSession();
-  const activeRootId = active?.is_subagent && active.parent_session_id ? active.parent_session_id : active?.session_id;
-  const allCollapseKeys = [];
-  for (const hid of hostOrder) {
-    const hb = hostMap.get(hid);
-    for (const [g, list] of hb.groups.entries()) {
-      const cKey = hid === 'local' ? g : `${hid}:${g}`;
-      allCollapseKeys.push({ cKey, g, list });
-    }
-  }
-  if (!UI.groupsInited && allCollapseKeys.length >= 3) {
-    UI.groupsInited = true;
-    for (const { cKey, g, list } of allCollapseKeys) {
-      if (g === NON_TMUX_GROUP) { UI.collapsedGroups.add(cKey); continue; }
-      const hasSel = list.some((s) => s.session_id === activeRootId);
-      const hasBusy = list.some((s) => ['working', 'needs_permission', 'needs_input', 'error'].includes(s.state));
-      if (!hasSel && !hasBusy) UI.collapsedGroups.add(cKey);
-    }
-    saveCollapsedGroups();
-  }
+  const lang = getLang();
+  const isMobSideHidden = typeof window !== 'undefined' && window.innerWidth <= 960 && !UI.mobileSessionsOpen;
+  const sideHidden = Boolean((UI.focusMode && active) || isMobSideHidden);
   const isSideOpen = Boolean(UI.mobileSessionsOpen) && !UI.focusMode;
-  if (isSideOpen && !W.wasMobileSideOpen) {
-    prefetchTopMobileSessions(shown);
-  }
-  W.wasMobileSideOpen = isSideOpen;
   W.grid.classList.toggle('is-side-open', isSideOpen);
 
-  const allGroupsCollapsed = allCollapseKeys.length > 0 && allCollapseKeys.every(({ cKey }) => UI.collapsedGroups.has(cKey));
-  const allHostsCollapsed = hostOrder.length > 0 && hostOrder.every((hid) => UI.collapsedHosts.has(hid));
-  const allCollapsed = allGroupsCollapsed || allHostsCollapsed;
-  const toggleAllGroups = () => {
-    if (allCollapsed) {
-      UI.collapsedGroups.clear();
-      UI.collapsedHosts.clear();
-      saveCollapsedHosts();
-      try { localStorage.setItem(NON_TMUX_OPEN_KEY, '1'); } catch { /* ignore */ }
-    } else {
-      allCollapseKeys.forEach(({ cKey }) => UI.collapsedGroups.add(cKey));
-      try { localStorage.setItem(NON_TMUX_OPEN_KEY, '0'); } catch { /* ignore */ }
-    }
-    saveCollapsedGroups();
-    APP.rerender();
-  };
-
-  const lang = getLang();
-  const isFullTextMode = getSidebarSearchMode() === 'fulltext';
-  syncSearchModeUi(W);
-  syncNameModeCtaSlot(W, draft('ws:filter'));
-  if (!isFullTextMode) {
-    const shownCountStr = String(shown.length);
-    if (W.sideCount.textContent !== shownCountStr) W.sideCount.textContent = shownCountStr;
-  }
-  if (document.activeElement !== W.sideSearch && W.sideSearch.value !== draft('ws:filter')) W.sideSearch.value = draft('ws:filter');
-  if (W.sideShowEnded.checked !== UI.showEnded) W.sideShowEnded.checked = UI.showEnded;
-
-  const showToggleAll = !isFullTextMode && (allCollapseKeys.length > 1 || UI.collapsedHosts.size > 0);
-  const toggleSig = `${showToggleAll ? 1 : 0}:${allCollapsed ? 1 : 0}:${lang}`;
-  if (W.toggleSig !== toggleSig) {
-    W.toggleSig = toggleSig;
-    W.sideToggleSlot.replaceChildren(showToggleAll ? btn(allCollapsed ? L('全部展开', 'Expand all') : L('全部收起', 'Collapse all'), { cls: 'ghost xs', onclick: toggleAllGroups }) : '');
-  }
-
-  const activeCustomIds = [...new Set([
-    ...roots.filter((s) => s.custom_agent).map((s) => s.custom_agent),
-    ...(UI.agentFilter && !AGENTS.includes(UI.agentFilter) && UI.agentFilter !== 'shell' ? [UI.agentFilter] : []),
-  ])];
-  const baseFilterAgents = [...AGENTS, ...activeCustomIds];
-  const filterAgents = (roots.some((s) => s.agent === 'shell') || UI.agentFilter === 'shell') ? [...baseFilterAgents, 'shell'] : baseFilterAgents;
-  const chipsSig = `${filterAgents.join(',')}|${UI.agentFilter}|${lang}`;
-  if (W.chipsSig !== chipsSig) {
-    W.chipsSig = chipsSig;
-    W.sideChips.replaceChildren(...['', ...filterAgents].map((a) => h('button', {
-      type: 'button',
-      class: `chip${UI.agentFilter === a ? ' on' : ''}`,
-      onclick: () => { UI.agentFilter = a; APP.schedule(); },
-    }, a ? (customAgentSpec(a)?.display_name || a) : L('全部', 'All'))));
-  }
-
-  const visibleHostBlocks = hostOrder
-    .map((hid) => hostMap.get(hid))
-    .filter((hb) => hb.total > 0 || (S.hosts.size > 1 && S.hosts.has(hb.id)) || Boolean(S.hostBackups.get(hb.id)?.reboot_restore_recommended));
-
-  // Precompute active multi-pane tmux windows in O(N) for split-pane tooltips & signature tracking.
-  const windowPaneSets = new Map();
-  for (const sess of S.sessions.values()) {
-    if (!canCloseSessionWindow(sess)) continue;
-    const wk = windowGroupKeyOf(sess);
-    if (!wk) continue;
-    let set = windowPaneSets.get(wk);
-    if (!set) { set = new Set(); windowPaneSets.set(wk, set); }
-    set.add(String(sess.pane).trim());
-  }
-  const splitWindowKeys = new Set();
-  for (const [wk, set] of windowPaneSets.entries()) {
-    if (set.size > 1) splitWindowKeys.add(wk);
-  }
-
-  // Keyed in-place reconciliation keeps existing sidebar nodes attached across live SSE ticks,
-  // preventing :hover drops and close-button / title-ellipsis flicker.
-  if (isFullTextMode) {
-    W.sideEmptyKey = '';
-    patchSidebarFullTextResults(W, draft('ws:filter'));
+  if (sideHidden) {
+    W.sideDirty = true;
+    W.wasMobileSideOpen = false;
   } else {
-    if (W.sideList.dataset.ftMode === '1') {
-      delete W.sideList.dataset.ftMode;
-      W.sideEmptyKey = '';
-      W.sideList.replaceChildren();
-    }
-    const curId = active?.session_id || '';
-    const prevSideTop = W.sideList.scrollTop;
-    const seenHostIds = new Set();
-    const seenGroupKeys = new Set();
-    const seenItemIds = new Set();
-    const seenSubIds = new Set();
-    const hasRebootBannerHost = visibleHostBlocks.some((hb) => S.hostBackups.get(hb.id)?.reboot_restore_recommended);
-    const localHasSnap = Boolean(S.hostBackups.get('local')?.has_snapshot);
-    if (!shown.length && S.hosts.size <= 1 && !hasRebootBannerHost) {
-      const emptyKey = `${lang}:${roots.length ? 1 : 0}:${localHasSnap ? 1 : 0}`;
-      if (W.sideEmptyKey !== emptyKey || W.sideList.firstChild?.className !== 'empty-state') {
-        W.sideEmptyKey = emptyKey;
-        W.sideList.replaceChildren(emptyState(
-          roots.length ? L('没有匹配的会话', 'No Matching Sessions') : L('暂未发现活跃会话', 'No Active Sessions Found'),
-          roots.length ? L('尝试清空搜索关键词、切换「全文」搜索或切换 Agent 过滤条件。', 'Try clearing the query, switching to Full-text search, or changing the Agent filter.') : L('启动中的 tmux / Zellij 会话会自动同步到这里，也可直接新建一个交互会话。', 'Active tmux / Zellij sessions sync here automatically, or click below to create one.'),
-          !roots.length ? h('div', { class: 'row', style: 'justify-content:center;gap:8px;flex-wrap:wrap' },
-            btn(L('新建交互会话', 'New Session'), { cls: 'primary sm', onclick: () => APP.openSpawnModal() }),
-            localHasSnap ? btn(L('快照恢复', 'Backup & Restore'), { cls: 'sm', onclick: () => APP.openBackupModal('local') }) : null) : null,
-        ));
+    W.sideDirty = false;
+    const roots = rootSessions().filter((s) => UI.showEnded || s.state !== 'ended');
+    const q = draft('ws:filter').trim().toLowerCase();
+    const hayOf = (s) => {
+      const grp = sessionDisplayGrouping(s);
+      return [
+        hostOf(s), hostDisplayName(hostOf(s), s), grp.displayHostId, grp.displayGroup,
+        grp.sync?.local_path || '', grp.sync?.remote_path || '',
+        s.tmux_label, s.tmux_target,
+        s.pane, sessionAgentId(s), s.model, s.git_root, s.cwd, s.last_message, s.session_id,
+      ].join(' ').toLowerCase();
+    };
+    const match = (s) => (!UI.agentFilter || sessionAgentId(s) === UI.agentFilter)
+      && (!q || hayOf(s).includes(q) || subagentsOf(s.session_id).some((c) => hayOf(c).includes(q)));
+    const shown = roots.filter(match);
+
+    // Build Host -> Mux Session Group hierarchy.
+    const hostOrder = [];
+    const hostMap = new Map();
+    const ensureHostBucket = (hid) => {
+      if (!hostMap.has(hid)) {
+        hostMap.set(hid, { id: hid, groups: new Map(), total: 0 });
+        hostOrder.push(hid);
       }
-    } else {
-      W.sideEmptyKey = '';
-      const hostEls = visibleHostBlocks.map((hb) => reconcileSidebarHost(
-        W, hb, q, activeRootId, curId, splitWindowKeys, lang,
-        seenHostIds, seenGroupKeys, seenItemIds, seenSubIds,
-      ));
-      reconcileKeyed(W.sideList, hostEls);
+      return hostMap.get(hid);
+    };
+    // Include all known hosts (so degraded/empty remote hosts stay visible & renameable).
+    for (const hRec of S.hosts.values()) {
+      if (!q || hRec.id.toLowerCase().includes(q) || (hRec.display_name || '').toLowerCase().includes(q)) {
+        if (S.hosts.size > 1 || hRec.id === 'local') ensureHostBucket(hRec.id);
+      }
     }
-    for (const k of W.sideHostMap.keys()) if (!seenHostIds.has(k)) W.sideHostMap.delete(k);
-    for (const k of W.sideGroupMap.keys()) if (!seenGroupKeys.has(k)) W.sideGroupMap.delete(k);
-    for (const k of W.sideItemMap.keys()) if (!seenItemIds.has(k)) W.sideItemMap.delete(k);
-    for (const k of W.sideSubMap.keys()) if (!seenSubIds.has(k)) W.sideSubMap.delete(k);
-    if (W.sideList.scrollTop !== prevSideTop) W.sideList.scrollTop = prevSideTop;
+    for (const bk of S.hostBackups.values()) {
+      if (bk?.reboot_restore_recommended && (!q || bk.host_id.toLowerCase().includes(q) || (bk.display_name || '').toLowerCase().includes(q))) {
+        ensureHostBucket(bk.host_id);
+      }
+    }
+    for (const s of shown) {
+      const grp = sessionDisplayGrouping(s);
+      const hid = grp.displayHostId;
+      const hb = ensureHostBucket(hid);
+      const g = grp.displayGroup;
+      if (!hb.groups.has(g)) hb.groups.set(g, []);
+      hb.groups.get(g).push(s);
+      hb.total++;
+    }
+    if (!q && !UI.agentFilter) {
+      for (const hb of hostMap.values()) {
+        const hStatus = S.hosts.get(hb.id)?.status || 'online';
+        if ((hb.id === 'local' || hStatus !== 'offline' || hb.total > 0) && !hb.groups.has(AGENT_AUTO_TMUX_SESSION)) {
+          hb.groups.set(AGENT_AUTO_TMUX_SESSION, []);
+        }
+      }
+    }
+    hostOrder.sort((a, b) => {
+      if (a === 'local') return -1;
+      if (b === 'local') return 1;
+      return a.localeCompare(b);
+    });
+
+    const activeRootId = active?.is_subagent && active.parent_session_id ? active.parent_session_id : active?.session_id;
+    const allCollapseKeys = [];
+    for (const hid of hostOrder) {
+      const hb = hostMap.get(hid);
+      for (const [g, list] of hb.groups.entries()) {
+        const cKey = hid === 'local' ? g : `${hid}:${g}`;
+        allCollapseKeys.push({ cKey, g, list });
+      }
+    }
+    if (!UI.groupsInited && allCollapseKeys.length >= 3) {
+      UI.groupsInited = true;
+      for (const { cKey, g, list } of allCollapseKeys) {
+        if (g === NON_TMUX_GROUP) { UI.collapsedGroups.add(cKey); continue; }
+        const hasSel = list.some((s) => s.session_id === activeRootId);
+        const hasBusy = list.some((s) => ['working', 'needs_permission', 'needs_input', 'error'].includes(s.state));
+        if (!hasSel && !hasBusy) UI.collapsedGroups.add(cKey);
+      }
+      saveCollapsedGroups();
+    }
+    if (isSideOpen && !W.wasMobileSideOpen) {
+      prefetchTopMobileSessions(shown);
+    }
+    W.wasMobileSideOpen = isSideOpen;
+
+    const allGroupsCollapsed = allCollapseKeys.length > 0 && allCollapseKeys.every(({ cKey }) => UI.collapsedGroups.has(cKey));
+    const allHostsCollapsed = hostOrder.length > 0 && hostOrder.every((hid) => UI.collapsedHosts.has(hid));
+    const allCollapsed = allGroupsCollapsed || allHostsCollapsed;
+    const toggleAllGroups = () => {
+      if (allCollapsed) {
+        UI.collapsedGroups.clear();
+        UI.collapsedHosts.clear();
+        saveCollapsedHosts();
+        try { localStorage.setItem(NON_TMUX_OPEN_KEY, '1'); } catch { /* ignore */ }
+      } else {
+        allCollapseKeys.forEach(({ cKey }) => UI.collapsedGroups.add(cKey));
+        try { localStorage.setItem(NON_TMUX_OPEN_KEY, '0'); } catch { /* ignore */ }
+      }
+      saveCollapsedGroups();
+      APP.rerender();
+    };
+
+    const isFullTextMode = getSidebarSearchMode() === 'fulltext';
+    syncSearchModeUi(W);
+    syncNameModeCtaSlot(W, draft('ws:filter'));
+    if (!isFullTextMode) {
+      const shownCountStr = String(shown.length);
+      if (W.sideCount.textContent !== shownCountStr) W.sideCount.textContent = shownCountStr;
+    }
+    if (document.activeElement !== W.sideSearch && W.sideSearch.value !== draft('ws:filter')) W.sideSearch.value = draft('ws:filter');
+    if (W.sideShowEnded.checked !== UI.showEnded) W.sideShowEnded.checked = UI.showEnded;
+
+    const showToggleAll = !isFullTextMode && (allCollapseKeys.length > 1 || UI.collapsedHosts.size > 0);
+    const toggleSig = `${showToggleAll ? 1 : 0}:${allCollapsed ? 1 : 0}:${lang}`;
+    if (W.toggleSig !== toggleSig) {
+      W.toggleSig = toggleSig;
+      W.sideToggleSlot.replaceChildren(showToggleAll ? btn(allCollapsed ? L('全部展开', 'Expand all') : L('全部收起', 'Collapse all'), { cls: 'ghost xs', onclick: toggleAllGroups }) : '');
+    }
+
+    const activeCustomIds = [...new Set([
+      ...roots.filter((s) => s.custom_agent).map((s) => s.custom_agent),
+      ...(UI.agentFilter && !AGENTS.includes(UI.agentFilter) && UI.agentFilter !== 'shell' ? [UI.agentFilter] : []),
+    ])];
+    const baseFilterAgents = [...AGENTS, ...activeCustomIds];
+    const filterAgents = (roots.some((s) => s.agent === 'shell') || UI.agentFilter === 'shell') ? [...baseFilterAgents, 'shell'] : baseFilterAgents;
+    const chipsSig = `${filterAgents.join(',')}|${UI.agentFilter}|${lang}`;
+    if (W.chipsSig !== chipsSig) {
+      W.chipsSig = chipsSig;
+      W.sideChips.replaceChildren(...['', ...filterAgents].map((a) => h('button', {
+        type: 'button',
+        class: `chip${UI.agentFilter === a ? ' on' : ''}`,
+        onclick: () => { UI.agentFilter = a; APP.schedule(); },
+      }, a ? (customAgentSpec(a)?.display_name || a) : L('全部', 'All'))));
+    }
+
+    const visibleHostBlocks = hostOrder
+      .map((hid) => hostMap.get(hid))
+      .filter((hb) => hb.total > 0 || (S.hosts.size > 1 && S.hosts.has(hb.id)) || Boolean(S.hostBackups.get(hb.id)?.reboot_restore_recommended));
+
+    // Precompute active multi-pane tmux windows in O(N) for split-pane tooltips & signature tracking.
+    const windowPaneSets = new Map();
+    for (const sess of S.sessions.values()) {
+      if (!canCloseSessionWindow(sess)) continue;
+      const wk = windowGroupKeyOf(sess);
+      if (!wk) continue;
+      let set = windowPaneSets.get(wk);
+      if (!set) { set = new Set(); windowPaneSets.set(wk, set); }
+      set.add(String(sess.pane).trim());
+    }
+    const splitWindowKeys = new Set();
+    for (const [wk, set] of windowPaneSets.entries()) {
+      if (set.size > 1) splitWindowKeys.add(wk);
+    }
+
+    // Keyed in-place reconciliation keeps existing sidebar nodes attached across live SSE ticks,
+    // preventing :hover drops and close-button / title-ellipsis flicker.
+    if (isFullTextMode) {
+      W.sideEmptyKey = '';
+      patchSidebarFullTextResults(W, draft('ws:filter'));
+    } else {
+      if (W.sideList.dataset.ftMode === '1') {
+        delete W.sideList.dataset.ftMode;
+        W.sideEmptyKey = '';
+        W.sideList.replaceChildren();
+      }
+      const curId = active?.session_id || '';
+      const prevSideTop = W.sideList.scrollTop;
+      const seenHostIds = new Set();
+      const seenGroupKeys = new Set();
+      const seenItemIds = new Set();
+      const seenSubIds = new Set();
+      const hasRebootBannerHost = visibleHostBlocks.some((hb) => S.hostBackups.get(hb.id)?.reboot_restore_recommended);
+      const localHasSnap = Boolean(S.hostBackups.get('local')?.has_snapshot);
+      if (!shown.length && S.hosts.size <= 1 && !hasRebootBannerHost) {
+        const emptyKey = `${lang}:${roots.length ? 1 : 0}:${localHasSnap ? 1 : 0}`;
+        if (W.sideEmptyKey !== emptyKey || W.sideList.firstChild?.className !== 'empty-state') {
+          W.sideEmptyKey = emptyKey;
+          W.sideList.replaceChildren(emptyState(
+            roots.length ? L('没有匹配的会话', 'No Matching Sessions') : L('暂未发现活跃会话', 'No Active Sessions Found'),
+            roots.length ? L('尝试清空搜索关键词、切换「全文」搜索或切换 Agent 过滤条件。', 'Try clearing the query, switching to Full-text search, or changing the Agent filter.') : L('启动中的 tmux / Zellij 会话会自动同步到这里，也可直接新建一个交互会话。', 'Active tmux / Zellij sessions sync here automatically, or click below to create one.'),
+            !roots.length ? h('div', { class: 'row', style: 'justify-content:center;gap:8px;flex-wrap:wrap' },
+              btn(L('新建交互会话', 'New Session'), { cls: 'primary sm', onclick: () => APP.openSpawnModal() }),
+              localHasSnap ? btn(L('快照恢复', 'Backup & Restore'), { cls: 'sm', onclick: () => APP.openBackupModal('local') }) : null) : null,
+          ));
+        }
+      } else {
+        W.sideEmptyKey = '';
+        const hostEls = visibleHostBlocks.map((hb) => reconcileSidebarHost(
+          W, hb, q, activeRootId, curId, splitWindowKeys, lang,
+          seenHostIds, seenGroupKeys, seenItemIds, seenSubIds,
+        ));
+        reconcileKeyed(W.sideList, hostEls);
+      }
+      for (const k of W.sideHostMap.keys()) if (!seenHostIds.has(k)) W.sideHostMap.delete(k);
+      for (const k of W.sideGroupMap.keys()) if (!seenGroupKeys.has(k)) W.sideGroupMap.delete(k);
+      for (const k of W.sideItemMap.keys()) if (!seenItemIds.has(k)) W.sideItemMap.delete(k);
+      for (const k of W.sideSubMap.keys()) if (!seenSubIds.has(k)) W.sideSubMap.delete(k);
+      if (W.sideList.scrollTop !== prevSideTop) W.sideList.scrollTop = prevSideTop;
+    }
   }
 
   if (!active) {
