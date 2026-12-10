@@ -93,6 +93,7 @@ import {
   sendSessionKeyApi,
   startMigrateSessionApi,
   suspendSessionApi,
+  switchSessionModelApi,
   updateDiscoveryPolicyApi,
 } from './api.js';
 import { expandAttachmentToInput, queueParse, removeAttachment } from './composer.js';
@@ -107,6 +108,7 @@ import {
   allSpawnableAgents,
   base,
   canMigrateSession,
+  canSwitchSessionModel,
   currentSession,
   customAgentSpec,
   discoveryPolicySig,
@@ -124,6 +126,8 @@ import {
   hostStatusLabel,
   DSH_PERMISSION_MODES,
   hydrateSpawnAgent,
+  isAgyOrchestratorModel,
+  normalizeAgyModelIdClient,
   normalizeDshPermissionMode,
   isAutoSpawnedSession,
   isRemoteHost,
@@ -139,8 +143,10 @@ import {
   rootSessions,
   rttTone,
   saveSpawnPrefs,
+  sessionAgentId,
   sessionDisplayGrouping,
   sessionLabel,
+  sessionModelDisplay,
   short,
   sortedHosts,
   speedTiersForModel,
@@ -447,6 +453,73 @@ export function openRewindModal(sessionId, focusTurn = null) {
   loadCheckpoints(sid);
 }
 
+export function openModelSwitchModal(sessionId) {
+  const s = sessionId ? S.sessions.get(String(sessionId).trim()) : null;
+  if (!canSwitchSessionModel(s)) return;
+  const ag = s.custom_agent ? s.custom_agent : (s.agent || 'claude');
+  const hid = hostOf(s);
+  const mInfo = modelsForAgent(ag, hid);
+  const rawModel = String(s.model || '').trim();
+  const isOrch = ag === 'agy' && isAgyOrchestratorModel(rawModel);
+  const normModel = ag === 'agy' ? normalizeAgyModelIdClient(rawModel) : rawModel;
+  const knownIds = new Set((mInfo.models || []).map((m) => m.id));
+  const curBase = ag === 'agy' && !isOrch ? modelBaseOf(normModel, s.effort) : normModel;
+  if (curBase && knownIds.has(curBase)) {
+    UI.drafts.set('ms:modelSel', curBase);
+    UI.drafts.delete('ms:modelCustom');
+  } else if (curBase) {
+    UI.drafts.set('ms:modelSel', '__custom__');
+    UI.drafts.set('ms:modelCustom', curBase);
+  } else {
+    UI.drafts.set('ms:modelSel', mInfo.default || '');
+    UI.drafts.delete('ms:modelCustom');
+  }
+  const pickedModel = UI.drafts.get('ms:modelSel') || mInfo.default || '';
+  const effs = effortsForModel(mInfo, pickedModel);
+  const curEffRaw = s.effort && s.effort !== 'fixed' ? String(s.effort).toLowerCase() : '';
+  const initEff = effs.length
+    ? (effs.includes(curEffRaw) ? curEffRaw : (effs.includes(mInfo.default_effort) ? mInfo.default_effort : effs[0]))
+    : '';
+  UI.drafts.set('ms:effort', initEff);
+  if (ag === 'codex') {
+    const rawTier = s.service_tier === 'priority' ? 'fast' : (s.service_tier || mInfo.default_speed_tier || 'default');
+    const tiers = speedTiersForModel(mInfo, pickedModel);
+    UI.drafts.set('ms:speed', tiers.includes(rawTier) ? rawTier : 'default');
+  } else {
+    UI.drafts.delete('ms:speed');
+  }
+  if (ag === 'agy') {
+    const defOrch = mInfo.default_orchestrator || {
+      planner_model: 'gemini-4-neon',
+      planner_effort: 'xhigh',
+      executor_model: 'gemini-4-hydrogen',
+      executor_effort: 'high',
+    };
+    const srcOrch = s.agy_orchestrator || defOrch;
+    const nonOrch = (mInfo.models || []).filter((m) => !isAgyOrchestratorModel(m.id));
+    const pickOrchRole = (rawM, rawE, fbM, fbE) => {
+      const mId = modelBaseOf(String(rawM || '').trim(), '') || fbM;
+      const validM = nonOrch.some((m) => m.id === mId) ? mId : (nonOrch[0]?.id || fbM);
+      const roleEffs = effortsForModel(mInfo, validM);
+      const eId = roleEffs.includes(rawE) ? rawE : (roleEffs.includes(fbE) ? fbE : (roleEffs[0] || 'high'));
+      return [validM, eId];
+    };
+    const [pm, pe] = pickOrchRole(srcOrch.planner_model, srcOrch.planner_effort, 'gemini-4-neon', 'xhigh');
+    const [em, ee] = pickOrchRole(srcOrch.executor_model, srcOrch.executor_effort, 'gemini-4-hydrogen', 'high');
+    UI.drafts.set('ms:orchPlannerModel', pm);
+    UI.drafts.set('ms:orchPlannerEff', pe);
+    UI.drafts.set('ms:orchExecModel', em);
+    UI.drafts.set('ms:orchExecEff', ee);
+  }
+  UI.drafts.set('ms:saveGlobal', '0');
+  UI.modelSwitchSessionId = s.session_id;
+  UI.modelSwitchErr = '';
+  UI.modelSwitchNeedsFresh = false;
+  UI.modal = 'model-switch';
+  if (!S.modelsByHost.has(hid)) loadModels(hid);
+  APP.schedule();
+}
+
 export function openMigrateSessionModal(sessionId) {
   const s = sessionId ? S.sessions.get(sessionId) : null;
   if (!canMigrateSession(s)) return;
@@ -500,6 +573,9 @@ export function closeModal() {
   UI.rewindTurnIndex = null;
   UI.rewindCheckpointId = null;
   UI.rewindErr = '';
+  UI.modelSwitchSessionId = null;
+  UI.modelSwitchErr = '';
+  UI.modelSwitchNeedsFresh = false;
   UI.quotaResetConfirm = null;
   UI.spawnMissingDir = null;
   UI.spawnErr = '';
@@ -987,6 +1063,11 @@ function drawerSession(s) {
           : L('在保留的终端窗格中重新启动该 Agent 会话', 'Relaunch a fresh session inside the kept pane'),
         onclick: () => resumeSessionApi(s.session_id),
       }) : null,
+      canSwitchSessionModel(s) ? btn(L('切换模型', 'Switch Model'), {
+        cls: 'sm',
+        title: L('切换当前会话的模型、思考强度或 AGY Orchestrator 双模型配对', 'Switch model, reasoning effort, or AGY Orchestrator planner/executor pair'),
+        onclick: () => openModelSwitchModal(s.session_id),
+      }) : null,
       canMigrateSession(s) ? btn(L('转移主机', 'Migrate'), {
         cls: 'sm',
         title: L('将当前会话上下文与代码迁移到其他主机继续', 'Migrate this session conversation and workspace to another host'),
@@ -1040,7 +1121,13 @@ function drawerSession(s) {
       s.resume_id ? [L('恢复 ID', 'Resume ID'), h('code', null, s.resume_id)] : null,
       s.state === 'suspended' && s.suspended_at_ms ? [L('休眠时间', 'Suspended at'), ago(s.suspended_at_ms)] : null,
       [L('窗口标识', 'Window label'), s.tmux_label ? h('code', null, s.tmux_label) : null],
-      [L('Agent / 模型', 'Agent / Model'), h('div', { class: 'row' }, agentTag(s), modelTag(modelBaseOf(s.model, s.effort) || s.model))],
+      [L('Agent / 模型', 'Agent / Model'), h('div', { class: 'row', style: 'flex-wrap:wrap;gap:6px' },
+        agentTag(s),
+        modelTag(sessionModelDisplay(s).label || modelBaseOf(s.model, s.effort) || s.model),
+        (s.agent === 'codex' && s.service_tier && s.service_tier !== 'default') ? span('tag mono', s.service_tier === 'ultrafast' ? 'Ultrafast' : 'Fast') : null)],
+      s.agy_orchestrator ? [L('Orchestrator 配置', 'Orchestrator Pair'), h('div', { class: 'stack-xs' },
+        h('div', { class: 'row', style: 'gap:6px;flex-wrap:wrap' }, span('tag', L('思考', 'Planner')), span('mono', s.agy_orchestrator.planner_label || `${s.agy_orchestrator.planner_model}${s.agy_orchestrator.planner_effort ? ` · ${s.agy_orchestrator.planner_effort}` : ''}`)),
+        h('div', { class: 'row', style: 'gap:6px;flex-wrap:wrap' }, span('tag', L('执行', 'Executor')), span('mono', s.agy_orchestrator.executor_label || `${s.agy_orchestrator.executor_model}${s.agy_orchestrator.executor_effort ? ` · ${s.agy_orchestrator.executor_effort}` : ''}`)))] : null,
       [L('思考强度', 'Reasoning effort'), s.effort ? span('tag mono', s.effort) : span('muted', '—')],
       [L('状态', 'State'), statusInd(s.state, L(`${stateText(s.state)}（持续 ${dur(Date.now() - (s.state_since_ms || Date.now()))}）`, `${stateText(s.state)} (${dur(Date.now() - (s.state_since_ms || Date.now()))})`))],
       s.last_error ? [L('最近错误', 'Last error'), span('mono', s.last_error)] : null,
@@ -1384,6 +1471,13 @@ export function renderModal() {
     lastModalCoreSig = sig;
     lastModalListSig = '';
     d.replaceChildren(rewindModalBody());
+  } else if (want === 'model-switch') {
+    const sig = computeModelSwitchModalSig();
+    if (wasOpen && lastModalKey === 'model-switch' && lastModalCoreSig === sig) return;
+    lastModalKey = 'model-switch';
+    lastModalCoreSig = sig;
+    lastModalListSig = '';
+    d.replaceChildren(modelSwitchModalBody());
   } else {
     const pv = UI.parsePreviews[`modal:${want}`];
     const sig = `${want}|${getLang()}|${UI.autoConfirm ? 1 : 0}|${UI.busy.has(`mcreate:${want}`) ? 1 : 0}|${JSON.stringify(pv?.data?.resolved || null)}`;
@@ -2920,12 +3014,34 @@ function buildSpawnModalContext() {
   const permKey = `sp:permMode:${agent}`;
   if (!UI.drafts.has(selKey)) hydrateSpawnAgent(agent, prefs, targetHost);
   const curSel = UI.drafts.get(selKey) || mInfo.default;
+  const isAgyOrch = agent === 'agy' && isAgyOrchestratorModel(curSel);
   const effs = effortsForModel(mInfo, curSel);
   const fixedEffort = effs.length === 0;
   let curEff = UI.drafts.get(effKey) || mInfo.default_effort;
   if (!fixedEffort && !effs.includes(curEff)) {
     curEff = effs.includes(mInfo.default_effort) ? mInfo.default_effort : effs[0];
     UI.drafts.set(effKey, curEff);
+  }
+  let orchPlannerModel = '';
+  let orchPlannerEff = '';
+  let orchExecModel = '';
+  let orchExecEff = '';
+  if (agent === 'agy') {
+    if (!UI.drafts.has('sp:orchPlannerModel')) hydrateSpawnAgent('agy', prefs, targetHost);
+    const nonOrch = mInfo.models.filter((m) => !isAgyOrchestratorModel(m.id));
+    const defOrch = mInfo.default_orchestrator || {};
+    const normOrchRole = (mKey, eKey, fbM, fbE) => {
+      const mRaw = UI.drafts.get(mKey) || fbM;
+      const mValid = nonOrch.some((m) => m.id === mRaw) ? mRaw : (nonOrch[0]?.id || fbM);
+      if (UI.drafts.get(mKey) !== mValid) UI.drafts.set(mKey, mValid);
+      const roleEffs = effortsForModel(mInfo, mValid);
+      const eRaw = UI.drafts.get(eKey) || fbE;
+      const eValid = roleEffs.includes(eRaw) ? eRaw : (roleEffs.includes(fbE) ? fbE : (roleEffs[0] || 'high'));
+      if (UI.drafts.get(eKey) !== eValid) UI.drafts.set(eKey, eValid);
+      return [mValid, eValid];
+    };
+    [orchPlannerModel, orchPlannerEff] = normOrchRole('sp:orchPlannerModel', 'sp:orchPlannerEff', defOrch.planner_model || 'gemini-4-neon', defOrch.planner_effort || 'xhigh');
+    [orchExecModel, orchExecEff] = normOrchRole('sp:orchExecModel', 'sp:orchExecEff', defOrch.executor_model || 'gemini-4-hydrogen', defOrch.executor_effort || 'high');
   }
   const speedTiers = agent === 'codex' ? speedTiersForModel(mInfo, curSel) : [];
   let curSpeed = agent === 'codex'
@@ -2981,7 +3097,12 @@ function buildSpawnModalContext() {
     curSel,
     effs,
     fixedEffort,
+    isAgyOrch,
     curEff,
+    orchPlannerModel,
+    orchPlannerEff,
+    orchExecModel,
+    orchExecEff,
     speedTiers,
     curSpeed,
     curPerm,
@@ -3045,11 +3166,12 @@ function createSpawnModalView() {
     h('div', { class: 'modal-foot' }, cancelBtnEl, submitBtnEl));
 
   let latestCtx = buildSpawnModalContext();
-  const persistCurrent = (ag, mSel, eSel, sSel, pSel) => {
+  const persistCurrent = (ag, mSel, eSel, sSel, pSel, orchSel) => {
     const modelVal = mSel === '__custom__' ? draft('sp:modelCustom').trim() : String(mSel || '').trim();
     const patch = { model: modelVal || undefined, effort: eSel || '' };
     if (ag === 'codex' && sSel !== undefined) patch.speed_tier = sSel || 'default';
     if (ag === 'dsh' && pSel !== undefined) patch.permission_mode = normalizeDshPermissionMode(pSel);
+    if (ag === 'agy' && orchSel) patch.orchestrator = orchSel;
     saveSpawnPrefs(ag, patch);
   };
   customModelInp.addEventListener('input', () => {
@@ -3072,7 +3194,12 @@ function createSpawnModalView() {
       if (!nextTiers.includes(nextSpeed)) nextSpeed = nextTiers.includes('fast') && nextSpeed === 'ultrafast' ? 'fast' : 'default';
       UI.drafts.set(c.speedKey, nextSpeed);
     }
-    persistCurrent(c.agent, nextModel, nextEff, nextSpeed);
+    persistCurrent(c.agent, nextModel, nextEff, nextSpeed, undefined, (c.agent === 'agy' && isAgyOrchModelValue(nextModel)) ? {
+      planner_model: UI.drafts.get('sp:orchPlannerModel') || c.orchPlannerModel,
+      planner_effort: UI.drafts.get('sp:orchPlannerEff') || c.orchPlannerEff,
+      executor_model: UI.drafts.get('sp:orchExecModel') || c.orchExecModel,
+      executor_effort: UI.drafts.get('sp:orchExecEff') || c.orchExecEff,
+    } : undefined);
     refreshSpawnModalInPlace();
   });
 
@@ -3172,6 +3299,14 @@ function createSpawnModalView() {
       const permMode = ag === 'dsh'
         ? normalizeDshPermissionMode(UI.drafts.get(`sp:permMode:${ag}`) || loadSpawnPrefs().by_agent?.dsh?.permission_mode)
         : '';
+      const agyOrch = (ag === 'agy' && isAgyOrchModelValue(model))
+        ? {
+          planner_model: UI.drafts.get('sp:orchPlannerModel') || info.default_orchestrator?.planner_model || 'gemini-4-neon',
+          planner_effort: UI.drafts.get('sp:orchPlannerEff') || info.default_orchestrator?.planner_effort || 'xhigh',
+          executor_model: UI.drafts.get('sp:orchExecModel') || info.default_orchestrator?.executor_model || 'gemini-4-hydrogen',
+          executor_effort: UI.drafts.get('sp:orchExecEff') || info.default_orchestrator?.executor_effort || 'high',
+        }
+        : undefined;
       const proj = draft('sp:dir', '').trim();
       const wsGroup = useWorkspaceSync ? readWsGroup() : '';
       const tmuxSess = draft('sp:session').trim();
@@ -3183,6 +3318,7 @@ function createSpawnModalView() {
         model: model || undefined,
         effort: pickedEff || undefined,
         service_tier: ag === 'codex' && serviceTier ? serviceTier : undefined,
+        agy_orchestrator: agyOrch,
         permission_mode: ag === 'dsh' && permMode ? permMode : undefined,
         name: draft('sp:name').trim() || undefined,
         prompt: draft('sp:prompt').trim() || undefined,
@@ -3198,6 +3334,7 @@ function createSpawnModalView() {
         effort: pickedEff || '',
         ...(ag === 'codex' ? { speed_tier: rawSpeed || 'default' } : {}),
         ...(ag === 'dsh' ? { permission_mode: permMode } : {}),
+        ...(agyOrch ? { orchestrator: agyOrch } : {}),
       });
       ['sp:dir', 'sp:createDir', 'sp:session', 'sp:sessionSel', 'sp:sessionCustom', 'sp:name', 'sp:prompt', 'sp:host', 'sp:hostManual', 'sp:syncMode', 'sp:syncHost', 'sp:syncLocalDir', 'sp:wsGroup', 'sp:wsGroupCustom', 'sp:wsGroupManual'].forEach((k) => UI.drafts.delete(k));
       UI.spawnMissingDir = null;
@@ -3452,21 +3589,47 @@ function createSpawnModalView() {
 
     // 3. Model & Effort selects (skip overwriting if currently opened by user).
     const modelOpts = [...ctx.mInfo.models.map((m) => [m.id, m.label]), ['__custom__', L('自定义模型…', 'Custom model…')]];
-    const effortOpts = ctx.fixedEffort ? [['', L('固定配置', 'Fixed')]] : ctx.effs.map((e) => [e, effortLabel(e)]);
+    const effortOpts = ctx.isAgyOrch
+      ? [['', L('固定配置（下方双模型）', 'Fixed (dual-model below)')]]
+      : (ctx.fixedEffort ? [['', L('固定配置', 'Fixed')]] : ctx.effs.map((e) => [e, effortLabel(e)]));
     if (document.activeElement !== modelSel) syncSelectOptionsInPlace(modelSel, modelOpts, ctx.curSel);
     customModelInp.classList.toggle('ws-hidden', ctx.curSel !== '__custom__');
     effortSel.disabled = ctx.fixedEffort;
     if (document.activeElement !== effortSel) syncSelectOptionsInPlace(effortSel, effortOpts, ctx.fixedEffort ? '' : ctx.curEff);
 
-    // 4. Agent-specific option panel (Codex service tier OR DeepSeek Harness permission preset).
-    const speedKeySig = ctx.agent === 'codex'
-      ? `codex|${lang}|${ctx.curSel}|${ctx.curEff}|${ctx.curSpeed}|${ctx.speedTiers.join(',')}|${ctx.mInfo.models.length}`
-      : ctx.agent === 'dsh'
-        ? `dsh|${lang}|${ctx.curPerm}`
-        : 'none';
+    // 4. Agent-specific option panel (AGY Orchestrator dual-model OR Codex service tier OR DSH permission preset).
+    const speedKeySig = (ctx.agent === 'agy' && ctx.isAgyOrch)
+      ? `agy-orch|${lang}|${ctx.curSel}|${ctx.orchPlannerModel}|${ctx.orchPlannerEff}|${ctx.orchExecModel}|${ctx.orchExecEff}|${ctx.mInfo.models.length}`
+      : ctx.agent === 'codex'
+        ? `codex|${lang}|${ctx.curSel}|${ctx.curEff}|${ctx.curSpeed}|${ctx.speedTiers.join(',')}|${ctx.mInfo.models.length}`
+        : ctx.agent === 'dsh'
+          ? `dsh|${lang}|${ctx.curPerm}`
+          : 'none';
     if (sigs.speed !== speedKeySig) {
       sigs.speed = speedKeySig;
-      if (ctx.agent === 'dsh') {
+      if (ctx.agent === 'agy' && ctx.isAgyOrch) {
+        speedSlot.classList.remove('ws-hidden');
+        speedSlot.replaceChildren(buildAgyOrchestratorPanel({
+          mInfo: ctx.mInfo,
+          plannerModel: ctx.orchPlannerModel,
+          plannerEffort: ctx.orchPlannerEff,
+          executorModel: ctx.orchExecModel,
+          executorEffort: ctx.orchExecEff,
+          onUpdate: (next) => {
+            UI.drafts.set('sp:orchPlannerModel', next.plannerModel);
+            UI.drafts.set('sp:orchPlannerEff', next.plannerEffort);
+            UI.drafts.set('sp:orchExecModel', next.executorModel);
+            UI.drafts.set('sp:orchExecEff', next.executorEffort);
+            persistCurrent('agy', ctx.curSel, '', undefined, undefined, {
+              planner_model: next.plannerModel,
+              planner_effort: next.plannerEffort,
+              executor_model: next.executorModel,
+              executor_effort: next.executorEffort,
+            });
+            refreshSpawnModalInPlace();
+          },
+        }));
+      } else if (ctx.agent === 'dsh') {
         speedSlot.classList.remove('ws-hidden');
         const activeMeta = DSH_PERMISSION_MODES.find((m) => m.id === ctx.curPerm) || DSH_PERMISSION_MODES[1];
         speedSlot.replaceChildren(h('div', { class: 'opt-panel', style: 'margin-top:2px' },
@@ -4882,4 +5045,412 @@ function migrateModalBody() {
         busyKey: 'migrate:start',
         onclick: onStart,
       })));
+}
+
+function isAgyOrchModelValue(modelId) {
+  return isAgyOrchestratorModel(normalizeAgyModelIdClient(modelId));
+}
+
+function buildAgyOrchestratorPanel({
+  mInfo,
+  plannerModel,
+  plannerEffort,
+  executorModel,
+  executorEffort,
+  onUpdate,
+}) {
+  const nonOrchModels = (mInfo?.models || []).filter((m) => !isAgyOrchestratorModel(m.id));
+  const candidates = nonOrchModels.length ? nonOrchModels : [
+    { id: 'gemini-4-neon', label: 'Gemini 4 Neon', efforts: ['low', 'medium', 'high', 'xhigh'] },
+    { id: 'gemini-4-hydrogen', label: 'Gemini 4 Hydrogen', efforts: ['low', 'medium', 'high', 'xhigh'] },
+    { id: 'gemini-4-carbon', label: 'Gemini 4 Carbon', efforts: ['low', 'medium', 'high'] },
+  ];
+  const clampEff = (modelId, curEff) => {
+    const effs = effortsForModel({ models: candidates, efforts: mInfo?.efforts || ['low', 'medium', 'high'] }, modelId);
+    if (!effs.length) return '';
+    return effs.includes(curEff) ? curEff : (effs.includes('high') ? 'high' : effs[0]);
+  };
+
+  const renderRoleCard = (roleTitle, roleSub, curModel, curEff, selAttr, effAttr, applyChange) => {
+    const modelOpts = candidates.map((m) => [m.id, m.label]);
+    const effs = effortsForModel({ models: candidates, efforts: mInfo?.efforts || ['low', 'medium', 'high'] }, curModel);
+    const effOpts = (effs.length ? effs : ['high']).map((e) => [e, effortLabel(e)]);
+    const mSel = h('select', {
+      class: 'inp',
+      style: 'width:100%',
+      'data-orch-sel': selAttr,
+      onchange: (e) => {
+        const nextM = e.target.value;
+        const nextE = clampEff(nextM, curEff);
+        applyChange(nextM, nextE);
+      },
+    }, ...modelOpts.map(([val, lbl]) => h('option', { value: val, selected: val === curModel }, lbl)));
+    const eSel = h('select', {
+      class: 'inp',
+      style: 'width:100%',
+      'data-orch-eff': effAttr,
+      onchange: (e) => applyChange(curModel, e.target.value),
+    }, ...effOpts.map(([val, lbl]) => h('option', { value: val, selected: val === curEff }, lbl)));
+
+    return h('div', { class: 'orch-role-card' },
+      h('div', { class: 'orch-role-title' },
+        h('span', null, roleTitle),
+        span('orch-role-sub', roleSub)),
+      h('div', { class: 'stack-xs' },
+        h('label', { class: 'lbl', style: 'margin:0' }, L('模型', 'Model')),
+        mSel),
+      h('div', { class: 'stack-xs' },
+        h('label', { class: 'lbl', style: 'margin:0' }, L('思考强度', 'Reasoning Effort')),
+        eSel));
+  };
+
+  return h('div', { class: 'opt-panel orch-panel' },
+    h('div', { class: 'orch-panel-head' },
+      h('label', { class: 'lbl', style: 'margin:0' }, L('AGY Orchestrator 双模型配置', 'AGY Orchestrator Dual-Model')),
+      h('span', { class: 'muted', style: 'font-size:11.5px' }, L('分别指定规划思考模型与实际执行模型及强度', 'Separate Planner & Executor models and efforts'))),
+    h('div', { class: 'opt-grid' },
+      renderRoleCard(
+        L('Planner · 思考模型', 'Planner'),
+        L('方案规划', 'Planning'),
+        plannerModel,
+        plannerEffort,
+        'planner-model',
+        'planner-effort',
+        (nextM, nextE) => onUpdate({
+          plannerModel: nextM,
+          plannerEffort: nextE,
+          executorModel,
+          executorEffort,
+        }),
+      ),
+      renderRoleCard(
+        L('Executor · 干活模型', 'Executor'),
+        L('代码执行', 'Execution'),
+        executorModel,
+        executorEffort,
+        'executor-model',
+        'executor-effort',
+        (nextM, nextE) => onUpdate({
+          plannerModel,
+          plannerEffort,
+          executorModel: nextM,
+          executorEffort: nextE,
+        }),
+      )));
+}
+
+function computeModelSwitchModalSig() {
+  const sid = UI.modelSwitchSessionId || '';
+  const s = sid ? S.sessions.get(sid) : null;
+  const hid = s ? hostOf(s) : 'local';
+  const mInfo = s ? modelsForAgent(sessionAgentId(s), hid) : null;
+  const modelCnt = mInfo?.models?.length || 0;
+  return [
+    getLang(),
+    sid,
+    s?.state || '',
+    s?.model || '',
+    s?.effort || '',
+    s?.service_tier || '',
+    s?.agy_orchestrator ? `${s.agy_orchestrator.planner_model}:${s.agy_orchestrator.planner_effort || ''}->${s.agy_orchestrator.executor_model}:${s.agy_orchestrator.executor_effort || ''}` : '',
+    modelCnt,
+    draft('ms:modelSel'),
+    draft('ms:modelCustom'),
+    draft('ms:effort'),
+    draft('ms:speed'),
+    draft('ms:orchPlannerModel'),
+    draft('ms:orchPlannerEff'),
+    draft('ms:orchExecModel'),
+    draft('ms:orchExecEff'),
+    draft('ms:saveGlobal', '0'),
+    UI.modelSwitchErr || '',
+    UI.modelSwitchNeedsFresh ? 1 : 0,
+    UI.busy.has(`switch-model:${sid}`) ? 1 : 0,
+    UI.busy.has(`key:${sid}`) ? 1 : 0,
+  ].join('|');
+}
+
+function modelSwitchModalBody() {
+  const sid = UI.modelSwitchSessionId || '';
+  const s = sid ? S.sessions.get(sid) : null;
+  if (!s) {
+    return h('div', { class: 'modal-shell' },
+      h('div', { class: 'sheet-handle', 'aria-hidden': 'true' }),
+      h('div', { class: 'modal-head' }, h('h3', null, L('切换模型', 'Switch Model')), btn(L('关闭', 'Close'), { cls: 'ghost sm', onclick: closeModal })),
+      h('div', { class: 'modal-body' }, emptyState(L('会话不存在', 'Session not found'), L('当前会话可能已关闭。', 'This session is no longer active.'))));
+  }
+
+  const ag = s.custom_agent ? s.custom_agent : (s.agent || 'claude');
+  const hid = hostOf(s);
+  const mInfo = modelsForAgent(ag, hid);
+  const curSel = draft('ms:modelSel', mInfo.default || '');
+  const effs = effortsForModel(mInfo, curSel);
+  const fixedEffort = effs.length === 0;
+  const isOrch = ag === 'agy' && !s.custom_agent && isAgyOrchestratorModel(curSel === '__custom__' ? draft('ms:modelCustom') : curSel);
+  let curEff = draft('ms:effort', mInfo.default_effort || '');
+  if (!fixedEffort && !effs.includes(curEff)) {
+    curEff = effs.includes(mInfo.default_effort) ? mInfo.default_effort : effs[0];
+    UI.drafts.set('ms:effort', curEff);
+  }
+  const speedTiers = ag === 'codex' && !s.custom_agent ? speedTiersForModel(mInfo, curSel) : [];
+  let curSpeed = ag === 'codex' && !s.custom_agent ? (draft('ms:speed') || mInfo.default_speed_tier || 'default') : '';
+  if (ag === 'codex' && !s.custom_agent && !speedTiers.includes(curSpeed)) {
+    curSpeed = speedTiers.includes('fast') && curSpeed === 'ultrafast' ? 'fast' : 'default';
+    UI.drafts.set('ms:speed', curSpeed);
+  }
+
+  const isBusyState = s.state === 'working' || s.state === 'needs_permission';
+  const busy = UI.busy.has(`switch-model:${sid}`);
+  const modelDisp = sessionModelDisplay(s);
+  const targetModelVal = curSel === '__custom__' ? draft('ms:modelCustom').trim() : String(curSel || '').trim();
+  const targetServiceTier = ag === 'codex' && !s.custom_agent ? (curSpeed === 'fast' ? 'priority' : curSpeed) : '';
+
+  const curIsOrch = ag === 'agy' && !s.custom_agent && isAgyOrchestratorModel(s.model);
+  const curBase = ag === 'agy' && !s.custom_agent ? modelBaseOf(normalizeAgyModelIdClient(s.model), s.effort) : String(s.model || '');
+  const targetBase = ag === 'agy' && !s.custom_agent ? modelBaseOf(normalizeAgyModelIdClient(targetModelVal), curEff) : targetModelVal;
+
+  let hintCls = 'model-switch-hint';
+  let hintText = '';
+  if (s.state === 'suspended') {
+    hintText = L(
+      '会话当前处于休眠状态：本次修改仅更新保存的唤醒配置（不影响其他会话），下次唤醒时立即以新模型启动。',
+      'Session is suspended: updates stored wake configuration only; applied on next Wake.',
+    );
+  } else if (!s.custom_agent && (ag === 'claude' || ag === 'dsh')) {
+    hintCls += ' is-hot';
+    hintText = L(
+      '原地热切换（0 重启）：将在原终端注入 /model 与 /effort 斜杠命令，即时生效并完整保留当前会话与上下文。',
+      'Live in-place switch (zero restart): dispatches /model & /effort directly into the active session.',
+    );
+  } else if (!s.custom_agent && ag === 'agy' && !curIsOrch && !isOrch && curBase && targetBase && curBase.toLowerCase() === targetBase.toLowerCase()) {
+    hintCls += ' is-hot';
+    hintText = L(
+      '原地热切换（0 重启）：同一模型调整思考强度将直接发送 /effort，不重启 AGY 进程。',
+      'Live in-place switch (zero restart): changing effort on the same AGY model dispatches /effort in-place.',
+    );
+  } else {
+    hintCls += ' is-resume';
+    hintText = L(
+      '无损原地恢复（仅对当前会话生效）：Starfane 将优雅暂停并通过原会话 ID 带着新模型原地恢复，不修改本机全局默认配置。',
+      'Lossless in-place resume (session-only): gracefully suspends and resumes this exact conversation ID with the new model.',
+    );
+  }
+
+  const modelOpts = [...mInfo.models.map((m) => [m.id, m.label]), ['__custom__', L('自定义模型…', 'Custom model…')]];
+  const effortOpts = isOrch
+    ? [['', L('固定配置（下方双模型）', 'Fixed (dual-model below)')]]
+    : (fixedEffort ? [['', L('固定配置', 'Fixed')]] : effs.map((e) => [e, effortLabel(e)]));
+
+  const modelSelEl = h('select', {
+    class: 'inp',
+    style: 'width:100%',
+    'data-ms-field': 'model',
+    onchange: (e) => {
+      const nextM = e.target.value;
+      UI.drafts.set('ms:modelSel', nextM);
+      const nextEffs = effortsForModel(mInfo, nextM);
+      let nextEff = draft('ms:effort', mInfo.default_effort);
+      if (!nextEffs.length) nextEff = '';
+      else if (!nextEffs.includes(nextEff)) nextEff = nextEffs.includes(mInfo.default_effort) ? mInfo.default_effort : nextEffs[0];
+      UI.drafts.set('ms:effort', nextEff);
+      if (ag === 'codex') {
+        const tiers = speedTiersForModel(mInfo, nextM);
+        let nextTier = draft('ms:speed') || mInfo.default_speed_tier || 'default';
+        if (!tiers.includes(nextTier)) nextTier = tiers.includes('fast') && nextTier === 'ultrafast' ? 'fast' : 'default';
+        UI.drafts.set('ms:speed', nextTier);
+      }
+      UI.modelSwitchErr = '';
+      UI.modelSwitchNeedsFresh = false;
+      APP.schedule();
+    },
+  }, ...modelOpts.map(([val, lbl]) => h('option', { value: val, selected: val === curSel }, lbl)));
+
+  const effortSelEl = h('select', {
+    class: 'inp',
+    style: 'width:100%',
+    disabled: fixedEffort,
+    'data-ms-field': 'effort',
+    onchange: (e) => {
+      UI.drafts.set('ms:effort', e.target.value);
+      UI.modelSwitchErr = '';
+      APP.schedule();
+    },
+  }, ...effortOpts.map(([val, lbl]) => h('option', { value: val, selected: val === (fixedEffort ? '' : curEff) }, lbl)));
+
+  const customInpEl = curSel === '__custom__'
+    ? field('ms:modelCustom', { class: 'inp sm mono', placeholder: L('输入完整模型 ID', 'Enter exact model ID'), autocomplete: 'off' })
+    : null;
+  let applyBtnEl = null;
+  if (customInpEl) {
+    customInpEl.addEventListener('input', () => {
+      if (applyBtnEl) {
+        applyBtnEl.disabled = busy || isBusyState || !customInpEl.value.trim();
+      }
+    });
+  }
+
+  let agentExtraPanel = null;
+  if (isOrch) {
+    const defOrch = mInfo.default_orchestrator || {};
+    const pM = draft('ms:orchPlannerModel', defOrch.planner_model || 'gemini-4-neon');
+    const pE = draft('ms:orchPlannerEff', defOrch.planner_effort || 'xhigh');
+    const eM = draft('ms:orchExecModel', defOrch.executor_model || 'gemini-4-hydrogen');
+    const eE = draft('ms:orchExecEff', defOrch.executor_effort || 'high');
+    agentExtraPanel = buildAgyOrchestratorPanel({
+      mInfo,
+      plannerModel: pM,
+      plannerEffort: pE,
+      executorModel: eM,
+      executorEffort: eE,
+      onUpdate: (next) => {
+        UI.drafts.set('ms:orchPlannerModel', next.plannerModel);
+        UI.drafts.set('ms:orchPlannerEff', next.plannerEffort);
+        UI.drafts.set('ms:orchExecModel', next.executorModel);
+        UI.drafts.set('ms:orchExecEff', next.executorEffort);
+        UI.modelSwitchErr = '';
+        APP.schedule();
+      },
+    });
+  } else if (ag === 'codex' && !s.custom_agent) {
+    const speedOpts = [
+      ['default', L('标准速度 (Default)', 'Standard (Default)')],
+      ...(speedTiers.includes('fast') ? [['fast', L('Fast · 快速 (/fast · 2x)', 'Fast · Priority (/fast · 2x)')]] : []),
+      ...(speedTiers.includes('ultrafast') ? [['ultrafast', L('Ultrafast · 极速 (/ultrafast)', 'Ultrafast (/ultrafast)')]] : []),
+    ];
+    const speedSel = h('select', {
+      class: 'inp',
+      style: 'width:100%',
+      'data-ms-field': 'speed',
+      onchange: (e) => {
+        UI.drafts.set('ms:speed', e.target.value);
+        UI.modelSwitchErr = '';
+        APP.schedule();
+      },
+    }, ...speedOpts.map(([val, lbl]) => h('option', { value: val, selected: val === curSpeed }, lbl)));
+    const ultrafastModel = (mInfo.models || []).find((m) => Array.isArray(m.speed_tiers) && m.speed_tiers.includes('ultrafast'));
+    const canPresetUltrafast = Boolean(ultrafastModel || speedTiers.includes('ultrafast'));
+    agentExtraPanel = h('div', { class: 'opt-panel' },
+      h('div', { class: 'opt-grid', style: 'align-items:end' },
+        h('div', { class: 'stack-xs' },
+          h('label', { class: 'lbl', style: 'margin:0' }, L('服务速度档位（Codex service_tier）', 'Speed Tier (Codex service_tier)')),
+          speedSel),
+        h('div', { class: 'stack-xs' },
+          h('label', { class: 'lbl', style: 'margin:0' }, L('快捷性能预设', 'Quick Presets')),
+          h('div', { class: 'chips' },
+            canPresetUltrafast ? h('button', {
+              type: 'button',
+              class: `chip${curSpeed === 'ultrafast' ? ' on' : ''}`,
+              onclick: () => {
+                const tm = speedTiers.includes('ultrafast') ? curSel : (ultrafastModel?.id || curSel);
+                const ne = effortsForModel(mInfo, tm);
+                const pickedE = ne.includes(curEff) ? curEff : (ne.includes(mInfo.default_effort) ? mInfo.default_effort : (ne[0] || ''));
+                UI.drafts.set('ms:modelSel', tm);
+                UI.drafts.set('ms:effort', pickedE);
+                UI.drafts.set('ms:speed', 'ultrafast');
+                APP.schedule();
+              },
+            }, L('/ultrafast 极速', '/ultrafast')) : null,
+            h('button', {
+              type: 'button',
+              class: `chip${curEff === 'ultra' && curSpeed === 'fast' ? ' on' : ''}`,
+              onclick: () => {
+                const ultraM = speedTiers.includes('fast') && effortsForModel(mInfo, curSel).includes('ultra')
+                  ? curSel
+                  : ((mInfo.models || []).find((m) => Array.isArray(m.efforts) && m.efforts.includes('ultra') && Array.isArray(m.speed_tiers) && m.speed_tiers.includes('fast'))?.id || curSel);
+                const ne = effortsForModel(mInfo, ultraM);
+                const pickedE = ne.includes('ultra') ? 'ultra' : (ne[ne.length - 1] || '');
+                const nt = speedTiersForModel(mInfo, ultraM);
+                UI.drafts.set('ms:modelSel', ultraM);
+                UI.drafts.set('ms:effort', pickedE);
+                UI.drafts.set('ms:speed', nt.includes('fast') ? 'fast' : 'default');
+                APP.schedule();
+              },
+            }, 'Ultra + Fast')))));
+  }
+
+  const canSaveGlobal = ag === 'agy' && !s.custom_agent && hid === 'local';
+  const saveGlobalChecked = canSaveGlobal && draft('ms:saveGlobal', '0') === '1';
+
+  const submitSwitch = (allowFresh = false) => {
+    if (!targetModelVal) {
+      UI.modelSwitchErr = L('请选择或输入目标模型。', 'Please select or enter a target model.');
+      APP.schedule();
+      return;
+    }
+    const payload = {
+      model: targetModelVal,
+      effort: (!fixedEffort && curEff) ? curEff : undefined,
+      service_tier: ag === 'codex' && !s.custom_agent && targetServiceTier ? targetServiceTier : undefined,
+      agy_orchestrator: isOrch ? {
+        planner_model: draft('ms:orchPlannerModel', 'gemini-4-neon'),
+        planner_effort: draft('ms:orchPlannerEff', 'xhigh'),
+        executor_model: draft('ms:orchExecModel', 'gemini-4-hydrogen'),
+        executor_effort: draft('ms:orchExecEff', 'high'),
+      } : undefined,
+      allow_fresh: allowFresh,
+      save_global_default: saveGlobalChecked,
+    };
+    switchSessionModelApi(sid, payload);
+  };
+
+  applyBtnEl = btn(L('应用切换', 'Apply Switch'), {
+    cls: 'primary',
+    disabled: busy || isBusyState || !targetModelVal,
+    busyKey: `switch-model:${sid}`,
+    onclick: () => submitSwitch(false),
+  });
+
+  return h('div', { class: 'modal-shell' },
+    h('div', { class: 'sheet-handle', 'aria-hidden': 'true' }),
+    h('div', { class: 'modal-head' },
+      h('h3', null, L('切换会话模型与思考强度', 'Switch Model & Effort')),
+      btn(L('关闭', 'Close'), { cls: 'ghost sm', onclick: closeModal })),
+    h('div', { class: 'modal-body stack' },
+      h('div', { class: 'model-switch-sum' },
+        agentTag(s),
+        h('span', { class: 'model-switch-sum-name trunc' }, sessionLabel(s)),
+        isRemoteHost(hid) ? span('tag', hostDisplayName(hid, s)) : null,
+        modelDisp.label ? span('tag mono', modelDisp.label) : null),
+      isBusyState ? h('div', { class: 'rewind-tier-warn has-action' },
+        h('span', { class: 'rewind-tier-warn-msg' },
+          L('会话当前正在生成中或等待权限确认；请先中断当前轮次或等待空闲后再切换模型。',
+            'Session is busy or awaiting permission; interrupt or wait for Idle before switching models.')),
+        btn(L('Esc 中断', 'Esc Interrupt'), {
+          cls: 'sm rewind-esc-btn',
+          busyKey: `key:${sid}`,
+          onclick: () => sendSessionKeyApi(sid, ['Escape']),
+        })) : null,
+      h('div', { class: 'opt-grid' },
+        h('div', { class: 'stack-xs' },
+          h('label', { class: 'lbl', style: 'margin:0' }, L('目标模型', 'Target Model')),
+          modelSelEl,
+          customInpEl),
+        h('div', { class: 'stack-xs' },
+          h('label', { class: 'lbl', style: 'margin:0' }, L('思考强度', 'Reasoning Effort')),
+          effortSelEl)),
+      agentExtraPanel,
+      h('div', { class: hintCls }, hintText),
+      canSaveGlobal ? h('label', { class: 'model-switch-global-opt' },
+        h('input', {
+          type: 'checkbox',
+          checked: saveGlobalChecked,
+          onchange: (e) => {
+            UI.drafts.set('ms:saveGlobal', e.target.checked ? '1' : '0');
+            APP.schedule();
+          },
+        }),
+        h('span', null, L(
+          '同步设为本机 AGY 全局默认 (~/.gemini/antigravity-cli/settings.json)',
+          'Also save as local AGY global default (~/.gemini/antigravity-cli/settings.json)',
+        ))) : null,
+      UI.modelSwitchErr ? h('div', { class: 'callout err stack-xs' },
+        h('div', null, UI.modelSwitchErr),
+        UI.modelSwitchNeedsFresh ? h('div', null, btn(L('以新模型重启空白会话（不保留旧上下文）', 'Relaunch fresh with new model (discards blank pane)'), {
+          cls: 'sm',
+          disabled: busy || isBusyState,
+          onclick: () => submitSwitch(true),
+        })) : null) : null),
+    h('div', { class: 'modal-foot' },
+      btn(L('取消', 'Cancel'), { cls: 'ghost', onclick: closeModal }),
+      applyBtnEl));
 }

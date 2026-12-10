@@ -247,6 +247,14 @@ export const FALLBACK_MODELS = {
   agy: {
     default: 'gemini-4-neon',
     default_effort: 'high',
+    default_orchestrator: {
+      planner_model: 'gemini-4-neon',
+      planner_effort: 'xhigh',
+      planner_label: 'Gemini 4 Neon (XHigh)',
+      executor_model: 'gemini-4-hydrogen',
+      executor_effort: 'high',
+      executor_label: 'Gemini 4 Hydrogen (High)',
+    },
     efforts: ['low', 'medium', 'high', 'xhigh'],
     models: [
       { id: 'gemini-4-neon', label: 'Gemini 4 Neon', efforts: ['low', 'medium', 'high', 'xhigh'] },

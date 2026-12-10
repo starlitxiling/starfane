@@ -278,6 +278,9 @@ export const UI = {
   rewindCheckpointId: null,
   rewindNotifyAgent: true,
   rewindErr: '',
+  modelSwitchSessionId: null,
+  modelSwitchErr: '',
+  modelSwitchNeedsFresh: false,
   spawnMissingDir: null,
   spawnErr: '',
   migrateSessionId: null,
@@ -1011,6 +1014,79 @@ export function modelEffortLabel(model, effort) {
   return m || effort || '';
 }
 
+export function isAgyOrchestratorModel(modelId) {
+  return String(modelId || '').toLowerCase().includes('orchestrator');
+}
+
+export function normalizeAgyModelIdClient(raw) {
+  const s = String(raw || '').trim();
+  const low = s.toLowerCase();
+  if (!low) return '';
+  if (low === 'orchestrator (neon)' || low === 'orchestrator(neon)') return 'gemini-pro-orchestrator-neon';
+  if (low === 'orchestrator (carbon)' || low === 'orchestrator(carbon)') return 'gemini-pro-orchestrator';
+  if (low === 'orchestrator (argon)' || low === 'orchestrator(argon)') return 'gemini-pro-orchestrator-argon';
+  if (low === 'orchestrator' || low.startsWith('orchestrator ·')) {
+    if (low.includes('argon')) return 'gemini-pro-orchestrator-argon';
+    if (low.includes('carbon')) return 'gemini-pro-orchestrator';
+    return 'gemini-pro-orchestrator-neon';
+  }
+  return s;
+}
+
+export function agyOrchestratorVariantName(modelId) {
+  const low = String(modelId || '').toLowerCase();
+  if (low.includes('neon')) return 'Neon';
+  if (low.includes('argon')) return 'Argon';
+  if (low.includes('carbon') || low === 'gemini-pro-orchestrator') return 'Carbon';
+  return 'Orch';
+}
+
+export function shortAgyModelTag(modelId, effort = '') {
+  const raw = modelBaseOf(String(modelId || '').trim(), effort);
+  const low = raw.toLowerCase();
+  let shortName = raw;
+  if (low === 'gemini-4-neon') shortName = 'Neon';
+  else if (low === 'gemini-4-hydrogen') shortName = 'Hydrogen';
+  else if (low === 'gemini-4-carbon') shortName = 'Carbon';
+  else if (low === 'gemini-4-argon') shortName = 'Argon';
+  else if (low === 'gemini-3.8-flash') shortName = '3.8 Flash';
+  else if (low === 'claude-opus-5-5' || low === 'claude-opus-5.5') shortName = 'Opus 5.5';
+  else if (low === 'claude-sonnet-5-5' || low === 'claude-sonnet-5.5') shortName = 'Sonnet 5.5';
+  else if (low === 'gpt-oss-120b') shortName = 'GPT-OSS';
+  const eff = String(effort || '').trim();
+  return eff && eff !== 'fixed' ? `${shortName}·${eff}` : shortName;
+}
+
+export function canSwitchSessionModel(s) {
+  return Boolean(s && !s.is_subagent && s.agent !== 'shell' && s.state !== 'ended');
+}
+
+export function sessionModelDisplay(s) {
+  if (!s) return { label: '', tooltip: '' };
+  if (s.agent === 'agy' && !s.custom_agent && isAgyOrchestratorModel(s.model)) {
+    const v = agyOrchestratorVariantName(s.model);
+    const orch = s.agy_orchestrator;
+    if (orch?.planner_model && orch?.executor_model) {
+      const pShort = shortAgyModelTag(orch.planner_model, orch.planner_effort);
+      const eShort = shortAgyModelTag(orch.executor_model, orch.executor_effort);
+      const pFull = orch.planner_label || pShort;
+      const eFull = orch.executor_label || eShort;
+      return {
+        label: `Orch (${v}) · ${pShort}→${eShort}`,
+        tooltip: `Orchestrator (${v})\nPlanner (${L('思考', 'Plan')}): ${pFull}\nExecutor (${L('执行', 'Exec')}): ${eFull}`,
+      };
+    }
+    const baseLbl = modelEffortLabel(s.model, s.effort) || `Orchestrator (${v})`;
+    return { label: baseLbl, tooltip: baseLbl };
+  }
+  let baseLbl = modelEffortLabel(s.model, s.effort);
+  if (s.agent === 'codex' && s.service_tier && s.service_tier !== 'default') {
+    const tierTag = s.service_tier === 'ultrafast' ? 'Ultrafast' : 'Fast';
+    baseLbl = baseLbl ? `${baseLbl} · ${tierTag}` : tierTag;
+  }
+  return { label: baseLbl, tooltip: baseLbl };
+}
+
 export function sessionLabel(s) {
   if (s.tmux_label) return s.tmux_label;
   if (s.tmux_target) return s.tmux_target;
@@ -1536,6 +1612,7 @@ export function modelsForAgent(agent, hostId = 'local') {
     default: def || list[0]?.id || '',
     default_effort: defEff,
     default_speed_tier: src.default_speed_tier || (agent === 'codex' ? 'default' : ''),
+    default_orchestrator: src.default_orchestrator || fb.default_orchestrator || null,
     efforts: agentEffs,
     models: list,
   };
@@ -1612,6 +1689,29 @@ export function hydrateSpawnAgent(ag, prefs = loadSpawnPrefs(), hostId = 'local'
     UI.drafts.set(`sp:speed:${ag}`, tier);
   } else if (ag === 'dsh') {
     UI.drafts.set(`sp:permMode:${ag}`, normalizeDshPermissionMode(saved.permission_mode));
+  }
+  if (ag === 'agy') {
+    const defOrch = mInfo.default_orchestrator || {
+      planner_model: 'gemini-4-neon',
+      planner_effort: 'xhigh',
+      executor_model: 'gemini-4-hydrogen',
+      executor_effort: 'high',
+    };
+    const savedOrch = saved.orchestrator && typeof saved.orchestrator === 'object' ? saved.orchestrator : {};
+    const nonOrch = mInfo.models.filter((m) => !isAgyOrchestratorModel(m.id));
+    const pickRole = (rawModel, rawEff, fbModel, fbEff) => {
+      const mBase = modelBaseOf(String(rawModel || '').trim(), '') || fbModel;
+      const validModel = nonOrch.some((m) => m.id === mBase) ? mBase : (nonOrch[0]?.id || fbModel);
+      const effsForRole = effortsForModel(mInfo, validModel);
+      const validEff = effsForRole.includes(rawEff) ? rawEff : (effsForRole.includes(fbEff) ? fbEff : (effsForRole[0] || 'high'));
+      return [validModel, validEff];
+    };
+    const [pm, pe] = pickRole(savedOrch.planner_model, savedOrch.planner_effort, defOrch.planner_model || 'gemini-4-neon', defOrch.planner_effort || 'xhigh');
+    const [em, ee] = pickRole(savedOrch.executor_model, savedOrch.executor_effort, defOrch.executor_model || 'gemini-4-hydrogen', defOrch.executor_effort || 'high');
+    UI.drafts.set('sp:orchPlannerModel', pm);
+    UI.drafts.set('sp:orchPlannerEff', pe);
+    UI.drafts.set('sp:orchExecModel', em);
+    UI.drafts.set('sp:orchExecEff', ee);
   }
 }
 

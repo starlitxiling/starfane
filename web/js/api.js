@@ -3422,6 +3422,42 @@ export async function loadCheckpoints(sessionId) {
   }
 }
 
+export async function switchSessionModelApi(sessionId, payload = {}) {
+  const sid = String(sessionId || '').trim();
+  if (!sid) return { ok: false, error: 'missing session_id' };
+  UI.modelSwitchErr = '';
+  UI.modelSwitchNeedsFresh = false;
+  try {
+    return await act(`switch-model:${sid}`, async () => {
+      const res = await api('POST', `/api/sessions/${enc(sid)}/model`, payload);
+      if (res?.session) upsertSession(res.session);
+      await syncStateSilent({ refreshActive: true });
+      APP.closeModal();
+      const baseMsg = res?.mode === 'inplace_slash'
+        ? L('已热切换模型与思考强度（0 重启）', 'Switched model/effort in-place (zero restart)')
+        : res?.mode === 'lossless_resume'
+          ? L('已无损切换模型并恢复原会话', 'Switched model and resumed conversation')
+          : res?.mode === 'suspended_config'
+            ? L('已更新休眠模型配置（下次唤醒生效）', 'Updated suspended model config (applies on Wake)')
+            : L('当前模型配置未变化', 'Model configuration unchanged');
+      const fullMsg = res?.saved_global_default
+        ? `${baseMsg} · ${L('已同步至本机 AGY 全局默认', 'Saved as local AGY default')}`
+        : baseMsg;
+      toast(fullMsg, 'ok');
+      APP.schedule();
+      return { ok: true, data: res };
+    });
+  } catch (err) {
+    const msg = errText(err);
+    UI.modelSwitchErr = msg;
+    if (msg.includes('no_resumable_id')) {
+      UI.modelSwitchNeedsFresh = true;
+    }
+    APP.schedule();
+    return { ok: false, error: msg };
+  }
+}
+
 export async function rewindSessionApi(sessionId, payload = {}) {
   const sid = String(sessionId || '').trim();
   if (!sid) return null;

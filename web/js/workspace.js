@@ -99,7 +99,14 @@ import {
   syncNameModeCtaSlot,
   syncSearchModeUi,
 } from './session_search.js';
-import { canCloseSessionWindow, canResumeSession, canSuspendSession, openCloseSessionModal, windowGroupKeyOf } from './overlays.js';
+import {
+  canCloseSessionWindow,
+  canResumeSession,
+  canSuspendSession,
+  openCloseSessionModal,
+  openModelSwitchModal,
+  windowGroupKeyOf,
+} from './overlays.js';
 import {
   APP,
   OPTIMISTIC_EXPIRE_MS,
@@ -108,6 +115,7 @@ import {
   addOptimisticTurn,
   agentDisplayName,
   base,
+  canSwitchSessionModel,
   clearPendingRewindHandoff,
   connState,
   currentSession,
@@ -142,6 +150,7 @@ import {
   saveCollapsedHosts,
   sessionDisplayGrouping,
   sessionLabel,
+  sessionModelDisplay,
   short,
   shortPaneId,
   sidebarSubMeta,
@@ -4467,6 +4476,11 @@ export function patchWorkspace(W) {
   const s = active;
   const dir = s.git_root || s.cwd || '';
   const meLabel = modelEffortLabel(s.model, s.effort);
+  const modelDisp = sessionModelDisplay(s);
+  const canSwitchModel = canSwitchSessionModel(s);
+  const orchSig = s.agy_orchestrator
+    ? `${s.agy_orchestrator.planner_model || ''}:${s.agy_orchestrator.planner_effort || ''}->${s.agy_orchestrator.executor_model || ''}:${s.agy_orchestrator.executor_effort || ''}`
+    : '';
   const paneBadge = paneDisplayId(s);
   const activeGrp = sessionDisplayGrouping(s);
   const headHostId = hostOf(s);
@@ -4475,7 +4489,7 @@ export function patchWorkspace(W) {
   const headHostLabel = showMobHost ? hostDisplayName(headHostId, s) : '';
   const headHostChipLabel = isWorkspaceBoundRemote ? `⚡ ${headHostLabel}` : headHostLabel;
   const wsTitleExtra = activeGrp.sync?.local_path ? `${hostDisplayName(activeGrp.displayHostId)}:${activeGrp.sync.local_path}` : '';
-  const titleTip = [wsTitleExtra, hostDisplayName(headHostId, s), dir, s.tmux_target, paneBadge, meLabel].filter(Boolean).join(' · ');
+  const titleTip = [wsTitleExtra, hostDisplayName(headHostId, s), dir, s.tmux_target, paneBadge, modelDisp.label || meLabel].filter(Boolean).join(' · ');
   const parent = s.is_subagent && s.parent_session_id ? S.sessions.get(s.parent_session_id) : null;
   const displayTitle = s.is_subagent ? subagentDisplayName(s) : sessionLabel(s);
   const isShell = s.agent === 'shell';
@@ -4490,7 +4504,7 @@ export function patchWorkspace(W) {
     ? `${primarySync.id}:${primarySync.status}:${primarySync.paused ? 1 : 0}:${primarySync.paused_by_suspend ? 1 : 0}:${primarySync.conflicts_count || 0}:${primarySync.last_error || ''}:${sessionSyncs.length}`
     : '';
   const focusConn = UI.focusMode ? connState() : 'live';
-  const headBaseSig = `${s.session_id}|${displayTitle}|${paneBadge}|${s.agent}|${muxKindOf(s)}|${meLabel}|${s.state}|${effectiveMode}|${headHostLabel}|${titleTip}|${canSusp ? 1 : 0}|${canWake ? 1 : 0}|${suspBusy ? 1 : 0}|${wakeBusy ? 1 : 0}|${syncHeadSig}|fm:${UI.focusMode ? 1 : 0}|fc:${focusConn}|${lang}`;
+  const headBaseSig = `${s.session_id}|${displayTitle}|${paneBadge}|${s.agent}|${muxKindOf(s)}|${modelDisp.label}|${s.service_tier || ''}|${orchSig}|${canSwitchModel ? 1 : 0}|${s.state}|${effectiveMode}|${headHostLabel}|${titleTip}|${canSusp ? 1 : 0}|${canWake ? 1 : 0}|${suspBusy ? 1 : 0}|${wakeBusy ? 1 : 0}|${syncHeadSig}|fm:${UI.focusMode ? 1 : 0}|fc:${focusConn}|${lang}`;
   const nextTelSig = telemetrySigOf(s);
   if (W.headSig !== headBaseSig) {
     W.headSig = headBaseSig;
@@ -4592,7 +4606,16 @@ export function patchWorkspace(W) {
     const deskAgent = agentTag(s.agent);
     deskAgent.classList.add('ws-head-desk-item');
     const deskMux = muxKindOf(s) === 'zellij' ? span('tag mux-zj ws-head-desk-item', 'zellij') : null;
-    const deskModel = meLabel ? h('span', { class: 'tag mono ws-model-pill ws-head-desk-item', title: meLabel }, meLabel) : null;
+    const deskModel = canSwitchModel
+      ? h('button', {
+        type: 'button',
+        class: 'tag mono ws-model-pill ws-model-btn ws-head-desk-item',
+        title: modelDisp.tooltip
+          ? `${modelDisp.tooltip}\n\n${L('点击切换模型与思考强度', 'Click to switch model & reasoning effort')}`
+          : L('点击切换模型与思考强度', 'Click to switch model & reasoning effort'),
+        onclick: () => openModelSwitchModal(s.session_id),
+      }, span('ws-model-pill-txt', modelDisp.label || L('选择模型', 'Model')), h('span', { class: 'ws-model-caret', 'aria-hidden': 'true' }, '▾'))
+      : (modelDisp.label ? h('span', { class: 'tag mono ws-model-pill ws-head-desk-item', title: modelDisp.tooltip || modelDisp.label }, modelDisp.label) : null);
     const deskStatus = statusInd(s.state, stateText(s.state));
     deskStatus.classList.add('ws-head-desk-item');
     const deskComputePill = isWorkspaceBoundRemote
