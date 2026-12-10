@@ -124,6 +124,7 @@ export const SPAWN_PREFS_KEY = 'starfane_spawn_prefs';
 export const OUTLINE_COLLAPSED_KEY = 'starfane_outline_collapsed';
 export const FOCUS_MODE_KEY = 'starfane_tab_focus_mode';
 export const GLYPH_MODE_KEY = 'starfane_term_glyph_mode';
+export const TERM_WRAP_KEY = 'starfane_term_wrap';
 export const NON_TMUX_GROUP = '非 tmux / 后台';
 export const DEFAULT_TMUX_SESSION = 'agent-session';
 export const AGENT_AUTO_TMUX_SESSION = 'starfane-sessions';

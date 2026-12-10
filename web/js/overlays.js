@@ -4278,8 +4278,8 @@ function rewindModalBody() {
               inplaceKind === 'codex_revert'
                 ? L('使用 Codex thread/revert 裁掉第 #k 轮及之后历史，按需恢复 Git 代码后在原窗恢复会话，并自动把原 Prompt 填回输入框。',
                   'Uses Codex thread/revert to roll back history in-place, restores Git if selected, resumes in the same pane, and refills the prompt.')
-                : L('若选「同时恢复代码」，会先还原工作区 Git 代码再在原终端唤起原生 /rewind 菜单。',
-                  'Restores Git files first if selected, then opens native /rewind directly in the active pane.')),
+                : L('自动在原会话中回退至第 #k 轮之前（按需先恢复 Git 代码），清空终端草稿并将原提问填回下方输入框，留在阅读模式直接修改重发。',
+                  'Automatically rewinds the conversation to before turn #k in-place (restoring Git if selected), clears the terminal prompt, and refills the original prompt into the composer in Reading Mode.')),
             !isBackup
               ? h('div', { class: 'cleanup-act-row' },
                 btn(

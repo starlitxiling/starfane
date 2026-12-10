@@ -145,6 +145,15 @@ pub struct PanePreview {
     /// True when the response hit the line or byte safety fuse.
     #[serde(default)]
     pub truncated: bool,
+    /// Current terminal width in columns (`#{pane_width}`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pane_width: Option<u16>,
+    /// Current terminal height in rows (`#{pane_height}`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pane_height: Option<u16>,
+    /// True when no interactive client is attached and this is a single-pane window (`session_attached == 0 && window_panes == 1`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub can_resize: Option<bool>,
 }
 
 /// Standalone helper: discover all running agent panes on `socket` (`None` = default tmux server).
@@ -298,13 +307,13 @@ impl Tmux {
                 "-p",
                 "-t",
                 pane_id.as_str(),
-                "#{history_size}\t#{pane_height}\t#{pane_in_mode}\t#{pane_dead}",
+                "#{history_size}\t#{pane_height}\t#{pane_in_mode}\t#{pane_dead}\t#{pane_width}\t#{window_panes}\t#{session_attached}",
             ],
             None,
         )?;
         let meta_line = meta_raw.trim_end_matches(['\r', '\n']);
         let parts = crate::model::split_tmux_fields(meta_line);
-        if parts.len() != 4 {
+        if parts.len() != 4 && parts.len() < 7 {
             return Err(TmuxError::Parse(format!(
                 "unexpected capture meta for {pane_id}: {meta_line:?}"
             )));
@@ -313,6 +322,18 @@ impl Tmux {
         let pane_height = parts[1].trim().parse::<usize>().unwrap_or(0);
         let in_mode = parts[2].trim() == "1";
         let dead = parts[3].trim() == "1";
+        let pane_width_opt = parts
+            .get(4)
+            .and_then(|s| s.trim().parse::<u16>().ok())
+            .filter(|&w| w > 0);
+        let window_panes = parts.get(5).and_then(|s| s.trim().parse::<u32>().ok());
+        let session_attached = parts.get(6).and_then(|s| s.trim().parse::<u32>().ok());
+        let pane_height_opt =
+            (pane_height > 0).then_some(pane_height.min(u16::MAX as usize) as u16);
+        let can_resize = match (session_attached, window_panes) {
+            (Some(att), Some(wp)) => Some(att == 0 && wp == 1),
+            _ => None,
+        };
         let total_lines = history_size.saturating_add(pane_height);
 
         if let Some(before) = req.before_line {
@@ -330,6 +351,9 @@ impl Tmux {
                     has_more: false,
                     next_before_line: None,
                     truncated: false,
+                    pane_width: pane_width_opt,
+                    pane_height: pane_height_opt,
+                    can_resize,
                 });
             }
             let start_idx = end_excl.saturating_sub(limit);
@@ -365,6 +389,9 @@ impl Tmux {
                 has_more,
                 next_before_line: has_more.then_some(eff_start),
                 truncated: byte_truncated,
+                pane_width: pane_width_opt,
+                pane_height: pane_height_opt,
+                can_resize,
             });
         }
 
@@ -419,6 +446,9 @@ impl Tmux {
             has_more,
             next_before_line: has_more.then_some(eff_start),
             truncated,
+            pane_width: pane_width_opt,
+            pane_height: pane_height_opt,
+            can_resize,
         })
     }
 

@@ -15,6 +15,8 @@ pub enum TransientErrorKind {
     RateLimit429,
     Upstream5xx,
     StreamDisconnect,
+    TransientExecutorError,
+    CliRuntimeError,
 }
 
 impl TransientErrorKind {
@@ -25,6 +27,8 @@ impl TransientErrorKind {
             TransientErrorKind::RateLimit429 => "rate_limit_429",
             TransientErrorKind::Upstream5xx => "upstream_5xx",
             TransientErrorKind::StreamDisconnect => "stream_disconnect",
+            TransientErrorKind::TransientExecutorError => "transient_executor_error",
+            TransientErrorKind::CliRuntimeError => "cli_runtime_error",
         }
     }
 
@@ -35,6 +39,8 @@ impl TransientErrorKind {
             TransientErrorKind::RateLimit429 => "请求限流 (429)",
             TransientErrorKind::Upstream5xx => "上游服务异常 (5xx)",
             TransientErrorKind::StreamDisconnect => "连接中断",
+            TransientErrorKind::TransientExecutorError => "瞬时执行器异常",
+            TransientErrorKind::CliRuntimeError => "CLI 运行异常",
         }
     }
 
@@ -45,6 +51,8 @@ impl TransientErrorKind {
             TransientErrorKind::RateLimit429 => "Rate limit (429)",
             TransientErrorKind::Upstream5xx => "Upstream service error (5xx)",
             TransientErrorKind::StreamDisconnect => "Stream disconnected",
+            TransientErrorKind::TransientExecutorError => "Transient executor error",
+            TransientErrorKind::CliRuntimeError => "CLI runtime error",
         }
     }
 }
@@ -60,10 +68,19 @@ pub struct DetectedTransientError {
     pub has_unique_id: bool,
 }
 
+/// True for AGY's transient internal routing error when its own `auto` / placeholder
+/// resolver briefly fails to map `MODEL_PLACEHOLDER_M*` before recovering on the next turn.
+pub fn is_transient_agy_model_placeholder_error(lower: &str) -> bool {
+    lower.contains("model_placeholder_")
+        && (lower.contains("failed to construct executor")
+            || lower.contains("unknown model key")
+            || lower.contains("model not found"))
+}
+
 /// Hard authentication, billing, permission, or context-limit errors where retrying `continue`
 /// would be futile and dangerous; surface them clearly with `auto_retryable = false`.
 pub fn is_permanent_non_retryable(lower: &str) -> bool {
-    const PATTERNS: &[&str] = &[
+    const ALWAYS_PERMANENT: &[&str] = &[
         "invalid_api_key",
         "incorrect api key",
         "api key not valid",
@@ -92,13 +109,21 @@ pub fn is_permanent_non_retryable(lower: &str) -> bool {
         "prompt is too long",
         "max_invocations",
         "max_token_budget_exceeded",
+        "does not exist or you do not have access",
+    ];
+    if ALWAYS_PERMANENT.iter().any(|p| lower.contains(p)) {
+        return true;
+    }
+    if is_transient_agy_model_placeholder_error(lower) {
+        return false;
+    }
+    const MODEL_CONFIG_PATTERNS: &[&str] = &[
         "model_not_found",
         "invalid model",
         "unknown model",
         "no such model",
-        "does not exist or you do not have access",
     ];
-    PATTERNS.iter().any(|p| lower.contains(p))
+    MODEL_CONFIG_PATTERNS.iter().any(|p| lower.contains(p))
 }
 
 /// Classify a structured error message (from hooks like `StopFailure`, AGY `ERROR_MESSAGE`,
@@ -252,18 +277,32 @@ pub fn classify_error_text(agent: AgentKind, text: &str) -> Option<DetectedTrans
         TransientErrorKind::StreamDisconnect
     } else if is_not_found_404 {
         TransientErrorKind::TransientNotFound404
+    } else if is_transient_agy_model_placeholder_error(&lower) {
+        TransientErrorKind::TransientExecutorError
+    } else if is_permanent_non_retryable(&lower)
+        || lower.contains("failed to construct executor")
+        || (starts_with_cli_error_prefix(&normalized)
+            && extract_error_id_token(&normalized).is_some())
+    {
+        TransientErrorKind::CliRuntimeError
     } else {
         return None;
     };
 
-    let auto_retryable = !is_permanent_non_retryable(&lower);
+    let auto_retryable =
+        kind != TransientErrorKind::CliRuntimeError && !is_permanent_non_retryable(&lower);
     let (fingerprint, has_unique_id) = build_error_fingerprint(agent, kind, &normalized);
     let snippet = strip_leading_error_glyph(&normalized);
     let body = truncate_chars(snippet, 190);
     let summary = if auto_retryable {
         truncate_chars(&format!("⚠ {}：{}", kind.zh_label(), body), 240)
-    } else {
+    } else if matches!(
+        kind,
+        TransientErrorKind::TransientAuth401 | TransientErrorKind::RateLimit429
+    ) {
         truncate_chars(&format!("🛑 认证/配额错误：{}", body), 240)
+    } else {
+        truncate_chars(&format!("🛑 CLI 错误：{}", body), 240)
     };
 
     Some(DetectedTransientError {
@@ -326,7 +365,7 @@ pub fn detect_tail_transient_error(agent: AgentKind, tail: &str) -> Option<Detec
             }
         }
         if is_horizontal_rule_or_box_edge(line)
-            || is_known_tui_footer_chrome(line)
+            || is_wrapped_tui_footer_line(&non_empty, idx - 1)
             || is_cli_feedback_survey_line(line)
         {
             idx -= 1;
@@ -345,13 +384,20 @@ pub fn detect_tail_transient_error(agent: AgentKind, tail: &str) -> Option<Detec
         let line = non_empty[idx - 1];
         if is_horizontal_rule_or_box_edge(line)
             || is_known_tui_footer_chrome(line)
+            || is_agy_timestamped_task_line(trim_box_edges(line))
             || inspect_prompt_line(agent, line).is_some()
             || starts_assistant_or_tool_block(line)
         {
             break;
         }
+        let is_prefix = starts_with_cli_error_prefix(line);
         block_rev.push(line);
         idx -= 1;
+        // Stop once we reach the opening CLI error banner line so preceding assistant prose
+        // cannot bleed into the error summary or fingerprint/retryability classification.
+        if is_prefix && !(idx > 0 && starts_with_cli_error_prefix(non_empty[idx - 1])) {
+            break;
+        }
     }
 
     if block_rev.is_empty() {
@@ -419,13 +465,14 @@ pub fn check_tail_idle_for_recovery_continue(
     if bottom.iter().any(|l| is_active_busy_or_retrying_line(l)) {
         return Err("agent is actively working or retrying");
     }
-    for &line in non_empty.iter().rev() {
+    for i in (0..non_empty.len()).rev() {
+        let line = non_empty[i];
         match inspect_prompt_line(agent, line) {
             Some(true) => return Ok(()),
             Some(false) => return Err("input box holds a draft"),
             None => {}
         }
-        if is_horizontal_rule_or_box_edge(line) || is_known_tui_footer_chrome(line) {
+        if is_horizontal_rule_or_box_edge(line) || is_wrapped_tui_footer_line(&non_empty, i) {
             continue;
         }
         return Err("cursor area is not a recognised idle prompt");
@@ -444,7 +491,10 @@ pub fn is_heuristic_transient_error_reason(reason: Option<&str>) -> bool {
             || t.contains("请求限流")
             || t.contains("上游服务异常")
             || t.contains("连接中断")
-            || t.contains("认证/配额错误"))
+            || t.contains("瞬时执行器异常")
+            || t.contains("CLI 运行异常")
+            || t.contains("认证/配额错误")
+            || t.contains("CLI 错误"))
 }
 
 fn is_braille_spinner_char(c: char) -> bool {
@@ -558,8 +608,63 @@ fn is_horizontal_rule_or_box_edge(line: &str) -> bool {
     only_rules && count >= 2
 }
 
+fn trim_box_edges(line: &str) -> &str {
+    line.trim_matches(|c: char| c == '│' || c == '┃' || c.is_whitespace())
+}
+
+fn is_agy_timestamped_task_line(stripped: &str) -> bool {
+    let Some(rest) = stripped
+        .strip_prefix("● [")
+        .or_else(|| stripped.strip_prefix("• ["))
+    else {
+        return false;
+    };
+    let b = rest.as_bytes();
+    b.len() >= 10
+        && b[0].is_ascii_digit()
+        && b[1].is_ascii_digit()
+        && b[2] == b':'
+        && b[3].is_ascii_digit()
+        && b[4].is_ascii_digit()
+        && b[5] == b':'
+        && b[6].is_ascii_digit()
+        && b[7].is_ascii_digit()
+        && b[8] == b']'
+        && b[9] == b' '
+}
+
+fn is_wrapped_tui_footer_line(non_empty: &[&str], line_idx: usize) -> bool {
+    let line = non_empty[line_idx];
+    if is_known_tui_footer_chrome(line) {
+        return true;
+    }
+    let stripped = trim_box_edges(line);
+    if stripped.is_empty() || is_agy_timestamped_task_line(stripped) {
+        return true;
+    }
+    let lower = stripped.to_ascii_lowercase();
+    if lower == "running"
+        && line_idx > 0
+        && is_agy_timestamped_task_line(trim_box_edges(non_empty[line_idx - 1]))
+    {
+        return true;
+    }
+    stripped.starts_with("· ")
+        && (lower == "· high"
+            || lower == "· medium"
+            || lower == "· low"
+            || lower == "· xhigh"
+            || lower == "· fixed"
+            || lower.contains("/tasks")
+            || lower.contains(" · high")
+            || lower.contains(" · medium")
+            || lower.contains(" · low")
+            || lower.contains(" · xhigh")
+            || lower.contains(" · fixed"))
+}
+
 fn is_known_tui_footer_chrome(line: &str) -> bool {
-    let stripped = line.trim_matches(|c: char| c == '│' || c == '┃' || c.is_whitespace());
+    let stripped = trim_box_edges(line);
     if stripped.is_empty() {
         return true;
     }
@@ -994,5 +1099,97 @@ esc to cancel                                        auto · Gemini 4 Carbon · 
             "› Ask anything\n? for shortcuts\n"
         ));
         assert!(!detect_cli_feedback_survey(agy_with_bg_task_bar));
+    }
+
+    #[test]
+    fn detects_agy_model_placeholder_without_prose_bleed_and_handles_wrapped_footers() {
+        let screenshot_tail = "\
+  6 组前端截图视觉验收已全部通过，已推送 v0.4.2 标签并触发官方 GitHub Actions 打包发布流水线（运行编号
+  48337232779），正在等待云端构建完成，随后为三台设备执行无打扰静默升级与联通验证。
+
+△ failed to construct executor: unknown model key MODEL_PLACEHOLDER_M427: model not found
+Error ID: 8a970ad4-ed27-4d92-acd5-b4e0fd900263-6520
+
+────────────────────────────────────────────────────────────────────────────────
+>
+────────────────────────────────────────────────────────────────────────────────
+  ● Swarm(Airhand 跨平台按键、Windows 增强、CI 与隐私屏方案)  Done · 117 posts · alt+s board · alt+x dismiss
+  ● [23:31:04] gh run watch 48337232779 -R starlitxiling/airhand --exit-status --interval 25 running
+────────────────────────────────────────────────────────────────────────────────
+? for shortcuts                                 auto · Gemini 4 Carbon · high · 1 task(s) · /tasks
+";
+        let det = detect_tail_transient_error(AgentKind::Agy, screenshot_tail)
+            .expect("expected AGY transient executor error");
+        assert_eq!(det.kind, TransientErrorKind::TransientExecutorError);
+        assert!(det.auto_retryable);
+        assert!(det.has_unique_id);
+        assert_eq!(
+            det.fingerprint,
+            "agy:transient_executor_error:8a970ad4-ed27-4d92-acd5-b4e0fd900263-6520"
+        );
+        assert!(!det.summary.contains("前端截图"));
+        assert!(det.summary.contains("瞬时执行器异常"));
+        assert!(is_heuristic_transient_error_reason(Some(&det.summary)));
+        assert!(check_tail_idle_for_recovery_continue(AgentKind::Agy, screenshot_tail).is_ok());
+
+        // Narrow-pane wrapped footer (timestamped task splits `running`; `? for shortcuts` splits `· high`).
+        let narrow_wrapped_tail = "\
+⚠ failed to construct executor: unknown model key MODEL_PLACEHOLDER_M427: model not found
+Error ID: 8a970ad4-ed27-4d92-acd5-b4e0fd900263-6520
+────────────────────────────────────────
+>
+────────────────────────────────────────
+  ● Swarm(Airhand 跨平台按键)  Done · 117 posts · alt+s board ·
+alt+x dismiss
+  ● [23:31:04] gh run watch 48337232779 -R starlitxiling/airhand --interval 25
+running
+────────────────────────────────────────
+? for shortcuts                                       auto · Gemini 4 Carbon
+· high · 1 task(s) · /tasks
+";
+        let det_narrow = detect_tail_transient_error(AgentKind::Agy, narrow_wrapped_tail)
+            .expect("expected detection through narrow wrapped footer chrome");
+        assert_eq!(det_narrow.kind, TransientErrorKind::TransientExecutorError);
+        assert!(det_narrow.auto_retryable);
+        assert!(check_tail_idle_for_recovery_continue(AgentKind::Agy, narrow_wrapped_tail).is_ok());
+
+        // Preceding prose containing permanent-looking keywords must NOT taint auto_retryable/kind.
+        let prose_with_keywords = "\
+Please check billing and code 403 details in the docs before retrying.
+⚠ failed to construct executor: unknown model key MODEL_PLACEHOLDER_M427: model not found
+Error ID: 12345678-1111-2222-3333-444455556666
+────────────────────────────────────────
+>
+";
+        let det_clean = detect_tail_transient_error(AgentKind::Agy, prose_with_keywords)
+            .expect("expected isolated transient executor error");
+        assert_eq!(det_clean.kind, TransientErrorKind::TransientExecutorError);
+        assert!(det_clean.auto_retryable);
+        assert!(!det_clean.summary.contains("billing"));
+
+        // Non-placeholder model failure, context limit, and unrecognized error w/ Error ID -> CliRuntimeError (non-retryable).
+        for msg in [
+            "⚠ failed to construct executor: unknown model key bogus-model: model not found\nError ID: aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+            "API Error: context_length_exceeded: maximum context length reached",
+            "⚠ unexpected runtime panic\nError ID: cafebabe-1234-5678-90ab-cdef12345678",
+        ] {
+            let cli_err = classify_error_text(AgentKind::Agy, msg)
+                .unwrap_or_else(|| panic!("expected CliRuntimeError for {msg}"));
+            assert_eq!(cli_err.kind, TransientErrorKind::CliRuntimeError);
+            assert!(!cli_err.auto_retryable);
+            assert!(cli_err.summary.starts_with("🛑 CLI 错误："));
+            assert!(is_heuristic_transient_error_reason(Some(&cli_err.summary)));
+        }
+
+        // Normal prose mentioning MODEL_PLACEHOLDER_M427 without a CLI error banner prefix -> None.
+        let normal_prose = "\
+● Checked logs and found MODEL_PLACEHOLDER_M427 mentioned in prose only.
+────────────────────────────────────────
+>
+";
+        assert_eq!(
+            detect_tail_transient_error(AgentKind::Agy, normal_prose),
+            None
+        );
     }
 }

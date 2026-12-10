@@ -60,7 +60,7 @@ pub use model::{
 pub use mux::{
     is_tmux_pane_id, is_zellij_pane_id, pane_mux_kind, parse_zellij_pane_id, qualify_host_pane,
     qualify_host_session, split_host_prefix, validate_interactive_key, GateProbe, MuxCapabilities,
-    MuxKind, SuspendPaneReq, TerminalMux, WakePaneReq,
+    MuxKind, PaneResizeOutcome, SuspendPaneReq, TerminalMux, WakePaneReq,
 };
 pub use resolve::{pid_ancestors, resolve_pane, PaneHint};
 pub use transient_error::{
@@ -84,6 +84,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub const DEFAULT_DETACHED_SESSION: &str = "agent-session";
 pub const DEFAULT_AGENT_AUTO_SESSION: &str = "starfane-sessions";
+pub const DEFAULT_DETACHED_COLS: u16 = 140;
+pub const DEFAULT_DETACHED_ROWS: u16 = 40;
 
 /// Pane user options written by [`Tmux::set_status`].
 pub const OPT_STATE: &str = "@starfane_state";
@@ -566,11 +568,52 @@ impl Tmux {
         };
 
         let out = if has.success {
-            self.run_owned(&new_window_args(), None)?
+            let p = self.run_owned(&new_window_args(), None)?;
+            // If the target session is detached and its new window defaulted to <= 80 cols,
+            // widen it best-effort so full-width TUI bars don't wrap awkwardly.
+            let probe = self.run(
+                &[
+                    "display-message",
+                    "-p",
+                    "-t",
+                    p.trim(),
+                    "#{session_attached}\t#{window_panes}\t#{pane_width}",
+                ],
+                None,
+            );
+            if let Ok(meta) = probe {
+                let parts = model::split_tmux_fields(meta.trim());
+                if parts.len() >= 3 {
+                    let att = parts[0].trim().parse::<u32>().unwrap_or(1);
+                    let wp = parts[1].trim().parse::<u32>().unwrap_or(2);
+                    let pw = parts[2].trim().parse::<u16>().unwrap_or(0);
+                    if att == 0 && wp == 1 && pw > 0 && pw <= 80 {
+                        let cols_s = DEFAULT_DETACHED_COLS.to_string();
+                        let rows_s = DEFAULT_DETACHED_ROWS.to_string();
+                        let _ = self.run(
+                            &[
+                                "resize-window",
+                                "-t",
+                                p.trim(),
+                                "-x",
+                                &cols_s,
+                                "-y",
+                                &rows_s,
+                            ],
+                            None,
+                        );
+                    }
+                }
+            }
+            p
         } else {
             let mut new_sess_args = vec![
                 s("new-session"),
                 s("-d"),
+                s("-x"),
+                DEFAULT_DETACHED_COLS.to_string(),
+                s("-y"),
+                DEFAULT_DETACHED_ROWS.to_string(),
                 s("-P"),
                 s("-F"),
                 s("#{pane_id}"),
@@ -813,6 +856,69 @@ impl Tmux {
         self.focus_pane(pane).map(|_| ())
     }
 
+    /// Resize a detached single-pane tmux window to `cols` (and optional `rows`).
+    /// Never resizes windows with an attached client or split panes.
+    pub fn resize_detached_window(
+        &self,
+        pane_id: &PaneId,
+        cols: u16,
+        rows: Option<u16>,
+    ) -> Result<PaneResizeOutcome, TmuxError> {
+        valid_pane(pane_id)?;
+        let cols = cols.clamp(60, 240);
+        let rows = rows.map(|r| r.clamp(20, 80));
+        let meta = self.run(
+            &[
+                "display-message",
+                "-p",
+                "-t",
+                pane_id.as_str(),
+                "#{session_attached}\t#{window_panes}\t#{pane_width}\t#{pane_height}",
+            ],
+            None,
+        )?;
+        let parts = model::split_tmux_fields(meta.trim_end_matches(['\r', '\n']));
+        if parts.len() < 4 {
+            return Err(TmuxError::Parse(format!(
+                "unexpected resize meta for {pane_id}: {meta:?}"
+            )));
+        }
+        let attached = parts[0].trim().parse::<u32>().unwrap_or(0);
+        let window_panes = parts[1].trim().parse::<u32>().unwrap_or(1);
+        let cur_w = parts[2].trim().parse::<u16>().unwrap_or(80);
+        let cur_h = parts[3].trim().parse::<u16>().unwrap_or(24);
+        if attached > 0 {
+            return Ok(PaneResizeOutcome {
+                resized: false,
+                reason: Some("client_attached".into()),
+                pane_width: cur_w,
+                pane_height: cur_h,
+            });
+        }
+        if window_panes > 1 {
+            return Ok(PaneResizeOutcome {
+                resized: false,
+                reason: Some("multi_pane".into()),
+                pane_width: cur_w,
+                pane_height: cur_h,
+            });
+        }
+        let cols_s = cols.to_string();
+        let rows_s = rows.map(|r| r.to_string());
+        let mut args = vec!["resize-window", "-t", pane_id.as_str(), "-x", &cols_s];
+        if let Some(ref rs) = rows_s {
+            args.push("-y");
+            args.push(rs);
+        }
+        self.run(&args, None)?;
+        Ok(PaneResizeOutcome {
+            resized: true,
+            reason: None,
+            pane_width: cols,
+            pane_height: rows.unwrap_or(cur_h),
+        })
+    }
+
     /// Kill a single tmux pane (`tmux kill-pane -t <pane_id>`).
     ///
     /// Automatically closes the containing window when `pane` is its sole pane while preserving
@@ -998,6 +1104,15 @@ impl TerminalMux for Tmux {
             .map(|w| format!("{}:{} {}", w.window_index, w.window_name, w.window_layout))
             .collect();
         Ok(lines.join("\n"))
+    }
+
+    fn resize_pane(
+        &self,
+        pane: &PaneId,
+        cols: u16,
+        rows: Option<u16>,
+    ) -> Result<PaneResizeOutcome, TmuxError> {
+        Tmux::resize_detached_window(self, pane, cols, rows)
     }
 }
 

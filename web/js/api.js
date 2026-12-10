@@ -1446,7 +1446,10 @@ export async function loadPreview(paneId, { lines, mode, silent = false, prefetc
     const hasMore = Boolean(data?.has_more);
     const nextBeforeLine = Number.isFinite(data?.next_before_line) ? data.next_before_line : (hasMore ? startLine : null);
     const truncated = Boolean(data?.truncated);
-    const nextHash = hashStr(`${text}|${startLine}|${totalLines}|${hasMore ? 1 : 0}|${!!data?.in_mode}|${!!data?.dead}`);
+    const paneWidth = Number.isFinite(data?.pane_width) && data.pane_width > 0 ? data.pane_width : null;
+    const paneHeight = Number.isFinite(data?.pane_height) && data.pane_height > 0 ? data.pane_height : null;
+    const canResize = typeof data?.can_resize === 'boolean' ? data.can_resize : null;
+    const nextHash = hashStr(`${text}|${startLine}|${totalLines}|${hasMore ? 1 : 0}|${!!data?.in_mode}|${!!data?.dead}|${paneWidth || 0}x${paneHeight || 0}:${canResize === true ? 1 : canResize === false ? 0 : -1}`);
     const changed = !latestPrev || latestPrev.state !== 'ok' || latestPrev.hash !== nextHash || Boolean(latestPrev.staleErr);
     setPreviewEntry(key, {
       state: 'ok',
@@ -1459,6 +1462,9 @@ export async function loadPreview(paneId, { lines, mode, silent = false, prefetc
       hasMore,
       nextBeforeLine,
       truncated,
+      paneWidth,
+      paneHeight,
+      canResize,
       paginated: false,
       hash: nextHash,
       err: null,
@@ -1551,7 +1557,7 @@ export async function loadEarlierPreview(paneId, step = PREVIEW_PAGE_STEP) {
     const hasMore = Boolean(data?.has_more);
     const nextBeforeLine = Number.isFinite(data?.next_before_line) ? data.next_before_line : (hasMore ? startLine : null);
     const totalLines = Number.isFinite(data?.total_lines) ? Math.max(prev.totalLines, data.total_lines) : mergedText.split('\n').length;
-    const nextHash = hashStr(`${mergedText}|${startLine}|${totalLines}|${hasMore ? 1 : 0}`);
+    const nextHash = hashStr(`${mergedText}|${startLine}|${totalLines}|${hasMore ? 1 : 0}|${prev.paneWidth || 0}x${prev.paneHeight || 0}`);
     setPreviewEntry(key, {
       ...prev,
       text: mergedText,
@@ -1560,6 +1566,9 @@ export async function loadEarlierPreview(paneId, step = PREVIEW_PAGE_STEP) {
       hasMore,
       nextBeforeLine,
       truncated: prev.truncated || Boolean(data?.truncated),
+      paneWidth: (Number.isFinite(data?.pane_width) && data.pane_width > 0 ? data.pane_width : prev.paneWidth) ?? null,
+      paneHeight: (Number.isFinite(data?.pane_height) && data.pane_height > 0 ? data.pane_height : prev.paneHeight) ?? null,
+      canResize: typeof data?.can_resize === 'boolean' ? data.can_resize : (prev.canResize ?? null),
       paginated: true,
       hash: nextHash,
       staleErr: null,
@@ -1569,6 +1578,22 @@ export async function loadEarlierPreview(paneId, step = PREVIEW_PAGE_STEP) {
     if (cur?.pane === paneId) APP.notifyOutputUpdated(cur.session_id);
     else APP.schedule();
   });
+}
+
+export async function resizePaneApi(paneId, cols, rows, { silent = false } = {}) {
+  if (!paneId) return null;
+  const body = { cols: Math.round(Number(cols) || 140) };
+  if (Number.isFinite(rows) && rows > 0) body.rows = Math.round(rows);
+  const run = async () => {
+    const res = await api('POST', `/api/panes/${enc(paneId)}/resize`, body);
+    if (res?.resized) {
+      await new Promise((r) => setTimeout(r, 220));
+      await loadPreview(paneId, { mode: pvModeOf(paneId), silent: true, force: true });
+    }
+    return res;
+  };
+  if (silent) return run();
+  return act(`resize:${paneId}`, run, L('已调整终端宽度', 'Terminal width updated'));
 }
 
 export async function probeHostApi(hostId) {
@@ -3430,20 +3455,37 @@ export async function rewindSessionApi(sessionId, payload = {}) {
       }
       if (res?.strategy === 'inplace') {
         UI.outputMode = 'reading';
+        UI.forceScrollBottomSid = sid;
         if (typeof res.draft_prompt === 'string' && res.draft_prompt) {
           UI.drafts.set(`ws:msg:${sid}`, res.draft_prompt);
+          UI.composerExpanded = false;
           if (UI.wsShell?.comp?.sid === sid && UI.wsShell?.comp?.ta) {
             UI.wsShell.comp.ta.value = res.draft_prompt;
+            UI.wsShell.comp.ta.style.height = 'auto';
             UI.wsShell.comp.ta.dispatchEvent(new Event('input', { bubbles: true }));
           }
         }
         S.transcripts.delete(sid);
         loadTranscript(sid, { silent: false, force: true });
+        const cur = S.sessions.get(sid);
+        if (cur?.pane) {
+          loadPreview(cur.pane, { mode: pvModeOf(cur.pane), silent: true, force: true });
+        }
       }
       await syncStateSilent({ refreshActive: true });
       APP.closeModal();
       loadCheckpoints(sid);
       APP.schedule();
+      if (res?.strategy === 'inplace' && typeof res.draft_prompt === 'string' && res.draft_prompt) {
+        requestAnimationFrame(() => {
+          const ta = UI.wsShell?.comp?.sid === sid ? UI.wsShell.comp.ta : null;
+          if (ta && !ta.disabled) {
+            ta.focus({ preventScroll: true });
+            const end = ta.value.length;
+            ta.setSelectionRange(end, end);
+          }
+        });
+      }
       return res;
     }, (r) => {
       if (r?.switch_to_raw) {
@@ -3458,8 +3500,8 @@ export async function rewindSessionApi(sessionId, payload = {}) {
       }
       if (r?.strategy === 'inplace') {
         return r.mode === 'both'
-          ? L('已回滚代码并原地回溯对话至该轮之前（原 Prompt 已填回输入框）', 'Restored code and reverted Codex history in-place (prompt restored)')
-          : L('已原地回溯对话至该轮之前（原 Prompt 已填回输入框）', 'Reverted Codex thread history in-place (prompt restored)');
+          ? L('已回滚代码并原地回溯对话至该轮之前（原提问已填回输入框）', 'Restored code and rewound conversation in-place (prompt refilled in composer)')
+          : L('已原地回溯对话至该轮之前（原提问已填回输入框）', 'Rewound conversation in-place (prompt refilled in composer)');
       }
       if (r?.new_session_id) {
         return r.mode === 'both'

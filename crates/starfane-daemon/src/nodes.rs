@@ -353,6 +353,21 @@ impl LocalMuxPool {
         }
     }
 
+    pub fn resize_pane(
+        &self,
+        pane: &PaneId,
+        cols: u16,
+        rows: Option<u16>,
+    ) -> Result<starfane_tmux::PaneResizeOutcome, TmuxError> {
+        if Self::is_zellij_pane(pane) {
+            Err(TmuxError::InvalidRequest(
+                "zellij pane resize is not supported".into(),
+            ))
+        } else {
+            self.tmux.resize_pane(pane, cols, rows)
+        }
+    }
+
     pub fn suspend_pane(&self, req: &starfane_tmux::SuspendPaneReq) -> Result<PaneId, TmuxError> {
         if Self::is_zellij_pane(&req.pane) {
             let zj = self.zellij.as_ref().ok_or_else(|| {
@@ -756,6 +771,20 @@ pub trait NodeProvider: Send + Sync {
         local_pane: &'a PaneId,
         req: &'a CaptureRequest,
     ) -> BoxFuture<'a, Result<PanePreview, ApiError>>;
+
+    fn resize_pane<'a>(
+        &'a self,
+        local_pane: &'a PaneId,
+        cols: u16,
+        rows: Option<u16>,
+    ) -> BoxFuture<'a, Result<starfane_tmux::PaneResizeOutcome, ApiError>> {
+        let _ = (local_pane, cols, rows);
+        Box::pin(async {
+            Err(ApiError::bad_request(
+                "remote host does not support pane resize",
+            ))
+        })
+    }
 
     fn fetch_transcript<'a>(
         &'a self,
@@ -5152,7 +5181,7 @@ CWD={cwd_q}
 if {tmux} has-session -t "=$SESS" 2>/dev/null; then
   OUT=$({tmux} new-window -d -P -F "$FMT" -n "$WIN" -c "$CWD" -e "STARFANE_SPAWNED_AT_MS=$REMOTE_SPAWN_MS" -t "=$SESS:" -- {argv_q} 2>&1) || {{ printf '%s\n' "$OUT" >&2; exit 11; }}
 else
-  OUT=$({tmux} new-session -d -P -F "$FMT" -s "$SESS" -n "$WIN" -c "$CWD" -e "STARFANE_SPAWNED_AT_MS=$REMOTE_SPAWN_MS" -- {argv_q} 2>&1)
+  OUT=$({tmux} new-session -d -x 140 -y 40 -P -F "$FMT" -s "$SESS" -n "$WIN" -c "$CWD" -e "STARFANE_SPAWNED_AT_MS=$REMOTE_SPAWN_MS" -- {argv_q} 2>&1)
   _rc=$?
   if [ "$_rc" -ne 0 ]; then
     case "$OUT" in
@@ -5167,6 +5196,14 @@ else
   fi
 fi
 PANE_ID=$(printf '%s' "$OUT" | cut -d "$SF_TAB" -f 1)
+if _rmeta=$({tmux} display-message -p -t "$PANE_ID" "#{{session_attached}}:#{{window_panes}}:#{{pane_width}}" 2>/dev/null); then
+  case "$_rmeta" in
+    0:1:*)
+      _pw="${{_rmeta##*:}}"
+      [ "${{_pw:-0}}" -gt 0 ] && [ "$_pw" -le 80 ] && {tmux} resize-window -t "$PANE_ID" -x 140 -y 40 2>/dev/null || true
+      ;;
+  esac
+fi
 if ! _roe=$({tmux} set-option -p -t "$PANE_ID" remain-on-exit failed 2>&1); then
   case "$_roe" in
     *"no such pane"*|*"can't find pane"*)
@@ -5197,10 +5234,10 @@ printf 'SPAWN_OUT=%s\n' "$OUT"
 SF_TAB=$(printf '\t')
 SF_US=$(printf '\037')
 PANE={pane_q}
-META=$({tmux} display-message -p -t "$PANE" "#{{history_size}}${{SF_TAB}}#{{pane_height}}${{SF_TAB}}#{{pane_in_mode}}${{SF_TAB}}#{{pane_dead}}" 2>&1) || {{ printf 'ERR:TMUX:%s\n' "$META"; exit 0; }}
+META=$({tmux} display-message -p -t "$PANE" "#{{history_size}}${{SF_TAB}}#{{pane_height}}${{SF_TAB}}#{{pane_in_mode}}${{SF_TAB}}#{{pane_dead}}${{SF_TAB}}#{{pane_width}}${{SF_TAB}}#{{window_panes}}${{SF_TAB}}#{{session_attached}}" 2>&1) || {{ printf 'ERR:TMUX:%s\n' "$META"; exit 0; }}
 printf 'META:%s\n' "$META"
 META_US=$(printf '%s\n' "$META" | LC_ALL=C tr '\t' '\037')
-IFS="$SF_US" read -r HS PH IM PD <<__SF_META_EOF__
+IFS="$SF_US" read -r HS PH IM PD PW WP SA <<__SF_META_EOF__
 $META_US
 __SF_META_EOF__
 TOT=$((HS + PH))
@@ -5239,10 +5276,10 @@ printf '__SF_CAP_BODY__\n'
 SF_TAB=$(printf '\t')
 SF_US=$(printf '\037')
 PANE={pane_q}
-META=$({tmux} display-message -p -t "$PANE" "#{{history_size}}${{SF_TAB}}#{{pane_height}}${{SF_TAB}}#{{pane_in_mode}}${{SF_TAB}}#{{pane_dead}}" 2>&1) || {{ printf 'ERR:TMUX:%s\n' "$META"; exit 0; }}
+META=$({tmux} display-message -p -t "$PANE" "#{{history_size}}${{SF_TAB}}#{{pane_height}}${{SF_TAB}}#{{pane_in_mode}}${{SF_TAB}}#{{pane_dead}}${{SF_TAB}}#{{pane_width}}${{SF_TAB}}#{{window_panes}}${{SF_TAB}}#{{session_attached}}" 2>&1) || {{ printf 'ERR:TMUX:%s\n' "$META"; exit 0; }}
 printf 'META:%s\n' "$META"
 META_US=$(printf '%s\n' "$META" | LC_ALL=C tr '\t' '\037')
-IFS="$SF_US" read -r HS PH IM PD <<__SF_META_EOF__
+IFS="$SF_US" read -r HS PH IM PD PW WP SA <<__SF_META_EOF__
 $META_US
 __SF_META_EOF__
 TOT=$((HS + PH))
@@ -7754,7 +7791,7 @@ pub(crate) fn parse_capture_pane_output(
         .strip_prefix("META:")
         .ok_or_else(|| ApiError::internal("ssh capture missing META header"))?;
     let parts = starfane_tmux::split_tmux_fields(meta_raw);
-    if parts.len() != 4 {
+    if parts.len() != 4 && parts.len() < 7 {
         return Err(ApiError::internal(format!(
             "unexpected ssh capture meta: {meta_raw:?}"
         )));
@@ -7763,6 +7800,17 @@ pub(crate) fn parse_capture_pane_output(
     let pane_height = parts[1].trim().parse::<usize>().unwrap_or(0);
     let in_mode = parts[2].trim() == "1";
     let dead = parts[3].trim() == "1";
+    let pane_width = parts
+        .get(4)
+        .and_then(|s| s.trim().parse::<u16>().ok())
+        .filter(|&w| w > 0);
+    let window_panes = parts.get(5).and_then(|s| s.trim().parse::<u32>().ok());
+    let session_attached = parts.get(6).and_then(|s| s.trim().parse::<u32>().ok());
+    let pane_height_opt = (pane_height > 0).then_some(pane_height.min(u16::MAX as usize) as u16);
+    let can_resize = match (session_attached, window_panes) {
+        (Some(att), Some(wp)) => Some(att == 0 && wp == 1),
+        _ => None,
+    };
     let total_lines = history_size.saturating_add(pane_height);
     let qualified = qualify_host_pane(host_id, local_pane);
 
@@ -7801,6 +7849,9 @@ pub(crate) fn parse_capture_pane_output(
             has_more: false,
             next_before_line: None,
             truncated: false,
+            pane_width,
+            pane_height: pane_height_opt,
+            can_resize,
         });
     }
 
@@ -7831,6 +7882,9 @@ pub(crate) fn parse_capture_pane_output(
         has_more,
         next_before_line: has_more.then_some(eff_start),
         truncated,
+        pane_width,
+        pane_height: pane_height_opt,
+        can_resize,
     })
 }
 
@@ -8866,6 +8920,122 @@ printf 'STAGED:%s\n' "$DST"
                 .unwrap_or_else(|p| p.into_inner())
                 .record_success();
             parse_capture_pane_output(&self.host_id, local_pane, req, &out.stdout)
+        })
+    }
+
+    fn resize_pane<'a>(
+        &'a self,
+        local_pane: &'a PaneId,
+        cols: u16,
+        rows: Option<u16>,
+    ) -> BoxFuture<'a, Result<starfane_tmux::PaneResizeOutcome, ApiError>> {
+        let cols = cols.clamp(60, 240);
+        let rows = rows.map(|r| r.clamp(20, 80));
+        Box::pin(async move {
+            if is_zellij_pane_id(local_pane.as_str()) {
+                return Err(ApiError::bad_request("zellij pane resize is not supported"));
+            }
+            validate_tmux_pane_id(local_pane)?;
+            {
+                let cb = self.circuit.lock().unwrap_or_else(|p| p.into_inner());
+                cb.fast_fail_if_offline(&self.host_id, id::now_ms())?;
+            }
+            let _permit = self
+                .io_sem
+                .clone()
+                .acquire_owned()
+                .await
+                .map_err(|_| ApiError::internal("ssh semaphore closed"))?;
+            let tmux_cmd = self.tmux_cmd_prefix();
+            let pane_q = shell_single_quote(local_pane.as_str());
+            let y_flag = rows.map(|r| format!(" -y {r}")).unwrap_or_default();
+            let script = format!(
+                r##"{bootstrap}
+PANE={pane_q}
+META=$({tmux} display-message -p -t "$PANE" "#{{session_attached}}:#{{window_panes}}:#{{pane_width}}:#{{pane_height}}" 2>&1) || {{ printf 'ERR:%s\n' "$META"; exit 3; }}
+IFS=':' read -r ATT WP PW PH <<__SF_RS_EOF__
+$META
+__SF_RS_EOF__
+if [ "${{ATT:-0}}" -gt 0 ]; then
+  printf 'SKIP:client_attached:%s:%s\n' "$PW" "$PH"
+  exit 0
+fi
+if [ "${{WP:-1}}" -gt 1 ]; then
+  printf 'SKIP:multi_pane:%s:%s\n' "$PW" "$PH"
+  exit 0
+fi
+{tmux} resize-window -t "$PANE" -x {cols}{y_flag} || exit 4
+printf 'OK:%s:%s\n' "{cols}" "{out_h}"
+"##,
+                bootstrap = REMOTE_PATH_BOOTSTRAP,
+                tmux = tmux_cmd,
+                pane_q = pane_q,
+                cols = cols,
+                y_flag = y_flag,
+                out_h = rows
+                    .map(|r| r.to_string())
+                    .unwrap_or_else(|| "$PH".to_string()),
+            );
+            let out = self
+                .exec_conduit_idempotent(
+                    ConduitLane::Interactive,
+                    &script,
+                    None,
+                    self.transport.timeout(),
+                )
+                .await
+                .map_err(|e| ApiError::new(ErrorCode::Unavailable, format!("ssh resize: {e}")))?
+                .into_utf8_lossy();
+            if !out.success {
+                return Err(ApiError::new(
+                    ErrorCode::Unavailable,
+                    format!("ssh {} resize failed: {}", self.host_id, out.stderr.trim()),
+                ));
+            }
+            self.circuit
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .record_success();
+            let line = out.stdout.lines().last().unwrap_or("").trim();
+            if let Some(rest) = line.strip_prefix("SKIP:") {
+                let mut parts = rest.splitn(3, ':');
+                let reason = parts.next().unwrap_or("skipped").to_string();
+                let pw = parts
+                    .next()
+                    .and_then(|v| v.parse::<u16>().ok())
+                    .unwrap_or(80);
+                let ph = parts
+                    .next()
+                    .and_then(|v| v.parse::<u16>().ok())
+                    .unwrap_or(24);
+                return Ok(starfane_tmux::PaneResizeOutcome {
+                    resized: false,
+                    reason: Some(reason),
+                    pane_width: pw,
+                    pane_height: ph,
+                });
+            }
+            if let Some(rest) = line.strip_prefix("OK:") {
+                let mut parts = rest.splitn(2, ':');
+                let pw = parts
+                    .next()
+                    .and_then(|v| v.parse::<u16>().ok())
+                    .unwrap_or(cols);
+                let ph = parts
+                    .next()
+                    .and_then(|v| v.parse::<u16>().ok())
+                    .unwrap_or(rows.unwrap_or(40));
+                return Ok(starfane_tmux::PaneResizeOutcome {
+                    resized: true,
+                    reason: None,
+                    pane_width: pw,
+                    pane_height: ph,
+                });
+            }
+            Err(ApiError::internal(format!(
+                "unexpected ssh resize output: {:?}",
+                out.stdout
+            )))
         })
     }
 
@@ -13521,6 +13691,32 @@ impl NodeProvider for PeerDaemonNodeProvider {
         })
     }
 
+    fn resize_pane<'a>(
+        &'a self,
+        local_pane: &'a PaneId,
+        cols: u16,
+        rows: Option<u16>,
+    ) -> BoxFuture<'a, Result<starfane_tmux::PaneResizeOutcome, ApiError>> {
+        let encoded_pane = pct_encode(local_pane.as_str());
+        let path = format!("/api/panes/{encoded_pane}/resize");
+        let cols = cols.clamp(60, 240);
+        let rows = rows.map(|r| r.clamp(20, 80));
+        Box::pin(async move {
+            {
+                let cb = self.circuit.lock().unwrap_or_else(|p| p.into_inner());
+                cb.fast_fail_if_offline(&self.host_id, id::now_ms())?;
+            }
+            let body = serde_json::json!({ "cols": cols, "rows": rows });
+            let (_, env) = self
+                .request_json("POST", &path, Some(&body))
+                .await
+                .map_err(|e| e.into_api_error("peer resize failed"))?;
+            let data = env.get("data").cloned().unwrap_or(env);
+            serde_json::from_value(data)
+                .map_err(|e| ApiError::internal(format!("decode peer resize: {e}")))
+        })
+    }
+
     fn fetch_transcript<'a>(
         &'a self,
         remote_session: &'a SessionId,
@@ -15237,6 +15433,23 @@ gpt-5.4 high · 90% context left · ~/repo
         let sample = b"\x89PNG\r\n\x1a\nhello-world-123";
         let b64 = encode_base64(sample);
         assert_eq!(crate::core::uploads::decode_base64(&b64).unwrap(), sample);
+
+        // 7-field META populates pane geometry + detached single-pane can_resize cleanly.
+        let raw_detached = "META:120\t40\t0\t0\t80\t1\t0\nSTART_IDX:156\n__SF_CAP_BODY__\na\nb\n";
+        let pv_detached =
+            parse_capture_pane_output(&host, &pane, &CaptureRequest::tail(10), raw_detached)
+                .unwrap();
+        assert_eq!(pv_detached.pane_width, Some(80));
+        assert_eq!(pv_detached.pane_height, Some(40));
+        assert_eq!(pv_detached.can_resize, Some(true));
+
+        let raw_attached = "META:120\t24\t0\t0\t80\t1\t1\nSTART_IDX:140\n__SF_CAP_BODY__\na\nb\n";
+        let pv_attached =
+            parse_capture_pane_output(&host, &pane, &CaptureRequest::tail(10), raw_attached)
+                .unwrap();
+        assert_eq!(pv_attached.pane_width, Some(80));
+        assert_eq!(pv_attached.pane_height, Some(24));
+        assert_eq!(pv_attached.can_resize, Some(false));
     }
 
     #[test]

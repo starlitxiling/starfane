@@ -62,6 +62,7 @@ import {
   qs,
   recoveryCancelApi,
   recoveryContinueApi,
+  resizePaneApi,
   resumeSessionApi,
   sendSessionKeyApi,
   sessionNeedsLiveTail,
@@ -73,6 +74,7 @@ import {
   attachFoldedPaste,
   autoGrow,
   closeSlashMenu,
+  composerHeightBounds,
   quoteReplyToComposer,
   renderAttachBar,
   renderComposerModeHint,
@@ -156,9 +158,12 @@ import {
   cycleGlyphMode,
   detectNerdFontSupport,
   effectiveGlyphMode,
+  estimateTerminalCols,
   formatTerminalText,
+  measureTermCharWidth,
   parseTerminalTurns,
   renderChunkedTerminal,
+  toggleTermWrap,
 } from './terminal.js';
 import {
   collectSessionLinkedDocs,
@@ -1121,16 +1126,55 @@ function buildGlyphTogglePill() {
   return h('button', { type: 'button', class: cls, title, onclick: cycleGlyphMode }, label);
 }
 
+const autoFitAttempted = new Map();
+
+function computeFitTargetSize() {
+  const vp = UI.wsShell?.vp || $('.term-viewport');
+  const vpW = vp?.clientWidth || 0;
+  const vpH = vp?.clientHeight || 0;
+  if (vpW < 900) return null;
+  const charW = measureTermCharWidth();
+  const cols = Math.min(148, Math.max(116, Math.floor((vpW - 96) / charW)));
+  const rows = Math.min(54, Math.max(32, Math.floor(((vpH || 720) - 160) / 21)));
+  return { cols, rows };
+}
+
+function maybeAutoFitDetachedPane(pane, pv) {
+  if (!pane || !pv || pv.state !== 'ok' || pv.canResize !== true || UI.termWrap) return;
+  if (!(pv.paneWidth > 0 && pv.paneWidth <= 96)) return;
+  const target = computeFitTargetSize();
+  if (!target || target.cols <= pv.paneWidth + 8) return;
+  if (autoFitAttempted.get(pane) === target.cols) return;
+  autoFitAttempted.set(pane, target.cols);
+  queueMicrotask(() => {
+    resizePaneApi(pane, target.cols, target.rows, { silent: true }).catch(() => {});
+  });
+}
+
+function buildWrapTogglePill() {
+  const wrap = Boolean(UI.termWrap);
+  return h('button', {
+    type: 'button',
+    class: `glyph-pill${wrap ? ' on' : ''}`,
+    title: wrap
+      ? L('当前按容器宽度自动折行；点击切换为保留原始终端列宽与横向滚动（分隔线与底栏不折断）', 'Soft-wrapping to viewport width; click to preserve exact terminal columns with horizontal scroll')
+      : L('当前保留原始终端列宽（超出时横向滚动，分隔线与底栏不折断）；点击开启自动折行', 'Preserving exact terminal columns (horizontal scroll on overflow); click to enable soft-wrap'),
+    onclick: toggleTermWrap,
+  }, wrap ? L('自动换行: 开', 'Wrap: On') : L('不换行', 'No wrap'));
+}
+
 function buildRawToolbar(pane, curMode, actualLines, pv) {
   const key = pvKeyOf(pane, curMode);
   const isLoading = S.previews.get(key)?.state === 'loading';
   const totalLines = pv?.totalLines || actualLines;
+  const dimLabel = pv?.paneWidth && pv?.paneHeight ? `${pv.paneWidth}×${pv.paneHeight}` : '';
   const statusText = curMode === 'all'
     ? L(`显示全部 ${actualLines} 行${pv?.truncated ? '（已达 4 MiB 安全上限）' : ''}`, `Showing all ${actualLines} lines${pv?.truncated ? ' (hit 4 MiB safety limit)' : ''}`)
     : (totalLines > actualLines ? L(`显示 ${actualLines} / 共 ${totalLines} 行`, `Showing ${actualLines} / ${totalLines} lines`) : L(`显示 ${actualLines} 行`, `Showing ${actualLines} lines`));
   return h('div', { class: 'raw-toolbar' },
     h('div', { class: 'row-nowrap', style: 'gap:8px;min-width:0' },
       span('muted tabular', statusText),
+      dimLabel ? span('tag tabular', dimLabel) : null,
       pv?.staleErr ? span('tag soft-amber', L('缓存', 'Cached')) : null,
       pv?.paginated ? span('tag soft-blue', L('已暂停自动滚动', 'Auto-scroll paused')) : null),
     h('div', { class: 'row-nowrap', style: 'gap:6px;flex-wrap:wrap' },
@@ -1144,7 +1188,21 @@ function buildRawToolbar(pane, curMode, actualLines, pv) {
           APP.schedule();
         },
       }, step === 'all' ? L('全部历史', 'All history') : L(`${step} 行`, `${step} lines`)))),
+      pv?.canResize ? btn(L('适配宽屏', 'Fit width'), {
+        cls: 'xs ghost',
+        busyKey: `resize:${pane}`,
+        title: L('将后台 tmux 窗格安全扩展到当前桌面宽度（仅在无本地客户端 attach 且单窗格时生效）', 'Resize detached single-pane tmux window to current desktop width'),
+        onclick: () => {
+          const target = computeFitTargetSize() || { cols: 140, rows: 40 };
+          resizePaneApi(pane, target.cols, target.rows).then((res) => {
+            if (res && !res.resized) {
+              toast(L(`未调整 (${res.reason || '受保护'})`, `Unchanged (${res.reason || 'protected'})`), 'info');
+            }
+          }).catch(() => {});
+        },
+      }) : null,
       buildGlyphTogglePill(),
+      buildWrapTogglePill(),
       btn(L('刷新', 'Refresh'), { cls: 'xs', onclick: () => loadPreview(pane, { mode: curMode, silent: false, force: true }) })));
 }
 
@@ -1855,12 +1913,13 @@ function patchLiveTail(tv, s, rawTailText, autoOpenTail, tailSig) {
 
 function computeNonTranscriptSig(s, mode, pane, curPvMode, pv, tr, glyphSig, errSig, optSig, lang) {
   const staleSig = pv?.staleErr ? hashStr(pv.staleErr) : '';
+  const geomSig = `${pv?.paneWidth || 0}:${pv?.canResize === true ? 1 : 0}:${UI.focusMode ? 1 : 0}`;
   if (mode === 'raw') {
     if (!pane) return `raw:nopane:${s.session_id}:${errSig}:${lang}`;
     if (!pv || (pv.state === 'loading' && !pv.text)) return `raw:loading:${pane}:${curPvMode}:${errSig}:${lang}`;
     if (pv.state === 'err' && !pv.text) return `raw:err:${pane}:${curPvMode}:${pv.err}:${errSig}:${lang}`;
     if (!pv.text.trim()) return `raw:empty:${pane}:${curPvMode}:${errSig}:${lang}`;
-    return `raw:ok:${pane}:${curPvMode}:${pv.hash}:${staleSig}:${glyphSig}:${errSig}:${UI.busy.has(`pvmore:${pane}`) ? 1 : 0}:${lang}`;
+    return `raw:ok:${pane}:${curPvMode}:${pv.hash}:${staleSig}:${glyphSig}:${geomSig}:${errSig}:${UI.busy.has(`resize:${pane}`) ? 1 : 0}:${UI.busy.has(`pvmore:${pane}`) ? 1 : 0}:${lang}`;
   }
   if (!pane) {
     if (tr?.state === 'loading' && !optSig) return `read:trload:${s.session_id}:${errSig}:${lang}`;
@@ -1882,7 +1941,7 @@ export function buildOutputBody(s) {
   const pvKey = pane ? pvKeyOf(pane, curPvMode) : null;
   const pv = pvKey ? S.previews.get(pvKey) : null;
   const tr = S.transcripts.get(s.session_id);
-  const glyphSig = `${UI.termGlyphMode}:${effectiveGlyphMode()}`;
+  const glyphSig = `${UI.termGlyphMode}:${effectiveGlyphMode()}:${UI.termWrap ? 1 : 0}`;
   const lang = getLang();
   const hid = hostOf(s);
   const hStatus = isRemoteHost(hid) ? (S.hosts.get(hid)?.status || 'online') : 'online';
@@ -1896,25 +1955,26 @@ export function buildOutputBody(s) {
   const staleSig = pv?.staleErr ? hashStr(pv.staleErr) : '';
 
   if (mode === 'raw') {
+    const rawCls = `raw-shell stack-sm${UI.termWrap ? ' is-wrap' : ''}`;
     if (!pane) {
       return {
         sig: `raw:nopane:${s.session_id}:${errSig}:${lang}`,
         sourceLabel: L('原始终端', 'Raw terminal'),
-        node: h('div', { class: 'raw-shell stack-sm' }, alertBanner, emptyState(L('该会话未绑定终端 pane', 'No terminal pane attached'), s.last_message || L('无法抓屏预览原始终端。', 'Cannot capture raw terminal output.'))),
+        node: h('div', { class: rawCls }, alertBanner, emptyState(L('该会话未绑定终端 pane', 'No terminal pane attached'), s.last_message || L('无法抓屏预览原始终端。', 'Cannot capture raw terminal output.'))),
       };
     }
     if (!pv || (pv.state === 'loading' && !pv.text)) {
       return {
         sig: `raw:loading:${pane}:${curPvMode}:${errSig}:${lang}`,
         sourceLabel: L('原始终端', 'Raw terminal'),
-        node: h('div', { class: 'raw-shell stack-sm' }, alertBanner, skeleton(6)),
+        node: h('div', { class: rawCls }, alertBanner, skeleton(6)),
       };
     }
     if (pv.state === 'err' && !pv.text) {
       return {
         sig: `raw:err:${pane}:${curPvMode}:${pv.err}:${errSig}:${lang}`,
         sourceLabel: L('原始终端', 'Raw terminal'),
-        node: h('div', { class: 'raw-shell stack-sm' },
+        node: h('div', { class: rawCls },
           alertBanner,
           buildRawToolbar(pane, curPvMode, 0, pv),
           errorBanner(L(`读取终端失败：${pv.err}`, `Failed to read terminal: ${pv.err}`), L('重试获取终端', 'Retry terminal'), () => loadPreview(pane, { mode: curPvMode, silent: false })),
@@ -1925,15 +1985,21 @@ export function buildOutputBody(s) {
       return {
         sig: `raw:empty:${pane}:${curPvMode}:${errSig}:${lang}`,
         sourceLabel: L('原始终端', 'Raw terminal'),
-        node: h('div', { class: 'raw-shell stack-sm' }, alertBanner, buildRawToolbar(pane, curPvMode, 0, pv), buildRawKeybar(s), emptyState(L('终端暂无可见输出', 'No visible terminal output'), s.last_message || L('向下方输入框发送一条消息试试。', 'Try sending a message from the composer below.'))),
+        node: h('div', { class: rawCls }, alertBanner, buildRawToolbar(pane, curPvMode, 0, pv), buildRawKeybar(s), emptyState(L('终端暂无可见输出', 'No visible terminal output'), s.last_message || L('向下方输入框发送一条消息试试。', 'Try sending a message from the composer below.'))),
       };
     }
     const cleanRaw = formatTerminalText(pv.text);
     const actualLines = cleanRaw ? cleanRaw.split('\n').length : 0;
+    const termCols = estimateTerminalCols(cleanRaw, pv?.paneWidth);
+    const maxCap = UI.focusMode ? 1380 : 1280;
+    const shellMaxPx = UI.termWrap
+      ? maxCap
+      : Math.min(maxCap, Math.max(700, Math.round(termCols * measureTermCharWidth() + 92)));
+    const geomSig = `${pv?.paneWidth || 0}:${pv?.canResize === true ? 1 : 0}:${UI.focusMode ? 1 : 0}`;
     return {
-      sig: `raw:ok:${pane}:${curPvMode}:${pv.hash}:${staleSig}:${glyphSig}:${errSig}:${UI.busy.has(`key:${s.session_id}`) ? 1 : 0}:${UI.busy.has(`pvmore:${pane}`) ? 1 : 0}:${lang}`,
+      sig: `raw:ok:${pane}:${curPvMode}:${pv.hash}:${staleSig}:${glyphSig}:${geomSig}:${errSig}:${UI.busy.has(`key:${s.session_id}`) ? 1 : 0}:${UI.busy.has(`resize:${pane}`) ? 1 : 0}:${UI.busy.has(`pvmore:${pane}`) ? 1 : 0}:${lang}`,
       sourceLabel: L('原始终端', 'Raw terminal'),
-      node: h('div', { class: 'raw-shell stack-sm' },
+      node: h('div', { class: rawCls, style: `--raw-shell-max:${shellMaxPx}px` },
         alertBanner,
         buildRawToolbar(pane, curPvMode, actualLines, pv),
         pvStaleBanner,
@@ -2051,7 +2117,7 @@ function syncOutputViewport(vp, s) {
   const pvKey = pane ? pvKeyOf(pane, curPvMode) : null;
   const pv = pvKey ? S.previews.get(pvKey) : null;
   const tr = S.transcripts.get(s.session_id);
-  const glyphSig = `${UI.termGlyphMode}:${effectiveGlyphMode()}`;
+  const glyphSig = `${UI.termGlyphMode}:${effectiveGlyphMode()}:${UI.termWrap ? 1 : 0}`;
   const lang = getLang();
   const hid = hostOf(s);
   const hStatus = isRemoteHost(hid) ? (S.hosts.get(hid)?.status || 'online') : 'online';
@@ -2175,6 +2241,9 @@ function syncOutputViewport(vp, s) {
   }
 
   // Non-transcript path: compute cheap signature BEFORE building any DOM!
+  if (mode === 'raw' && pane && pv?.state === 'ok') {
+    maybeAutoFitDetachedPane(pane, pv);
+  }
   const nextSig = computeNonTranscriptSig(s, mode, pane, curPvMode, pv, tr, glyphSig, baseErrSig, optSig, lang);
   if (sameView && vp.dataset.sig === nextSig) {
     if (forceBottom) scrollViewportToBottom(vp);
@@ -3366,7 +3435,13 @@ export function createWorkspaceShell() {
     role: 'tab',
     class: 'mode-btn',
     'data-mode': k,
-    onclick: () => { UI.composerMode = k; closeSlashMenu(); closeFileSuggestMenu(); APP.rerender(); },
+    onclick: () => {
+      UI.composerMode = k;
+      if (k !== 'direct') UI.composerExpanded = false;
+      closeSlashMenu();
+      closeFileSuggestMenu();
+      APP.rerender();
+    },
   }, l));
   const modeHint = h('span', { class: 'dim mode-hint', style: 'font-size:12px' });
   const modeBar = h('div', { class: 'mode-bar' },
@@ -3471,6 +3546,7 @@ export function createWorkspaceShell() {
       renderDeliveryAlert(s);
       // Clear composer & sent attachments immediately in the same frame; rawBefore + attsSnapshot stay safe in memory.
       UI.drafts.delete(dk);
+      UI.composerExpanded = false;
       ta.value = '';
       ta.style.height = 'auto';
       autoGrow(ta);
@@ -3574,6 +3650,7 @@ export function createWorkspaceShell() {
           // Only clear the textarea if the user has not already started typing a new message in-flight.
           if (ta.value === rawBefore) {
             UI.drafts.delete(dk);
+            UI.composerExpanded = false;
             ta.value = '';
             ta.style.height = 'auto';
             autoGrow(ta);
@@ -3625,32 +3702,47 @@ export function createWorkspaceShell() {
     });
   };
   const syncTaMetrics = () => {
-    const minH = window.innerWidth <= 768 ? 34 : 52;
+    const { minH } = composerHeightBounds(ta);
     lastTaLen = ta.value.length;
     lastTaHeight = parseInt(ta.style.height, 10) || minH;
   };
   let lastTaLen = 0;
   let lastTaHeight = 52;
   const fastAutoGrow = () => {
-    const isMob = window.innerWidth <= 768;
-    const minH = isMob ? 34 : 52;
-    const maxH = isMob ? 132 : 220;
+    const { minH, compactMaxH, maxH, expanded } = composerHeightBounds(ta);
+    ta.style.maxHeight = `${maxH}px`;
     const val = ta.value;
     const len = val.length;
     const shrank = len < lastTaLen;
     lastTaLen = len;
     if (!shrank) {
-      if (lastTaHeight >= maxH) return;
+      if (lastTaHeight > maxH) {
+        ta.style.height = `${maxH}px`;
+        lastTaHeight = maxH;
+        ta._syncExpandBtn?.(ta.scrollHeight > compactMaxH + 4 || expanded, expanded);
+        return;
+      }
+      if (lastTaHeight >= maxH) {
+        ta._syncExpandBtn?.(ta.scrollHeight > compactMaxH + 4 || expanded, expanded);
+        return;
+      }
       const sh = ta.scrollHeight;
-      if (sh <= ta.clientHeight) return;
+      if (sh <= ta.clientHeight) {
+        ta._syncExpandBtn?.(sh > compactMaxH + 4 || expanded, expanded);
+        return;
+      }
       const nextH = Math.min(maxH, Math.max(minH, sh));
       if (nextH !== lastTaHeight) {
         ta.style.height = `${nextH}px`;
         lastTaHeight = nextH;
       }
+      ta._syncExpandBtn?.(sh > compactMaxH + 4 || expanded, expanded);
       return;
     }
-    if (lastTaHeight <= minH) return;
+    if (lastTaHeight <= minH && !expanded) {
+      ta._syncExpandBtn?.(false, false);
+      return;
+    }
     autoGrow(ta);
     lastTaHeight = parseInt(ta.style.height, 10) || minH;
   };
@@ -3810,6 +3902,34 @@ export function createWorkspaceShell() {
     'aria-label': L('发送', 'Send'),
     onclick: sendDirect,
   }, sendDeskLbl, span('comp-send-mob', sendArrowIcon()));
+  const expandIco = span('comp-expand-ico', '⤢');
+  const expandLbl = span('comp-expand-lbl', L('展开', 'Expand'));
+  const expandBtn = h('button', {
+    type: 'button',
+    class: 'btn ghost xs comp-expand-btn ws-hidden',
+    'aria-expanded': 'false',
+    title: L('展开输入框查看更多内容', 'Expand composer height'),
+    'aria-label': L('展开输入框', 'Expand composer'),
+    onclick: () => {
+      UI.composerExpanded = !UI.composerExpanded;
+      ta.style.height = 'auto';
+      autoGrow(ta);
+      syncTaMetrics();
+      ta.focus({ preventScroll: true });
+    },
+  }, expandIco, expandLbl);
+  const syncExpandBtn = (show, expanded) => {
+    const visible = Boolean(show) && UI.composerMode === 'direct' && !ta.disabled;
+    expandBtn.classList.toggle('ws-hidden', !visible);
+    expandBtn.classList.toggle('is-expanded', Boolean(expanded));
+    expandBtn.setAttribute('aria-expanded', expanded ? 'true' : 'false');
+    expandIco.textContent = expanded ? '⤡' : '⤢';
+    expandLbl.textContent = expanded ? L('收起', 'Collapse') : L('展开', 'Expand');
+    const lbl = expanded ? L('收起输入框', 'Collapse composer') : L('展开输入框', 'Expand composer');
+    expandBtn.title = expanded ? L('收起输入框恢复紧凑高度', 'Collapse composer to compact height') : L('展开输入框查看更多内容', 'Expand composer height');
+    expandBtn.setAttribute('aria-label', lbl);
+  };
+  ta._syncExpandBtn = syncExpandBtn;
   const mobMoreBtn = h('button', {
     type: 'button',
     class: 'btn ghost sm comp-mob-more-btn',
@@ -3867,7 +3987,10 @@ export function createWorkspaceShell() {
   const mobToolsBar = h('div', { class: 'comp-mob-tools ws-hidden' }, mobToolEsc, mobToolSlash, mobToolImg, mobToolFeature, mobToolDebug);
   const backdrop = h('div', { class: 'composer-backdrop', 'aria-hidden': 'true' });
   const taWrap = h('div', { class: 'composer-ta-wrap' }, backdrop, ta);
-  const directRow = h('div', { class: 'composer-direct-row' }, mobMoreBtn, taWrap, h('div', { class: 'composer-actions' }, imgInput, slashBtn, escBtn, imgBtn, sendBtn));
+  const sideCol = h('div', { class: 'composer-side-col' },
+    expandBtn,
+    h('div', { class: 'composer-actions' }, imgInput, slashBtn, escBtn, imgBtn, sendBtn));
+  const directRow = h('div', { class: 'composer-direct-row' }, mobMoreBtn, taWrap, sideCol);
   const pipeSlot = h('div', { class: 'stack-sm ws-hidden' });
   const readonlyHint = h('div', { class: 'comp-readonly ws-hidden' });
   const suspendBanner = h('div', { class: 'comp-suspend-banner ws-hidden' });
@@ -3900,12 +4023,54 @@ export function createWorkspaceShell() {
   });
   const promptBarSlot = h('div', { class: 'prompt-dock-wrap ws-hidden' });
   const dock = h('div', { class: 'composer-dock' }, card);
-  const comp = { dock, card, slashEl, fileSuggestEl, readonlyHint, suspendBanner, modeBar, modeBtns, modeHint, deliveryAlertEl, renderDeliveryAlert, attachBar, mobToolsBar, mobMoreBtn, mobToolEsc, mobToolSlash, mobToolImg, mobToolFeature, mobToolDebug, directRow, taWrap, backdrop, ta, slashBtn, escBtn, escDeskLbl, escMobLbl, imgBtn, sendBtn, sendDeskLbl, pipeSlot, sid: null, agent: null, hostId: 'local', lastSel: null, hintState: null, activeSlashMatch: null, syncTaMetrics, syncSlashHighlight: () => syncComposerSlashHighlight(comp) };
+  const comp = { dock, card, slashEl, fileSuggestEl, readonlyHint, suspendBanner, modeBar, modeBtns, modeHint, deliveryAlertEl, renderDeliveryAlert, attachBar, mobToolsBar, mobMoreBtn, mobToolEsc, mobToolSlash, mobToolImg, mobToolFeature, mobToolDebug, directRow, taWrap, backdrop, ta, slashBtn, escBtn, escDeskLbl, escMobLbl, imgBtn, sendBtn, sendDeskLbl, expandBtn, syncExpandBtn, pipeSlot, sid: null, agent: null, hostId: 'local', lastSel: null, hintState: null, activeSlashMatch: null, syncTaMetrics, syncSlashHighlight: () => syncComposerSlashHighlight(comp) };
   ta._syncSlashHighlight = comp.syncSlashHighlight;
+  const convCol = h('div', { class: 'ws-conv-col' }, cornerDock, chatStage, promptBarSlot, dock);
   if (typeof ResizeObserver === 'function') {
     new ResizeObserver(() => syncComposerBackdropScroll(comp)).observe(ta);
+    let lastVpH = 0;
+    let lastVpW = 0;
+    let lastDockH = 0;
+    new ResizeObserver(() => {
+      const curH = vp.clientHeight;
+      const curW = vp.clientWidth;
+      const curDockH = dock.offsetHeight;
+      if (curH <= 0 || curW <= 0) {
+        lastVpH = 0;
+        lastVpW = 0;
+        lastDockH = 0;
+        return;
+      }
+      if (lastVpH > 0 && Math.abs(curW - lastVpW) <= 1 && curH !== lastVpH) {
+        const shrink = lastVpH - curH;
+        const dockDelta = lastDockH > 0 ? Math.max(0, curDockH - lastDockH) : 0;
+        if (shrink > 0 && !isJumpActive()) {
+          const oldDist = vp.scrollHeight - vp.scrollTop - lastVpH;
+          const maxScroll = Math.max(0, vp.scrollHeight - curH);
+          if (oldDist <= 140) {
+            vp.scrollTop = oldDist <= 4 ? maxScroll : Math.min(maxScroll, vp.scrollTop + shrink);
+          } else if (dockDelta > 0 && vp.scrollTop > 8) {
+            vp.scrollTop = Math.min(maxScroll, vp.scrollTop + Math.min(shrink, dockDelta));
+          }
+        }
+        syncScrollLatestBtn(vp);
+      }
+      lastVpH = curH;
+      lastVpW = curW;
+      lastDockH = curDockH;
+    }).observe(vp);
+    let lastConvH = 0;
+    new ResizeObserver(() => {
+      const curConvH = convCol.clientHeight;
+      if (curConvH > 0 && curConvH !== lastConvH) {
+        lastConvH = curConvH;
+        if (UI.composerMode === 'direct' && !ta.disabled && ta.offsetParent !== null) {
+          autoGrow(ta);
+          syncTaMetrics();
+        }
+      }
+    }).observe(convCol);
   }
-  const convCol = h('div', { class: 'ws-conv-col' }, cornerDock, chatStage, promptBarSlot, dock);
   const bodySplit = h('div', { class: 'ws-body-split' }, convCol);
   const emptyMain = emptyState(L('选择一个会话开始对话', 'Select a Session to Start'), L('从左侧点击任意正在运行的 tmux / Zellij 会话，即可查看实时终端并直接发送指令。', 'Pick any running tmux or Zellij session on the left to inspect output and send messages.'),
     h('div', { class: 'row', style: 'justify-content:center;margin-top:4px' },
@@ -4663,6 +4828,7 @@ export function patchWorkspace(W) {
     if (C.ta.placeholder !== ph) C.ta.placeholder = ph;
     if (C.sid !== s.session_id) {
       if (C.sid) UI.drafts.set(`ws:msg:${C.sid}`, C.ta.value);
+      UI.composerExpanded = false;
       C.sid = s.session_id;
       C.agent = effAgentId;
       C.hostId = compHostId;
@@ -4692,8 +4858,14 @@ export function patchWorkspace(W) {
       C.sendDeskLbl.textContent = wantSendLabel;
       C.sendBtn.setAttribute('aria-label', wantSendLabel);
     }
+    const wasDisabled = C.ta.disabled;
     C.ta.disabled = !!readOnlyMsg;
     C.taWrap.classList.toggle('is-disabled', !!readOnlyMsg);
+    if (readOnlyMsg) C.syncExpandBtn?.(false, false);
+    else if (wasDisabled) {
+      autoGrow(C.ta);
+      C.syncTaMetrics?.();
+    }
     if (!isShell && parseLeadingSlashToken(C.ta.value)) {
       loadSlashCommands(effAgentId, compHostId);
     }

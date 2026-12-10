@@ -376,6 +376,7 @@ pub fn router(core: Core) -> Router {
         .route("/api/sessions/{id}/files", get(session_files))
         .route("/api/sessions/{id}/file-read", get(session_file_read))
         .route("/api/panes/{pane_id}/preview", get(pane_preview))
+        .route("/api/panes/{pane_id}/resize", post(pane_resize))
         .route("/api/pipelines/parse", post(parse))
         .route("/api/pipelines", get(list_pipelines).post(create_pipeline))
         .route("/api/pipelines/{id}", get(get_pipeline))
@@ -1475,6 +1476,28 @@ async fn pane_preview(
         .await
         .and_then(|p| serde_json::to_value(p).map_err(|e| ApiError::internal(e.to_string())));
     respond(r)
+}
+
+#[derive(Deserialize)]
+struct PaneResizeBody {
+    cols: u16,
+    #[serde(default)]
+    rows: Option<u16>,
+}
+
+async fn pane_resize(
+    State(core): State<Core>,
+    Path(pane_id): Path<String>,
+    body: Bytes,
+) -> Response {
+    let r = async {
+        let b: PaneResizeBody = parse_body(&body)?;
+        let cols = b.cols.clamp(60, 240);
+        let rows = b.rows.map(|r| r.clamp(20, 80));
+        let out = core.resize_pane(&PaneId(pane_id), cols, rows).await?;
+        serde_json::to_value(out).map_err(|e| ApiError::internal(e.to_string()))
+    };
+    respond(r.await)
 }
 
 #[derive(Deserialize, Default)]

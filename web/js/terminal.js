@@ -1,12 +1,13 @@
 // starfane web console — ANSI stripping, Nerd Font detection + PUA compatibility fallback,
 // chunked virtualized terminal rendering, and terminal-to-Markdown turn parsing.
-import { GLYPH_MODE_KEY, TERM_CHUNK_LINES } from './constants.js';
+import { GLYPH_MODE_KEY, TERM_CHUNK_LINES, TERM_WRAP_KEY } from './constants.js';
 import { h } from './dom.js';
 import { L } from './i18n.js';
 import { parseUnicodeQrMatrix, renderQrCodeBlock } from './markdown.js';
 import { APP, S, UI } from './store.js';
 
 let cachedNerdSupport = null;
+let cachedCharWidth = null;
 let userFontProbed = false;
 let userFontLoaded = false;
 let fontsReadyBound = false;
@@ -32,6 +33,7 @@ function bindFontsReadyReprobe() {
   const reprobe = () => {
     const prev = cachedNerdSupport;
     cachedNerdSupport = null;
+    cachedCharWidth = null;
     if (prev !== null && detectNerdFontSupport(true) !== prev) {
       APP.schedule();
     }
@@ -68,6 +70,7 @@ export function applyTerminalFontConfig(fontFamily, hasUserFont = false) {
     S.terminalFont = clean;
     syncTermMonoCss();
     cachedNerdSupport = null;
+    cachedCharWidth = null;
   }
   if (hasUserFont && !userFontProbed && typeof FontFace !== 'undefined') {
     userFontProbed = true;
@@ -78,10 +81,58 @@ export function applyTerminalFontConfig(fontFamily, hasUserFont = false) {
         userFontLoaded = true;
         syncTermMonoCss();
         cachedNerdSupport = null;
+        cachedCharWidth = null;
         APP.schedule();
       })
       .catch(() => { /* optional user font failed to decode */ });
   }
+}
+
+export function measureTermCharWidth() {
+  if (cachedCharWidth !== null) return cachedCharWidth;
+  try {
+    const stack = resolveComputedTermFont();
+    const canvas = document.createElement('canvas');
+    const ctx = canvas.getContext('2d');
+    if (ctx) {
+      ctx.font = `13px ${stack}`;
+      const w = ctx.measureText('00000000000000000000').width / 20;
+      if (Number.isFinite(w) && w >= 5 && w <= 14) {
+        cachedCharWidth = w;
+        return w;
+      }
+    }
+  } catch { /* fallback */ }
+  cachedCharWidth = 7.8;
+  return cachedCharWidth;
+}
+
+export function estimateTerminalCols(text, reportedCols = null) {
+  if (Number.isFinite(reportedCols) && reportedCols >= 40) {
+    return Math.min(200, Math.round(reportedCols));
+  }
+  const lines = String(text || '').split('\n');
+  const tail = lines.slice(Math.max(0, lines.length - 40));
+  let maxCols = 80;
+  for (const line of tail) {
+    let cols = 0;
+    for (const ch of line) {
+      const cp = ch.codePointAt(0) || 0;
+      cols += (cp >= 0x1100 && (
+        cp <= 0x115f || cp === 0x2329 || cp === 0x232a
+        || (cp >= 0x2e80 && cp <= 0xa4cf && cp !== 0x303f)
+        || (cp >= 0xac00 && cp <= 0xd7a3)
+        || (cp >= 0xf900 && cp <= 0xfaff)
+        || (cp >= 0xfe10 && cp <= 0xfe19)
+        || (cp >= 0xfe30 && cp <= 0xfe6f)
+        || (cp >= 0xff00 && cp <= 0xff60)
+        || (cp >= 0xffe0 && cp <= 0xffe6)
+        || cp >= 0x1f300
+      )) ? 2 : 1;
+    }
+    if (cols > maxCols) maxCols = cols;
+  }
+  return Math.max(80, Math.min(160, maxCols));
 }
 
 function resolveComputedTermFont() {
@@ -166,6 +217,14 @@ export function cycleGlyphMode() {
   UI.termGlyphMode = next;
   try {
     localStorage.setItem(GLYPH_MODE_KEY, next);
+  } catch { /* ignore */ }
+  APP.rerender();
+}
+
+export function toggleTermWrap() {
+  UI.termWrap = !UI.termWrap;
+  try {
+    localStorage.setItem(TERM_WRAP_KEY, UI.termWrap ? '1' : '0');
   } catch { /* ignore */ }
   APP.rerender();
 }
@@ -285,11 +344,11 @@ export function renderChunkedTerminal(text) {
   const hasBlockQr = /[▄▀]/.test(str) || /█{16}/.test(str);
   if (!hasBlockQr) {
     if (lines.length <= TERM_CHUNK_LINES + 50) {
-      return h('pre', { class: 'term-pre' }, str);
+      return h('div', { class: 'term-scroll' }, h('pre', { class: 'term-pre' }, str));
     }
     const chunks = [];
     appendTextChunks(chunks, lines, 'term-pre term-chunk');
-    return h('div', { class: 'term-chunks' }, chunks);
+    return h('div', { class: 'term-scroll' }, h('div', { class: 'term-chunks' }, chunks));
   }
 
   const out = [];
@@ -317,9 +376,10 @@ export function renderChunkedTerminal(text) {
     i++;
   }
   appendTextChunks(out, textBuf, chunkClass);
-  return out.length === 1 && out[0].tagName === 'PRE'
+  const inner = out.length === 1 && out[0].tagName === 'PRE'
     ? out[0]
     : h('div', { class: 'term-chunks' }, out);
+  return h('div', { class: 'term-scroll' }, inner);
 }
 
 const PURE_BOX_RE = /^\s*[─━═_╭╮╰╯┌┐└┘├┤┬┴┼│\s]{4,}\s*$/;

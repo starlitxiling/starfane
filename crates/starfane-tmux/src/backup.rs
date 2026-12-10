@@ -1052,6 +1052,10 @@ impl Tmux {
                             let mut args = vec![
                                 "new-session".to_string(),
                                 "-d".to_string(),
+                                "-x".to_string(),
+                                crate::DEFAULT_DETACHED_COLS.to_string(),
+                                "-y".to_string(),
+                                crate::DEFAULT_DETACHED_ROWS.to_string(),
                                 "-P".to_string(),
                                 "-F".to_string(),
                                 "#{pane_id}\t#{window_index}".to_string(),

@@ -10,6 +10,7 @@ use super::metrics::{
     encode_claude_project_dir, file_identity, merge_metrics, resolve_codex_transcript_by_id_in,
     TelemetryFold,
 };
+use super::state::PendingRewindCut;
 use super::{lock, Core};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -369,6 +370,7 @@ pub(crate) struct TranscriptIndex {
     scanned_offset: u64,
     turns: Vec<IndexedTurn>,
     last_claude_msg_id: Option<String>,
+    claude_uuid_to_turn: HashMap<String, usize>,
     pending_tools: Vec<String>,
     pending_delegation: Option<DelegationKind>,
     current_model: Option<String>,
@@ -510,6 +512,7 @@ impl TranscriptIndex {
             scanned_offset: 0,
             turns: Vec::new(),
             last_claude_msg_id: None,
+            claude_uuid_to_turn: HashMap::new(),
             pending_tools: Vec::new(),
             pending_delegation: None,
             current_model: None,
@@ -678,11 +681,35 @@ impl TranscriptIndex {
     }
 
     fn feed_claude_turn(&mut self, obj: &Value) {
-        if obj.get("isMeta").and_then(Value::as_bool) == Some(true)
-            || obj.get("isCompactSummary").and_then(Value::as_bool) == Some(true)
-        {
+        if obj.get("isSidechain").and_then(Value::as_bool) == Some(true) {
             return;
         }
+        let uuid = obj.get("uuid").and_then(Value::as_str);
+        let parent_uuid = obj.get("parentUuid").and_then(Value::as_str);
+        let is_meta_or_compact = obj.get("isMeta").and_then(Value::as_bool) == Some(true)
+            || obj.get("isCompactSummary").and_then(Value::as_bool) == Some(true);
+        if !is_meta_or_compact {
+            if let Some(p_uuid) = parent_uuid {
+                if let Some(&anchor_len) = self.claude_uuid_to_turn.get(p_uuid) {
+                    if anchor_len < self.turns.len() {
+                        self.turns.truncate(anchor_len);
+                        self.claude_uuid_to_turn.retain(|_, &mut v| v <= anchor_len);
+                        self.last_claude_msg_id = None;
+                        self.pending_tools.clear();
+                        self.pending_delegation = None;
+                        self.cached_watermark = None;
+                    }
+                }
+            }
+            self.feed_claude_turn_body(obj);
+        }
+        if let Some(u) = uuid {
+            self.claude_uuid_to_turn
+                .insert(u.to_string(), self.turns.len());
+        }
+    }
+
+    fn feed_claude_turn_body(&mut self, obj: &Value) {
         let kind = obj.get("type").and_then(Value::as_str).unwrap_or("");
         let ts_ms = obj
             .get("timestamp")
@@ -1424,8 +1451,23 @@ impl TranscriptIndex {
         now_ms: u64,
         doc_registry: &DocMatcherRegistry,
     ) -> (TranscriptResponse, Option<SessionMetrics>) {
-        let has_trailing_tools = !self.pending_tools.is_empty();
-        let total = self.turns.len() + usize::from(has_trailing_tools);
+        self.slice_page_up_to(path, query, None, session_metrics, now_ms, doc_registry)
+    }
+
+    pub(crate) fn slice_page_up_to(
+        &mut self,
+        path: &Path,
+        query: TranscriptQuery,
+        max_turns: Option<usize>,
+        session_metrics: Option<SessionMetrics>,
+        now_ms: u64,
+        doc_registry: &DocMatcherRegistry,
+    ) -> (TranscriptResponse, Option<SessionMetrics>) {
+        let cap_turns = max_turns
+            .map(|m| m.min(self.turns.len()))
+            .unwrap_or(self.turns.len());
+        let has_trailing_tools = max_turns.is_none() && !self.pending_tools.is_empty();
+        let total = cap_turns + usize::from(has_trailing_tools);
         let end_excl = query.before.map(|b| b.min(total)).unwrap_or(total);
         let max_count = if query.all {
             MAX_TRANSCRIPT_LIMIT
@@ -1435,7 +1477,7 @@ impl TranscriptIndex {
         let min_start = end_excl.saturating_sub(max_count);
 
         // First hydrate turns in `[min_start..real_end)` so byte-budget accounting sees final sizes.
-        let real_end = end_excl.min(self.turns.len());
+        let real_end = end_excl.min(cap_turns);
         let real_min_start = min_start.min(real_end);
         self.hydrate_range(path, real_min_start, real_end);
 
@@ -1445,7 +1487,7 @@ impl TranscriptIndex {
         let mut cur = end_excl;
         while cur > min_start {
             cur -= 1;
-            let msg = if cur < self.turns.len() {
+            let msg = if cur < cap_turns {
                 self.turns[cur].msg.clone()
             } else {
                 self.trailing_pending_tools_message()
@@ -1466,11 +1508,11 @@ impl TranscriptIndex {
         let metrics = merge_transcript_metrics(session_metrics, parsed_metrics.clone());
         let trailing = has_trailing_tools.then(|| self.trailing_pending_tools_message());
         let linked_docs = doc_registry.extract_from_messages(
-            self.turns
+            self.turns[..cap_turns]
                 .iter()
                 .enumerate()
                 .map(|(i, t)| (i, &t.msg))
-                .chain(trailing.as_ref().map(|m| (self.turns.len(), m))),
+                .chain(trailing.as_ref().map(|m| (cap_turns, m))),
         );
 
         (
@@ -2138,6 +2180,96 @@ impl TranscriptIndexCache {
     }
 }
 
+fn find_rewind_cut_turn_index_msgs<'a>(
+    iter: impl Iterator<Item = &'a TranscriptMessage>,
+    cut_before_user_turn: usize,
+) -> Option<usize> {
+    if cut_before_user_turn == 0 {
+        return Some(0);
+    }
+    let mut user_turn = 0usize;
+    for (idx, m) in iter.enumerate() {
+        if m.role == TranscriptRole::User && !super::rewind::is_synthetic_internal_user_msg(&m.text)
+        {
+            user_turn += 1;
+            if user_turn == cut_before_user_turn {
+                return Some(idx);
+            }
+        }
+    }
+    None
+}
+
+fn should_clear_pending_rewind_cut<'a>(
+    iter: impl Iterator<Item = &'a TranscriptMessage> + Clone,
+    cut: &PendingRewindCut,
+    file_len: Option<u64>,
+) -> bool {
+    let mut has_post_rewind_user = false;
+    let mut has_near_cut_user = false;
+    let mut user_turns = 0usize;
+    for m in iter {
+        if m.role == TranscriptRole::User && !super::rewind::is_synthetic_internal_user_msg(&m.text)
+        {
+            user_turns += 1;
+            if let Some(ts) = m.ts_ms {
+                if ts > cut.cut_ms {
+                    has_post_rewind_user = true;
+                }
+                if ts >= cut.cut_ms.saturating_sub(2_000) {
+                    has_near_cut_user = true;
+                }
+            }
+        }
+    }
+    if has_post_rewind_user {
+        return true;
+    }
+    if user_turns < cut.cut_before_user_turn {
+        return true;
+    }
+    if let Some(fl) = file_len {
+        if cut.transcript_file_len > 0 && fl > cut.transcript_file_len && has_near_cut_user {
+            return true;
+        }
+    }
+    false
+}
+
+fn apply_pending_cut_or_repaginate(
+    mut resp: TranscriptResponse,
+    query: &TranscriptQuery,
+    cap_opt: Option<usize>,
+) -> TranscriptResponse {
+    if let Some(cap) = cap_opt {
+        let keep_local = cap.saturating_sub(resp.start_seq).min(resp.messages.len());
+        resp.messages.truncate(keep_local);
+        resp.total_messages = resp.start_seq + resp.messages.len();
+        resp.linked_docs.clear();
+    }
+    let end_abs = query
+        .before
+        .map(|b| b.min(resp.total_messages))
+        .unwrap_or(resp.total_messages);
+    let max_count = if query.all {
+        MAX_TRANSCRIPT_LIMIT
+    } else {
+        query.limit.clamp(1, MAX_TRANSCRIPT_LIMIT)
+    };
+    let start_abs = end_abs.saturating_sub(max_count).max(resp.start_seq);
+    let local_start = start_abs.saturating_sub(resp.start_seq);
+    let local_end = end_abs
+        .saturating_sub(resp.start_seq)
+        .min(resp.messages.len());
+    if local_start > 0 || local_end < resp.messages.len() {
+        resp.messages = resp.messages[local_start..local_end].to_vec();
+    }
+    resp.start_seq = start_abs;
+    resp.has_more = start_abs > 0;
+    resp.next_before = resp.has_more.then_some(start_abs);
+    resp
+}
+
 impl Core {
     /// Read and paginate structured conversation messages for `sid` via the O(delta)
     /// `TranscriptIndexCache` + bounded LRU page cache (never blocks `Mutex<State>` on disk IO).
@@ -2146,7 +2278,7 @@ impl Core {
         sid: &SessionId,
         query: TranscriptQuery,
     ) -> Result<TranscriptResponse, ApiError> {
-        let (session, claimed_by_other) = {
+        let (session, claimed_by_other, pending_cut) = {
             let st = lock(&self.inner.state);
             let s = st
                 .sessions
@@ -2158,13 +2290,15 @@ impl Core {
                 && s.transcript_path
                     .as_deref()
                     .is_some_and(|tp| super::discover::is_transcript_claimed_by_other(&st, &s, tp));
-            (s, stolen)
+            let cut = st.pending_rewind_cuts.get(sid).cloned();
+            (s, stolen, cut)
         };
         if session.agent.is_shell() || claimed_by_other {
             return Ok(TranscriptResponse::none(None));
         }
         let hid = starfane_proto::HostId::new(session.effective_host_id());
         let is_local_host = session.is_local_host();
+        let mut clear_pending_cut = false;
         let mut resp = if !is_local_host {
             if let Some(provider) = self.inner.remote_nodes.get(&hid).cloned() {
                 let remote_sid = sid
@@ -2172,11 +2306,40 @@ impl Core {
                     .strip_prefix(&format!("{}:", hid.as_str()))
                     .map(SessionId::new)
                     .unwrap_or_else(|| sid.clone());
+                let fetch_query = if let Some(ref cut) = pending_cut {
+                    TranscriptQuery {
+                        limit: cut.total_messages_at_rewind.max(query.limit).max(500),
+                        before: None,
+                        all: true,
+                    }
+                } else {
+                    query
+                };
                 match provider
-                    .fetch_transcript_with_hint(&remote_sid, &query, Some(&session))
+                    .fetch_transcript_with_hint(&remote_sid, &fetch_query, Some(&session))
                     .await
                 {
-                    Ok(resp) => resp,
+                    Ok(remote_resp) => {
+                        if let Some(ref cut) = pending_cut {
+                            if should_clear_pending_rewind_cut(
+                                remote_resp.messages.iter(),
+                                cut,
+                                None,
+                            ) {
+                                clear_pending_cut = true;
+                                apply_pending_cut_or_repaginate(remote_resp, &query, None)
+                            } else {
+                                let cap_local = find_rewind_cut_turn_index_msgs(
+                                    remote_resp.messages.iter(),
+                                    cut.cut_before_user_turn,
+                                );
+                                let cap_abs = cap_local.map(|i| remote_resp.start_seq + i);
+                                apply_pending_cut_or_repaginate(remote_resp, &query, cap_abs)
+                            }
+                        } else {
+                            remote_resp
+                        }
+                    }
                     Err(e) if e.code == starfane_proto::ErrorCode::NotFound => {
                         TranscriptResponse::none(session.metrics.clone())
                     }
@@ -2188,22 +2351,71 @@ impl Core {
         } else {
             let core = self.clone();
             let home_dir = self.effective_home_dir();
-            tokio::task::spawn_blocking(move || {
+            let (local_resp, should_clear) = tokio::task::spawn_blocking(move || {
                 let Some(path) = resolve_transcript_path_with_home(home_dir.as_deref(), &session)
                 else {
-                    return TranscriptResponse::none(session.metrics.clone());
+                    return (TranscriptResponse::none(session.metrics.clone()), false);
                 };
                 if core.is_legacy_transcript_pre_birth(&session, &path) {
-                    return TranscriptResponse::none(None);
+                    return (TranscriptResponse::none(None), false);
                 }
                 let now_ms = starfane_proto::id::now_ms();
                 let mut tc = lock(&core.inner.transcript_index);
-                tc.get_page_or_sync(session.agent, &path, query, session.metrics.clone(), now_ms)
-                    .unwrap_or_else(|| TranscriptResponse::none(session.metrics.clone()))
+                if let Some(ref cut) = pending_cut {
+                    let file_len = std::fs::metadata(&path).ok().map(|m| m.len());
+                    let key_path = tc.resolve_canonical_path(&path);
+                    let doc_registry = Arc::clone(&tc.doc_registry);
+                    let Some(idx) = tc.get_or_sync(session.agent, &path) else {
+                        return (TranscriptResponse::none(session.metrics.clone()), false);
+                    };
+                    if should_clear_pending_rewind_cut(
+                        idx.turns.iter().map(|t| &t.msg),
+                        cut,
+                        file_len,
+                    ) {
+                        let (mut r, _) = idx.slice_page_up_to(
+                            &key_path,
+                            query,
+                            None,
+                            session.metrics.clone(),
+                            now_ms,
+                            &doc_registry,
+                        );
+                        r.transcript_path = Some(path.to_string_lossy().into_owned());
+                        return (r, true);
+                    }
+                    let cap = find_rewind_cut_turn_index_msgs(
+                        idx.turns.iter().map(|t| &t.msg),
+                        cut.cut_before_user_turn,
+                    );
+                    let (mut r, _) = idx.slice_page_up_to(
+                        &key_path,
+                        query,
+                        cap,
+                        session.metrics.clone(),
+                        now_ms,
+                        &doc_registry,
+                    );
+                    r.transcript_path = Some(path.to_string_lossy().into_owned());
+                    return (r, false);
+                }
+                let r = tc
+                    .get_page_or_sync(session.agent, &path, query, session.metrics.clone(), now_ms)
+                    .unwrap_or_else(|| TranscriptResponse::none(session.metrics.clone()));
+                (r, false)
             })
             .await
-            .map_err(|e| ApiError::internal(e.to_string()))?
+            .map_err(|e| ApiError::internal(e.to_string()))?;
+            clear_pending_cut = should_clear;
+            local_resp
         };
+        if clear_pending_cut {
+            let mut st = lock(&self.inner.state);
+            if st.pending_rewind_cuts.remove(sid).is_some() {
+                drop(st);
+                self.mark_dirty();
+            }
+        }
         if !self.inner.cfg.docs.enabled {
             resp.linked_docs.clear();
         } else {
@@ -5254,6 +5466,187 @@ not valid json at all
         assert_eq!(page.messages[1].text, "final rewritten prompt full");
         assert_eq!(page.messages[2].text, "Final reply");
         assert!(page.messages[2].tools.is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn claude_rewind_parent_uuid_branch_truncates_superseded_turns() {
+        let lines = [
+            serde_json::json!({
+                "type": "user",
+                "uuid": "u1",
+                "parentUuid": null,
+                "timestamp": "2026-12-10T01:00:00Z",
+                "message": { "role": "user", "content": "first question" }
+            }),
+            serde_json::json!({
+                "type": "assistant",
+                "uuid": "a1",
+                "parentUuid": "u1",
+                "timestamp": "2026-12-10T01:00:05Z",
+                "message": {
+                    "id": "m1",
+                    "model": "claude-opus-4-8",
+                    "stop_reason": "end_turn",
+                    "content": [{"type": "text", "text": "first answer"}]
+                }
+            }),
+            serde_json::json!({
+                "type": "user",
+                "uuid": "u2",
+                "parentUuid": "a1",
+                "timestamp": "2026-12-10T01:01:00Z",
+                "message": { "role": "user", "content": "wrong second turn" }
+            }),
+            serde_json::json!({
+                "type": "assistant",
+                "uuid": "a2",
+                "parentUuid": "u2",
+                "timestamp": "2026-12-10T01:01:05Z",
+                "message": {
+                    "id": "m2",
+                    "model": "claude-opus-4-8",
+                    "stop_reason": "end_turn",
+                    "content": [{"type": "text", "text": "wrong answer"}]
+                }
+            }),
+            // Rewind back to `a1` and submit a new edited branch!
+            serde_json::json!({
+                "type": "user",
+                "uuid": "u2-new",
+                "parentUuid": "a1",
+                "timestamp": "2026-12-10T01:02:00Z",
+                "message": { "role": "user", "content": "edited second turn" }
+            }),
+            serde_json::json!({
+                "type": "assistant",
+                "uuid": "a2-new",
+                "parentUuid": "u2-new",
+                "timestamp": "2026-12-10T01:02:05Z",
+                "message": {
+                    "id": "m3",
+                    "model": "claude-opus-4-8",
+                    "stop_reason": "end_turn",
+                    "content": [{"type": "text", "text": "right answer"}]
+                }
+            }),
+        ];
+        let raw = lines
+            .iter()
+            .map(serde_json::Value::to_string)
+            .collect::<Vec<_>>()
+            .join("\n");
+        let msgs = parse_transcript_for_agent(AgentKind::Claude, &raw, 20);
+        assert_eq!(msgs.len(), 4, "{msgs:?}");
+        assert_eq!(msgs[0].text, "first question");
+        assert_eq!(msgs[1].text, "first answer");
+        assert_eq!(msgs[2].text, "edited second turn");
+        assert_eq!(msgs[3].text, "right answer");
+    }
+
+    #[test]
+    fn pending_rewind_cut_hides_rewound_turns_and_clears_when_new_turn_arrives() {
+        let dir = std::env::temp_dir().join(format!(
+            "sf-tr-pending-cut-{}",
+            starfane_proto::id::new_id("TC")
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("transcript.jsonl");
+        let lines = [
+            serde_json::json!({
+                "step_index": 0,
+                "type": "USER_INPUT",
+                "created_at": "2026-12-10T01:00:00Z",
+                "content": "<USER_REQUEST>\nturn 1\n</USER_REQUEST>"
+            }),
+            serde_json::json!({
+                "step_index": 1,
+                "type": "PLANNER_RESPONSE",
+                "created_at": "2026-12-10T01:00:05Z",
+                "content": "reply 1"
+            }),
+            serde_json::json!({
+                "step_index": 2,
+                "type": "USER_INPUT",
+                "created_at": "2026-12-10T01:01:00Z",
+                "content": "<USER_REQUEST>\nturn 2 rewound\n</USER_REQUEST>"
+            }),
+            serde_json::json!({
+                "step_index": 3,
+                "type": "PLANNER_RESPONSE",
+                "created_at": "2026-12-10T01:01:05Z",
+                "content": "reply 2 rewound"
+            }),
+        ];
+        let raw = lines
+            .iter()
+            .map(serde_json::Value::to_string)
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n";
+        std::fs::write(&file, &raw).unwrap();
+
+        let cut = PendingRewindCut {
+            cut_before_user_turn: 2,
+            total_messages_at_rewind: 4,
+            transcript_file_len: raw.len() as u64,
+            cut_ms: parse_iso8601_ms("2026-12-10T01:01:30Z").unwrap(),
+        };
+
+        let mut idx = TranscriptIndex::new(AgentKind::Agy, 0, 0);
+        assert!(idx.sync_file(&file));
+        assert!(!should_clear_pending_rewind_cut(
+            idx.turns.iter().map(|t| &t.msg),
+            &cut,
+            Some(raw.len() as u64),
+        ));
+        let cap = find_rewind_cut_turn_index_msgs(
+            idx.turns.iter().map(|t| &t.msg),
+            cut.cut_before_user_turn,
+        );
+        assert_eq!(cap, Some(2));
+        let (sliced, _) = idx.slice_page_up_to(
+            &file,
+            TranscriptQuery::tail(20),
+            cap,
+            None,
+            0,
+            &DocMatcherRegistry::default(),
+        );
+        assert_eq!(sliced.messages.len(), 2);
+        assert_eq!(sliced.messages[0].text, "turn 1");
+        assert_eq!(sliced.messages[1].text, "reply 1");
+
+        // Now append a post-rewind turn (same step_index=2 in AGY or later timestamp).
+        let next_turn = [
+            serde_json::json!({
+                "step_index": 2,
+                "type": "USER_INPUT",
+                "created_at": "2026-12-10T01:02:00Z",
+                "content": "<USER_REQUEST>\nturn 2 edited\n</USER_REQUEST>"
+            }),
+            serde_json::json!({
+                "step_index": 3,
+                "type": "PLANNER_RESPONSE",
+                "created_at": "2026-12-10T01:02:05Z",
+                "content": "reply 2 new"
+            }),
+        ];
+        let updated = raw
+            + &next_turn
+                .iter()
+                .map(serde_json::Value::to_string)
+                .collect::<Vec<_>>()
+                .join("\n")
+            + "\n";
+        std::fs::write(&file, &updated).unwrap();
+        assert!(idx.sync_file(&file));
+        assert!(should_clear_pending_rewind_cut(
+            idx.turns.iter().map(|t| &t.msg),
+            &cut,
+            Some(updated.len() as u64),
+        ));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

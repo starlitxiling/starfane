@@ -13,6 +13,7 @@ import {
   PREVIEW_LINES,
   SPAWN_PREFS_KEY,
   STATE_PRIO,
+  TERM_WRAP_KEY,
   THEME_KEY,
   TRANSCRIPT_LIMIT,
   fallbackSlash,
@@ -114,6 +115,14 @@ function loadGlyphMode() {
     return v === 'compat' || v === 'raw' || v === 'auto' ? v : 'auto';
   } catch {
     return 'auto';
+  }
+}
+
+function loadTermWrap() {
+  try {
+    return localStorage.getItem(TERM_WRAP_KEY) === '1';
+  } catch {
+    return false;
   }
 }
 
@@ -278,6 +287,7 @@ export const UI = {
   migrateErr: '',
   selSession: null,
   composerMode: 'direct',
+  composerExpanded: false,
   mobileComposerToolsOpen: false,
   outputMode: 'reading',
   autoRefreshPreview: true,
@@ -303,6 +313,7 @@ export const UI = {
   loadingEarlierPane: null,
   drawerPvLines: 1000,
   termGlyphMode: loadGlyphMode(),
+  termWrap: loadTermWrap(),
   promptWriteIn: new Map(),
   slash: { open: false, start: 0, end: 0, query: '', items: [], idx: 0 },
   collapsedGroups: loadCollapsedGroups(),

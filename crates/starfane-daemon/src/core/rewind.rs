@@ -5,8 +5,10 @@ use super::git_diff::{
     build_remote_exec_for_host, is_allowed_local_workspace_dir, run_local_git_capped,
     run_local_git_with_env_and_stdin,
 };
-use super::state::SessionCheckpoint;
-use super::transcript::{TranscriptMessageKind, TranscriptQuery, TranscriptRole};
+use super::state::{PendingRewindCut, SessionCheckpoint, State};
+use super::transcript::{
+    resolve_transcript_path_with_home, TranscriptMessageKind, TranscriptQuery, TranscriptRole,
+};
 use super::{lock, strip_host_colon_prefix, util, Core};
 use crate::nodes::{extract_codex_turns_from_page, CodexTurnSummary};
 use crate::remote_mirror::RemoteTranscriptMirror;
@@ -174,7 +176,7 @@ fn is_valid_git_sha(raw: &str) -> bool {
     (40..=64).contains(&t.len()) && t.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
-fn is_synthetic_internal_user_msg(preview: &str) -> bool {
+pub(crate) fn is_synthetic_internal_user_msg(preview: &str) -> bool {
     preview.starts_with("[后台任务")
         || preview.starts_with("[Swarm 通知]")
         || preview.starts_with("Task id \"")
@@ -1548,13 +1550,184 @@ fn resolve_target_checkpoint(
 
 fn is_rewind_tui_menu_open(screen: &str) -> bool {
     let lower = screen.to_ascii_lowercase();
-    if lower.contains("rewind conversation") {
+    if lower.contains("rewind conversation") || lower.contains("rewind chat") {
         return true;
     }
     let has_nav = lower.contains("navigate") && lower.contains("cancel");
     let has_items =
         lower.contains("(current)") || (lower.contains("of ") && lower.contains("items"));
     has_nav && (has_items || lower.contains("rewind") || lower.contains("restore"))
+}
+
+fn is_agy_transcript_mode_open(screen: &str) -> bool {
+    let lower = screen.to_ascii_lowercase();
+    (lower.contains("transcript") && (lower.contains("q close") || lower.contains("r rewind")))
+        || (lower.contains("press r again to rewind"))
+}
+
+fn is_claude_rewind_action_menu(screen: &str) -> bool {
+    let lower = screen.to_ascii_lowercase();
+    lower.contains("restore conversation")
+        && (lower.contains("restore code")
+            || lower.contains("never mind")
+            || lower.contains("summarize"))
+}
+
+fn extract_tui_menu_cursor_line(screen: &str) -> Option<String> {
+    for raw in screen.lines() {
+        let t = raw.trim();
+        let after = t
+            .strip_prefix('>')
+            .or_else(|| t.strip_prefix('❯'))
+            .or_else(|| t.strip_prefix('›'));
+        if let Some(rest) = after {
+            let trimmed = rest.trim_start_matches(['\u{a0}', ' ']).trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn is_claude_conversation_only_option(line: &str) -> bool {
+    let low = line.to_ascii_lowercase();
+    let clean =
+        low.trim_start_matches(|c: char| c.is_ascii_digit() || matches!(c, '.' | ')' | ' '));
+    clean.contains("restore conversation") && !clean.contains("code")
+}
+
+fn is_rewind_box_divider(line: &str) -> bool {
+    let t = line.trim();
+    t.chars().count() >= 6 && t.chars().all(|c| matches!(c, '─' | '━' | '-' | '═' | '▔'))
+}
+
+fn is_empty_prompt_placeholder(text: &str) -> bool {
+    let low = text.trim().to_ascii_lowercase();
+    low.is_empty()
+        || low.starts_with("try \"")
+        || low.starts_with("try '")
+        || low.starts_with("auto mode:")
+        || low.starts_with("accept edits")
+        || low.starts_with("plan mode")
+        || low.starts_with("type your message")
+        || low.starts_with("ask anything")
+}
+
+fn is_tui_tray_or_status_line(raw: &str) -> bool {
+    let t = raw.trim();
+    if t.is_empty() {
+        return true;
+    }
+    if t.starts_with('●')
+        || t.starts_with('○')
+        || t.starts_with('┃')
+        || t.starts_with('▸')
+        || t.starts_with('↳')
+    {
+        return true;
+    }
+    let low = t.to_ascii_lowercase();
+    low.contains("alt+s")
+        || low.contains("alt+x")
+        || low.contains("ctrl+o")
+        || low.contains("esc to dismiss")
+        || low.contains("esc to cancel")
+        || low.contains("press ctrl+c")
+        || low.contains("press ctrl-c")
+        || low.contains("? for shortcuts")
+        || low.contains("shift+tab")
+}
+
+/// Inspect the trailing lines of an AGY/Claude TUI pane capture and return `true` when
+/// the idle input prompt currently holds user-typed draft text (ignoring placeholders and status rows).
+fn is_tui_input_box_non_empty(agent: AgentKind, screen: &str) -> bool {
+    let mut lines: Vec<&str> = screen.lines().collect();
+    while lines.last().is_some_and(|l| l.trim().is_empty()) {
+        lines.pop();
+    }
+    let tail_start = lines.len().saturating_sub(36);
+    let tail = &lines[tail_start..];
+
+    let mut prompt_idx: Option<usize> = None;
+    let mut bottom_div_idx: Option<usize> = None;
+    let mut dividers_seen = 0usize;
+    for (idx, &raw) in tail.iter().enumerate().rev() {
+        if is_rewind_box_divider(raw) {
+            if let Some(prev_bottom) = bottom_div_idx {
+                let tray_slice = &tail[(idx + 1)..prev_bottom];
+                if dividers_seen < 4
+                    && !tray_slice.is_empty()
+                    && tray_slice.iter().all(|l| is_tui_tray_or_status_line(l))
+                {
+                    bottom_div_idx = Some(idx);
+                    dividers_seen += 1;
+                    continue;
+                }
+                // Hit top border divider or non-tray content before finding prompt marker; stop.
+                break;
+            } else if tail.len().saturating_sub(idx) <= 8 {
+                bottom_div_idx = Some(idx);
+                dividers_seen = 1;
+                continue;
+            }
+        }
+        let stripped = raw.trim_start_matches(['│', '┃', '║', ' ']);
+        let has_marker = match agent {
+            AgentKind::Claude => stripped.starts_with('❯') || stripped.starts_with("> "),
+            AgentKind::Agy => stripped.starts_with('>') || stripped == ">",
+            _ => {
+                stripped.starts_with('>') || stripped.starts_with('❯') || stripped.starts_with('›')
+            }
+        };
+        if has_marker {
+            prompt_idx = Some(idx);
+            break;
+        }
+    }
+    let Some(p_idx) = prompt_idx else {
+        return false;
+    };
+    let end_excl = bottom_div_idx.filter(|&d| d > p_idx).unwrap_or(tail.len());
+    let mut collected = Vec::new();
+    for (offset, &raw) in tail[p_idx..end_excl].iter().enumerate() {
+        let mut s = raw.trim_start_matches(['│', '┃', '║', ' ']);
+        if offset == 0 {
+            s = s
+                .strip_prefix('❯')
+                .or_else(|| s.strip_prefix('>'))
+                .or_else(|| s.strip_prefix('›'))
+                .unwrap_or(s);
+        }
+        let clean = s.trim_matches(['\u{a0}', ' ', '\t', '\r']);
+        if !clean.is_empty() {
+            collected.push(clean);
+        }
+    }
+    if collected.is_empty() {
+        return false;
+    }
+    if collected.len() == 1 && is_empty_prompt_placeholder(collected[0]) {
+        return false;
+    }
+    true
+}
+
+fn count_later_matching_turns(checkpoints: &[CheckpointView], target_cp: &CheckpointView) -> usize {
+    let Some(target_idx) = target_cp.turn_index else {
+        return 0;
+    };
+    checkpoints
+        .iter()
+        .filter(|c| {
+            c.kind != "pre_rewind"
+                && c.turn_index.is_some_and(|t| t > target_idx)
+                && c.prompt_text
+                    .as_deref()
+                    .or(Some(c.prompt_preview.as_str()))
+                    .is_some_and(|p| tui_cursor_matches_target(p, target_cp))
+        })
+        .count()
 }
 
 fn is_rewind_meta_or_divider_line(trimmed: &str) -> bool {
@@ -1669,6 +1842,70 @@ fn tui_cursor_matches_target(cursor_text: &str, target_cp: &CheckpointView) -> b
         }
     }
     false
+}
+
+fn build_pre_rewind_backup_ckpt(
+    session: &SessionRecord,
+    target_cp: &CheckpointView,
+    outcome: &RestoredGitOutcome,
+    pre_backup: Option<&CapturedGitTree>,
+) -> (String, SessionCheckpoint) {
+    let b_id = id::new_id("CK");
+    let label = match target_cp.turn_index {
+        Some(n) => format!("⏮ 回溯到第 #{n} 轮前自动备份"),
+        None => format!(
+            "⏮ 回溯前自动备份 ({})",
+            util::sanitize_line(&target_cp.prompt_preview, 40)
+        ),
+    };
+    let b_ckpt = SessionCheckpoint {
+        id: b_id.clone(),
+        session_id: session.session_id.clone(),
+        created_ms: id::now_ms(),
+        prompt_preview: label,
+        prompt_text: None,
+        turn_hint: None,
+        git_root: Some(
+            pre_backup
+                .map(|b| b.repo_root.clone())
+                .unwrap_or_else(|| outcome.repo_root.clone()),
+        ),
+        tree_sha: Some(
+            pre_backup
+                .map(|b| b.tree_sha.clone())
+                .unwrap_or_else(|| outcome.backup_tree_sha.clone()),
+        ),
+        head_sha: pre_backup
+            .and_then(|b| b.head_sha.clone())
+            .or_else(|| outcome.backup_head_sha.clone()),
+        kind: Some("pre_rewind".to_string()),
+    };
+    (b_id, b_ckpt)
+}
+
+fn prune_session_checkpoints_at_or_after(
+    st: &mut State,
+    sid: &SessionId,
+    target_cp: &CheckpointView,
+) {
+    let cut_turn = target_cp.turn_index.unwrap_or(usize::MAX);
+    let cut_ts = target_cp.created_ms.unwrap_or(u64::MAX);
+    if let Some(ckpts) = st.session_checkpoints.get_mut(sid) {
+        ckpts.retain(|c| {
+            if c.kind.as_deref() == Some("pre_rewind") {
+                return true;
+            }
+            if c.id == target_cp.id {
+                return false;
+            }
+            if let Some(h) = c.turn_hint {
+                if cut_turn != usize::MAX {
+                    return h < cut_turn;
+                }
+            }
+            c.created_ms < cut_ts
+        });
+    }
 }
 
 impl Core {
@@ -2015,26 +2252,7 @@ impl Core {
             err_conflict("该检查点未包含 Git 代码快照，仅支持回退对话或手动检查工作区")
         })?;
         let outcome = restore_session_git_tree(self, session, tree_sha).await?;
-        let b_id = id::new_id("CK");
-        let label = match target_cp.turn_index {
-            Some(n) => format!("⏮ 回溯到第 #{n} 轮前自动备份"),
-            None => format!(
-                "⏮ 回溯前自动备份 ({})",
-                util::sanitize_line(&target_cp.prompt_preview, 40)
-            ),
-        };
-        let b_ckpt = SessionCheckpoint {
-            id: b_id.clone(),
-            session_id: session.session_id.clone(),
-            created_ms: id::now_ms(),
-            prompt_preview: label,
-            prompt_text: None,
-            turn_hint: None,
-            git_root: Some(outcome.repo_root),
-            tree_sha: Some(outcome.backup_tree_sha),
-            head_sha: outcome.backup_head_sha,
-            kind: Some("pre_rewind".to_string()),
-        };
+        let (b_id, b_ckpt) = build_pre_rewind_backup_ckpt(session, target_cp, &outcome, None);
         Ok((b_id, b_ckpt, outcome.restored_files, outcome.removed_files))
     }
 
@@ -2145,7 +2363,7 @@ impl Core {
                     .map(str::trim)
                     .is_some_and(|s| !s.is_empty())
                     || req.turn_index.is_some();
-                let target_cp_opt = if mode == "both" || has_target_ref {
+                let (list_opt, target_cp_opt) = if mode == "both" || has_target_ref {
                     let list = self.session_checkpoints(sid).await?;
                     let cp = resolve_target_checkpoint(&list.checkpoints, &req)?;
                     if cp.kind == "pre_rewind" {
@@ -2153,39 +2371,122 @@ impl Core {
                             "回溯前自动备份仅包含代码快照，请选择「仅回滚代码」",
                         ));
                     }
-                    Some(cp)
+                    if mode == "both" && cp.tree_sha.is_none() {
+                        return Err(err_conflict(
+                            "该检查点未包含 Git 代码快照，仅支持原地回退对话或改用「回退对话」",
+                        ));
+                    }
+                    (Some(list), Some(cp))
+                } else {
+                    (None, None)
+                };
+
+                let target = DispatchTarget::Session { id: sid.clone() };
+
+                let Some(target_cp) = target_cp_opt else {
+                    let rep = self
+                        .dispatch(target, "/rewind".to_string(), Vec::new(), Vec::new(), true)
+                        .await?;
+                    if rep.status != DeliveryStatus::Delivered {
+                        return Err(err_conflict(
+                            "无法在终端唤起 /rewind（终端输入框可能存在未清空草稿或会话非空闲），请先清空终端输入后重试",
+                        ));
+                    }
+                    lock(&self.inner.discovery_cache).invalidate_tail_cache(&pane);
+                    return Ok(RewindSessionResponse {
+                        ok: true,
+                        session_id: sid.as_str().to_string(),
+                        mode,
+                        strategy: strategy_out,
+                        backup_checkpoint_id: None,
+                        restored_files: 0,
+                        removed_files: 0,
+                        new_session_id: None,
+                        new_pane_id: None,
+                        draft_prompt: None,
+                        switch_to_raw: true,
+                        navigated_to_turn: false,
+                        suspended_old_session: false,
+                        context_handoff_pending: false,
+                    });
+                };
+
+                let pre_file_len = if session.is_local_host() {
+                    let home_dir = self.effective_home_dir();
+                    resolve_transcript_path_with_home(home_dir.as_deref(), &session)
+                        .and_then(|p| std::fs::metadata(&p).ok().map(|m| m.len()))
+                        .unwrap_or(0)
+                } else {
+                    0
+                };
+                let pre_total_msgs = self
+                    .session_transcript(
+                        sid,
+                        TranscriptQuery {
+                            limit: 1,
+                            before: None,
+                            all: false,
+                        },
+                    )
+                    .await
+                    .map(|r| r.total_messages)
+                    .unwrap_or(0);
+
+                let pre_backup = if mode == "both" {
+                    capture_session_git_tree(self, &session).await?
                 } else {
                     None
                 };
 
-                let mut backup_checkpoint_id: Option<String> = None;
-                let mut restored_files = 0usize;
-                let mut removed_files = 0usize;
-                if mode == "both" {
-                    let target_cp = target_cp_opt.as_ref().ok_or_else(|| {
-                        ApiError::bad_request(
-                            "checkpoint_id or turn_index is required when mode is both",
-                        )
-                    })?;
-                    let (b_id, b_ckpt, rf, rmf) = self
-                        .restore_git_checkpoint_with_backup(&session, target_cp)
-                        .await?;
-                    restored_files = rf;
-                    removed_files = rmf;
+                let mut menu_screen: Option<String> = None;
+                let pre_screen = self
+                    .preview_pane(&pane, 35)
+                    .await
+                    .ok()
+                    .map(|p| p.text)
+                    .unwrap_or_default();
+                if session.agent == AgentKind::Agy
+                    && !is_tui_input_box_non_empty(AgentKind::Agy, &pre_screen)
+                {
+                    let esc_pair = vec!["Escape".to_string(), "Escape".to_string()];
+                    if self
+                        .send_session_keys(sid, &esc_pair, None, false)
+                        .await
+                        .is_ok()
                     {
-                        let mut st = lock(&self.inner.state);
-                        st.push_session_checkpoint(b_ckpt);
+                        for _ in 0..3 {
+                            tokio::time::sleep(Duration::from_millis(220)).await;
+                            if let Ok(pv) = self.preview_pane(&pane, 45).await {
+                                if is_rewind_tui_menu_open(&pv.text) {
+                                    menu_screen = Some(pv.text);
+                                    break;
+                                }
+                                if is_agy_transcript_mode_open(&pv.text) {
+                                    let _ = self
+                                        .send_session_keys(
+                                            sid,
+                                            &["Escape".to_string()],
+                                            None,
+                                            false,
+                                        )
+                                        .await;
+                                    tokio::time::sleep(Duration::from_millis(220)).await;
+                                    break;
+                                }
+                            }
+                        }
                     }
-                    self.mark_dirty();
-                    backup_checkpoint_id = Some(b_id);
                 }
-                let target = DispatchTarget::Session { id: sid.clone() };
-                self.dispatch(target, "/rewind".to_string(), Vec::new(), Vec::new(), true)
-                    .await?;
 
-                let mut navigated_to_turn = false;
-                if let Some(ref target_cp) = target_cp_opt {
-                    let mut menu_screen: Option<String> = None;
+                if menu_screen.is_none() {
+                    let rep = self
+                        .dispatch(target, "/rewind".to_string(), Vec::new(), Vec::new(), true)
+                        .await?;
+                    if rep.status != DeliveryStatus::Delivered {
+                        return Err(err_conflict(
+                            "无法在终端唤起 /rewind（终端输入框可能存在未清空草稿或会话非空闲），请先清空终端输入后重试",
+                        ));
+                    }
                     for attempt in 0..8 {
                         tokio::time::sleep(Duration::from_millis(if attempt == 0 {
                             320
@@ -2200,55 +2501,238 @@ impl Core {
                             }
                         }
                     }
-                    if let Some(mut screen) = menu_screen {
-                        let up_key = vec!["Up".to_string()];
-                        let mut same_screen_streak = 0u8;
-                        for _step in 0..32 {
-                            if let Some((cursor_text, is_current)) =
-                                extract_tui_rewind_cursor(&screen)
-                            {
-                                if !is_current && tui_cursor_matches_target(&cursor_text, target_cp)
+                }
+
+                let skip_dups = list_opt
+                    .as_ref()
+                    .map(|l| count_later_matching_turns(&l.checkpoints, &target_cp))
+                    .unwrap_or(0);
+                let mut navigated_to_turn = false;
+                if let Some(mut screen) = menu_screen {
+                    let up_key = vec!["Up".to_string()];
+                    let mut same_screen_streak = 0u8;
+                    let mut matched_seen = 0usize;
+                    let mut last_matched_screen = String::new();
+                    for _step in 0..40 {
+                        if let Some((cursor_text, is_current)) = extract_tui_rewind_cursor(&screen)
+                        {
+                            if !is_current && tui_cursor_matches_target(&cursor_text, &target_cp) {
+                                if screen != last_matched_screen {
+                                    if matched_seen >= skip_dups {
+                                        navigated_to_turn = true;
+                                        break;
+                                    }
+                                    matched_seen += 1;
+                                    last_matched_screen = screen.clone();
+                                }
+                            } else if !last_matched_screen.is_empty() {
+                                last_matched_screen.clear();
+                            }
+                        }
+                        if self
+                            .send_session_keys(sid, &up_key, None, false)
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(180)).await;
+                        let Ok(next_pv) = self.preview_pane(&pane, 45).await else {
+                            break;
+                        };
+                        if !is_rewind_tui_menu_open(&next_pv.text) {
+                            break;
+                        }
+                        if next_pv.text == screen {
+                            same_screen_streak += 1;
+                            if same_screen_streak >= 2 {
+                                break;
+                            }
+                        } else {
+                            same_screen_streak = 0;
+                        }
+                        screen = next_pv.text;
+                    }
+                }
+
+                let mut confirmed = false;
+                if navigated_to_turn
+                    && self
+                        .send_session_keys(sid, &["Enter".to_string()], None, false)
+                        .await
+                        .is_ok()
+                {
+                    for _ in 0..10 {
+                        tokio::time::sleep(Duration::from_millis(220)).await;
+                        let Ok(pv) = self.preview_pane(&pane, 45).await else {
+                            break;
+                        };
+                        if session.agent == AgentKind::Claude
+                            && is_claude_rewind_action_menu(&pv.text)
+                        {
+                            let mut sub_screen = pv.text;
+                            let down_key = vec!["Down".to_string()];
+                            for _sub_step in 0..6 {
+                                if extract_tui_menu_cursor_line(&sub_screen)
+                                    .is_some_and(|line| is_claude_conversation_only_option(&line))
                                 {
-                                    navigated_to_turn = true;
+                                    if self
+                                        .send_session_keys(sid, &["Enter".to_string()], None, false)
+                                        .await
+                                        .is_ok()
+                                    {
+                                        for _w in 0..10 {
+                                            tokio::time::sleep(Duration::from_millis(220)).await;
+                                            if let Ok(after_pv) = self.preview_pane(&pane, 45).await
+                                            {
+                                                if !is_rewind_tui_menu_open(&after_pv.text)
+                                                    && !is_claude_rewind_action_menu(&after_pv.text)
+                                                {
+                                                    confirmed = true;
+                                                    break;
+                                                }
+                                            }
+                                        }
+                                    }
                                     break;
                                 }
-                            }
-                            if self
-                                .send_session_keys(sid, &up_key, None, false)
-                                .await
-                                .is_err()
-                            {
-                                break;
-                            }
-                            tokio::time::sleep(Duration::from_millis(180)).await;
-                            let Ok(next_pv) = self.preview_pane(&pane, 45).await else {
-                                break;
-                            };
-                            if !is_rewind_tui_menu_open(&next_pv.text) {
-                                break;
-                            }
-                            if next_pv.text == screen {
-                                same_screen_streak += 1;
-                                if same_screen_streak >= 2 {
+                                if self
+                                    .send_session_keys(sid, &down_key, None, false)
+                                    .await
+                                    .is_err()
+                                {
                                     break;
                                 }
-                            } else {
-                                same_screen_streak = 0;
+                                tokio::time::sleep(Duration::from_millis(160)).await;
+                                let Ok(next_sub) = self.preview_pane(&pane, 45).await else {
+                                    break;
+                                };
+                                if !is_claude_rewind_action_menu(&next_sub.text) {
+                                    break;
+                                }
+                                sub_screen = next_sub.text;
                             }
-                            screen = next_pv.text;
+                            break;
+                        }
+                        if !is_rewind_tui_menu_open(&pv.text)
+                            && !is_claude_rewind_action_menu(&pv.text)
+                        {
+                            confirmed = true;
+                            break;
                         }
                     }
                 }
-                lock(&self.inner.discovery_cache).invalidate_tail_cache(&pane);
 
+                if confirmed {
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                    let esc_pair = vec!["Escape".to_string(), "Escape".to_string()];
+                    let esc_once = vec!["Escape".to_string()];
+                    let mut waited_for_repaint = false;
+                    for _attempt in 0..3 {
+                        let Ok(pv) = self.preview_pane(&pane, 45).await else {
+                            break;
+                        };
+                        if !is_tui_input_box_non_empty(session.agent, &pv.text) {
+                            if !waited_for_repaint {
+                                waited_for_repaint = true;
+                                tokio::time::sleep(Duration::from_millis(250)).await;
+                                continue;
+                            }
+                            break;
+                        }
+                        if self
+                            .send_session_keys(sid, &esc_pair, None, false)
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(350)).await;
+                        if let Ok(pv2) = self.preview_pane(&pane, 45).await {
+                            if is_rewind_tui_menu_open(&pv2.text)
+                                || is_agy_transcript_mode_open(&pv2.text)
+                            {
+                                let _ = self.send_session_keys(sid, &esc_once, None, false).await;
+                                tokio::time::sleep(Duration::from_millis(200)).await;
+                                break;
+                            }
+                            if !is_tui_input_box_non_empty(session.agent, &pv2.text) {
+                                break;
+                            }
+                        }
+                    }
+
+                    let mut backup_checkpoint_id: Option<String> = None;
+                    let mut backup_ckpt_obj: Option<SessionCheckpoint> = None;
+                    let mut restored_files = 0usize;
+                    let mut removed_files = 0usize;
+                    if mode == "both" {
+                        let tree_sha = target_cp.tree_sha.as_deref().ok_or_else(|| {
+                            err_conflict("该检查点未包含 Git 代码快照，仅支持原地回退对话")
+                        })?;
+                        let outcome = restore_session_git_tree(self, &session, tree_sha).await?;
+                        restored_files = outcome.restored_files;
+                        removed_files = outcome.removed_files;
+                        let (b_id, b_ckpt) = build_pre_rewind_backup_ckpt(
+                            &session,
+                            &target_cp,
+                            &outcome,
+                            pre_backup.as_ref(),
+                        );
+                        backup_checkpoint_id = Some(b_id);
+                        backup_ckpt_obj = Some(b_ckpt);
+                    }
+
+                    {
+                        let mut st = lock(&self.inner.state);
+                        prune_session_checkpoints_at_or_after(&mut st, sid, &target_cp);
+                        if let Some(b_ckpt) = backup_ckpt_obj {
+                            st.push_session_checkpoint(b_ckpt);
+                        }
+                        if let Some(cut_turn) = target_cp.turn_index {
+                            st.pending_rewind_cuts.insert(
+                                sid.clone(),
+                                PendingRewindCut {
+                                    cut_before_user_turn: cut_turn,
+                                    total_messages_at_rewind: pre_total_msgs,
+                                    transcript_file_len: pre_file_len,
+                                    cut_ms: id::now_ms(),
+                                },
+                            );
+                        }
+                    }
+                    self.invalidate_session_transcript_caches(&session);
+                    lock(&self.inner.discovery_cache).invalidate_tail_cache(&pane);
+                    self.mark_dirty();
+
+                    let target_prompt = target_cp.prompt_text.or(Some(target_cp.prompt_preview));
+                    return Ok(RewindSessionResponse {
+                        ok: true,
+                        session_id: sid.as_str().to_string(),
+                        mode,
+                        strategy: strategy_out,
+                        backup_checkpoint_id,
+                        restored_files,
+                        removed_files,
+                        new_session_id: None,
+                        new_pane_id: None,
+                        draft_prompt: target_prompt,
+                        switch_to_raw: false,
+                        navigated_to_turn: true,
+                        suspended_old_session: false,
+                        context_handoff_pending: false,
+                    });
+                }
+
+                lock(&self.inner.discovery_cache).invalidate_tail_cache(&pane);
                 return Ok(RewindSessionResponse {
                     ok: true,
                     session_id: sid.as_str().to_string(),
                     mode,
                     strategy: strategy_out,
-                    backup_checkpoint_id,
-                    restored_files,
-                    removed_files,
+                    backup_checkpoint_id: None,
+                    restored_files: 0,
+                    removed_files: 0,
                     new_session_id: None,
                     new_pane_id: None,
                     draft_prompt: None,
@@ -2335,24 +2819,7 @@ impl Core {
 
                 {
                     let mut st = lock(&self.inner.state);
-                    let cut_turn = target_cp.turn_index.unwrap_or(usize::MAX);
-                    let cut_ts = target_cp.created_ms.unwrap_or(u64::MAX);
-                    if let Some(ckpts) = st.session_checkpoints.get_mut(sid) {
-                        ckpts.retain(|c| {
-                            if c.kind.as_deref() == Some("pre_rewind") {
-                                return true;
-                            }
-                            if c.id == target_cp.id {
-                                return false;
-                            }
-                            if let Some(h) = c.turn_hint {
-                                if cut_turn != usize::MAX {
-                                    return h < cut_turn;
-                                }
-                            }
-                            c.created_ms < cut_ts
-                        });
-                    }
+                    prune_session_checkpoints_at_or_after(&mut st, sid, &target_cp);
                     if let Some(b_ckpt) = backup_ckpt_obj {
                         st.push_session_checkpoint(b_ckpt);
                     }
@@ -2978,5 +3445,147 @@ Keyboard: ↑/↓ Navigate  enter Select  esc Cancel\n";
         };
         assert!(tui_cursor_matches_target(&cur, &cp));
         assert!(!tui_cursor_matches_target("(current)", &cp));
+    }
+
+    #[test]
+    fn is_tui_input_box_non_empty_detects_agy_and_claude_drafts_and_placeholders() {
+        let agy_empty = "\
+──────────────────────────────────────────\n\
+> Auto mode: edits & safe commands auto-approved (shift+tab to cycle)\n\
+──────────────────────────────────────────\n\
+? for shortcuts    auto · Gemini 4\n";
+        assert!(!is_tui_input_box_non_empty(AgentKind::Agy, agy_empty));
+
+        let agy_bare = "\
+──────────────────────────────────────────\n\
+>\n\
+──────────────────────────────────────────\n\
+? for shortcuts\n";
+        assert!(!is_tui_input_box_non_empty(AgentKind::Agy, agy_bare));
+
+        let agy_draft = "\
+──────────────────────────────────────────\n\
+> https://github.com/OpenPhoenix-Team/Phoenix-MWA这是我们发的模型\n\
+  继续追问第二行\n\
+──────────────────────────────────────────\n\
+auto · Gemini 4 Carbon · high\n";
+        assert!(is_tui_input_box_non_empty(AgentKind::Agy, agy_draft));
+
+        let claude_placeholder = "\
+──────────────────────────────────────────\n\
+❯\u{a0}Try \"write a test for app.css\"\n\
+──────────────────────────────────────────\n\
+  Opus 4.8 | ~/Work/workflow\n";
+        assert!(!is_tui_input_box_non_empty(
+            AgentKind::Claude,
+            claude_placeholder
+        ));
+
+        let claude_draft = "\
+──────────────────────────────────────────\n\
+❯\u{a0}fix the tokenizer bug\n\
+──────────────────────────────────────────\n\
+  Opus 4.8 | ~/Work/workflow\n";
+        assert!(is_tui_input_box_non_empty(AgentKind::Claude, claude_draft));
+    }
+
+    #[test]
+    fn claude_rewind_action_menu_detects_and_picks_conversation_only_option() {
+        let screen = "\
+  Rewind\n\
+  Choose an option:\n\
+  > 1. Restore code and conversation\n\
+    2. Restore conversation\n\
+    3. Restore code\n\
+    4. Never mind\n";
+        assert!(is_claude_rewind_action_menu(screen));
+        let cur = extract_tui_menu_cursor_line(screen).unwrap();
+        assert!(!is_claude_conversation_only_option(&cur));
+
+        let screen_step2 = "\
+  Rewind\n\
+  Choose an option:\n\
+    1. Restore code and conversation\n\
+  > 2. Restore conversation\n\
+    3. Restore code\n\
+    4. Never mind\n";
+        let cur2 = extract_tui_menu_cursor_line(screen_step2).unwrap();
+        assert!(is_claude_conversation_only_option(&cur2));
+    }
+
+    #[test]
+    fn count_later_matching_turns_disambiguates_duplicate_prompts() {
+        let mk = |idx: usize, p: &str| CheckpointView {
+            id: format!("turn:{idx}"),
+            kind: "turn".to_string(),
+            turn_index: Some(idx),
+            created_ms: None,
+            prompt_preview: p.to_string(),
+            prompt_text: Some(p.to_string()),
+            has_code_snapshot: false,
+            snapshot_valid: false,
+            tree_sha: None,
+            head_sha: None,
+            diff_from_current: None,
+        };
+        let target_first = mk(1, "continue");
+        let list = vec![
+            mk(4, "continue"),
+            mk(3, "fix bug"),
+            mk(2, "continue"),
+            target_first.clone(),
+        ];
+        assert_eq!(count_later_matching_turns(&list, &target_first), 2);
+        assert_eq!(count_later_matching_turns(&list, &list[0]), 0);
+    }
+
+    #[test]
+    fn is_tui_input_box_non_empty_handles_swarm_and_task_trays_below_input_box() {
+        let agy_swarm_non_empty = "\
+──────────────────────────────────────────\n\
+> [图片: /tmp/foo.png] 这几个你开的测试用完记得关了吧\n\
+  第二行补全文本\n\
+──────────────────────────────────────────\n\
+  ● Swarm(Implement generic cross-node MCP & handoffs)  Done · 482 posts · alt+s board · alt+x dismiss\n\
+──────────────────────────────────────────\n\
+esc to cancel    auto · Orchestrator · Gemini 4 Neon · xhigh\n\n\n";
+        assert!(is_tui_input_box_non_empty(
+            AgentKind::Agy,
+            agy_swarm_non_empty
+        ));
+
+        let agy_swarm_empty = "\
+──────────────────────────────────────────\n\
+>\n\
+──────────────────────────────────────────\n\
+  ● Swarm(Implement generic cross-node MCP & handoffs)  Done · 482 posts · alt+s board · alt+x dismiss\n\
+──────────────────────────────────────────\n\
+esc to cancel    auto · Orchestrator · Gemini 4 Neon · xhigh\n";
+        assert!(!is_tui_input_box_non_empty(AgentKind::Agy, agy_swarm_empty));
+
+        let agy_multi_tray_non_empty = "\
+──────────────────────────────────────────\n\
+> check multi tray draft\n\
+──────────────────────────────────────────\n\
+  ● Swarm(Research)  Working · 12 posts · alt+s board · alt+x dismiss\n\
+──────────────────────────────────────────\n\
+  ● Bash(cargo test) running · ctrl+o to expand\n\
+──────────────────────────────────────────\n\
+? for shortcuts    auto · Gemini 4\n";
+        assert!(is_tui_input_box_non_empty(
+            AgentKind::Agy,
+            agy_multi_tray_non_empty
+        ));
+
+        let modal_negative_guard = "\
+> quoted markdown from earlier reply\n\
+──────────────────────────────────────────\n\
+  Do you want to approve this tool execution?\n\
+──────────────────────────────────────────\n\
+  Press Enter to confirm\n";
+        assert!(!is_tui_input_box_non_empty(
+            AgentKind::Agy,
+            modal_negative_guard
+        ));
     }
 }

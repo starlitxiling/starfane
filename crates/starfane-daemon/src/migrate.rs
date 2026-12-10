@@ -4671,7 +4671,7 @@ CWD={cwd_q}
 if {tmux} has-session -t "=$SESS" 2>/dev/null; then
   OUT=$({tmux} new-window -d -P -F "$FMT" -n "$WIN" -c "$CWD" -e "STARFANE_SPAWNED_AT_MS=$REMOTE_SPAWN_MS" -t "=$SESS:" -- {argv_q} 2>&1) || {{ printf '%s\n' "$OUT" >&2; exit 11; }}
 else
-  OUT=$({tmux} new-session -d -P -F "$FMT" -s "$SESS" -n "$WIN" -c "$CWD" -e "STARFANE_SPAWNED_AT_MS=$REMOTE_SPAWN_MS" -- {argv_q} 2>&1)
+  OUT=$({tmux} new-session -d -x 140 -y 40 -P -F "$FMT" -s "$SESS" -n "$WIN" -c "$CWD" -e "STARFANE_SPAWNED_AT_MS=$REMOTE_SPAWN_MS" -- {argv_q} 2>&1)
   _rc=$?
   if [ "$_rc" -ne 0 ]; then
     case "$OUT" in
@@ -4686,6 +4686,14 @@ else
   fi
 fi
 PANE_ID=$(printf '%s' "$OUT" | cut -d "$SF_TAB" -f 1)
+if _rmeta=$({tmux} display-message -p -t "$PANE_ID" "#{{session_attached}}:#{{window_panes}}:#{{pane_width}}" 2>/dev/null); then
+  case "$_rmeta" in
+    0:1:*)
+      _pw="${{_rmeta##*:}}"
+      [ "${{_pw:-0}}" -gt 0 ] && [ "$_pw" -le 80 ] && {tmux} resize-window -t "$PANE_ID" -x 140 -y 40 2>/dev/null || true
+      ;;
+  esac
+fi
 if ! _roe=$({tmux} set-option -p -t "$PANE_ID" remain-on-exit failed 2>&1); then
   case "$_roe" in
     *"no such pane"*|*"can't find pane"*)

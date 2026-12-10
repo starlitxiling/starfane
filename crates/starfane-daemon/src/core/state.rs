@@ -37,6 +37,20 @@ pub struct SessionCheckpoint {
     pub kind: Option<String>,
 }
 
+/// Active conversation-cut watermark after an in-place native `/rewind` on append-only JSONL
+/// agents (AGY / Claude Code) so Reading Mode immediately hides rewound turns until a new post-rewind
+/// prompt arrives or the underlying log is rewritten.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingRewindCut {
+    /// 1-based non-synthetic user turn index to hide (this turn and everything after it).
+    pub cut_before_user_turn: usize,
+    #[serde(default)]
+    pub total_messages_at_rewind: usize,
+    #[serde(default)]
+    pub transcript_file_len: u64,
+    pub cut_ms: u64,
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct PendingAwayItem {
     pub session: SessionRecord,
@@ -226,6 +240,9 @@ pub(crate) struct State {
     /// Per-session pre-turn & pre-rewind workspace checkpoints (`session_id -> chronological list`).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub session_checkpoints: BTreeMap<SessionId, Vec<SessionCheckpoint>>,
+    /// Per-session active transcript truncation watermark after in-place rewind on append-only logs.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub pending_rewind_cuts: BTreeMap<SessionId, PendingRewindCut>,
     /// Live runtime status table for local + federated remote hosts.
     #[serde(skip)]
     pub hosts: HashMap<HostId, HostRecord>,
@@ -308,6 +325,8 @@ pub(crate) struct PersistentStateSnapshot {
     pub auto_spawn_policy_override: Option<AutoSpawnPolicyOverride>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub session_checkpoints: BTreeMap<SessionId, Vec<SessionCheckpoint>>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub pending_rewind_cuts: BTreeMap<SessionId, PendingRewindCut>,
 }
 
 /// True when `session` resides in the dedicated agent auto-spawn tmux/zellij group (`starfane-sessions`).
@@ -389,6 +408,7 @@ impl State {
             auto_spawned_panes: self.auto_spawned_panes.clone(),
             auto_spawn_policy_override: self.auto_spawn_policy_override.clone(),
             session_checkpoints: self.session_checkpoints.clone(),
+            pending_rewind_cuts: self.pending_rewind_cuts.clone(),
         }
     }
 
@@ -519,6 +539,7 @@ impl State {
             self.inbox.remove(sid);
             self.feishu_session_threads.remove(sid);
             self.session_checkpoints.remove(sid);
+            self.pending_rewind_cuts.remove(sid);
             self.auto_spawned_sessions.remove(sid);
             self.pending_away_notices.remove(sid);
             self.web_seen_turns.remove(sid);
@@ -930,6 +951,11 @@ impl State {
     ) -> bool {
         if from_sid == to_sid {
             return false;
+        }
+        if let Some(cut) = self.pending_rewind_cuts.remove(from_sid) {
+            self.pending_rewind_cuts
+                .entry(to_sid.clone())
+                .or_insert(cut);
         }
         let Some(mut moved) = self.session_checkpoints.remove(from_sid) else {
             return false;

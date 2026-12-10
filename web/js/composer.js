@@ -37,22 +37,64 @@ import {
   upsertPipeline,
 } from './store.js';
 
-export function autoGrow(ta) {
-  if (!ta) return;
+export function composerHeightBounds(ta) {
   const isMob = window.innerWidth <= 768;
   const minH = isMob ? 34 : 52;
-  const maxH = isMob ? 132 : 220;
-  if (ta.offsetHeight >= maxH - 1 && ta.scrollHeight > maxH + 2) {
-    ta.style.height = `${maxH}px`;
+  const convEl = ta?.closest?.('.ws-conv-col');
+  const dockEl = ta?.closest?.('.composer-dock');
+  const convH = (convEl && convEl.clientHeight > 0) ? convEl.clientHeight : (window.innerHeight || 720);
+  const rawDockH = (dockEl && dockEl.offsetHeight > 0) ? dockEl.offsetHeight : 0;
+  const rawTaH = (ta && ta.offsetHeight > 0) ? ta.offsetHeight : minH;
+  const chromeH = rawDockH > 0 ? Math.max(0, rawDockH - rawTaH) : (isMob ? 34 : 74);
+
+  const compactAbsCap = isMob ? 96 : 124;
+  const compactFloor = isMob ? 56 : 68;
+  const compactDockRatio = isMob ? 0.28 : 0.30;
+  const compactMaxH = Math.max(
+    compactFloor,
+    Math.min(compactAbsCap, Math.round(convH * compactDockRatio) - chromeH),
+  );
+
+  const expanded = Boolean(UI.composerExpanded);
+  const expandedAbsCap = isMob ? 220 : 340;
+  const expandedDockRatio = isMob ? 0.46 : 0.50;
+  const expandedMaxH = Math.max(
+    compactMaxH + 40,
+    Math.min(expandedAbsCap, Math.round(convH * expandedDockRatio) - chromeH),
+  );
+
+  return {
+    minH,
+    compactMaxH,
+    maxH: expanded ? expandedMaxH : compactMaxH,
+    expanded,
+  };
+}
+
+export function autoGrow(ta) {
+  if (!ta) return;
+  const bounds = composerHeightBounds(ta);
+  ta.style.maxHeight = `${bounds.maxH}px`;
+  if (Math.abs(ta.offsetHeight - bounds.maxH) <= 1 && ta.scrollHeight > bounds.maxH + 2) {
+    ta.style.height = `${bounds.maxH}px`;
     ta._syncSlashHighlight?.();
+    ta._syncExpandBtn?.(true, bounds.expanded);
     return;
   }
   const prevTop = ta.scrollTop;
   ta.style.height = 'auto';
-  const nextH = Math.min(maxH, Math.max(minH, ta.scrollHeight));
+  const fullH = ta.scrollHeight;
+  const overflows = fullH > bounds.compactMaxH + 4;
+  if (!overflows && UI.composerExpanded) {
+    UI.composerExpanded = false;
+    ta.style.maxHeight = `${bounds.compactMaxH}px`;
+  }
+  const effMax = (!overflows && !UI.composerExpanded) ? bounds.compactMaxH : bounds.maxH;
+  const nextH = Math.min(effMax, Math.max(bounds.minH, fullH));
   ta.style.height = `${nextH}px`;
   if (prevTop > 0) ta.scrollTop = prevTop;
   ta._syncSlashHighlight?.();
+  ta._syncExpandBtn?.(overflows || UI.composerExpanded, Boolean(UI.composerExpanded));
 }
 
 function makeAttachToken(kind, num) {
@@ -370,6 +412,10 @@ export function renderAttachBar(sid) {
   if (!list.length || UI.composerMode !== 'direct') {
     bar.classList.add('ws-hidden');
     bar.replaceChildren();
+    if (UI.wsShell?.comp?.ta && UI.composerMode === 'direct') {
+      autoGrow(UI.wsShell.comp.ta);
+      UI.wsShell.comp.syncTaMetrics?.();
+    }
     return;
   }
   bar.classList.remove('ws-hidden');
@@ -408,6 +454,10 @@ export function renderAttachBar(sid) {
         h('button', { type: 'button', class: 'attach-act', onclick: () => expandAttachmentToInput(sid, att.id) }, L('转入输入框', 'Expand inline')),
         h('button', { type: 'button', class: 'attach-act del', title: L('移除粘贴片段', 'Remove snippet'), 'aria-label': L('移除粘贴片段', 'Remove snippet'), onclick: () => removeAttachment(sid, att.id) }, '×')));
   }));
+  if (UI.wsShell?.comp?.ta && UI.composerMode === 'direct') {
+    autoGrow(UI.wsShell.comp.ta);
+    UI.wsShell.comp.syncTaMetrics?.();
+  }
 }
 
 export function closeSlashMenu() {

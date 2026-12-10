@@ -42,6 +42,16 @@ pub struct MuxCapabilities {
     pub layout_snapshot: bool,
 }
 
+/// Result of a guarded detached-window resize attempt (`POST /api/panes/{pane_id}/resize`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PaneResizeOutcome {
+    pub resized: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    pub pane_width: u16,
+    pub pane_height: u16,
+}
+
 /// Snapshot used by the delivery gate before pasting into a pane.
 #[derive(Debug, Clone)]
 pub struct GateProbe {
@@ -120,6 +130,21 @@ pub trait TerminalMux: Send + Sync {
     fn set_status(&self, pane: &PaneId, st: &PaneStatus) -> Result<(), TmuxError>;
     fn clear_status(&self, pane: &PaneId) -> Result<(), TmuxError>;
     fn dump_layout(&self, session: &str) -> Result<String, TmuxError>;
+
+    /// Resize a detached single-pane window to `(cols, rows)`. Multi-pane or client-attached
+    /// windows are declined non-destructively with `resized = false`.
+    fn resize_pane(
+        &self,
+        _pane: &PaneId,
+        _cols: u16,
+        _rows: Option<u16>,
+    ) -> Result<PaneResizeOutcome, TmuxError> {
+        Err(TmuxError::Command {
+            args: "resize-window".into(),
+            code: None,
+            stderr: "resize not supported by multiplexer".into(),
+        })
+    }
 }
 
 /// Validate an explicit human-triggered interactive menu/approval key against the strict allowlist

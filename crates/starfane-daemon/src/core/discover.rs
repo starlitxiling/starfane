@@ -1734,6 +1734,16 @@ pub(crate) fn apply_hooked_pane_interactive_prompt(
         return Some((rec.clone(), None));
     }
 
+    if rec.state == SessionState::Starting
+        && !starfane_tmux::detect_tail_active_busy(rec.agent, tail)
+        && starfane_tmux::check_tail_idle_for_recovery_continue(rec.agent, tail).is_ok()
+    {
+        rec.state = SessionState::Idle;
+        rec.state_since_ms = now_ms;
+        rec.last_event_ms = rec.last_event_ms.max(now_ms);
+        return Some((rec.clone(), None));
+    }
+
     None
 }
 
@@ -3778,6 +3788,40 @@ impl Core {
     /// Fetch live terminal tail preview for `pane`.
     pub async fn preview_pane(&self, pane: &PaneId, lines: usize) -> Result<PanePreview, ApiError> {
         self.capture_pane(pane, CaptureRequest::tail(lines)).await
+    }
+
+    /// Resize a detached single-pane window to `(cols, rows)`. Attached or multi-pane windows are
+    /// declined cleanly with `resized = false`.
+    pub async fn resize_pane(
+        &self,
+        pane: &PaneId,
+        cols: u16,
+        rows: Option<u16>,
+    ) -> Result<starfane_tmux::PaneResizeOutcome, ApiError> {
+        let (host_opt, local_pane) = starfane_tmux::split_host_prefix(pane.as_str());
+        if let Some(host) = host_opt {
+            let hid = HostId::new(host);
+            if let Some(provider) = self.inner.remote_nodes.get(&hid).cloned() {
+                return provider
+                    .resize_pane(&PaneId::new(local_pane), cols, rows)
+                    .await;
+            }
+            return Err(ApiError::not_found(format!("unknown remote host {host}")));
+        }
+        let core = self.clone();
+        let pane = pane.clone();
+        tokio::task::spawn_blocking(move || core.inner.mux.resize_pane(&pane, cols, rows))
+            .await
+            .map_err(|e| ApiError::internal(e.to_string()))?
+            .map_err(|e| match e {
+                starfane_tmux::TmuxError::InvalidRequest(m) => ApiError::bad_request(m),
+                starfane_tmux::TmuxError::Command { stderr, .. }
+                    if stderr.contains("not found") || stderr.contains("can't find pane") =>
+                {
+                    ApiError::not_found(stderr)
+                }
+                other => ApiError::new(ErrorCode::Unavailable, other.to_string()),
+            })
     }
 
     /// Resolve the working directory for direct interactive spawns (`~/.agent_session` by default,
@@ -9472,5 +9516,73 @@ esc to cancel                         auto · Gemini 4 Neon · high
             .unwrap(),
             "geometry-annotation"
         );
+    }
+
+    #[test]
+    fn hooked_starting_session_settles_to_idle_when_tail_shows_empty_prompt() {
+        let mut st = State::default();
+        let sid = SessionId::new("agy-woke-starting");
+        let rec = SessionRecord {
+            session_id: sid.clone(),
+            agent: AgentKind::Agy,
+            custom_agent: None,
+            host_id: Some(HostId::new(LOCAL_HOST_ID)),
+            host_display_name: None,
+            state: SessionState::Starting,
+            state_since_ms: 1_000,
+            last_event_ms: 1_000,
+            last_event_id: None,
+            pane: Some(PaneId::new("%2")),
+            pane_resolution: PaneResolution::Env,
+            tmux_target: Some("agent-session:2.0".into()),
+            tmux_label: None,
+            cwd: Some("/Users/wujie/.agent_session".into()),
+            git_root: None,
+            model: Some("gemini-4-neon-high".into()),
+            effort: Some("high".into()),
+            stage: None,
+            confidence: Confidence::Exact,
+            is_subagent: false,
+            parent_session_id: None,
+            subagent_count: 0,
+            active_subagents: 0,
+            last_message: None,
+            last_error: None,
+            recovery: None,
+            unread_inbox: 0,
+            transcript_path: None,
+            resume_id: Some("8a38e832-5c6f-40b9-9385-71bd09289c3d".into()),
+            discovered_only: false,
+            suspended_at_ms: None,
+            mux_kind: None,
+            metrics: None,
+        };
+        st.sessions.insert(sid.clone(), rec);
+
+        // Busy loading tail keeps Starting untouched.
+        let busy_tail = "\
+⢿  Loading...
+────────────────────────────────────────────────────────────────────────────────
+esc to cancel                                        auto · Gemini 4 Neon · high
+";
+        assert!(apply_hooked_pane_interactive_prompt(&mut st, &sid, busy_tail, 2_000).is_none());
+        assert_eq!(st.sessions[&sid].state, SessionState::Starting);
+
+        // Once the AGY resume prompt settles to `>`, Starting transitions cleanly to Idle.
+        let idle_tail = "\
+ ┃ Auto is now the default agent mode
+ ┃ Press Shift+Tab to switch agent modes, or change Agent Mode in /config.
+ ┃ esc to dismiss
+────────────────────────────────────────────────────────────────────────────────
+>
+────────────────────────────────────────────────────────────────────────────────
+? for shortcuts                                      auto · Gemini 4 Neon · high
+";
+        let (updated, ev) = apply_hooked_pane_interactive_prompt(&mut st, &sid, idle_tail, 3_000)
+            .expect("expected Starting -> Idle transition");
+        assert!(ev.is_none());
+        assert_eq!(updated.state, SessionState::Idle);
+        assert_eq!(updated.state_since_ms, 3_000);
+        assert_eq!(st.sessions[&sid].state, SessionState::Idle);
     }
 }

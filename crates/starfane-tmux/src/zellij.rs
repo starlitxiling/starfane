@@ -1119,6 +1119,9 @@ pub fn slice_zellij_dump(pane_id: &PaneId, raw: &str, req: &CaptureRequest) -> P
         has_more,
         next_before_line: has_more.then_some(effective_start),
         truncated,
+        pane_width: None,
+        pane_height: None,
+        can_resize: None,
     }
 }
 

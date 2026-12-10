@@ -2310,9 +2310,17 @@ CWD={cwd_q}
 if {tmux_cmd} has-session -t "=$SESS" 2>/dev/null; then
   OUT=$({tmux_cmd} new-window -d -P -F "$FMT" -n "$WIN" -c "$CWD" -e "STARFANE_SPAWNED_AT_MS=$REMOTE_SPAWN_MS" -t "=$SESS:" -- {argv_q} 2>&1) || {{ printf '%s\n' "$OUT" >&2; exit 11; }}
 else
-  OUT=$({tmux_cmd} new-session -d -P -F "$FMT" -s "$SESS" -n "$WIN" -c "$CWD" -e "STARFANE_SPAWNED_AT_MS=$REMOTE_SPAWN_MS" -- {argv_q} 2>&1) || {{ printf '%s\n' "$OUT" >&2; exit 12; }}
+  OUT=$({tmux_cmd} new-session -d -x 140 -y 40 -P -F "$FMT" -s "$SESS" -n "$WIN" -c "$CWD" -e "STARFANE_SPAWNED_AT_MS=$REMOTE_SPAWN_MS" -- {argv_q} 2>&1) || {{ printf '%s\n' "$OUT" >&2; exit 12; }}
 fi
 PANE_ID=$(printf '%s' "$OUT" | cut -d "$SF_TAB" -f 1)
+if _rmeta=$({tmux_cmd} display-message -p -t "$PANE_ID" "#{{session_attached}}:#{{window_panes}}:#{{pane_width}}" 2>/dev/null); then
+  case "$_rmeta" in
+    0:1:*)
+      _pw="${{_rmeta##*:}}"
+      [ "${{_pw:-0}}" -gt 0 ] && [ "$_pw" -le 80 ] && {tmux_cmd} resize-window -t "$PANE_ID" -x 140 -y 40 2>/dev/null || true
+      ;;
+  esac
+fi
 {tmux_cmd} set-option -p -t "$PANE_ID" remain-on-exit failed 2>/dev/null || true
 printf 'SPAWN_MS=%s\n' "$REMOTE_SPAWN_MS"
 printf 'SPAWN_OUT=%s\n' "$OUT"
@@ -2633,10 +2641,10 @@ printf 'SPAWN_OUT=%s\n' "$OUT"
 SF_TAB=$(printf '\t')
 SF_US=$(printf '\037')
 PANE={pane_q}
-META=$({tmux_cmd} display-message -p -t "$PANE" "#{{history_size}}${{SF_TAB}}#{{pane_height}}${{SF_TAB}}#{{pane_in_mode}}${{SF_TAB}}#{{pane_dead}}" 2>&1) || {{ printf 'ERR:TMUX:%s\n' "$META"; exit 0; }}
+META=$({tmux_cmd} display-message -p -t "$PANE" "#{{history_size}}${{SF_TAB}}#{{pane_height}}${{SF_TAB}}#{{pane_in_mode}}${{SF_TAB}}#{{pane_dead}}${{SF_TAB}}#{{pane_width}}${{SF_TAB}}#{{window_panes}}${{SF_TAB}}#{{session_attached}}" 2>&1) || {{ printf 'ERR:TMUX:%s\n' "$META"; exit 0; }}
 printf 'META:%s\n' "$META"
 META_US=$(printf '%s\n' "$META" | LC_ALL=C tr '\t' '\037')
-IFS="$SF_US" read -r HS PH IM PD <<__SF_META_EOF__
+IFS="$SF_US" read -r HS PH IM PD PW WP SA <<__SF_META_EOF__
 $META_US
 __SF_META_EOF__
 TOT=$((HS + PH))
@@ -2663,10 +2671,10 @@ printf 'START_IDX:%s\n__SF_CAP_BODY__\n' "$START_IDX"
 SF_TAB=$(printf '\t')
 SF_US=$(printf '\037')
 PANE={pane_q}
-META=$({tmux_cmd} display-message -p -t "$PANE" "#{{history_size}}${{SF_TAB}}#{{pane_height}}${{SF_TAB}}#{{pane_in_mode}}${{SF_TAB}}#{{pane_dead}}" 2>&1) || {{ printf 'ERR:TMUX:%s\n' "$META"; exit 0; }}
+META=$({tmux_cmd} display-message -p -t "$PANE" "#{{history_size}}${{SF_TAB}}#{{pane_height}}${{SF_TAB}}#{{pane_in_mode}}${{SF_TAB}}#{{pane_dead}}${{SF_TAB}}#{{pane_width}}${{SF_TAB}}#{{window_panes}}${{SF_TAB}}#{{session_attached}}" 2>&1) || {{ printf 'ERR:TMUX:%s\n' "$META"; exit 0; }}
 printf 'META:%s\n' "$META"
 META_US=$(printf '%s\n' "$META" | LC_ALL=C tr '\t' '\037')
-IFS="$SF_US" read -r HS PH IM PD <<__SF_META_EOF__
+IFS="$SF_US" read -r HS PH IM PD PW WP SA <<__SF_META_EOF__
 $META_US
 __SF_META_EOF__
 TOT=$((HS + PH))
@@ -2704,6 +2712,34 @@ printf 'START_IDX:%s\n__SF_CAP_BODY__\n' "$START_IDX"
                 .unwrap_or_else(|p| p.into_inner())
                 .record_success();
             parse_capture_pane_output(&self.host_id, local_pane, req, &out.stdout)
+        })
+    }
+
+    fn resize_pane<'a>(
+        &'a self,
+        local_pane: &'a PaneId,
+        cols: u16,
+        rows: Option<u16>,
+    ) -> BoxFuture<'a, Result<starfane_tmux::PaneResizeOutcome, ApiError>> {
+        let cols = cols.clamp(60, 240);
+        let rows = rows.map(|r| r.clamp(20, 80));
+        Box::pin(async move {
+            if is_zellij_pane_id(local_pane.as_str()) {
+                return Err(ApiError::bad_request("zellij pane resize is not supported"));
+            }
+            validate_tmux_pane_id(local_pane)?;
+            let _permit = self
+                .interactive_sem
+                .clone()
+                .acquire_owned()
+                .await
+                .map_err(|_| ApiError::internal("bridge interactive semaphore closed"))?;
+            let tmux = self.tmux.clone();
+            let pane = local_pane.clone();
+            tokio::task::spawn_blocking(move || tmux.resize_pane(&pane, cols, rows))
+                .await
+                .map_err(|e| ApiError::internal(format!("bridge resize join: {e}")))?
+                .map_err(|e| ApiError::new(ErrorCode::Unavailable, format!("bridge resize: {e}")))
         })
     }
 

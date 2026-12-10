@@ -194,7 +194,16 @@ impl RecoveryTracker {
             entry.record_suppressed(&detected.fingerprint);
             entry.status = "manual_only".to_string();
             entry.next_retry_ms = None;
-            entry.detail = Some("检测到非瞬时认证或配额错误，请人工排查后继续".to_string());
+            entry.detail = Some(
+                if matches!(
+                    detected.kind,
+                    TransientErrorKind::TransientAuth401 | TransientErrorKind::RateLimit429
+                ) {
+                    "检测到非瞬时认证或配额错误，请人工排查后继续".to_string()
+                } else {
+                    "检测到非瞬时 CLI / 模型或上下文错误，请人工排查后继续".to_string()
+                },
+            );
             ObserveOutcome::ManualOnly
         } else if entry.consecutive_attempts >= cfg.max_retries {
             entry.record_suppressed(&detected.fingerprint);
@@ -1395,5 +1404,53 @@ mod tests {
         assert!(tracker
             .observe(&g_sid, AgentKind::Agy, e, &cfg, 45_000)
             .is_none());
+
+        // 4. AGY transient MODEL_PLACEHOLDER_* schedules auto-retry; non-placeholder model/context error -> ManualOnly.
+        let ph_sid = SessionId::new("agy-placeholder");
+        let ph_err = classify_error_text(
+            AgentKind::Agy,
+            "⚠ failed to construct executor: unknown model key MODEL_PLACEHOLDER_M427: model not found\nError ID: 8a970ad4-ed27-4d92-acd5-b4e0fd900263-6520",
+        )
+        .unwrap();
+        let ph_dec = tracker
+            .observe(&ph_sid, AgentKind::Agy, ph_err, &cfg, 50_000)
+            .unwrap();
+        assert_eq!(
+            ph_dec.outcome,
+            ObserveOutcome::Scheduled {
+                delay_ms: 8_000,
+                attempt_next: 1
+            }
+        );
+
+        let cli_sid = SessionId::new("agy-bad-model");
+        let bad_model = classify_error_text(
+            AgentKind::Agy,
+            "⚠ failed to construct executor: unknown model key bogus-model: model not found",
+        )
+        .unwrap();
+        let bad_dec = tracker
+            .observe(&cli_sid, AgentKind::Agy, bad_model, &cfg, 60_000)
+            .unwrap();
+        assert_eq!(bad_dec.outcome, ObserveOutcome::ManualOnly);
+        assert_eq!(
+            bad_dec.info.detail.as_deref(),
+            Some("检测到非瞬时 CLI / 模型或上下文错误，请人工排查后继续")
+        );
+
+        let ctx_sid = SessionId::new("agy-ctx");
+        let ctx_err = classify_error_text(
+            AgentKind::Agy,
+            "API Error: context_length_exceeded: maximum context length reached",
+        )
+        .unwrap();
+        let ctx_dec = tracker
+            .observe(&ctx_sid, AgentKind::Agy, ctx_err, &cfg, 70_000)
+            .unwrap();
+        assert_eq!(ctx_dec.outcome, ObserveOutcome::ManualOnly);
+        assert_eq!(
+            ctx_dec.info.detail.as_deref(),
+            Some("检测到非瞬时 CLI / 模型或上下文错误，请人工排查后继续")
+        );
     }
 }
