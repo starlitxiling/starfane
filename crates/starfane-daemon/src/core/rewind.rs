@@ -518,10 +518,7 @@ fn parse_batch_numstat_z(stdout: &[u8]) -> HashMap<String, (usize, usize, usize,
     let mut active_sha: Option<String> = None;
     let mut parts = raw.split('\0');
     while let Some(mut chunk) = parts.next() {
-        loop {
-            let Some(nl) = chunk.find('\n') else {
-                break;
-            };
+        while let Some(nl) = chunk.find('\n') {
             let line = &chunk[..nl];
             if !line.contains('\t') {
                 if let Some((lhs, rhs)) = line.split_once(' ') {
