@@ -1880,6 +1880,8 @@ exit 1
                     resume_id: Some("agy-conv-1".into()),
                     suspended_at_ms: Some(900),
                     recovery: None,
+                    service_tier: None,
+                    agy_orchestrator: None,
                 },
             );
             st.sessions.insert(
@@ -1918,6 +1920,8 @@ exit 1
                     resume_id: None,
                     suspended_at_ms: None,
                     recovery: None,
+                    service_tier: None,
+                    agy_orchestrator: None,
                 },
             );
         }

@@ -1,7 +1,7 @@
 //! L4 interactive spawn command builder (contracts §3; zero headless).
 
 use crate::error::AdapterError;
-use starfane_proto::{AgentKind, Effort};
+use starfane_proto::{AgentKind, AgyOrchestratorConfig, Effort};
 use std::path::PathBuf;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -107,6 +107,180 @@ pub fn is_fixed_effort_agy_model(model: &str) -> bool {
     model.to_ascii_lowercase().contains("orchestrator")
 }
 
+/// Normalize display/status-bar AGY model names (notably `"Orchestrator (Neon)"` /
+/// `"Orchestrator · gemini-4-neon"`) into canonical CLI model IDs accepted by `agy`.
+pub fn normalize_agy_model_id_for_cli(raw: &str) -> String {
+    let t = raw.trim();
+    if t.is_empty() {
+        return String::new();
+    }
+    let lower = t.to_ascii_lowercase();
+    match lower.as_str() {
+        "orchestrator (neon)" | "orchestrator(neon)" => {
+            return "gemini-pro-orchestrator-neon".to_string()
+        }
+        "orchestrator (carbon)" | "orchestrator(carbon)" => {
+            return "gemini-pro-orchestrator".to_string()
+        }
+        "orchestrator (argon)" | "orchestrator(argon)" => {
+            return "gemini-pro-orchestrator-argon".to_string()
+        }
+        "orchestrator" => return "gemini-pro-orchestrator-neon".to_string(),
+        _ => {}
+    }
+    if lower.starts_with("orchestrator · ") || lower.starts_with("orchestrator ·") {
+        if lower.contains("argon") {
+            return "gemini-pro-orchestrator-argon".to_string();
+        }
+        if lower.contains("carbon") {
+            return "gemini-pro-orchestrator".to_string();
+        }
+        return "gemini-pro-orchestrator-neon".to_string();
+    }
+    t.to_string()
+}
+
+/// Map canonical AGY Orchestrator IDs (or display labels) to the `settings.json` `"model"` label.
+pub fn agy_orchestrator_display_label(model_id: &str) -> String {
+    let norm = normalize_agy_model_id_for_cli(model_id);
+    match norm.to_ascii_lowercase().as_str() {
+        "gemini-pro-orchestrator-neon" => "Orchestrator (Neon)".to_string(),
+        "gemini-pro-orchestrator" | "gemini-pro-orchestrator-carbon" => {
+            "Orchestrator (Carbon)".to_string()
+        }
+        "gemini-pro-orchestrator-argon" => "Orchestrator (Argon)".to_string(),
+        _ => model_id.trim().to_string(),
+    }
+}
+
+/// Format an effort token using AGY `settings.json` / `agy models` exact capitalization (`XHigh`).
+pub fn format_agy_effort_display(effort: &str) -> &'static str {
+    match effort.trim().to_ascii_lowercase().as_str() {
+        "low" => "Low",
+        "medium" => "Medium",
+        "high" => "High",
+        "xhigh" | "x-high" => "XHigh",
+        "max" => "Max",
+        "ultra" => "Ultra",
+        "off" => "Off",
+        "none" => "None",
+        _ => "High",
+    }
+}
+
+/// Format an AGY `(model_id, effort)` pair into its exact display label
+/// (e.g. `("gemini-4-neon", Some("xhigh"))` -> `"Gemini 4 Neon (XHigh)"`).
+pub fn format_agy_model_display_label(model_id: &str, effort: Option<&str>) -> String {
+    let trimmed = model_id.trim();
+    if is_fixed_effort_agy_model(trimmed) {
+        return agy_orchestrator_display_label(trimmed);
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let mut base = trimmed;
+    let mut inferred_eff: Option<&str> = None;
+    for suffix in ["-low", "-medium", "-high", "-xhigh", "-max"] {
+        if lower.ends_with(suffix) && trimmed.len() > suffix.len() {
+            base = &trimmed[..trimmed.len() - suffix.len()];
+            inferred_eff = Some(&suffix[1..]);
+            break;
+        }
+    }
+    let base_label = match base.to_ascii_lowercase().as_str() {
+        "gemini-4-neon" => "Gemini 4 Neon".to_string(),
+        "gemini-4-carbon" => "Gemini 4 Carbon".to_string(),
+        "gemini-4-argon" => "Gemini 4 Argon".to_string(),
+        "gemini-4-hydrogen" => "Gemini 4 Hydrogen".to_string(),
+        "gemini-3.8-flash" => "Gemini 3.8 Flash".to_string(),
+        "claude-opus-5-5" | "claude-opus-5.5" => "Claude Opus 5.5".to_string(),
+        "claude-sonnet-5-5" | "claude-sonnet-5.5" => "Claude Sonnet 5.5".to_string(),
+        "gpt-oss-120b" => "GPT-OSS 120B".to_string(),
+        _ => base.to_string(),
+    };
+    let eff_tok = effort
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or(inferred_eff);
+    match eff_tok {
+        Some(e) if !base_label.is_empty() => {
+            format!("{base_label} ({})", format_agy_effort_display(e))
+        }
+        _ => base_label,
+    }
+}
+
+/// Serialize inline `--settings` JSON for AGY Orchestrator dual-model selection.
+pub fn build_agy_orchestrator_settings_json(
+    model: &str,
+    orch: &AgyOrchestratorConfig,
+) -> Result<String, AdapterError> {
+    let pm = orch.planner_model.trim();
+    let em = orch.executor_model.trim();
+    if pm.is_empty() || pm.chars().any(char::is_control) || is_fixed_effort_agy_model(pm) {
+        return Err(AdapterError::InvalidInput(format!(
+            "invalid AGY orchestrator planner_model {pm:?}"
+        )));
+    }
+    if em.is_empty() || em.chars().any(char::is_control) || is_fixed_effort_agy_model(em) {
+        return Err(AdapterError::InvalidInput(format!(
+            "invalid AGY orchestrator executor_model {em:?}"
+        )));
+    }
+    let planner = orch
+        .planner_label
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| format_agy_model_display_label(pm, orch.planner_effort.as_deref()));
+    let executor = orch
+        .executor_label
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| format_agy_model_display_label(em, orch.executor_effort.as_deref()));
+    let model_label = agy_orchestrator_display_label(model);
+    Ok(serde_json::json!({
+        "model": model_label,
+        "orchestrator": {
+            "planner": planner,
+            "executor": executor,
+        }
+    })
+    .to_string())
+}
+
+/// Append `--settings <json>` for AGY Orchestrator sessions unless `extra` already sets `--settings`.
+pub fn push_agy_orchestrator_settings_arg(
+    agent: AgentKind,
+    model: Option<&str>,
+    orch: Option<&AgyOrchestratorConfig>,
+    extra: &mut Vec<String>,
+) -> Result<(), AdapterError> {
+    if agent != AgentKind::Agy {
+        return Ok(());
+    }
+    let Some(m) = model.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(());
+    };
+    if !is_fixed_effort_agy_model(m) {
+        return Ok(());
+    }
+    let Some(o) = orch else {
+        return Ok(());
+    };
+    let already_set = extra.iter().any(|arg| {
+        let a = arg.trim();
+        a == "--settings" || a.starts_with("--settings=")
+    });
+    if !already_set {
+        let json = build_agy_orchestrator_settings_json(m, o)?;
+        extra.push("--settings".into());
+        extra.push(json);
+    }
+    Ok(())
+}
+
 /// Resolve an AGY `(model, effort)` pair into the CLI `--model` identifier accepted by `agy`.
 /// - Fixed-effort models (e.g. `gemini-pro-orchestrator-neon`) are returned verbatim.
 /// - When `effort` is explicitly provided, any existing effort suffix (`-low`/`-medium`/`-high`/`-xhigh`/`-max`)
@@ -114,7 +288,8 @@ pub fn is_fixed_effort_agy_model(model: &str) -> bool {
 ///   are honored deterministically.
 /// - When `effort` is `None`, models that already carry a suffix (or bare models) are returned verbatim.
 pub fn resolve_agy_model_id(model: &str, effort: Option<Effort>) -> String {
-    let m = model.trim();
+    let m_norm = normalize_agy_model_id_for_cli(model);
+    let m = m_norm.as_str();
     if is_fixed_effort_agy_model(m) {
         return m.to_string();
     }
@@ -324,6 +499,8 @@ pub struct ResumeRequest {
     pub model: Option<String>,
     pub effort: Option<String>,
     pub bypass_permissions: bool,
+    pub service_tier: Option<String>,
+    pub agy_orchestrator: Option<AgyOrchestratorConfig>,
 }
 
 /// POSIX shell single-quote escaping (`'` -> `'\''`).
@@ -406,6 +583,14 @@ pub fn build_resume_cmd(req: &ResumeRequest) -> Result<Vec<String>, AdapterError
                 argv.push("-c".into());
                 argv.push(format!("model_reasoning_effort=\"{mapped}\""));
             }
+            if let Some(tier) = req
+                .service_tier
+                .as_deref()
+                .and_then(normalize_codex_service_tier)
+            {
+                argv.push("-c".into());
+                argv.push(format!("service_tier=\"{tier}\""));
+            }
             if let Some(dir) = req.cwd.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
                 argv.push("-C".into());
                 argv.push(dir.to_string());
@@ -432,6 +617,12 @@ pub fn build_resume_cmd(req: &ResumeRequest) -> Result<Vec<String>, AdapterError
                 if !fixed {
                     argv.push("--effort".into());
                     argv.push(e.for_agent(AgentKind::Agy).to_string());
+                }
+            }
+            if fixed {
+                if let (Some(m), Some(orch)) = (raw_model, req.agy_orchestrator.as_ref()) {
+                    argv.push("--settings".into());
+                    argv.push(build_agy_orchestrator_settings_json(m, orch)?);
                 }
             }
             if req.bypass_permissions {
@@ -746,6 +937,8 @@ mod tests {
             model: Some("opus".into()),
             effort: Some("high".into()),
             bypass_permissions: true,
+            service_tier: None,
+            agy_orchestrator: None,
         })
         .unwrap();
         assert_eq!(
@@ -770,6 +963,8 @@ mod tests {
             model: Some("gpt-6.2-sol".into()),
             effort: Some("max".into()),
             bypass_permissions: true,
+            service_tier: Some("fast".into()),
+            agy_orchestrator: None,
         })
         .unwrap();
         assert_eq!(
@@ -781,6 +976,8 @@ mod tests {
                 "gpt-6.2-sol",
                 "-c",
                 "model_reasoning_effort=\"max\"",
+                "-c",
+                "service_tier=\"priority\"",
                 "-C",
                 "/repo's path",
                 "--dangerously-bypass-approvals-and-sandbox",
@@ -796,17 +993,37 @@ mod tests {
             model: Some("gemini-pro-orchestrator-neon".into()),
             effort: Some("high".into()),
             bypass_permissions: false,
+            service_tier: None,
+            agy_orchestrator: Some(AgyOrchestratorConfig {
+                planner_model: "gemini-4-neon".into(),
+                planner_effort: Some("xhigh".into()),
+                planner_label: None,
+                executor_model: "gemini-4-hydrogen".into(),
+                executor_effort: Some("high".into()),
+                executor_label: None,
+            }),
         })
         .unwrap();
         assert_eq!(
-            agy_fixed,
-            vec![
+            agy_fixed[..5],
+            [
                 "agy",
                 "--resume",
                 "conv-99",
                 "--model",
-                "gemini-pro-orchestrator-neon",
+                "gemini-pro-orchestrator-neon"
             ]
+        );
+        assert_eq!(agy_fixed[5], "--settings");
+        let parsed_settings: serde_json::Value = serde_json::from_str(&agy_fixed[6]).unwrap();
+        assert_eq!(parsed_settings["model"], "Orchestrator (Neon)");
+        assert_eq!(
+            parsed_settings["orchestrator"]["planner"],
+            "Gemini 4 Neon (XHigh)"
+        );
+        assert_eq!(
+            parsed_settings["orchestrator"]["executor"],
+            "Gemini 4 Hydrogen (High)"
         );
 
         assert!(build_resume_cmd(&ResumeRequest {
@@ -817,6 +1034,8 @@ mod tests {
             model: None,
             effort: None,
             bypass_permissions: false,
+            service_tier: None,
+            agy_orchestrator: None,
         })
         .is_err());
 
@@ -852,5 +1071,87 @@ mod tests {
         let mut agy_extra = Vec::new();
         push_codex_service_tier_arg(AgentKind::Agy, Some("ultrafast"), &mut agy_extra);
         assert!(agy_extra.is_empty());
+    }
+
+    #[test]
+    fn normalizes_agy_orchestrator_names_and_builds_settings_json() {
+        assert_eq!(
+            normalize_agy_model_id_for_cli("Orchestrator (Neon)"),
+            "gemini-pro-orchestrator-neon"
+        );
+        assert_eq!(
+            normalize_agy_model_id_for_cli("Orchestrator (Carbon)"),
+            "gemini-pro-orchestrator"
+        );
+        assert_eq!(
+            normalize_agy_model_id_for_cli("Orchestrator · gemini-4-neon"),
+            "gemini-pro-orchestrator-neon"
+        );
+        assert_eq!(
+            format_agy_model_display_label("gemini-4-neon", Some("xhigh")),
+            "Gemini 4 Neon (XHigh)"
+        );
+        let orch = AgyOrchestratorConfig {
+            planner_model: "gemini-4-neon".into(),
+            planner_effort: Some("xhigh".into()),
+            planner_label: None,
+            executor_model: "gemini-4-hydrogen".into(),
+            executor_effort: Some("high".into()),
+            executor_label: None,
+        };
+        let mut extra = Vec::new();
+        push_agy_orchestrator_settings_arg(
+            AgentKind::Agy,
+            Some("gemini-pro-orchestrator-neon"),
+            Some(&orch),
+            &mut extra,
+        )
+        .unwrap();
+        assert_eq!(extra.len(), 2);
+        assert_eq!(extra[0], "--settings");
+        let parsed: serde_json::Value = serde_json::from_str(&extra[1]).unwrap();
+        assert_eq!(parsed["model"], "Orchestrator (Neon)");
+        assert_eq!(parsed["orchestrator"]["planner"], "Gemini 4 Neon (XHigh)");
+        assert_eq!(
+            parsed["orchestrator"]["executor"],
+            "Gemini 4 Hydrogen (High)"
+        );
+        // Idempotent when --settings already present.
+        push_agy_orchestrator_settings_arg(
+            AgentKind::Agy,
+            Some("gemini-pro-orchestrator-neon"),
+            Some(&orch),
+            &mut extra,
+        )
+        .unwrap();
+        assert_eq!(extra.len(), 2);
+
+        // Codex resume validates all three service tiers.
+        let ultrafast = build_resume_cmd(&ResumeRequest {
+            agent: AgentKind::Codex,
+            bin: None,
+            resume_id: "th-1".into(),
+            cwd: None,
+            model: Some("gpt-6.2-sol".into()),
+            effort: Some("medium".into()),
+            bypass_permissions: false,
+            service_tier: Some("ultrafast".into()),
+            agy_orchestrator: None,
+        })
+        .unwrap();
+        assert!(ultrafast.contains(&"service_tier=\"ultrafast\"".to_string()));
+        let default_tier = build_resume_cmd(&ResumeRequest {
+            agent: AgentKind::Codex,
+            bin: None,
+            resume_id: "th-2".into(),
+            cwd: None,
+            model: Some("gpt-6.2-sol".into()),
+            effort: Some("high".into()),
+            bypass_permissions: false,
+            service_tier: Some("default".into()),
+            agy_orchestrator: None,
+        })
+        .unwrap();
+        assert!(default_tier.contains(&"service_tier=\"default\"".to_string()));
     }
 }

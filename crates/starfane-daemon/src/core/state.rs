@@ -37,6 +37,17 @@ pub struct SessionCheckpoint {
     pub kind: Option<String>,
 }
 
+/// Runtime-only protection against stale `ps` argv / unchanged transcript / TUI repaint
+/// overwriting a freshly switched model or reasoning effort.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ModelSwitchPin {
+    pub switched_at_ms: u64,
+    pub prev_model: Option<String>,
+    pub prev_effort: Option<String>,
+    pub baseline_transcript_len: Option<u64>,
+    pub inplace_slash: bool,
+}
+
 /// Active conversation-cut watermark after an in-place native `/rewind` on append-only JSONL
 /// agents (AGY / Claude Code) so Reading Mode immediately hides rewound turns until a new post-rewind
 /// prompt arrives or the underlying log is rewritten.
@@ -286,6 +297,9 @@ pub(crate) struct State {
     /// Timestamp (ms) when a rate-limit summary notice was last emitted for the current window.
     #[serde(skip)]
     pub feishu_rate_warned_window_ms: Option<u64>,
+    /// Per-session live model-switch pin protecting against stale discovery/transcript overwrites.
+    #[serde(skip)]
+    pub model_switch_pins: HashMap<SessionId, ModelSwitchPin>,
 }
 
 /// Lightweight clone of ONLY the serialized fields of `State` so snapshot serialization and
@@ -540,6 +554,7 @@ impl State {
             self.feishu_session_threads.remove(sid);
             self.session_checkpoints.remove(sid);
             self.pending_rewind_cuts.remove(sid);
+            self.model_switch_pins.remove(sid);
             self.auto_spawned_sessions.remove(sid);
             self.pending_away_notices.remove(sid);
             self.web_seen_turns.remove(sid);
@@ -957,6 +972,9 @@ impl State {
                 .entry(to_sid.clone())
                 .or_insert(cut);
         }
+        if let Some(pin) = self.model_switch_pins.remove(from_sid) {
+            self.model_switch_pins.entry(to_sid.clone()).or_insert(pin);
+        }
         let Some(mut moved) = self.session_checkpoints.remove(from_sid) else {
             return false;
         };
@@ -1075,6 +1093,8 @@ mod tests {
             resume_id: None,
             suspended_at_ms: None,
             recovery: None,
+            service_tier: None,
+            agy_orchestrator: None,
         }
     }
 

@@ -1727,6 +1727,8 @@ mod tests {
             resume_id: None,
             suspended_at_ms: None,
             recovery: None,
+            service_tier: None,
+            agy_orchestrator: None,
         }
     }
 

@@ -2697,6 +2697,8 @@ mod tests {
             resume_id: None,
             suspended_at_ms: None,
             recovery: None,
+            service_tier: None,
+            agy_orchestrator: None,
         };
 
         // 1. Relative path + #L2-L3 fragment works.

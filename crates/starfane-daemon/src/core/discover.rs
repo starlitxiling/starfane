@@ -48,10 +48,12 @@ struct TailCacheEntry {
 }
 
 #[derive(Debug, Clone)]
-struct SpawnedPaneMeta {
-    spawned_at_ms: u64,
-    model: Option<String>,
-    effort: Option<String>,
+pub(crate) struct SpawnedPaneMeta {
+    pub(crate) spawned_at_ms: u64,
+    pub(crate) model: Option<String>,
+    pub(crate) effort: Option<String>,
+    pub(crate) service_tier: Option<String>,
+    pub(crate) agy_orchestrator: Option<AgyOrchestratorConfig>,
 }
 
 /// Off-state cache eliminating redundant `ps -eo` and `tmux capture-pane` subprocesses during
@@ -70,7 +72,7 @@ pub(crate) struct DiscoveryScanCache {
     authoritative_panes: HashSet<PaneId>,
     /// Last matched Codex status-bar title per live pane (detects `/resume` switches & `/new` clears).
     codex_title_bindings: HashMap<PaneId, String>,
-    spawned_panes: HashMap<PaneId, SpawnedPaneMeta>,
+    pub(crate) spawned_panes: HashMap<PaneId, SpawnedPaneMeta>,
     /// Last broadcast transcript watermark per local session (for O(delta) `DaemonEvent::Output`).
     last_output_watermarks: HashMap<SessionId, TranscriptWatermark>,
     /// Last broadcast live-tail hash per local session (for `DaemonEvent::Output` live tail pushes).
@@ -594,6 +596,8 @@ pub(crate) fn reconcile_discovered_panes_with_restarts(
                     resume_id: dp.codex_resume_id.clone(),
                     suspended_at_ms: Some(now_ms),
                     recovery: None,
+                    service_tier: None,
+                    agy_orchestrator: None,
                 };
                 st.sessions.insert(target_sid.clone(), rec.clone());
                 changed = true;
@@ -769,6 +773,8 @@ pub(crate) fn reconcile_discovered_panes_with_restarts(
         }
 
         // Upsert synthetic discovered-only record for this legacy tmux pane.
+        let had_model_pin = st.model_switch_pins.contains_key(&leg_id);
+        let mut clear_model_pin = false;
         match st.sessions.get_mut(&leg_id) {
             Some(rec) => {
                 let mut rec_changed = false;
@@ -783,12 +789,15 @@ pub(crate) fn reconcile_discovered_panes_with_restarts(
                     rec.custom_agent = dp.custom_agent.clone();
                     rec.model = dp.model.clone();
                     rec.effort = None;
+                    rec.service_tier = None;
+                    rec.agy_orchestrator = None;
                     rec.transcript_path = None;
                     rec.resume_id = dp.codex_resume_id.clone();
                     rec.metrics = None;
                     rec.last_message = None;
                     rec.last_error = None;
                     rec.state_since_ms = now_ms;
+                    clear_model_pin = true;
                     rec_changed = true;
                 }
                 if rec.resume_id.is_none() && dp.codex_resume_id.is_some() {
@@ -816,7 +825,8 @@ pub(crate) fn reconcile_discovered_panes_with_restarts(
                         rec.model = dp.model.clone();
                         rec_changed = true;
                     }
-                } else if dp.model.is_some()
+                } else if !had_model_pin
+                    && dp.model.is_some()
                     && (rec.model.is_none()
                         || (rec.transcript_path.is_none() && rec.model != dp.model))
                 {
@@ -831,7 +841,8 @@ pub(crate) fn reconcile_discovered_panes_with_restarts(
                         .then(|| rec.model.as_deref().and_then(extract_agy_effort_from_model))
                         .flatten()
                 });
-                if dp_eff.is_some()
+                if !had_model_pin
+                    && dp_eff.is_some()
                     && (rec.effort.is_none()
                         || (rec.transcript_path.is_none() && rec.effort != dp_eff))
                 {
@@ -892,11 +903,16 @@ pub(crate) fn reconcile_discovered_panes_with_restarts(
                     resume_id: None,
                     suspended_at_ms: None,
                     recovery: None,
+                    service_tier: None,
+                    agy_orchestrator: None,
                 };
                 st.sessions.insert(leg_id.clone(), rec.clone());
                 changed = true;
                 updated.push(rec);
             }
+        }
+        if clear_model_pin {
+            st.model_switch_pins.remove(&leg_id);
         }
 
         active_legacy.push((leg_id.clone(), dp.pane_id.clone()));
@@ -1391,6 +1407,7 @@ struct ComputedRootMetrics {
     output_delta: Option<TranscriptOutputDelta>,
     live_tail: Option<String>,
     has_transcript: bool,
+    transcript_len: Option<u64>,
 }
 
 #[derive(Debug)]
@@ -1404,12 +1421,15 @@ struct PendingOutputPush {
     dirty: bool,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn apply_computed_root_metrics(
     rec: &mut SessionRecord,
     item: ComputedRootMetrics,
     authoritative_panes: &HashSet<PaneId>,
     pane_birth_by_pane: &HashMap<PaneId, u64>,
     home_dir: Option<&Path>,
+    pin_opt: &mut Option<super::state::ModelSwitchPin>,
+    poll_now: u64,
     metrics_updated: &mut Vec<SessionRecord>,
     output_pushes: &mut Vec<PendingOutputPush>,
 ) {
@@ -1436,34 +1456,72 @@ fn apply_computed_root_metrics(
     };
     if !skip_pre_birth_telemetry {
         let mut changed_rec = false;
-        let valid_tr = item
-            .tr_model
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| {
-                !s.is_empty()
-                    && *s != "<synthetic>"
-                    && !(item.agent == AgentKind::Agy && *s == "gemini-flash-worker-agy")
-            })
-            .map(str::to_string);
-        let valid_st = item
-            .st_model
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string);
+        let mut skip_tr_model = false;
+        let mut skip_st_model = false;
+        let mut recently_pinned = false;
+        if let Some(pin) = pin_opt.as_mut() {
+            recently_pinned = poll_now.saturating_sub(pin.switched_at_ms) < 8_000;
+            if pin.inplace_slash {
+                if let Some(base_len) = pin.baseline_transcript_len {
+                    if item.transcript_len.is_none_or(|len| len <= base_len) {
+                        skip_tr_model = true;
+                    } else {
+                        pin.baseline_transcript_len = None;
+                    }
+                }
+            }
+            if poll_now.saturating_sub(pin.switched_at_ms) < 5_000 {
+                if let Some(ref st_m) = item.st_model {
+                    if pin.prev_model.as_deref() == Some(st_m.trim()) {
+                        skip_st_model = true;
+                    }
+                }
+            }
+        }
+        let valid_tr = if skip_tr_model {
+            None
+        } else {
+            item.tr_model
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| {
+                    !s.is_empty()
+                        && *s != "<synthetic>"
+                        && !(item.agent == AgentKind::Agy && *s == "gemini-flash-worker-agy")
+                })
+                .map(str::to_string)
+        };
+        let valid_st = if skip_st_model {
+            None
+        } else {
+            item.st_model
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        };
         let next_model = if matches!(item.agent, AgentKind::Agy | AgentKind::Codex) {
             valid_st.clone().or(valid_tr.clone())
         } else {
             valid_tr.clone().or(valid_st.clone())
         };
-        let preserve_orchestrator = matches!(item.agent, AgentKind::Agy)
+        let cur_is_orchestrator = matches!(item.agent, AgentKind::Agy)
             && !rec.is_subagent
-            && valid_st.is_none()
             && rec
                 .model
                 .as_deref()
-                .is_some_and(|m| m.to_ascii_lowercase().starts_with("orchestrator"));
+                .is_some_and(starfane_adapters::is_fixed_effort_agy_model);
+        let valid_st_is_orchestrator_display = valid_st.as_deref().is_some_and(|m| {
+            let low = m.to_ascii_lowercase();
+            low == "orchestrator"
+                || low.starts_with("orchestrator ·")
+                || low.starts_with("orchestrator (")
+        });
+        let preserve_orchestrator = cur_is_orchestrator
+            && (valid_st.is_none()
+                || valid_st_is_orchestrator_display
+                || rec.state == SessionState::Working
+                || (rec.agy_orchestrator.is_some() && recently_pinned));
         if !preserve_orchestrator {
             if let Some(m) = next_model {
                 if !(matches!(item.agent, AgentKind::Agy)
@@ -1471,6 +1529,9 @@ fn apply_computed_root_metrics(
                     && m == "gemini-flash-worker-agy")
                     && rec.model.as_deref() != Some(m.as_str())
                 {
+                    if !starfane_adapters::is_fixed_effort_agy_model(&m) {
+                        rec.agy_orchestrator = None;
+                    }
                     rec.model = Some(m);
                     changed_rec = true;
                 }
@@ -1483,7 +1544,7 @@ fn apply_computed_root_metrics(
             && item.st_effort.is_some()
         {
             item.st_effort
-        } else if item.agent == AgentKind::Codex && item.tr_effort.is_some() {
+        } else if item.agent == AgentKind::Codex && !skip_tr_model && item.tr_effort.is_some() {
             item.tr_effort
         } else if item.agent == AgentKind::Agy {
             rec.model
@@ -1499,7 +1560,11 @@ fn apply_computed_root_metrics(
                 item.agent,
                 rec.model.as_deref(),
                 None,
-                item.tr_effort.as_deref(),
+                if skip_tr_model {
+                    None
+                } else {
+                    item.tr_effort.as_deref()
+                },
                 home_dir,
             )
         };
@@ -2798,6 +2863,14 @@ impl Core {
                         });
                     rec.model = fallback_model;
                     rec.effort = fallback_effort;
+                    if let Some(sm) = spawned_meta_by_pane.get(&pane) {
+                        if rec.service_tier.is_none() && sm.service_tier.is_some() {
+                            rec.service_tier = sm.service_tier.clone();
+                        }
+                        if rec.agy_orchestrator.is_none() && sm.agy_orchestrator.is_some() {
+                            rec.agy_orchestrator = sm.agy_orchestrator.clone();
+                        }
+                    }
                     metrics_updated.push(rec.clone());
                 }
             }
@@ -3023,6 +3096,10 @@ impl Core {
             let mut computed = Vec::with_capacity(live_roots.len());
             for item in live_roots {
                 let has_transcript = item.tp.is_some();
+                let transcript_len = item
+                    .tp
+                    .as_deref()
+                    .and_then(|p| std::fs::metadata(p).ok().map(|m| m.len()));
                 let (mut tr_metrics, tr_model, tr_effort, output_delta) = match item.tp.as_deref() {
                     Some(p) => sync_transcript_and_output_delta_with_label(
                         &core_tel,
@@ -3087,6 +3164,7 @@ impl Core {
                     output_delta,
                     live_tail,
                     has_transcript,
+                    transcript_len,
                 });
             }
 
@@ -3274,6 +3352,8 @@ impl Core {
                                     resume_id: None,
                                     suspended_at_ms: None,
                                     recovery: None,
+                                    service_tier: None,
+                                    agy_orchestrator: None,
                                 };
                                 st.sessions.insert(ksid.clone(), rec.clone());
                                 metrics_updated.push(rec);
@@ -3324,16 +3404,28 @@ impl Core {
             }
 
             for item in computed_metrics {
-                if let Some(rec) = st.sessions.get_mut(&item.sid) {
+                let sid = item.sid.clone();
+                let mut pin_opt = st.model_switch_pins.get(&sid).cloned();
+                if let Some(rec) = st.sessions.get_mut(&sid) {
                     apply_computed_root_metrics(
                         rec,
                         item,
                         &authoritative_panes,
                         &pane_birth_by_pane,
                         home_dir.as_deref(),
+                        &mut pin_opt,
+                        poll_now,
                         &mut metrics_updated,
                         &mut output_pushes,
                     );
+                }
+                match pin_opt {
+                    Some(pin) => {
+                        st.model_switch_pins.insert(sid, pin);
+                    }
+                    None => {
+                        st.model_switch_pins.remove(&sid);
+                    }
                 }
             }
 
@@ -3598,6 +3690,8 @@ impl Core {
                             resume_id: Some(meta.session_id.clone()),
                             suspended_at_ms: None,
                             recovery: None,
+                            service_tier: None,
+                            agy_orchestrator: None,
                         }
                     });
                     let mut changed = false;
@@ -3663,6 +3757,9 @@ impl Core {
         let core = self.clone();
         let home_for_db = home_dir.clone();
         let sid_owned = sid.clone();
+        let transcript_len = path
+            .as_deref()
+            .and_then(|p| std::fs::metadata(p).ok().map(|m| m.len()));
         let (tr, tr_model, tr_effort, output_delta) = tokio::task::spawn_blocking(move || {
             let (mut tr, tr_model, tr_effort, output_delta) = match path.as_deref() {
                 Some(p) => sync_transcript_and_output_delta(&core, &sid_owned, agent, p, now_ms),
@@ -3694,15 +3791,31 @@ impl Core {
 
         let (updated, final_metrics) = {
             let mut st = lock(&self.inner.state);
+            let mut pin_opt = st.model_switch_pins.get(sid).cloned();
+            let mut skip_tr = false;
+            if let Some(pin) = pin_opt.as_mut() {
+                if pin.inplace_slash {
+                    if let Some(base_len) = pin.baseline_transcript_len {
+                        if transcript_len.is_none_or(|len| len <= base_len) {
+                            skip_tr = true;
+                        } else {
+                            pin.baseline_transcript_len = None;
+                        }
+                    }
+                }
+            }
+            if let Some(pin) = pin_opt {
+                st.model_switch_pins.insert(sid.clone(), pin);
+            }
             let Some(rec) = st.sessions.get_mut(sid) else {
                 return;
             };
             let mut changed = false;
-            if rec.model.is_none() && tr_model.is_some() {
+            if !skip_tr && rec.model.is_none() && tr_model.is_some() {
                 rec.model = tr_model;
                 changed = true;
             }
-            let next_effort = if agent == AgentKind::Codex && tr_effort.is_some() {
+            let next_effort = if agent == AgentKind::Codex && !skip_tr && tr_effort.is_some() {
                 tr_effort
             } else if agent == AgentKind::Agy {
                 rec.model
@@ -3716,7 +3829,7 @@ impl Core {
                     agent,
                     rec.model.as_deref(),
                     None,
-                    tr_effort.as_deref(),
+                    if skip_tr { None } else { tr_effort.as_deref() },
                     home_dir.as_deref(),
                 )
             };
@@ -3935,6 +4048,7 @@ impl Core {
             effort,
             service_tier,
             None,
+            None,
             prompt,
             name,
             false,
@@ -3965,6 +4079,7 @@ impl Core {
             tmux_session,
             model,
             effort,
+            None,
             None,
             None,
             prompt,
@@ -3999,6 +4114,7 @@ impl Core {
             model,
             effort,
             service_tier,
+            None,
             None,
             prompt,
             name,
@@ -4061,6 +4177,7 @@ impl Core {
         model: Option<String>,
         effort: Option<Effort>,
         service_tier: Option<String>,
+        agy_orchestrator: Option<AgyOrchestratorConfig>,
         permission_mode: Option<String>,
         prompt: Option<String>,
         name: Option<String>,
@@ -4131,6 +4248,7 @@ impl Core {
                 model,
                 effort,
                 service_tier,
+                agy_orchestrator,
                 permission_mode,
                 prompt,
                 known_host_projects,
@@ -4250,6 +4368,27 @@ impl Core {
                     m.to_string()
                 }
             });
+        let effective_orch = (agent == AgentKind::Agy
+            && effective_model
+                .as_deref()
+                .is_some_and(starfane_adapters::is_fixed_effort_agy_model))
+        .then_some(agy_orchestrator)
+        .flatten();
+        starfane_adapters::push_agy_orchestrator_settings_arg(
+            agent,
+            effective_model.as_deref(),
+            effective_orch.as_ref(),
+            &mut extra,
+        )
+        .map_err(|e| ApiError::bad_request(format!("spawn settings: {e}")))?;
+        let effective_tier = (agent == AgentKind::Codex)
+            .then(|| {
+                service_tier
+                    .as_deref()
+                    .and_then(starfane_adapters::normalize_codex_service_tier)
+                    .map(str::to_string)
+            })
+            .flatten();
 
         let argv = if let Some(p) = prompt_clean {
             starfane_adapters::build_l4_spawn_cmd(&starfane_adapters::SpawnRequest {
@@ -4317,13 +4456,21 @@ impl Core {
         };
         let sid = legacy_session_id(&pane);
         let now = id::now_ms();
-        let initial_effort = infer_session_effort(
-            agent,
-            effective_model.as_deref(),
-            effort.map(|e| e.as_str()),
-            None,
-            home_env.as_deref(),
-        );
+        let initial_effort = if agent == AgentKind::Agy
+            && effective_model
+                .as_deref()
+                .is_some_and(starfane_adapters::is_fixed_effort_agy_model)
+        {
+            Some("fixed".to_string())
+        } else {
+            infer_session_effort(
+                agent,
+                effective_model.as_deref(),
+                effort.map(|e| e.as_str()),
+                None,
+                home_env.as_deref(),
+            )
+        };
         {
             let mut dc = lock(&self.inner.discovery_cache);
             dc.pane_first_seen_ms.insert(pane.clone(), spawn_ms);
@@ -4334,6 +4481,8 @@ impl Core {
                     spawned_at_ms: spawn_ms,
                     model: effective_model.clone(),
                     effort: initial_effort.clone(),
+                    service_tier: effective_tier.clone(),
+                    agy_orchestrator: effective_orch.clone(),
                 },
             );
             dc.last_output_watermarks
@@ -4377,6 +4526,8 @@ impl Core {
             resume_id: None,
             suspended_at_ms: None,
             recovery: None,
+            service_tier: effective_tier.clone(),
+            agy_orchestrator: effective_orch.clone(),
         };
         let resp_model = rec.model.clone();
         let resp_effort = rec.effort.clone();
@@ -4404,15 +4555,16 @@ impl Core {
             "cwd": resp_cwd,
             "auto_spawned": auto_spawned,
         });
-        if let Some(norm_tier) = service_tier
-            .as_deref()
-            .and_then(starfane_adapters::normalize_codex_service_tier)
-        {
+        if let Some(norm_tier) = effective_tier {
             if let Some(obj) = out.as_object_mut() {
-                obj.insert(
-                    "service_tier".into(),
-                    serde_json::Value::String(norm_tier.to_string()),
-                );
+                obj.insert("service_tier".into(), serde_json::Value::String(norm_tier));
+            }
+        }
+        if let Some(orch) = effective_orch {
+            if let Some(obj) = out.as_object_mut() {
+                if let Ok(v) = serde_json::to_value(orch) {
+                    obj.insert("agy_orchestrator".into(), v);
+                }
             }
         }
         Ok(out)
@@ -4570,6 +4722,8 @@ impl Core {
                     spawned_at_ms: spawn_ms,
                     model: effective_model.clone(),
                     effort: initial_effort.clone(),
+                    service_tier: None,
+                    agy_orchestrator: None,
                 },
             );
             dc.last_output_watermarks
@@ -4613,6 +4767,8 @@ impl Core {
             resume_id: None,
             suspended_at_ms: None,
             recovery: None,
+            service_tier: None,
+            agy_orchestrator: None,
         };
         let resp_model = rec.model.clone();
         let resp_effort = rec.effort.clone();
@@ -4896,13 +5052,16 @@ impl Core {
         Effort::parse(raw?)
     }
 
-    fn build_fresh_relaunch_argv(
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn build_fresh_relaunch_argv(
         agent: AgentKind,
         bin: Option<PathBuf>,
         cwd: Option<&str>,
         model: Option<&str>,
         effort: Option<&str>,
         bypass_permissions: bool,
+        service_tier: Option<&str>,
+        agy_orchestrator: Option<&AgyOrchestratorConfig>,
     ) -> Result<Vec<String>, ApiError> {
         if agent.is_shell() {
             return Err(ApiError::bad_request(
@@ -4941,6 +5100,12 @@ impl Core {
                     argv.push("-c".into());
                     argv.push(format!("model_reasoning_effort=\"{mapped}\""));
                 }
+                if let Some(tier) =
+                    service_tier.and_then(starfane_adapters::normalize_codex_service_tier)
+                {
+                    argv.push("-c".into());
+                    argv.push(format!("service_tier=\"{tier}\""));
+                }
                 if let Some(dir) = cwd.map(str::trim).filter(|s| !s.is_empty()) {
                     argv.push("-C".into());
                     argv.push(dir.to_string());
@@ -4960,6 +5125,15 @@ impl Core {
                     if !fixed {
                         argv.push("--effort".into());
                         argv.push(e.for_agent(AgentKind::Agy).to_string());
+                    }
+                }
+                if fixed {
+                    if let (Some(m), Some(orch)) = (raw_model, agy_orchestrator) {
+                        argv.push("--settings".into());
+                        argv.push(
+                            starfane_adapters::build_agy_orchestrator_settings_json(m, orch)
+                                .map_err(|e| ApiError::bad_request(e.to_string()))?,
+                        );
                     }
                 }
                 if bypass_permissions {
@@ -5220,6 +5394,8 @@ impl Core {
                             model: rec_snapshot.model.clone(),
                             effort: rec_snapshot.effort.clone(),
                             bypass_permissions: bypass_perms,
+                            service_tier: rec_snapshot.service_tier.clone(),
+                            agy_orchestrator: rec_snapshot.agy_orchestrator.clone(),
                         })
                         .map_err(|e| ApiError::bad_request(e.to_string()))?;
                     (argv, rid.clone(), Some(rid), "resume")
@@ -5232,6 +5408,8 @@ impl Core {
                         rec_snapshot.model.as_deref(),
                         rec_snapshot.effort.as_deref(),
                         bypass_perms,
+                        rec_snapshot.service_tier.as_deref(),
+                        rec_snapshot.agy_orchestrator.as_ref(),
                     )?;
                     (argv, "fresh-session".to_string(), None, "fresh")
                 }
@@ -5662,6 +5840,8 @@ impl Core {
                     model: rec_snapshot.model.clone(),
                     effort: rec_snapshot.effort.clone(),
                     bypass_permissions: bypass_perms,
+                    service_tier: rec_snapshot.service_tier.clone(),
+                    agy_orchestrator: rec_snapshot.agy_orchestrator.clone(),
                 })
                 .map_err(|e| ApiError::bad_request(e.to_string()))?
             }
@@ -5672,6 +5852,8 @@ impl Core {
                 rec_snapshot.model.as_deref(),
                 rec_snapshot.effort.as_deref(),
                 bypass_perms,
+                rec_snapshot.service_tier.as_deref(),
+                rec_snapshot.agy_orchestrator.as_ref(),
             )?,
         };
 
@@ -5794,6 +5976,8 @@ impl Core {
                     spawned_at_ms: now_ms,
                     model: updated_rec.model.clone(),
                     effort: updated_rec.effort.clone(),
+                    service_tier: updated_rec.service_tier.clone(),
+                    agy_orchestrator: updated_rec.agy_orchestrator.clone(),
                 },
             );
         }
@@ -5989,7 +6173,7 @@ fn build_bare_interactive_cmd(
     argv
 }
 
-fn resolve_starfane_self_exe() -> String {
+pub(crate) fn resolve_starfane_self_exe() -> String {
     if let Ok(exe) = std::env::current_exe() {
         if exe
             .file_name()
@@ -6431,6 +6615,8 @@ mod tests {
                 resume_id: None,
                 suspended_at_ms: None,
                 recovery: None,
+                service_tier: None,
+                agy_orchestrator: None,
             },
         );
 
@@ -6491,6 +6677,8 @@ mod tests {
             resume_id: None,
             suspended_at_ms: None,
             recovery: None,
+            service_tier: None,
+            agy_orchestrator: None,
         };
 
         let mut s_codex = mk_rec(
@@ -6637,6 +6825,8 @@ mod tests {
                 resume_id: None,
                 suspended_at_ms: None,
                 recovery: None,
+                service_tier: None,
+                agy_orchestrator: None,
             },
         );
 
@@ -6949,6 +7139,8 @@ mod tests {
                 resume_id: None,
                 suspended_at_ms: None,
                 recovery: None,
+                service_tier: None,
+                agy_orchestrator: None,
             },
         );
         st.feishu_session_threads
@@ -6989,6 +7181,8 @@ mod tests {
                 resume_id: None,
                 suspended_at_ms: None,
                 recovery: None,
+                service_tier: None,
+                agy_orchestrator: None,
             },
         );
 
@@ -7151,6 +7345,8 @@ mod tests {
                 resume_id: None,
                 suspended_at_ms: None,
                 recovery: None,
+                service_tier: None,
+                agy_orchestrator: None,
             },
         );
         // Also seed a remote peer session with `pane: None` and `tmux_label: Some(...)`.
@@ -7191,6 +7387,8 @@ mod tests {
                 resume_id: None,
                 suspended_at_ms: None,
                 recovery: None,
+                service_tier: None,
+                agy_orchestrator: None,
             },
         );
 
@@ -7424,6 +7622,8 @@ esc to cancel                 auto · Gemini 4 Neon · xhigh
                 resume_id: None,
                 suspended_at_ms: None,
                 recovery: None,
+                service_tier: None,
+                agy_orchestrator: None,
             },
         );
 
@@ -7700,6 +7900,8 @@ esc to cancel                 auto · Gemini 4 Neon · xhigh
                 resume_id: None,
                 suspended_at_ms: None,
                 recovery: None,
+                service_tier: None,
+                agy_orchestrator: None,
             },
         );
 
@@ -7794,6 +7996,8 @@ esc to cancel                 auto · Gemini 4 Neon · xhigh
             resume_id: None,
             suspended_at_ms: None,
             recovery: None,
+            service_tier: None,
+            agy_orchestrator: None,
         };
 
         let mut pane_birth = HashMap::new();
@@ -7837,10 +8041,13 @@ esc to cancel                 auto · Gemini 4 Neon · xhigh
                 }),
                 live_tail: Some("fresh terminal prompt".into()),
                 has_transcript: false,
+                transcript_len: None,
             },
             &auth,
             &pane_birth,
             None,
+            &mut None,
+            10_000,
             &mut metrics_updated,
             &mut output_pushes,
         );
@@ -7882,10 +8089,13 @@ esc to cancel                 auto · Gemini 4 Neon · xhigh
                 output_delta: None,
                 live_tail: None,
                 has_transcript: true,
+                transcript_len: None,
             },
             &agy_auth,
             &HashMap::new(),
             None,
+            &mut None,
+            10_000,
             &mut metrics_updated,
             &mut output_pushes,
         );
@@ -7987,6 +8197,8 @@ esc to cancel                 auto · Gemini 4 Neon · xhigh
                 resume_id: Some("uuid-88".into()),
                 suspended_at_ms: Some(10_000),
                 recovery: None,
+                service_tier: None,
+                agy_orchestrator: None,
             },
         );
 
@@ -8089,6 +8301,8 @@ esc to cancel                 auto · Gemini 4 Neon · xhigh
                 resume_id: None,
                 suspended_at_ms: None,
                 recovery: None,
+                service_tier: None,
+                agy_orchestrator: None,
             },
         );
         let err = core.suspend_session(&sid, false).await.unwrap_err();
@@ -8136,6 +8350,8 @@ esc to cancel                 auto · Gemini 4 Neon · xhigh
                 resume_id: None,
                 suspended_at_ms: None,
                 recovery: None,
+                service_tier: None,
+                agy_orchestrator: None,
             },
         );
         let shell_err = core.suspend_session(&shell_sid, false).await.unwrap_err();
@@ -8148,6 +8364,8 @@ esc to cancel                 auto · Gemini 4 Neon · xhigh
             Some("gpt-6.2-sol"),
             Some("high"),
             true,
+            None,
+            None,
         )
         .unwrap();
         assert_eq!(
@@ -8170,6 +8388,8 @@ esc to cancel                 auto · Gemini 4 Neon · xhigh
             Some("gemini-pro-orchestrator-neon"),
             Some("fixed"),
             false,
+            None,
+            None,
         )
         .unwrap();
         assert_eq!(
@@ -8221,6 +8441,8 @@ esc to cancel                 auto · Gemini 4 Neon · xhigh
                 resume_id: None,
                 suspended_at_ms: None,
                 recovery: None,
+                service_tier: None,
+                agy_orchestrator: None,
             },
         );
 
@@ -8319,6 +8541,8 @@ esc to cancel
             resume_id: None,
             suspended_at_ms: None,
             recovery: None,
+            service_tier: None,
+            agy_orchestrator: None,
         }
     }
 
@@ -8591,6 +8815,8 @@ esc to cancel                         auto · Gemini 4 Neon · high
             resume_id: resume_id.map(str::to_string),
             suspended_at_ms: None,
             recovery: None,
+            service_tier: None,
+            agy_orchestrator: None,
         }
     }
 
@@ -9549,6 +9775,8 @@ esc to cancel                         auto · Gemini 4 Neon · high
             last_message: None,
             last_error: None,
             recovery: None,
+            service_tier: None,
+            agy_orchestrator: None,
             unread_inbox: 0,
             transcript_path: None,
             resume_id: Some("8a38e832-5c6f-40b9-9385-71bd09289c3d".into()),
@@ -9584,5 +9812,159 @@ esc to cancel                                        auto · Gemini 4 Neon · hi
         assert_eq!(updated.state, SessionState::Idle);
         assert_eq!(updated.state_since_ms, 3_000);
         assert_eq!(st.sessions[&sid].state, SessionState::Idle);
+    }
+
+    #[test]
+    fn preserve_orchestrator_and_model_switch_pin_protect_switched_state() {
+        let sid = SessionId::new("hook-agy-orch");
+        let pane = PaneId::new("%88");
+        let orch_cfg = AgyOrchestratorConfig {
+            planner_model: "gemini-4-neon".into(),
+            planner_effort: Some("xhigh".into()),
+            planner_label: Some("Gemini 4 Neon (XHigh)".into()),
+            executor_model: "gemini-4-hydrogen".into(),
+            executor_effort: Some("high".into()),
+            executor_label: Some("Gemini 4 Hydrogen (High)".into()),
+        };
+        let mut rec = SessionRecord {
+            session_id: sid.clone(),
+            agent: AgentKind::Agy,
+            custom_agent: None,
+            pane: Some(pane.clone()),
+            pane_resolution: PaneResolution::Env,
+            cwd: Some("/tmp".into()),
+            git_root: None,
+            model: Some("gemini-pro-orchestrator-neon".into()),
+            effort: Some("fixed".into()),
+            state: SessionState::Idle,
+            state_since_ms: 1_000,
+            last_event_id: None,
+            last_event_ms: 1_000,
+            last_message: None,
+            last_error: None,
+            parent_session_id: None,
+            is_subagent: false,
+            subagent_count: 0,
+            active_subagents: 0,
+            stage: None,
+            unread_inbox: 0,
+            confidence: Confidence::Exact,
+            tmux_target: Some("dev:1.0".into()),
+            tmux_label: Some("dev-win".into()),
+            discovered_only: false,
+            transcript_path: None,
+            metrics: None,
+            host_id: None,
+            host_display_name: None,
+            mux_kind: Some("tmux".into()),
+            resume_id: Some("conv-88".into()),
+            suspended_at_ms: None,
+            recovery: None,
+            service_tier: None,
+            agy_orchestrator: Some(orch_cfg.clone()),
+        };
+
+        let mut pin = Some(super::super::state::ModelSwitchPin {
+            switched_at_ms: 5_000,
+            prev_model: Some("gemini-4-carbon-high".into()),
+            prev_effort: Some("high".into()),
+            baseline_transcript_len: None,
+            inplace_slash: false,
+        });
+        let mut updated = Vec::new();
+        let mut pushes = Vec::new();
+
+        // Status bar reporting `"Orchestrator · gemini-4-neon"` MUST NOT downgrade canonical model ID or clear `agy_orchestrator`.
+        apply_computed_root_metrics(
+            &mut rec,
+            ComputedRootMetrics {
+                sid: sid.clone(),
+                agent: AgentKind::Agy,
+                tr_model: Some("gemini-4-neon-xhigh".into()),
+                tr_effort: Some("xhigh".into()),
+                st_model: Some("Orchestrator · gemini-4-neon".into()),
+                st_effort: Some("xhigh".into()),
+                combined: None,
+                output_delta: None,
+                live_tail: None,
+                has_transcript: true,
+                transcript_len: Some(1024),
+            },
+            &HashSet::new(),
+            &HashMap::new(),
+            None,
+            &mut pin,
+            7_000,
+            &mut updated,
+            &mut pushes,
+        );
+        assert_eq!(rec.model.as_deref(), Some("gemini-pro-orchestrator-neon"));
+        assert_eq!(rec.effort.as_deref(), Some("fixed"));
+        assert_eq!(rec.agy_orchestrator, Some(orch_cfg));
+
+        // After 8s settle while Idle, an explicit status-bar change to non-orchestrator updates cleanly & clears `agy_orchestrator`.
+        apply_computed_root_metrics(
+            &mut rec,
+            ComputedRootMetrics {
+                sid: sid.clone(),
+                agent: AgentKind::Agy,
+                tr_model: None,
+                tr_effort: None,
+                st_model: Some("gemini-4-argon-medium".into()),
+                st_effort: Some("medium".into()),
+                combined: None,
+                output_delta: None,
+                live_tail: None,
+                has_transcript: false,
+                transcript_len: None,
+            },
+            &HashSet::new(),
+            &HashMap::new(),
+            None,
+            &mut pin,
+            20_000,
+            &mut updated,
+            &mut pushes,
+        );
+        assert_eq!(rec.model.as_deref(), Some("gemini-4-argon-medium"));
+        assert_eq!(rec.effort.as_deref(), Some("medium"));
+        assert_eq!(rec.agy_orchestrator, None);
+
+        // In-place slash pin ignores stale transcript model until transcript length advances.
+        rec.agent = AgentKind::Claude;
+        rec.model = Some("sonnet".into());
+        rec.effort = Some("low".into());
+        let mut slash_pin = Some(super::super::state::ModelSwitchPin {
+            switched_at_ms: 30_000,
+            prev_model: Some("opus".into()),
+            prev_effort: Some("high".into()),
+            baseline_transcript_len: Some(500),
+            inplace_slash: true,
+        });
+        apply_computed_root_metrics(
+            &mut rec,
+            ComputedRootMetrics {
+                sid,
+                agent: AgentKind::Claude,
+                tr_model: Some("opus".into()),
+                tr_effort: Some("high".into()),
+                st_model: None,
+                st_effort: None,
+                combined: None,
+                output_delta: None,
+                live_tail: None,
+                has_transcript: true,
+                transcript_len: Some(500),
+            },
+            &HashSet::new(),
+            &HashMap::new(),
+            None,
+            &mut slash_pin,
+            31_000,
+            &mut updated,
+            &mut pushes,
+        );
+        assert_eq!(rec.model.as_deref(), Some("sonnet"));
+        assert_eq!(rec.effort.as_deref(), Some("low"));
     }
 }

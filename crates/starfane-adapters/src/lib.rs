@@ -27,9 +27,11 @@ pub use install::{
 };
 pub use normalize::{normalize_hook, normalize_request};
 pub use spawn::{
-    build_l4_spawn_cmd, build_resume_cmd, build_tmux_suspend_waiter_script,
-    default_bypass_permission_flag, ensure_bypass_permission_arg, is_fixed_effort_agy_model,
-    normalize_codex_service_tier, normalize_dsh_permission_mode, push_codex_service_tier_arg,
+    agy_orchestrator_display_label, build_agy_orchestrator_settings_json, build_l4_spawn_cmd,
+    build_resume_cmd, build_tmux_suspend_waiter_script, default_bypass_permission_flag,
+    ensure_bypass_permission_arg, format_agy_effort_display, format_agy_model_display_label,
+    is_fixed_effort_agy_model, normalize_agy_model_id_for_cli, normalize_codex_service_tier,
+    normalize_dsh_permission_mode, push_agy_orchestrator_settings_arg, push_codex_service_tier_arg,
     push_dsh_permission_mode_arg, resolve_agy_model_id, shell_single_quote, ResumeRequest,
     SpawnRequest, DEFAULT_DSH_PERMISSION_MODE,
 };

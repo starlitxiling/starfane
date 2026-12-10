@@ -450,6 +450,7 @@ pub struct RemoteSpawnReq {
     pub model: Option<String>,
     pub effort: Option<Effort>,
     pub service_tier: Option<String>,
+    pub agy_orchestrator: Option<starfane_proto::AgyOrchestratorConfig>,
     pub permission_mode: Option<String>,
     pub prompt: Option<String>,
     pub known_host_projects: Vec<String>,
@@ -923,6 +924,19 @@ pub trait NodeProvider: Send + Sync {
         })
     }
 
+    fn switch_session_model<'a>(
+        &'a self,
+        remote_session: &'a SessionId,
+        req: &'a crate::core::model_switch::SwitchModelRequest,
+    ) -> BoxFuture<'a, Result<crate::core::model_switch::SwitchModelResponse, ApiError>> {
+        let _ = (remote_session, req);
+        Box::pin(async {
+            Err(ApiError::bad_request(
+                "remote host does not support peer model switching",
+            ))
+        })
+    }
+
     fn send_key<'a>(
         &'a self,
         remote_session: &'a SessionId,
@@ -1217,6 +1231,8 @@ pub(crate) struct SshSpawnedPaneMeta {
     pub(crate) tmux_label: String,
     pub(crate) model: Option<String>,
     pub(crate) effort: Option<String>,
+    pub(crate) service_tier: Option<String>,
+    pub(crate) agy_orchestrator: Option<starfane_proto::AgyOrchestratorConfig>,
 }
 
 #[derive(Debug, Clone)]
@@ -3378,6 +3394,8 @@ pub(crate) fn reconcile_ssh_discovery_inner(
                         resume_id: None,
                         suspended_at_ms: None,
                         recovery: None,
+                        service_tier: None,
+                        agy_orchestrator: None,
                     });
                 }
             }
@@ -3452,6 +3470,10 @@ pub(crate) fn reconcile_ssh_discovery_inner(
             resume_id: dp.codex_resume_id.clone(),
             suspended_at_ms: dp.suspended_waiter.then_some(now_hub_ms),
             recovery: None,
+            service_tier: spawned_meta.as_ref().and_then(|m| m.service_tier.clone()),
+            agy_orchestrator: spawned_meta
+                .as_ref()
+                .and_then(|m| m.agy_orchestrator.clone()),
         });
     }
 
@@ -3512,6 +3534,8 @@ pub(crate) fn reconcile_ssh_discovery_inner(
             resume_id: None,
             suspended_at_ms: None,
             recovery: None,
+            service_tier: meta.service_tier.clone(),
+            agy_orchestrator: meta.agy_orchestrator.clone(),
         });
     }
 
@@ -7512,6 +7536,8 @@ pub fn parse_ssh_compound_output(
             resume_id: None,
             suspended_at_ms: None,
             recovery: None,
+            service_tier: None,
+            agy_orchestrator: None,
         });
     }
     Ok(sessions)
@@ -8416,6 +8442,19 @@ impl NodeProvider for SshMuxNodeProvider {
                         m.to_string()
                     }
                 });
+            let effective_orch = (req.agent == AgentKind::Agy
+                && effective_model
+                    .as_deref()
+                    .is_some_and(starfane_adapters::is_fixed_effort_agy_model))
+            .then(|| req.agy_orchestrator.clone())
+            .flatten();
+            starfane_adapters::push_agy_orchestrator_settings_arg(
+                req.agent,
+                effective_model.as_deref(),
+                effective_orch.as_ref(),
+                &mut extra,
+            )
+            .map_err(|e| ApiError::bad_request(format!("spawn settings: {e}")))?;
             let prompt_clean = req
                 .prompt
                 .as_deref()
@@ -8447,27 +8486,34 @@ impl NodeProvider for SshMuxNodeProvider {
                 )
             };
 
-            let initial_effort = req
-                .effort
-                .map(|e| e.as_str().to_string())
-                .or_else(|| {
-                    (req.agent == AgentKind::Agy)
-                        .then(|| {
-                            effective_model
-                                .as_deref()
-                                .and_then(extract_agy_effort_from_model)
-                        })
-                        .flatten()
-                })
-                .or_else(|| {
-                    (req.agent == AgentKind::Codex)
-                        .then(|| {
-                            pf.agent_cfg
-                                .as_deref()
-                                .and_then(parse_codex_default_effort_toml)
-                        })
-                        .flatten()
-                });
+            let initial_effort = if req.agent == AgentKind::Agy
+                && effective_model
+                    .as_deref()
+                    .is_some_and(starfane_adapters::is_fixed_effort_agy_model)
+            {
+                Some("fixed".to_string())
+            } else {
+                req.effort
+                    .map(|e| e.as_str().to_string())
+                    .or_else(|| {
+                        (req.agent == AgentKind::Agy)
+                            .then(|| {
+                                effective_model
+                                    .as_deref()
+                                    .and_then(extract_agy_effort_from_model)
+                            })
+                            .flatten()
+                    })
+                    .or_else(|| {
+                        (req.agent == AgentKind::Codex)
+                            .then(|| {
+                                pf.agent_cfg
+                                    .as_deref()
+                                    .and_then(parse_codex_default_effort_toml)
+                            })
+                            .flatten()
+                    })
+            };
 
             // RTT 2: Atomic remote tmux spawn (NON-idempotent `exec_bytes`, NEVER auto-retried).
             let spawn_script =
@@ -8537,6 +8583,14 @@ impl NodeProvider for SshMuxNodeProvider {
                 .unwrap_or_else(|p| p.into_inner())
                 .record_success();
 
+            let effective_tier = (req.agent == AgentKind::Codex)
+                .then(|| {
+                    req.service_tier
+                        .as_deref()
+                        .and_then(starfane_adapters::normalize_codex_service_tier)
+                        .map(str::to_string)
+                })
+                .flatten();
             {
                 let mut ds = self.discovery.lock().unwrap_or_else(|p| p.into_inner());
                 if !pf.remote_home.is_empty() {
@@ -8560,6 +8614,8 @@ impl NodeProvider for SshMuxNodeProvider {
                         tmux_label: tmux_label.clone(),
                         model: effective_model.clone(),
                         effort: initial_effort.clone(),
+                        service_tier: effective_tier.clone(),
+                        agy_orchestrator: effective_orch.clone(),
                     },
                 );
             }
@@ -8606,6 +8662,8 @@ impl NodeProvider for SshMuxNodeProvider {
                 resume_id: None,
                 suspended_at_ms: None,
                 recovery: None,
+                service_tier: effective_tier,
+                agy_orchestrator: effective_orch,
             };
             let response = serde_json::json!({
                 "session_id": qualified_sid,
@@ -13244,6 +13302,13 @@ impl NodeProvider for PeerDaemonNodeProvider {
             {
                 body.insert("service_tier".into(), Value::String(st.to_string()));
             }
+            if let Some(ref orch) = req.agy_orchestrator {
+                body.insert(
+                    "agy_orchestrator".into(),
+                    serde_json::to_value(orch)
+                        .map_err(|e| ApiError::internal(format!("encode agy_orchestrator: {e}")))?,
+                );
+            }
             if let Some(pm) = req
                 .permission_mode
                 .as_deref()
@@ -13353,6 +13418,29 @@ impl NodeProvider for PeerDaemonNodeProvider {
                 resume_id: None,
                 suspended_at_ms: None,
                 recovery: None,
+                service_tier: data
+                    .get("service_tier")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+                    .or_else(|| {
+                        (req.agent == AgentKind::Codex)
+                            .then(|| {
+                                req.service_tier
+                                    .as_deref()
+                                    .and_then(starfane_adapters::normalize_codex_service_tier)
+                                    .map(str::to_string)
+                            })
+                            .flatten()
+                    }),
+                agy_orchestrator: data
+                    .get("agy_orchestrator")
+                    .cloned()
+                    .and_then(|v| serde_json::from_value(v).ok())
+                    .or_else(|| {
+                        (req.agent == AgentKind::Agy)
+                            .then(|| req.agy_orchestrator.clone())
+                            .flatten()
+                    }),
             };
             Ok(RemoteSpawnOutcome {
                 session,
@@ -13995,6 +14083,27 @@ impl NodeProvider for PeerDaemonNodeProvider {
                 .and_then(Value::as_str)
                 .map(|s| starfane_tmux::split_host_prefix(s).1.to_string());
             Ok(pane_str.map(PaneId::new).unwrap_or(fallback_pane))
+        })
+    }
+
+    fn switch_session_model<'a>(
+        &'a self,
+        remote_session: &'a SessionId,
+        req: &'a crate::core::model_switch::SwitchModelRequest,
+    ) -> BoxFuture<'a, Result<crate::core::model_switch::SwitchModelResponse, ApiError>> {
+        let encoded_sid = pct_encode(remote_session.as_str());
+        let path = format!("/api/sessions/{encoded_sid}/model");
+        let req_clone = req.clone();
+        Box::pin(async move {
+            let body = serde_json::to_value(&req_clone)
+                .map_err(|e| ApiError::internal(format!("encode switch_model request: {e}")))?;
+            let (_, env) = self
+                .request_json("POST", &path, Some(&body))
+                .await
+                .map_err(|e| e.into_api_error("peer model switch failed"))?;
+            let data = env.get("data").cloned().unwrap_or(env);
+            serde_json::from_value(data)
+                .map_err(|e| ApiError::internal(format!("decode peer model switch response: {e}")))
         })
     }
 
@@ -15019,6 +15128,8 @@ CODEX_ROLLOUT 201 512 1759999995 /home/u/.codex/sessions/2025/10/09/rollout-2025
                 tmux_label: "agent-session-codex-1".into(),
                 model: Some("gpt-6.2-sol".into()),
                 effort: Some("high".into()),
+                service_tier: None,
+                agy_orchestrator: None,
             },
         );
 
@@ -15634,6 +15745,7 @@ gpt-5.4 high · 90% context left · ~/repo
                     model: Some("gpt-6.2-sol".into()),
                     effort: Some(Effort::High),
                     service_tier: None,
+                    agy_orchestrator: None,
                     permission_mode: None,
                     prompt: None,
                     known_host_projects: Vec::new(),
@@ -15654,6 +15766,7 @@ gpt-5.4 high · 90% context left · ~/repo
                     model: None,
                     effort: None,
                     service_tier: None,
+                    agy_orchestrator: None,
                     permission_mode: None,
                     prompt: None,
                     known_host_projects: Vec::new(),
@@ -15923,6 +16036,8 @@ exec /bin/sh -c "$1"
                 tmux_label: "agent-session-claude-1".into(),
                 model: Some("opus".into()),
                 effort: Some("high".into()),
+                service_tier: None,
+                agy_orchestrator: None,
             },
         );
         let p20_shell = pane_row("%20", 8001, "bash", "/home/u/.agent_session");
@@ -16437,6 +16552,8 @@ EOF
                     resume_id: None,
                     suspended_at_ms: None,
                     recovery: None,
+                    service_tier: None,
+                    agy_orchestrator: None,
                 },
             };
             let frames = format!(
@@ -18056,6 +18173,8 @@ exit 1
             resume_id: None,
             suspended_at_ms: None,
             recovery: None,
+            service_tier: None,
+            agy_orchestrator: None,
         };
 
         let files_res = provider

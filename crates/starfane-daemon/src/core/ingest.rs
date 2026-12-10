@@ -513,6 +513,8 @@ fn new_record(
         resume_id: None,
         suspended_at_ms: None,
         recovery: None,
+        service_tier: None,
+        agy_orchestrator: None,
     }
 }
 
@@ -607,7 +609,7 @@ fn touch(rec: &mut SessionRecord, ev: &NormalizedEvent, next: SessionState) {
             && rec
                 .model
                 .as_deref()
-                .is_some_and(|cur| cur.to_ascii_lowercase().starts_with("orchestrator"));
+                .is_some_and(starfane_adapters::is_fixed_effort_agy_model);
         let incoming_is_orchestrator = m.to_ascii_lowercase().contains("orchestrator");
         let preserve_orchestrator = cur_is_orchestrator && !incoming_is_orchestrator;
         let has_existing_model = rec
@@ -955,6 +957,8 @@ fn apply_event_with_ctx(
     let mut inherited_label: Option<String> = None;
     let mut inherited_model: Option<String> = None;
     let mut inherited_effort: Option<String> = None;
+    let mut inherited_service_tier: Option<String> = None;
+    let mut inherited_agy_orchestrator: Option<AgyOrchestratorConfig> = None;
     let mut inherited_transcript: Option<String> = None;
     let mut inherited_metrics: Option<SessionMetrics> = None;
 
@@ -1057,6 +1061,8 @@ fn apply_event_with_ctx(
             inherited_label = legacy.tmux_label.clone();
             inherited_model = legacy.model.clone();
             inherited_effort = legacy.effort.clone();
+            inherited_service_tier = legacy.service_tier.clone();
+            inherited_agy_orchestrator = legacy.agy_orchestrator.clone();
             inherited_transcript = legacy.transcript_path.clone();
             inherited_metrics = legacy.metrics.clone();
             if let Some(p) = &legacy.pane {
@@ -1148,11 +1154,29 @@ fn apply_event_with_ctx(
     if rec.tmux_label.is_none() && inherited_label.is_some() {
         rec.tmux_label = inherited_label;
     }
-    if rec.model.is_none() && inherited_model.is_some() {
+    let inherited_is_orch = rec.agent == AgentKind::Agy
+        && inherited_model
+            .as_deref()
+            .is_some_and(starfane_adapters::is_fixed_effort_agy_model);
+    let current_is_orch = rec
+        .model
+        .as_deref()
+        .is_some_and(starfane_adapters::is_fixed_effort_agy_model);
+    if (rec.model.is_none() && inherited_model.is_some()) || (inherited_is_orch && !current_is_orch)
+    {
         rec.model = inherited_model;
+        if inherited_is_orch {
+            rec.effort = inherited_effort.take();
+        }
     }
     if rec.effort.is_none() && inherited_effort.is_some() {
         rec.effort = inherited_effort;
+    }
+    if rec.service_tier.is_none() && inherited_service_tier.is_some() {
+        rec.service_tier = inherited_service_tier;
+    }
+    if rec.agy_orchestrator.is_none() && inherited_agy_orchestrator.is_some() {
+        rec.agy_orchestrator = inherited_agy_orchestrator;
     }
     if rec.transcript_path.is_none() && inherited_transcript.is_some() {
         rec.transcript_path = inherited_transcript;
@@ -1274,6 +1298,8 @@ mod tests {
                 resume_id: None,
                 suspended_at_ms: None,
                 recovery: None,
+                service_tier: None,
+                agy_orchestrator: None,
             },
         );
 
@@ -1722,6 +1748,8 @@ mod tests {
                 resume_id: None,
                 suspended_at_ms: None,
                 recovery: None,
+                service_tier: None,
+                agy_orchestrator: None,
             },
         );
         st.sessions.insert(
@@ -1760,6 +1788,8 @@ mod tests {
                 resume_id: None,
                 suspended_at_ms: None,
                 recovery: None,
+                service_tier: None,
+                agy_orchestrator: None,
             },
         );
 
@@ -1846,6 +1876,8 @@ mod tests {
                 resume_id: None,
                 suspended_at_ms: None,
                 recovery: None,
+                service_tier: None,
+                agy_orchestrator: None,
             },
         );
         st.sessions.insert(
@@ -1884,6 +1916,8 @@ mod tests {
                 resume_id: None,
                 suspended_at_ms: None,
                 recovery: None,
+                service_tier: None,
+                agy_orchestrator: None,
             },
         );
 
@@ -2003,6 +2037,8 @@ mod tests {
                 resume_id: None,
                 suspended_at_ms: None,
                 recovery: None,
+                service_tier: None,
+                agy_orchestrator: None,
             },
         );
         st.handoffs.insert(
@@ -2097,5 +2133,73 @@ mod tests {
         apply_event(&mut st, &w2_end, None, Some(pane), PaneResolution::Env);
         // Must STILL be NeedsPermission because w1 has not resumed yet!
         assert_eq!(st.sessions[&real].state, SessionState::NeedsPermission);
+    }
+
+    #[test]
+    fn canonical_agy_orchestrator_preserved_across_worker_and_step_model_hooks() {
+        let mut st = State::default();
+        let pane = PaneId::new("%91");
+        let leg = SessionId::new("tmux-%91");
+        let real = SessionId::new("agy-orch-uuid-91");
+        let orch = AgyOrchestratorConfig {
+            planner_model: "gemini-4-neon".into(),
+            planner_effort: Some("xhigh".into()),
+            planner_label: Some("Gemini 4 Neon (XHigh)".into()),
+            executor_model: "gemini-4-hydrogen".into(),
+            executor_effort: Some("high".into()),
+            executor_label: Some("Gemini 4 Hydrogen (High)".into()),
+        };
+        st.sessions.insert(
+            leg.clone(),
+            SessionRecord {
+                session_id: leg,
+                agent: AgentKind::Agy,
+                custom_agent: None,
+                pane: Some(pane.clone()),
+                pane_resolution: PaneResolution::Env,
+                cwd: Some("/tmp".into()),
+                git_root: None,
+                model: Some("gemini-pro-orchestrator-neon".into()),
+                effort: Some("fixed".into()),
+                state: SessionState::Starting,
+                state_since_ms: 500,
+                last_event_id: None,
+                last_event_ms: 500,
+                last_message: None,
+                last_error: None,
+                parent_session_id: None,
+                is_subagent: false,
+                subagent_count: 0,
+                active_subagents: 0,
+                stage: None,
+                unread_inbox: 0,
+                confidence: Confidence::Heuristic,
+                tmux_target: Some("dev:1.0".into()),
+                tmux_label: Some("dev-win".into()),
+                discovered_only: true,
+                transcript_path: None,
+                metrics: None,
+                host_id: None,
+                host_display_name: None,
+                mux_kind: Some("tmux".into()),
+                resume_id: None,
+                suspended_at_ms: None,
+                recovery: None,
+                service_tier: None,
+                agy_orchestrator: Some(orch.clone()),
+            },
+        );
+
+        let mut ev = mk_agy_idle_event(real.as_str(), 1_000);
+        ev.kind = EventKind::Working;
+        ev.model = Some("gemini-4-hydrogen-high".into());
+        apply_event(&mut st, &ev, None, Some(pane), PaneResolution::Env);
+
+        assert_eq!(
+            st.sessions[&real].model.as_deref(),
+            Some("gemini-pro-orchestrator-neon")
+        );
+        assert_eq!(st.sessions[&real].effort.as_deref(), Some("fixed"));
+        assert_eq!(st.sessions[&real].agy_orchestrator, Some(orch));
     }
 }

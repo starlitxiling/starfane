@@ -11,6 +11,7 @@ pub(crate) mod linked_docs;
 pub(crate) mod local_files;
 pub(crate) mod memory;
 pub(crate) mod metrics;
+pub mod model_switch;
 pub(crate) mod models;
 pub mod net_probe;
 pub mod pairing;
@@ -3111,7 +3112,37 @@ impl Core {
                     if prev.resume_id.is_some() && s.resume_id.is_none() {
                         s.resume_id = prev.resume_id.clone();
                     }
+                    if s.service_tier.is_none()
+                        && s.agent == AgentKind::Codex
+                        && prev.service_tier.is_some()
+                    {
+                        s.service_tier = prev.service_tier.clone();
+                    }
+                    if s.agy_orchestrator.is_none()
+                        && s.agent == AgentKind::Agy
+                        && prev.agy_orchestrator.is_some()
+                        && (s
+                            .model
+                            .as_deref()
+                            .is_some_and(starfane_adapters::is_fixed_effort_agy_model)
+                            || s.state == SessionState::Suspended
+                            || st.model_switch_pins.contains_key(&s.session_id))
+                    {
+                        s.agy_orchestrator = prev.agy_orchestrator.clone();
+                    }
                     if s.state == SessionState::Suspended {
+                        if prev.model.is_some() {
+                            s.model = prev.model.clone();
+                        }
+                        if prev.effort.is_some() {
+                            s.effort = prev.effort.clone();
+                        }
+                        if prev.service_tier.is_some() {
+                            s.service_tier = prev.service_tier.clone();
+                        }
+                        if prev.agy_orchestrator.is_some() {
+                            s.agy_orchestrator = prev.agy_orchestrator.clone();
+                        }
                         if s.transcript_path.is_none() && prev.transcript_path.is_some() {
                             s.transcript_path = prev.transcript_path.clone();
                         }
@@ -3120,6 +3151,15 @@ impl Core {
                         }
                         if prev.suspended_at_ms.is_some() {
                             s.suspended_at_ms = prev.suspended_at_ms;
+                        }
+                    } else if let Some(pin) = st.model_switch_pins.get(&s.session_id) {
+                        if now_ms.saturating_sub(pin.switched_at_ms) < 5_000
+                            || (pin.inplace_slash && s.model == pin.prev_model)
+                        {
+                            s.model = prev.model.clone();
+                            s.effort = prev.effort.clone();
+                            s.service_tier = prev.service_tier.clone();
+                            s.agy_orchestrator = prev.agy_orchestrator.clone();
                         }
                     }
                     if matches!(prev.state, SessionState::Working | SessionState::Starting)
@@ -3171,6 +3211,8 @@ impl Core {
                                 && prev.git_root == s.git_root
                                 && prev.model == s.model
                                 && prev.effort == s.effort
+                                && prev.service_tier == s.service_tier
+                                && prev.agy_orchestrator == s.agy_orchestrator
                                 && prev.tmux_target == s.tmux_target
                                 && prev.tmux_label == s.tmux_label
                                 && prev.host_display_name == s.host_display_name
@@ -6368,6 +6410,8 @@ mod push_tests {
                 resume_id: None,
                 suspended_at_ms: None,
                 recovery: None,
+                service_tier: None,
+                agy_orchestrator: None,
             }
         }
     }
@@ -6903,6 +6947,8 @@ mod push_tests {
                     resume_id: None,
                     suspended_at_ms: None,
                     recovery: None,
+                    service_tier: None,
+                    agy_orchestrator: None,
                 }
             }
         }
@@ -8200,6 +8246,8 @@ mod push_tests {
             resume_id: None,
             suspended_at_ms: None,
             recovery: None,
+            service_tier: None,
+            agy_orchestrator: None,
         };
 
         {
@@ -8512,6 +8560,8 @@ mod push_tests {
             resume_id: None,
             suspended_at_ms: None,
             recovery: None,
+            service_tier: None,
+            agy_orchestrator: None,
         };
         let to_sid = SessionId::new("ssh-t2:tmux-%9");
         let to_rec = SessionRecord {
@@ -8548,6 +8598,8 @@ mod push_tests {
             resume_id: None,
             suspended_at_ms: None,
             recovery: None,
+            service_tier: None,
+            agy_orchestrator: None,
         };
         {
             let mut st = lock(&core.inner.state);

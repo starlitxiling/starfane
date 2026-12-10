@@ -7424,6 +7424,8 @@ mod tests {
             resume_id: None,
             suspended_at_ms: None,
             recovery: None,
+            service_tier: None,
+            agy_orchestrator: None,
         };
         let ev = NormalizedEvent {
             v: PROTO_VERSION,
@@ -9787,6 +9789,8 @@ esac
                     resume_id: None,
                     suspended_at_ms: None,
                     recovery: None,
+                    service_tier: None,
+                    agy_orchestrator: None,
                 },
             );
         }
@@ -10332,6 +10336,8 @@ echo "{{\"data\":{{\"message_id\":\"om_msg_${{n}}\"}}}}"
                     resume_id: None,
                     suspended_at_ms: None,
                     recovery: None,
+                    service_tier: None,
+                    agy_orchestrator: None,
                 },
             );
         }

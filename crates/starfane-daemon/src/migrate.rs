@@ -4448,6 +4448,8 @@ async fn launch_native_target(
                 model: model.clone(),
                 effort: effort.clone(),
                 bypass_permissions,
+                service_tier: None,
+                agy_orchestrator: None,
             })
             .map_err(|e| format!("build_resume_cmd failed: {e}"))?;
 
@@ -4546,6 +4548,8 @@ async fn launch_native_target(
                 resume_id: Some(resume_id.to_string()),
                 suspended_at_ms: None,
                 recovery: None,
+                service_tier: None,
+                agy_orchestrator: None,
             };
             lock(&core.inner.state)
                 .sessions
@@ -4648,6 +4652,8 @@ printf '__SF_WINS__\n'
                 model: model.clone(),
                 effort: effort.clone(),
                 bypass_permissions,
+                service_tier: None,
+                agy_orchestrator: None,
             })
             .map_err(|e| format!("build_resume_cmd failed: {e}"))?;
 
@@ -4776,6 +4782,8 @@ printf 'SPAWN_OUT=%s\n' "$OUT"
                 resume_id: Some(resume_id.to_string()),
                 suspended_at_ms: None,
                 recovery: None,
+                service_tier: None,
+                agy_orchestrator: None,
             };
 
             lock(&core.inner.state)
@@ -5646,6 +5654,8 @@ mod tests {
                     resume_id: Some("cl-src-1".into()),
                     suspended_at_ms: None,
                     recovery: None,
+                    service_tier: None,
+                    agy_orchestrator: None,
                 },
             );
         }

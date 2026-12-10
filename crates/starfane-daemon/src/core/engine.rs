@@ -3424,6 +3424,8 @@ mod tests {
             resume_id: None,
             suspended_at_ms: None,
             recovery: None,
+            service_tier: None,
+            agy_orchestrator: None,
         };
 
         let s_old = mk_sess("s-old", "%1", SessionState::Ended);

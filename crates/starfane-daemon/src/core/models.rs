@@ -37,6 +37,8 @@ pub struct AgentModelCatalog {
     pub default_effort: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_speed_tier: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_orchestrator: Option<starfane_proto::AgyOrchestratorConfig>,
     pub efforts: Vec<String>,
     pub models: Vec<ModelOption>,
 }
@@ -254,6 +256,7 @@ pub(crate) fn build_claude_catalog(home: Option<&Path>, recent: &[String]) -> Ag
         default,
         default_effort,
         default_speed_tier: None,
+        default_orchestrator: None,
         efforts: str_vec(&CLAUDE_EFFORTS),
         models,
     }
@@ -485,6 +488,7 @@ pub(crate) fn build_codex_catalog(home: Option<&Path>, recent: &[String]) -> Age
         default,
         default_effort,
         default_speed_tier,
+        default_orchestrator: None,
         efforts: all_efforts,
         models,
     }
@@ -744,17 +748,23 @@ pub(crate) fn build_agy_catalog(
         }
     }
 
-    let settings_val = home.and_then(|h| {
+    let settings_json: Option<Value> = home.and_then(|h| {
         let text = std::fs::read_to_string(h.join(".gemini/antigravity-cli/settings.json")).ok()?;
-        let v: Value = serde_json::from_str(&text).ok()?;
-        v.get("model")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
+        serde_json::from_str::<Value>(&text).ok()
     });
+    let settings_val = settings_json
+        .as_ref()
+        .and_then(|v| v.get("model"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
 
     let (default, default_effort) = resolve_agy_default(&models, settings_val.as_deref());
+    let default_orchestrator = Some(resolve_agy_default_orchestrator(
+        &models,
+        settings_json.as_ref(),
+    ));
 
     let mut all_efforts: Vec<String> = models
         .iter()
@@ -770,34 +780,164 @@ pub(crate) fn build_agy_catalog(
         default,
         default_effort,
         default_speed_tier: None,
+        default_orchestrator,
         efforts: all_efforts,
         models,
     }
 }
 
+/// Format an AGY `(model, effort)` into its exact display label using catalog `models`
+/// first, falling back to `starfane_adapters::format_agy_model_display_label`.
+pub(crate) fn format_agy_model_label_from_catalog(
+    models: &[ModelOption],
+    model: &str,
+    effort: Option<&str>,
+) -> String {
+    let trimmed = model.trim();
+    if starfane_adapters::is_fixed_effort_agy_model(trimmed) {
+        return starfane_adapters::agy_orchestrator_display_label(trimmed);
+    }
+    let (base_id, id_eff) = split_agy_id_effort(trimmed);
+    let eff = effort.map(str::trim).filter(|s| !s.is_empty()).or(id_eff);
+    if let Some(found) = models
+        .iter()
+        .find(|m| m.id.eq_ignore_ascii_case(base_id) || m.label.eq_ignore_ascii_case(base_id))
+    {
+        let base_lbl = found.label.trim();
+        return match eff {
+            Some(e) if !base_lbl.is_empty() => format!(
+                "{base_lbl} ({})",
+                starfane_adapters::format_agy_effort_display(e)
+            ),
+            _ => base_lbl.to_string(),
+        };
+    }
+    starfane_adapters::format_agy_model_display_label(base_id, eff)
+}
+
+/// Normalize base model IDs and populate exact `planner_label` / `executor_label` from `models`.
+pub(crate) fn enrich_agy_orchestrator_config(
+    models: &[ModelOption],
+    cfg: &mut starfane_proto::AgyOrchestratorConfig,
+) {
+    let (pm_base, pm_eff_from_id) = split_agy_id_effort(&cfg.planner_model);
+    let planner_model = pm_base.to_string();
+    let planner_effort = cfg
+        .planner_effort
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_ascii_lowercase())
+        .or_else(|| pm_eff_from_id.map(str::to_string));
+
+    let (em_base, em_eff_from_id) = split_agy_id_effort(&cfg.executor_model);
+    let executor_model = em_base.to_string();
+    let executor_effort = cfg
+        .executor_effort
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_ascii_lowercase())
+        .or_else(|| em_eff_from_id.map(str::to_string));
+
+    cfg.planner_label = Some(format_agy_model_label_from_catalog(
+        models,
+        &planner_model,
+        planner_effort.as_deref(),
+    ));
+    cfg.executor_label = Some(format_agy_model_label_from_catalog(
+        models,
+        &executor_model,
+        executor_effort.as_deref(),
+    ));
+    cfg.planner_model = planner_model;
+    cfg.planner_effort = planner_effort;
+    cfg.executor_model = executor_model;
+    cfg.executor_effort = executor_effort;
+}
+
+fn find_agy_model_entry<'a>(
+    models: &'a [ModelOption],
+    raw: &str,
+) -> Option<(&'a ModelOption, Option<String>)> {
+    let sv = raw.trim();
+    if sv.is_empty() {
+        return None;
+    }
+    let (lbl_base, lbl_eff) = split_agy_label_effort(sv);
+    let (id_base, id_eff) = split_agy_id_effort(sv);
+    let found = models.iter().find(|m| {
+        m.id.eq_ignore_ascii_case(sv)
+            || m.id.eq_ignore_ascii_case(id_base)
+            || m.label.eq_ignore_ascii_case(sv)
+            || m.label.eq_ignore_ascii_case(lbl_base)
+    })?;
+    let eff = lbl_eff
+        .or(id_eff)
+        .map(str::to_string)
+        .filter(|e| found.efforts.iter().any(|x| x == e))
+        .or_else(|| {
+            if found.efforts.iter().any(|x| x == "high") {
+                Some("high".to_string())
+            } else {
+                found.efforts.first().cloned()
+            }
+        });
+    Some((found, eff))
+}
+
+fn resolve_agy_orchestrator_entry(
+    models: &[ModelOption],
+    raw_opt: Option<&str>,
+    fallback_model: &str,
+    fallback_effort: &str,
+) -> (String, String, String) {
+    if let Some(raw) = raw_opt.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some((found, eff_opt)) = find_agy_model_entry(models, raw) {
+            if !starfane_adapters::is_fixed_effort_agy_model(&found.id) {
+                let eff = eff_opt.unwrap_or_else(|| fallback_effort.to_string());
+                let label = format_agy_model_label_from_catalog(models, &found.id, Some(&eff));
+                return (found.id.clone(), eff, label);
+            }
+        }
+    }
+    let label = format_agy_model_label_from_catalog(models, fallback_model, Some(fallback_effort));
+    (
+        fallback_model.to_string(),
+        fallback_effort.to_string(),
+        label,
+    )
+}
+
+fn resolve_agy_default_orchestrator(
+    models: &[ModelOption],
+    settings_json: Option<&Value>,
+) -> starfane_proto::AgyOrchestratorConfig {
+    let orch = settings_json
+        .and_then(|v| v.get("orchestrator"))
+        .and_then(Value::as_object);
+    let raw_planner = orch.and_then(|o| o.get("planner")).and_then(Value::as_str);
+    let raw_executor = orch.and_then(|o| o.get("executor")).and_then(Value::as_str);
+
+    let (planner_model, planner_effort, planner_label) =
+        resolve_agy_orchestrator_entry(models, raw_planner, "gemini-4-neon", "xhigh");
+    let (executor_model, executor_effort, executor_label) =
+        resolve_agy_orchestrator_entry(models, raw_executor, "gemini-4-hydrogen", "high");
+
+    starfane_proto::AgyOrchestratorConfig {
+        planner_model,
+        planner_effort: Some(planner_effort),
+        planner_label: Some(planner_label),
+        executor_model,
+        executor_effort: Some(executor_effort),
+        executor_label: Some(executor_label),
+    }
+}
+
 fn resolve_agy_default(models: &[ModelOption], settings_val: Option<&str>) -> (String, String) {
     if let Some(sv) = settings_val {
-        let (lbl_base, lbl_eff) = split_agy_label_effort(sv);
-        let (id_base, id_eff) = split_agy_id_effort(sv);
-        if let Some(found) = models.iter().find(|m| {
-            m.id.eq_ignore_ascii_case(sv)
-                || m.id.eq_ignore_ascii_case(id_base)
-                || m.label.eq_ignore_ascii_case(sv)
-                || m.label.eq_ignore_ascii_case(lbl_base)
-        }) {
-            let eff = lbl_eff
-                .or(id_eff)
-                .map(str::to_string)
-                .filter(|e| found.efforts.iter().any(|x| x == e))
-                .or_else(|| {
-                    if found.efforts.iter().any(|x| x == "high") {
-                        Some("high".to_string())
-                    } else {
-                        found.efforts.first().cloned()
-                    }
-                })
-                .unwrap_or_default();
-            return (found.id.clone(), eff);
+        if let Some((found, eff_opt)) = find_agy_model_entry(models, sv) {
+            return (found.id.clone(), eff_opt.unwrap_or_default());
         }
     }
     let first = models
@@ -824,6 +964,7 @@ pub(crate) fn build_dsh_catalog(recent: &[String]) -> AgentModelCatalog {
         default: "deepseek-v4-pro".to_string(),
         default_effort: "high".to_string(),
         default_speed_tier: None,
+        default_orchestrator: None,
         efforts: str_vec(&DSH_EFFORTS),
         models,
     }
@@ -950,6 +1091,58 @@ gpt-oss-120b-medium\tGPT-OSS 120B (Medium)
             .find(|m| m.label == "Orchestrator (Neon)")
             .unwrap();
         assert!(orch.efforts.is_empty());
+        let def_orch = ag.default_orchestrator.as_ref().unwrap();
+        assert_eq!(def_orch.planner_model, "gemini-4-neon");
+        assert_eq!(def_orch.planner_effort.as_deref(), Some("xhigh"));
+        assert_eq!(
+            def_orch.planner_label.as_deref(),
+            Some("Gemini 4 Neon (XHigh)")
+        );
+        assert_eq!(def_orch.executor_model, "gemini-4-hydrogen");
+        assert_eq!(def_orch.executor_effort.as_deref(), Some("high"));
+        assert_eq!(
+            def_orch.executor_label.as_deref(),
+            Some("Gemini 4 Hydrogen (High)")
+        );
+
+        // Parse explicit `settings.json` `"orchestrator"` block + enrich custom choices.
+        std::fs::write(
+            dir.join(".gemini/antigravity-cli/settings.json"),
+            r#"{"model":"Orchestrator (Neon)","orchestrator":{"planner":"Gemini 4 Neon (XHigh)","executor":"Gemini 4 Carbon (Medium)"}}"#,
+        )
+        .unwrap();
+        let ag_orch = build_agy_catalog(Some(&dir), "/nonexistent/agy", &[]);
+        assert_eq!(ag_orch.default, "gemini-pro-orchestrator-neon");
+        assert_eq!(ag_orch.default_effort, "");
+        let parsed_orch = ag_orch.default_orchestrator.as_ref().unwrap();
+        assert_eq!(parsed_orch.planner_model, "gemini-4-neon");
+        assert_eq!(parsed_orch.planner_effort.as_deref(), Some("xhigh"));
+        assert_eq!(parsed_orch.executor_model, "gemini-4-carbon");
+        assert_eq!(parsed_orch.executor_effort.as_deref(), Some("medium"));
+        assert_eq!(
+            parsed_orch.executor_label.as_deref(),
+            Some("Gemini 4 Carbon (Medium)")
+        );
+
+        let mut custom = starfane_proto::AgyOrchestratorConfig {
+            planner_model: "gemini-4-hydrogen-xhigh".into(),
+            planner_effort: None,
+            planner_label: None,
+            executor_model: "claude-opus-5-5".into(),
+            executor_effort: Some("high".into()),
+            executor_label: None,
+        };
+        enrich_agy_orchestrator_config(&ag_orch.models, &mut custom);
+        assert_eq!(custom.planner_model, "gemini-4-hydrogen");
+        assert_eq!(custom.planner_effort.as_deref(), Some("xhigh"));
+        assert_eq!(
+            custom.planner_label.as_deref(),
+            Some("Gemini 4 Hydrogen (XHigh)")
+        );
+        assert_eq!(
+            custom.executor_label.as_deref(),
+            Some("Claude Opus 5.5 (High)")
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

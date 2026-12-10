@@ -3243,6 +3243,8 @@ mod tests {
             resume_id: Some("res-1".into()),
             suspended_at_ms: None,
             recovery: None,
+            service_tier: None,
+            agy_orchestrator: None,
         }
     }
 

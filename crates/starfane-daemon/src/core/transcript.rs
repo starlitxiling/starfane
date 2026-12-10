@@ -3604,6 +3604,8 @@ not valid json at all
             resume_id: None,
             suspended_at_ms: None,
             recovery: None,
+            service_tier: None,
+            agy_orchestrator: None,
         };
         assert_eq!(resolve_transcript_path_in(&home, &cl_rec), Some(cl_sub));
 
@@ -3915,6 +3917,8 @@ not valid json at all
             resume_id: None,
             suspended_at_ms: None,
             recovery: None,
+            service_tier: None,
+            agy_orchestrator: None,
         };
 
         let partial = load_session_transcript(&rec, 2);

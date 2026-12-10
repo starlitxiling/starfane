@@ -265,6 +265,15 @@ fn state_snapshot_and_sse_roundtrip() {
             next_retry_ms: Some(1_700_000_008_000),
             detail: Some("将在 8s 后自动发送 continue（第 1/2 次）".into()),
         }),
+        service_tier: Some("priority".into()),
+        agy_orchestrator: Some(AgyOrchestratorConfig {
+            planner_model: "gemini-4-neon".into(),
+            planner_effort: Some("xhigh".into()),
+            planner_label: Some("Gemini 4 Neon (XHigh)".into()),
+            executor_model: "gemini-4-hydrogen".into(),
+            executor_effort: Some("high".into()),
+            executor_label: Some("Gemini 4 Hydrogen (High)".into()),
+        }),
     };
     let snap = StateSnapshot {
         v: 1,
@@ -448,8 +457,12 @@ fn suspended_session_and_usage_summary_roundtrip() {
     assert_eq!(legacy_session.resume_id, None);
     assert_eq!(legacy_session.suspended_at_ms, None);
     assert_eq!(legacy_session.recovery, None);
+    assert_eq!(legacy_session.service_tier, None);
+    assert_eq!(legacy_session.agy_orchestrator, None);
     let legacy_ser = serde_json::to_value(&legacy_session).unwrap();
     assert!(legacy_ser.get("recovery").is_none());
+    assert!(legacy_ser.get("service_tier").is_none());
+    assert!(legacy_ser.get("agy_orchestrator").is_none());
 
     let suspended: SessionRecord = SessionRecord {
         state: SessionState::Suspended,

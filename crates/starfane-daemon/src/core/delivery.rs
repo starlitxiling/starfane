@@ -2624,6 +2624,8 @@ mod tests {
             resume_id: Some(id.into()),
             suspended_at_ms: None,
             recovery: None,
+            service_tier: None,
+            agy_orchestrator: None,
         };
 
         let s_disc = make_idle("disc-local", true);

@@ -909,6 +909,8 @@ async fn discord_plain_channel_bind_creates_thread_and_ignores_unrelated_channel
                 resume_id: None,
                 suspended_at_ms: None,
                 recovery: None,
+                service_tier: None,
+                agy_orchestrator: None,
             },
         );
     }
@@ -1115,6 +1117,8 @@ async fn slack_inbound_file_share_downloads_stages_and_forwards() {
                 resume_id: None,
                 suspended_at_ms: None,
                 recovery: None,
+                service_tier: None,
+                agy_orchestrator: None,
             },
         );
     }
@@ -1362,6 +1366,8 @@ async fn discord_inbound_attachments_download_stage_and_forward() {
                 resume_id: None,
                 suspended_at_ms: None,
                 recovery: None,
+                service_tier: None,
+                agy_orchestrator: None,
             },
         );
     }

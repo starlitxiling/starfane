@@ -209,6 +209,27 @@ pub struct SessionRecoveryInfo {
     pub detail: Option<String>,
 }
 
+/// AGY Orchestrator dual-model configuration (Planner + Executor with per-role reasoning efforts).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgyOrchestratorConfig {
+    /// Planner (thinking/planning) base model ID, e.g. `"gemini-4-neon"`.
+    pub planner_model: String,
+    /// Planner reasoning effort, e.g. `"xhigh"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub planner_effort: Option<String>,
+    /// Exact AGY display label for `settings.json` `orchestrator.planner` (e.g. `"Gemini 4 Neon (XHigh)"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub planner_label: Option<String>,
+    /// Executor (execution/coding) base model ID, e.g. `"gemini-4-hydrogen"`.
+    pub executor_model: String,
+    /// Executor reasoning effort, e.g. `"high"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub executor_effort: Option<String>,
+    /// Exact AGY display label for `settings.json` `orchestrator.executor` (e.g. `"Gemini 4 Hydrogen (High)"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub executor_label: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SessionRecord {
     /// Sub: `<root>/<agent_id>` (claude/codex); agy folded subs keep their conversationId.
@@ -292,6 +313,12 @@ pub struct SessionRecord {
     /// Live transient API error recovery status (omitted when healthy/idle).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recovery: Option<SessionRecoveryInfo>,
+    /// Codex service speed tier (`"default"`, `"priority"`, or `"ultrafast"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service_tier: Option<String>,
+    /// AGY Orchestrator dual-model configuration (Planner + Executor).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agy_orchestrator: Option<AgyOrchestratorConfig>,
 }
 
 impl SessionRecord {

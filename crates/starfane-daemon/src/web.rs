@@ -372,6 +372,7 @@ pub fn router(core: Core) -> Router {
         .route("/api/sessions/{id}/git-diff", get(session_git_diff))
         .route("/api/sessions/{id}/checkpoints", get(session_checkpoints))
         .route("/api/sessions/{id}/rewind", post(rewind_session))
+        .route("/api/sessions/{id}/model", post(switch_session_model))
         .route("/api/sessions/{id}/ports", get(session_ports))
         .route("/api/sessions/{id}/files", get(session_files))
         .route("/api/sessions/{id}/file-read", get(session_file_read))
@@ -1341,6 +1342,19 @@ async fn rewind_session(State(core): State<Core>, Path(id): Path<String>, body: 
     respond(r.await)
 }
 
+async fn switch_session_model(
+    State(core): State<Core>,
+    Path(id): Path<String>,
+    body: Bytes,
+) -> Response {
+    let r = async {
+        let req: crate::core::model_switch::SwitchModelRequest = parse_body(&body)?;
+        let res = core.switch_session_model(&SessionId(id), req).await?;
+        serde_json::to_value(res).map_err(|e| ApiError::internal(e.to_string()))
+    };
+    respond(r.await)
+}
+
 async fn session_ports(
     State(core): State<Core>,
     Path(id): Path<String>,
@@ -1629,6 +1643,8 @@ struct SpawnSessionBody {
     #[serde(default)]
     service_tier: Option<String>,
     #[serde(default)]
+    agy_orchestrator: Option<starfane_proto::AgyOrchestratorConfig>,
+    #[serde(default)]
     permission_mode: Option<String>,
     #[serde(default)]
     prompt: Option<String>,
@@ -1771,6 +1787,52 @@ async fn spawn_session(State(core): State<Core>, body: Bytes) -> Response {
                 )));
             }
         }
+        let mut agy_orchestrator = b.agy_orchestrator;
+        if let Some(ref mut orch) = agy_orchestrator {
+            let is_agy = explicit_custom.is_none() && builtin_agent == Some(AgentKind::Agy);
+            if !is_agy {
+                return Err(ApiError::bad_request(
+                    "agy_orchestrator is only supported for agy",
+                ));
+            }
+            let pm = orch.planner_model.trim().to_string();
+            let em = orch.executor_model.trim().to_string();
+            if pm.is_empty()
+                || pm.chars().any(char::is_control)
+                || starfane_adapters::is_fixed_effort_agy_model(&pm)
+            {
+                return Err(ApiError::bad_request(format!(
+                    "invalid agy_orchestrator planner_model {pm:?}"
+                )));
+            }
+            if em.is_empty()
+                || em.chars().any(char::is_control)
+                || starfane_adapters::is_fixed_effort_agy_model(&em)
+            {
+                return Err(ApiError::bad_request(format!(
+                    "invalid agy_orchestrator executor_model {em:?}"
+                )));
+            }
+            if let Some(ref pe) = orch.planner_effort {
+                if !pe.trim().is_empty() && Effort::parse(pe).is_none() {
+                    return Err(ApiError::bad_request(format!(
+                        "invalid agy_orchestrator planner_effort {pe:?}"
+                    )));
+                }
+            }
+            if let Some(ref ee) = orch.executor_effort {
+                if !ee.trim().is_empty() && Effort::parse(ee).is_none() {
+                    return Err(ApiError::bad_request(format!(
+                        "invalid agy_orchestrator executor_effort {ee:?}"
+                    )));
+                }
+            }
+            let catalog = core
+                .model_catalog_for_host(host_id.as_ref().map(HostId::as_str))
+                .await
+                .unwrap_or_else(|_| crate::core::models::builtin_model_catalog());
+            crate::core::models::enrich_agy_orchestrator_config(&catalog.agy.models, orch);
+        }
         let prepared_sync = if let Some(dir) = sync_local_dir.as_deref() {
             Some(
                 core.prepare_workspace_sync_before_spawn(
@@ -1834,6 +1896,7 @@ async fn spawn_session(State(core): State<Core>, body: Bytes) -> Response {
                 b.model,
                 effort,
                 service_tier,
+                agy_orchestrator,
                 permission_mode,
                 b.prompt,
                 b.name,
@@ -4284,6 +4347,8 @@ mod tests {
             resume_id: Some("res-1".into()),
             suspended_at_ms: None,
             recovery: None,
+            service_tier: None,
+            agy_orchestrator: None,
         }
     }
 
@@ -6855,6 +6920,117 @@ exit 1
         assert_eq!(
             inbox[0].handoff_id.as_ref().map(|h| h.as_str()),
             Some("H-PEER-HTTP-1")
+        );
+
+        server.abort();
+        let _ = tokio::fs::remove_dir_all(&root).await;
+    }
+
+    #[tokio::test]
+    async fn switch_session_model_route_validates_and_updates_suspended_sessions() {
+        let root = std::env::temp_dir().join(format!(
+            "starfane-web-ms-{}",
+            starfane_proto::id::new_id("T")
+        ));
+        let proj = root.join("proj");
+        std::fs::create_dir_all(&proj).unwrap();
+        let proj_str = proj.to_string_lossy().into_owned();
+
+        let mut cfg = crate::StarfaneConfig::default();
+        cfg.paths.tmux = "/usr/bin/false".into();
+        cfg.zellij.enabled = false;
+        cfg.web.auth_enabled = false;
+        cfg.validate().unwrap();
+
+        let core = Core::new(&crate::DaemonConfig {
+            state_dir: root.join("state"),
+            socket: root.join("state/starfaned.sock"),
+            config: cfg,
+            web_dir: None,
+            foreground: true,
+        })
+        .unwrap();
+
+        let s_work = SessionId::new("ms-work");
+        let s_susp = SessionId::new("ms-susp");
+        {
+            let mut st = crate::core::lock(&core.inner.state);
+            st.sessions.insert(
+                s_work.clone(),
+                mk_sync_test_session(
+                    s_work.as_str(),
+                    None,
+                    &proj_str,
+                    SessionState::Working,
+                    false,
+                ),
+            );
+            let mut susp = mk_sync_test_session(
+                s_susp.as_str(),
+                None,
+                &proj_str,
+                SessionState::Suspended,
+                false,
+            );
+            susp.agent = AgentKind::Agy;
+            susp.pane = None;
+            susp.model = Some("gemini-4-neon-high".into());
+            susp.effort = Some("high".into());
+            susp.suspended_at_ms = Some(12345);
+            st.sessions.insert(s_susp.clone(), susp);
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let host_hdr = format!("127.0.0.1:{}", core.config().web.port);
+        let app = router(core.clone());
+        let server = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+            )
+            .await
+            .unwrap();
+        });
+
+        let (st_404, _) = send_test_http(
+            addr,
+            &host_hdr,
+            "POST",
+            "/api/sessions/no-such-sid/model",
+            Some(r#"{"model":"opus"}"#),
+        )
+        .await;
+        assert_eq!(st_404, 404);
+
+        let (st_409, v_409) = send_test_http(
+            addr,
+            &host_hdr,
+            "POST",
+            &format!("/api/sessions/{}/model", s_work.as_str()),
+            Some(r#"{"model":"sonnet"}"#),
+        )
+        .await;
+        assert_eq!(st_409, 409, "{v_409}");
+
+        let (st_ok, v_ok) = send_test_http(
+            addr,
+            &host_hdr,
+            "POST",
+            &format!("/api/sessions/{}/model", s_susp.as_str()),
+            Some(r#"{"model":"gemini-pro-orchestrator-neon","agy_orchestrator":{"planner_model":"gemini-4-neon","planner_effort":"xhigh","executor_model":"gemini-4-hydrogen","executor_effort":"high"}}"#),
+        )
+        .await;
+        assert_eq!(st_ok, 200, "{v_ok}");
+        assert_eq!(v_ok["ok"], true);
+        assert_eq!(v_ok["data"]["mode"], "suspended_config");
+        assert_eq!(
+            v_ok["data"]["session"]["model"],
+            "gemini-pro-orchestrator-neon"
+        );
+        assert_eq!(
+            v_ok["data"]["session"]["agy_orchestrator"]["planner_label"],
+            "Gemini 4 Neon (XHigh)"
         );
 
         server.abort();
