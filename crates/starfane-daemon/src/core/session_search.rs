@@ -7,8 +7,7 @@
 
 use super::metrics::file_identity;
 use super::transcript::{
-    canonicalize_agy_transcript_path, resolve_transcript_path_with_home, TranscriptQuery,
-    TranscriptRole, MAX_TRANSCRIPT_LIMIT,
+    canonicalize_agy_transcript_path, resolve_transcript_path_with_home, TranscriptRole,
 };
 use super::{lock, Core};
 use crate::remote_mirror::RemoteTranscriptMirror;
@@ -31,7 +30,7 @@ const MAX_QUERY_CHARS: usize = 512;
 /// Maximum distinct whitespace-separated keywords per query.
 const MAX_QUERY_TERMS: usize = 12;
 /// Maximum cached parsed transcript documents in RAM.
-const MAX_CACHED_SEARCH_DOCS: usize = 256;
+const MAX_CACHED_SEARCH_DOCS: usize = 1024;
 /// Soft RAM ceiling across all cached search documents (48 MiB).
 const MAX_CACHED_SEARCH_BYTES: usize = 48 * 1024 * 1024;
 /// Maximum hits emitted from a single session before diversifying across other sessions.
@@ -293,6 +292,179 @@ pub(crate) struct SnippetMatch {
     pub exact_phrase: bool,
 }
 
+#[allow(clippy::too_many_arguments)]
+fn build_snippet_from_byte_window(
+    core_slice: &str,
+    merged_bytes: &[(usize, usize)],
+    win_start: usize,
+    win_end: usize,
+    has_prefix_ellipsis: bool,
+    has_suffix_ellipsis: bool,
+    match_count: usize,
+    exact_phrase: bool,
+) -> SnippetMatch {
+    let mut snippet = String::with_capacity(core_slice.len() + 6);
+    if has_prefix_ellipsis {
+        snippet.push('…');
+    }
+    snippet.push_str(core_slice);
+    if has_suffix_ellipsis {
+        snippet.push('…');
+    }
+
+    let base_utf16 = usize::from(has_prefix_ellipsis);
+    let mut match_spans: Vec<[usize; 2]> = Vec::new();
+    let mut u16_pos = base_utf16;
+    let mut iter = merged_bytes
+        .iter()
+        .copied()
+        .filter(|&(ms, me)| me > win_start && ms < win_end)
+        .map(|(ms, me)| (ms.max(win_start) - win_start, me.min(win_end) - win_start))
+        .filter(|&(s, e)| e > s);
+    let mut cur = iter.next();
+    let mut active_start_u16: Option<usize> = None;
+
+    for (b_idx, ch) in core_slice.char_indices() {
+        let b_end = b_idx + ch.len_utf8();
+        let next_u16 = u16_pos + ch.len_utf16();
+        while let Some((rs, re)) = cur {
+            if b_idx >= rs && active_start_u16.is_none() {
+                active_start_u16 = Some(u16_pos);
+            }
+            if b_end >= re {
+                if let Some(su16) = active_start_u16.take() {
+                    if next_u16 > su16 {
+                        match_spans.push([su16, next_u16]);
+                    }
+                }
+                cur = iter.next();
+                continue;
+            }
+            break;
+        }
+        u16_pos = next_u16;
+    }
+
+    SnippetMatch {
+        snippet,
+        match_spans,
+        match_count,
+        exact_phrase,
+    }
+}
+
+/// Equal-byte-len local-window fast path: avoids allocating full-document character/byte maps
+/// when `clean_text.len() == lt.len()` and every match/window codepoint aligns 1:1 with lowercase.
+fn match_and_build_snippet_equal_bytes(
+    clean_text: &str,
+    lt: &str,
+    keywords: &[String],
+    normalized_phrase_lower: &str,
+) -> Option<Option<SnippetMatch>> {
+    if lt.len() != clean_text.len() {
+        return None;
+    }
+    let mut raw_byte_ranges: Vec<(usize, usize)> = Vec::new();
+    for kw in keywords {
+        if kw.is_empty() {
+            continue;
+        }
+        let mut found_for_kw = false;
+        for (m_start, matched) in lt.match_indices(kw.as_str()) {
+            let m_end = m_start + matched.len();
+            if m_end == 0 || m_end > lt.len() {
+                continue;
+            }
+            if !clean_text.is_char_boundary(m_start) || !clean_text.is_char_boundary(m_end) {
+                return None;
+            }
+            raw_byte_ranges.push((m_start, m_end));
+            found_for_kw = true;
+        }
+        if !found_for_kw {
+            return Some(None);
+        }
+    }
+    let match_count = raw_byte_ranges.len();
+    if match_count == 0 {
+        return Some(None);
+    }
+    let exact_phrase = !normalized_phrase_lower.is_empty() && lt.contains(normalized_phrase_lower);
+
+    raw_byte_ranges.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.cmp(&a.1)));
+    let mut merged: Vec<(usize, usize)> = Vec::with_capacity(raw_byte_ranges.len());
+    for (s, e) in raw_byte_ranges {
+        if let Some(last) = merged.last_mut() {
+            if s <= last.1 {
+                last.1 = last.1.max(e);
+                continue;
+            }
+        }
+        merged.push((s, e));
+    }
+
+    let first_start = merged[0].0;
+    let mut win_start = 0usize;
+    let mut chars_before = 0usize;
+    for (b_idx, _) in lt[..first_start].char_indices().rev() {
+        chars_before += 1;
+        win_start = b_idx;
+        if chars_before == SNIPPET_BEFORE_CHARS {
+            break;
+        }
+    }
+    if win_start > 0 {
+        for (rel_idx, ch) in lt[win_start..first_start].char_indices().take(10) {
+            if ch == ' ' || matches!(ch, '，' | '。' | '；' | '：' | ',' | '.' | ';') {
+                win_start = (win_start + rel_idx + ch.len_utf8()).min(first_start);
+                break;
+            }
+        }
+    }
+    let mut win_end = lt.len();
+    for (win_chars, (rel_idx, _)) in lt[win_start..].char_indices().enumerate() {
+        if win_chars == SNIPPET_WINDOW_CHARS {
+            win_end = win_start + rel_idx;
+            break;
+        }
+    }
+
+    if !clean_text.is_char_boundary(win_start) || !clean_text.is_char_boundary(win_end) {
+        return None;
+    }
+    let core_slice = clean_text.get(win_start..win_end)?;
+    let lt_slice = lt.get(win_start..win_end)?;
+    if core_slice.len() != lt_slice.len()
+        || !core_slice.chars().zip(lt_slice.chars()).all(|(a, b)| {
+            if a == b {
+                return true;
+            }
+            let mut lc = a.to_lowercase();
+            lc.next() == Some(b) && lc.next().is_none()
+        })
+    {
+        return None;
+    }
+    if !clean_text.is_ascii()
+        && clean_text[..win_start].chars().count() != lt[..win_start].chars().count()
+    {
+        return None;
+    }
+
+    let has_prefix_ellipsis = win_start > 0;
+    let has_suffix_ellipsis = win_end < lt.len();
+    Some(Some(build_snippet_from_byte_window(
+        core_slice,
+        &merged,
+        win_start,
+        win_end,
+        has_prefix_ellipsis,
+        has_suffix_ellipsis,
+        match_count,
+        exact_phrase,
+    )))
+}
+
 /// Match all `keywords` case-insensitively against `clean_text` with 100% panic-free UTF-8
 /// character boundary mapping and exact UTF-16 highlight offsets inside the centered `snippet`.
 pub(crate) fn match_and_build_snippet(
@@ -304,11 +476,15 @@ pub(crate) fn match_and_build_snippet(
     if clean_text.is_empty() || keywords.is_empty() {
         return None;
     }
-    if let Some(lt) =
-        lower_text_hint.filter(|lt| !keywords.iter().all(|kw| lt.contains(kw.as_str())))
-    {
-        let _ = lt;
-        return None;
+    if let Some(lt) = lower_text_hint {
+        if !keywords.iter().all(|kw| lt.contains(kw.as_str())) {
+            return None;
+        }
+        if let Some(fast) =
+            match_and_build_snippet_equal_bytes(clean_text, lt, keywords, normalized_phrase_lower)
+        {
+            return fast;
+        }
     }
 
     // Build character-aligned lowercase mapping so multi-byte CJK, emojis, and Unicode
@@ -479,7 +655,7 @@ fn load_or_sync_search_doc(
     cache: &Mutex<SessionSearchCache>,
     agent: AgentKind,
     path: &Path,
-    now_ms: u64,
+    _now_ms: u64,
 ) -> Option<Arc<CachedSearchDoc>> {
     let (_dev, _ino, mtime_ns, file_len) = file_identity(path)?;
     let mtime_ms = (mtime_ns / 1_000_000) as u64;
@@ -495,24 +671,14 @@ fn load_or_sync_search_doc(
         return Some(hit);
     }
 
-    let resp = {
-        let mut tc = lock(&core.inner.transcript_index);
-        tc.get_page_or_sync(
-            agent,
-            path,
-            TranscriptQuery {
-                limit: MAX_TRANSCRIPT_LIMIT,
-                before: None,
-                all: true,
-            },
-            None,
-            now_ms,
-        )?
-    };
+    let (raw_messages, start_seq) = core
+        .inner
+        .transcript_index
+        .load_all_turns_for_search(agent, path)?;
 
-    let mut turns = Vec::with_capacity(resp.messages.len());
+    let mut turns = Vec::with_capacity(raw_messages.len());
     let mut approx_bytes = 64usize;
-    for (idx, msg) in resp.messages.into_iter().enumerate() {
+    for (idx, msg) in raw_messages.into_iter().enumerate() {
         if !matches!(msg.role, TranscriptRole::User | TranscriptRole::Assistant) {
             continue;
         }
@@ -526,7 +692,7 @@ fn load_or_sync_search_doc(
             .saturating_add(lower.len())
             .saturating_add(32);
         turns.push(SearchableTurn {
-            message_index: resp.start_seq + idx,
+            message_index: start_seq + idx,
             role: msg.role,
             ts_ms: msg.ts_ms,
             clean_text: clean,
@@ -747,6 +913,8 @@ impl Core {
         // Fast snapshot of candidate sessions & host display names without doing any disk I/O under `Mutex<State>`.
         let candidates: Vec<CandidateSession> = {
             let st = lock(&self.inner.state);
+            let local_claim_refs =
+                super::discover::snapshot_claim_refs_for_host(&st, LOCAL_HOST_ID);
             let mut out = Vec::with_capacity(st.sessions.len());
             for s in st.sessions.values() {
                 if !params.include_ended && s.state == SessionState::Ended {
@@ -786,7 +954,13 @@ impl Core {
                     && s.discovered_only
                     && !s.is_subagent
                     && s.transcript_path.as_deref().is_some_and(|tp| {
-                        super::discover::is_transcript_claimed_by_other(&st, s, tp)
+                        super::discover::is_transcript_claimed_in_refs(
+                            &local_claim_refs,
+                            &s.session_id,
+                            s.pane.as_ref(),
+                            s.agent,
+                            tp,
+                        )
                     });
                 out.push(CandidateSession {
                     session: s.clone(),
@@ -1310,5 +1484,33 @@ mod tests {
         assert_eq!(oc_only.hits[0].custom_agent.as_deref(), Some("opencode"));
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn equal_byte_snippet_fast_path_matches_full_text_across_ascii_cjk_and_turkish_i() {
+        for (sample, query, phrase) in [
+            (
+                "prefix context around Starfane SessionSearch performance optimization and suffix tail words here for window validation",
+                "sessionsearch optimization",
+                "sessionsearch performance",
+            ),
+            (
+                "前置说明 🚀 跨主机核心记忆同步到 STARFANE.DB 并支持全文检索！后缀补充文本用于验证截断省略号逻辑是否精准对齐字符边界。",
+                "记忆 starfane.db",
+                "记忆",
+            ),
+            (
+                "Turkish uppercase İSTANBUL expands byte length while ß stays equal and starfane.db highlights cleanly",
+                "starfane.db highlights",
+                "starfane.db",
+            ),
+        ] {
+            let clean = collapse_whitespace(sample);
+            let lt = clean.to_lowercase();
+            let kws = parse_query_keywords(query);
+            let slow = match_and_build_snippet(&clean, None, &kws, phrase);
+            let fast = match_and_build_snippet(&clean, Some(&lt), &kws, phrase);
+            assert_eq!(fast, slow, "mismatch for sample {sample:?}");
+        }
     }
 }

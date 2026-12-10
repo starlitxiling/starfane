@@ -284,7 +284,7 @@ async fn close_single_pane_window_kills_pane_marks_ended_persists_and_emits_sse(
     let mut saw_ended_sse = false;
     let mut saw_attention_clear = false;
     while let Ok(ev) = sse_rx.try_recv() {
-        match ev {
+        match &ev.event {
             DaemonEvent::Session { session, .. }
                 if session.session_id.as_str() == "s-target"
                     && session.state == SessionState::Ended =>
@@ -742,7 +742,7 @@ async fn close_proxies_through_peer_daemon_node_provider() {
 
     let mut saw_hub_sse = false;
     while let Ok(ev) = hub_sse.try_recv() {
-        if let DaemonEvent::Session { session, .. } = ev {
+        if let DaemonEvent::Session { session, .. } = &ev.event {
             if session.session_id == fed_sid && session.state == SessionState::Ended {
                 saw_hub_sse = true;
             }

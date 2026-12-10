@@ -5,7 +5,7 @@
 //! character boundary), hydrates truncated AGY entries from sibling `transcript_full.jsonl`
 //! by `step_index`, and skips malformed lines without ever panicking.
 
-use super::linked_docs::{DocMatcherRegistry, LinkedDocRef};
+use super::linked_docs::{DocMatcherRegistry, LinkedDocRef, LinkedDocsFold};
 use super::metrics::{
     encode_claude_project_dir, file_identity, merge_metrics, resolve_codex_transcript_by_id_in,
     TelemetryFold,
@@ -15,11 +15,11 @@ use super::{lock, Core};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use starfane_proto::{AgentKind, ApiError, SessionId, SessionMetrics, SessionRecord};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 /// Hard cap on trailing bytes kept by legacy `read_tail_utf8` helper (8 MiB).
 #[cfg(test)]
@@ -336,16 +336,20 @@ impl AgyFullIndex {
         self.file_len = file_len;
     }
 
-    fn read_step(&self, full_path: &Path, step_idx: u64) -> Option<Value> {
+    fn read_step_with_file(
+        &self,
+        file: &mut File,
+        step_idx: u64,
+        buf: &mut Vec<u8>,
+    ) -> Option<Value> {
         let span = self.spans.get(&step_idx)?;
         if span.len == 0 || span.len > STREAM_HARD_LINE_LIMIT {
             return None;
         }
-        let mut file = File::open(full_path).ok()?;
         file.seek(SeekFrom::Start(span.offset)).ok()?;
-        let mut buf = vec![0u8; span.len];
-        file.read_exact(&mut buf).ok()?;
-        let s = String::from_utf8_lossy(&buf);
+        buf.resize(span.len, 0);
+        file.read_exact(buf).ok()?;
+        let s = String::from_utf8_lossy(buf);
         let obj = serde_json::from_str::<Value>(s.trim()).ok()?;
         (obj.get("step_index").and_then(Value::as_u64) == Some(step_idx)).then_some(obj)
     }
@@ -377,6 +381,7 @@ pub(crate) struct TranscriptIndex {
     current_effort: Option<String>,
     telemetry: TelemetryFold,
     agy_full: Option<AgyFullIndex>,
+    linked_docs: LinkedDocsFold,
     cached_watermark: Option<((u64, u64, u128), TranscriptWatermark)>,
     #[cfg(test)]
     delta_bytes_scanned: u64,
@@ -519,6 +524,7 @@ impl TranscriptIndex {
             current_effort: None,
             telemetry: TelemetryFold::new(agent),
             agy_full: None,
+            linked_docs: LinkedDocsFold::default(),
             cached_watermark: None,
             #[cfg(test)]
             delta_bytes_scanned: 0,
@@ -693,6 +699,7 @@ impl TranscriptIndex {
                 if let Some(&anchor_len) = self.claude_uuid_to_turn.get(p_uuid) {
                     if anchor_len < self.turns.len() {
                         self.turns.truncate(anchor_len);
+                        self.linked_docs.invalidate();
                         self.claude_uuid_to_turn.retain(|_, &mut v| v <= anchor_len);
                         self.last_claude_msg_id = None;
                         self.pending_tools.clear();
@@ -767,17 +774,19 @@ impl TranscriptIndex {
 
                 if let (Some(id), Some(prev_id)) = (&msg_id, &self.last_claude_msg_id) {
                     if id == prev_id {
-                        if let Some(last) = self
+                        let chunk_updated = if let Some(last) = self
                             .turns
                             .last_mut()
                             .filter(|t| t.msg.role == TranscriptRole::Assistant)
                         {
+                            let mut appended_body = false;
                             if !body.is_empty() {
                                 if !last.msg.text.is_empty() {
                                     last.msg.text.push_str("\n\n");
                                 }
                                 last.msg.text.push_str(&body);
                                 last.msg.text = truncate_utf8(&last.msg.text, MAX_MESSAGE_BYTES);
+                                appended_body = true;
                             }
                             merge_tools(&mut last.msg.tools, &tools);
                             last.msg.delegation =
@@ -798,6 +807,15 @@ impl TranscriptIndex {
                                 && last.msg.kind != Some(TranscriptMessageKind::Intermediate)
                             {
                                 last.msg.kind = Some(TranscriptMessageKind::Final);
+                            }
+                            Some(appended_body)
+                        } else {
+                            None
+                        };
+                        if let Some(appended_body) = chunk_updated {
+                            if appended_body && self.linked_docs.scanned_turns() >= self.turns.len()
+                            {
+                                self.linked_docs.invalidate();
                             }
                             return;
                         }
@@ -988,6 +1006,7 @@ impl TranscriptIndex {
             .position(|t| t.step_index.is_some_and(|s| s >= step_index))
         {
             self.turns.truncate(cut);
+            self.linked_docs.invalidate();
             self.pending_tools.clear();
             self.pending_delegation = None;
             self.cached_watermark = None;
@@ -1362,6 +1381,11 @@ impl TranscriptIndex {
         };
         let full_idx = self.agy_full.get_or_insert_with(|| AgyFullIndex::new(0, 0));
         full_idx.sync(&full_path);
+        let Ok(mut full_file) = File::open(&full_path) else {
+            return;
+        };
+        let mut step_buf: Vec<u8> = Vec::with_capacity(8192);
+        let mut text_mutated = false;
         for it in &mut self.turns[start..end] {
             if it.hydrated {
                 continue;
@@ -1370,7 +1394,9 @@ impl TranscriptIndex {
                 it.hydrated = true;
                 continue;
             };
-            let Some(full_obj) = full_idx.read_step(&full_path, step_idx) else {
+            let Some(full_obj) =
+                full_idx.read_step_with_file(&mut full_file, step_idx, &mut step_buf)
+            else {
                 continue;
             };
             let ts_mismatch = match (
@@ -1392,6 +1418,7 @@ impl TranscriptIndex {
                         TranscriptRole::System => {
                             if let Some(clean) = extract_agy_interagent_message(full_raw) {
                                 it.msg.text = truncate_utf8(&clean, MAX_MESSAGE_BYTES);
+                                text_mutated = true;
                             }
                         }
                         TranscriptRole::User => {
@@ -1400,15 +1427,18 @@ impl TranscriptIndex {
                             {
                                 if let Some(clean) = extract_agy_interagent_message(full_raw) {
                                     it.msg.text = truncate_utf8(&clean, MAX_MESSAGE_BYTES);
+                                    text_mutated = true;
                                 }
                             } else if let Some(clean) = clean_agy_user_text(full_raw) {
                                 it.msg.text = truncate_utf8(&clean, MAX_MESSAGE_BYTES);
+                                text_mutated = true;
                             }
                         }
                         TranscriptRole::Assistant => {
                             let trimmed = full_raw.trim();
                             if !trimmed.is_empty() {
                                 it.msg.text = truncate_utf8(trimmed, MAX_MESSAGE_BYTES);
+                                text_mutated = true;
                             }
                         }
                     }
@@ -1418,6 +1448,7 @@ impl TranscriptIndex {
                     if let Some((tc_text, tc_kind)) = extract_agy_tool_call_text(calls) {
                         it.msg.text = truncate_utf8(&tc_text, MAX_MESSAGE_BYTES);
                         it.msg.kind = Some(tc_kind);
+                        text_mutated = true;
                     }
                     let hydrated_del = calls.iter().fold(None, |acc, tc| {
                         merge_delegation(acc, classify_agy_tool_call(tc))
@@ -1427,6 +1458,9 @@ impl TranscriptIndex {
             }
             it.hydrated = true;
             self.cached_watermark = None;
+        }
+        if text_mutated && self.linked_docs.scanned_turns() > start {
+            self.linked_docs.invalidate();
         }
     }
 
@@ -1443,30 +1477,13 @@ impl TranscriptIndex {
         }
     }
 
-    fn slice_page_with_parsed_metrics(
+    fn slice_turns_window(
         &mut self,
         path: &Path,
         query: TranscriptQuery,
-        session_metrics: Option<SessionMetrics>,
-        now_ms: u64,
-        doc_registry: &DocMatcherRegistry,
-    ) -> (TranscriptResponse, Option<SessionMetrics>) {
-        self.slice_page_up_to(path, query, None, session_metrics, now_ms, doc_registry)
-    }
-
-    pub(crate) fn slice_page_up_to(
-        &mut self,
-        path: &Path,
-        query: TranscriptQuery,
-        max_turns: Option<usize>,
-        session_metrics: Option<SessionMetrics>,
-        now_ms: u64,
-        doc_registry: &DocMatcherRegistry,
-    ) -> (TranscriptResponse, Option<SessionMetrics>) {
-        let cap_turns = max_turns
-            .map(|m| m.min(self.turns.len()))
-            .unwrap_or(self.turns.len());
-        let has_trailing_tools = max_turns.is_none() && !self.pending_tools.is_empty();
+        cap_turns: usize,
+        has_trailing_tools: bool,
+    ) -> (Vec<TranscriptMessage>, usize, usize, bool) {
         let total = cap_turns + usize::from(has_trailing_tools);
         let end_excl = query.before.map(|b| b.min(total)).unwrap_or(total);
         let max_count = if query.all {
@@ -1503,23 +1520,68 @@ impl TranscriptIndex {
         kept_rev.reverse();
         let start_seq = cur;
         let has_more = start_seq > 0;
+        (kept_rev, start_seq, total, has_more)
+    }
+
+    /// Slice paginated messages WITHOUT triggering `linked_docs` scan or telemetry assembly.
+    pub(crate) fn slice_messages_only(
+        &mut self,
+        path: &Path,
+        query: TranscriptQuery,
+    ) -> (Vec<TranscriptMessage>, usize, usize, bool) {
+        let cap_turns = self.turns.len();
+        let has_trailing_tools = !self.pending_tools.is_empty();
+        self.slice_turns_window(path, query, cap_turns, has_trailing_tools)
+    }
+
+    fn slice_page_with_parsed_metrics(
+        &mut self,
+        path: &Path,
+        query: TranscriptQuery,
+        session_metrics: Option<SessionMetrics>,
+        now_ms: u64,
+        doc_registry: &DocMatcherRegistry,
+    ) -> (TranscriptResponse, Option<SessionMetrics>) {
+        self.slice_page_up_to(path, query, None, session_metrics, now_ms, doc_registry)
+    }
+
+    pub(crate) fn slice_page_up_to(
+        &mut self,
+        path: &Path,
+        query: TranscriptQuery,
+        max_turns: Option<usize>,
+        session_metrics: Option<SessionMetrics>,
+        now_ms: u64,
+        doc_registry: &DocMatcherRegistry,
+    ) -> (TranscriptResponse, Option<SessionMetrics>) {
+        let cap_turns = max_turns
+            .map(|m| m.min(self.turns.len()))
+            .unwrap_or(self.turns.len());
+        let has_trailing_tools = max_turns.is_none() && !self.pending_tools.is_empty();
+        let (messages, start_seq, total, has_more) =
+            self.slice_turns_window(path, query, cap_turns, has_trailing_tools);
 
         let (parsed_metrics, _, _) = self.telemetry.snapshot(now_ms);
         let metrics = merge_transcript_metrics(session_metrics, parsed_metrics.clone());
-        let trailing = has_trailing_tools.then(|| self.trailing_pending_tools_message());
-        let linked_docs = doc_registry.extract_from_messages(
-            self.turns[..cap_turns]
-                .iter()
-                .enumerate()
-                .map(|(i, t)| (i, &t.msg))
-                .chain(trailing.as_ref().map(|m| (cap_turns, m))),
-        );
+        let linked_docs = if max_turns.is_none() {
+            self.linked_docs
+                .extract_incremental(cap_turns, |i| &self.turns[i].msg, doc_registry)
+        } else {
+            let trailing = has_trailing_tools.then(|| self.trailing_pending_tools_message());
+            doc_registry.extract_from_messages(
+                self.turns[..cap_turns]
+                    .iter()
+                    .enumerate()
+                    .map(|(i, t)| (i, &t.msg))
+                    .chain(trailing.as_ref().map(|m| (cap_turns, m))),
+            )
+        };
 
         (
             TranscriptResponse {
                 source: "transcript".to_string(),
                 transcript_path: Some(path.to_string_lossy().into_owned()),
-                messages: kept_rev,
+                messages,
                 has_more,
                 total_messages: total,
                 start_seq,
@@ -1724,6 +1786,7 @@ fn merge_transcript_metrics(
             if agy.recent_turns.is_empty() && !parsed.recent_turns.is_empty() {
                 agy.recent_turns = parsed.recent_turns;
             }
+            agy.populate_turn_counts();
             Some(agy)
         }
         (Some(agy), None) if agy.source == "agy_db" => Some(agy),
@@ -1764,9 +1827,14 @@ struct PageCacheKey {
     before: Option<usize>,
 }
 
-#[derive(Debug, Clone)]
-struct CachedIndex {
+#[derive(Debug)]
+struct TranscriptSlot {
     index: TranscriptIndex,
+}
+
+#[derive(Debug, Clone)]
+struct CachedSlot {
+    slot: Arc<Mutex<TranscriptSlot>>,
     last_used: u64,
 }
 
@@ -1778,6 +1846,27 @@ struct CachedPage {
     last_used: u64,
 }
 
+#[derive(Debug, Clone)]
+pub(crate) struct RawOutputDelta {
+    pub(crate) start_seq: Option<usize>,
+    pub(crate) total_messages: Option<usize>,
+    pub(crate) appended_messages: Vec<TranscriptMessage>,
+    pub(crate) dirty: bool,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct OutputDeltaSnapshot {
+    pub(crate) canon_path: PathBuf,
+    pub(crate) metrics: Option<SessionMetrics>,
+    pub(crate) model: Option<String>,
+    pub(crate) effort: Option<String>,
+    pub(crate) watermark: TranscriptWatermark,
+    pub(crate) file_len: u64,
+    pub(crate) mtime_ns: u128,
+    pub(crate) fallback_ts: u64,
+    pub(crate) delta: Option<RawOutputDelta>,
+}
+
 #[cfg(test)]
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 struct TranscriptCacheStats {
@@ -1787,11 +1876,9 @@ struct TranscriptCacheStats {
     page_evictions: usize,
 }
 
-/// Bounded LRU in-memory cache of append-only `TranscriptIndex`es AND paginated
-/// `TranscriptResponse` snapshots (lives outside `Mutex<State>`).
 #[derive(Debug)]
-pub struct TranscriptIndexCache {
-    entries: HashMap<PathBuf, CachedIndex>,
+struct TranscriptCacheDir {
+    entries: HashMap<PathBuf, CachedSlot>,
     canonical_paths: HashMap<PathBuf, PathBuf>,
     pages: HashMap<PageCacheKey, CachedPage>,
     page_bytes: usize,
@@ -1804,67 +1891,7 @@ pub struct TranscriptIndexCache {
     stats: TranscriptCacheStats,
 }
 
-impl Default for TranscriptIndexCache {
-    fn default() -> Self {
-        Self::with_capacity(
-            MAX_CACHED_TRANSCRIPTS,
-            MAX_CACHED_PAGES,
-            MAX_PAGE_CACHE_BYTES,
-        )
-    }
-}
-
-impl TranscriptIndexCache {
-    pub(crate) fn with_capacity(
-        max_indices: usize,
-        max_pages: usize,
-        max_page_bytes: usize,
-    ) -> Self {
-        Self {
-            entries: HashMap::new(),
-            canonical_paths: HashMap::new(),
-            pages: HashMap::new(),
-            page_bytes: 0,
-            access_seq: 0,
-            max_indices: max_indices.max(1),
-            max_pages: max_pages.max(1),
-            max_page_bytes: max_page_bytes.max(1024),
-            doc_registry: Arc::new(DocMatcherRegistry::default()),
-            #[cfg(test)]
-            stats: TranscriptCacheStats::default(),
-        }
-    }
-
-    pub fn set_doc_registry(&mut self, reg: Arc<DocMatcherRegistry>) {
-        self.doc_registry = reg;
-        self.pages.clear();
-        self.page_bytes = 0;
-    }
-
-    /// Ensure `max_indices` stays above the active working set of live sessions + subagents
-    /// (bounded by `MAX_DYNAMIC_CACHED_TRANSCRIPTS`) so periodic sequential discovery scans
-    /// never suffer cyclic Belady/LRU cache thrashing.
-    pub(crate) fn ensure_min_capacity(&mut self, required_indices: usize) {
-        let target = required_indices.clamp(1, MAX_DYNAMIC_CACHED_TRANSCRIPTS);
-        if target > self.max_indices {
-            self.max_indices = target;
-        }
-    }
-
-    fn resolve_canonical_path(&mut self, path: &Path) -> PathBuf {
-        if let Some(cached) = self.canonical_paths.get(path) {
-            return cached.clone();
-        }
-        let canon = canonicalize_cache_path(path);
-        let max_canon = self.max_indices.saturating_mul(2).max(128);
-        if self.canonical_paths.len() >= max_canon {
-            self.canonical_paths.clear();
-        }
-        self.canonical_paths
-            .insert(path.to_path_buf(), canon.clone());
-        canon
-    }
-
+impl TranscriptCacheDir {
     fn next_seq(&mut self) -> u64 {
         self.access_seq = self.access_seq.wrapping_add(1);
         self.access_seq
@@ -1887,6 +1914,26 @@ impl TranscriptIndexCache {
                 self.stats.index_evictions += 1;
             }
         }
+    }
+
+    fn get_or_insert_slot(
+        &mut self,
+        agent: AgentKind,
+        key_path: &Path,
+    ) -> Arc<Mutex<TranscriptSlot>> {
+        self.evict_lru_index_if_full(key_path);
+        let seq = self.next_seq();
+        let entry = self
+            .entries
+            .entry(key_path.to_path_buf())
+            .or_insert_with(|| CachedSlot {
+                slot: Arc::new(Mutex::new(TranscriptSlot {
+                    index: TranscriptIndex::new(agent, 0, 0),
+                })),
+                last_used: seq,
+            });
+        entry.last_used = seq;
+        Arc::clone(&entry.slot)
     }
 
     fn purge_pages_for_path(&mut self, path: &Path, keep_version: Option<(u64, u128, u64, u128)>) {
@@ -1917,7 +1964,6 @@ impl TranscriptIndexCache {
         if approx_bytes > self.max_page_bytes {
             return;
         }
-        // Reclaim stale snapshots for the same file version before inserting.
         self.purge_pages_for_path(
             &key.path,
             Some((
@@ -1963,71 +2009,168 @@ impl TranscriptIndexCache {
             },
         );
     }
+}
 
-    fn get_or_sync_canonical(
-        &mut self,
-        agent: AgentKind,
-        key_path: &Path,
-    ) -> Option<&mut TranscriptIndex> {
-        self.evict_lru_index_if_full(key_path);
-        let seq = self.next_seq();
-        let entry = self
-            .entries
-            .entry(key_path.to_path_buf())
-            .or_insert_with(|| CachedIndex {
-                index: TranscriptIndex::new(agent, 0, 0),
-                last_used: seq,
-            });
-        entry.last_used = seq;
-        if entry.index.agent != agent {
-            entry.index = TranscriptIndex::new(agent, 0, 0);
+/// Bounded LRU in-memory cache of append-only `TranscriptIndex`es AND paginated
+/// `TranscriptResponse` snapshots using two-level per-path sharded locking:
+/// the outer directory mutex is held only for microseconds of hash lookup / LRU
+/// bookkeeping, while all JSONL parsing and hydration happen under the path's
+/// dedicated `TranscriptSlot` mutex.
+///
+/// Lock order invariant: NEVER lock `self.dir` while holding any `TranscriptSlot` mutex.
+#[derive(Debug)]
+pub struct TranscriptIndexCache {
+    dir: Mutex<TranscriptCacheDir>,
+}
+
+impl Default for TranscriptIndexCache {
+    fn default() -> Self {
+        Self::with_capacity(
+            MAX_CACHED_TRANSCRIPTS,
+            MAX_CACHED_PAGES,
+            MAX_PAGE_CACHE_BYTES,
+        )
+    }
+}
+
+impl TranscriptIndexCache {
+    pub(crate) fn with_capacity(
+        max_indices: usize,
+        max_pages: usize,
+        max_page_bytes: usize,
+    ) -> Self {
+        Self {
+            dir: Mutex::new(TranscriptCacheDir {
+                entries: HashMap::new(),
+                canonical_paths: HashMap::new(),
+                pages: HashMap::new(),
+                page_bytes: 0,
+                access_seq: 0,
+                max_indices: max_indices.max(1),
+                max_pages: max_pages.max(1),
+                max_page_bytes: max_page_bytes.max(1024),
+                doc_registry: Arc::new(DocMatcherRegistry::default()),
+                #[cfg(test)]
+                stats: TranscriptCacheStats::default(),
+            }),
         }
-        if !entry.index.sync_file(key_path) {
-            return None;
-        }
-        Some(&mut entry.index)
     }
 
-    pub(crate) fn resolve_canonical(&mut self, path: &Path) -> PathBuf {
-        self.resolve_canonical_path(path)
+    pub fn set_doc_registry(&self, reg: Arc<DocMatcherRegistry>) {
+        let mut dir = self.dir.lock().unwrap_or_else(|p| p.into_inner());
+        dir.doc_registry = reg;
+        dir.pages.clear();
+        dir.page_bytes = 0;
     }
 
-    pub(crate) fn get_or_sync(
-        &mut self,
-        agent: AgentKind,
-        path: &Path,
-    ) -> Option<&mut TranscriptIndex> {
-        let mut key_path = self.resolve_canonical_path(path);
-        if !key_path.is_file() {
-            self.canonical_paths.remove(path);
-            key_path = canonicalize_cache_path(path);
-            if key_path.is_file() {
-                self.canonical_paths
-                    .insert(path.to_path_buf(), key_path.clone());
+    /// Ensure `max_indices` stays above the active working set of live sessions + subagents
+    /// (bounded by `MAX_DYNAMIC_CACHED_TRANSCRIPTS`) and smoothly shrinks with hysteresis when
+    /// active sessions drop, so long-lived daemons do not retain idle allocations forever.
+    pub(crate) fn ensure_min_capacity(&self, required_indices: usize) {
+        let target = required_indices.clamp(1, MAX_DYNAMIC_CACHED_TRANSCRIPTS);
+        let mut dir = self.dir.lock().unwrap_or_else(|p| p.into_inner());
+        if target > dir.max_indices {
+            dir.max_indices = target;
+            return;
+        }
+        let shrink_floor = target.saturating_mul(2).max(MAX_CACHED_TRANSCRIPTS);
+        if dir.max_indices > shrink_floor {
+            dir.max_indices = shrink_floor;
+            while dir.entries.len() > dir.max_indices {
+                let Some(victim) = dir
+                    .entries
+                    .iter()
+                    .min_by_key(|(_, entry)| entry.last_used)
+                    .map(|(k, _)| k.clone())
+                else {
+                    break;
+                };
+                dir.entries.remove(&victim);
+                dir.purge_pages_for_path(&victim, None);
             }
         }
-        self.get_or_sync_canonical(agent, &key_path)
+    }
+
+    pub(crate) fn resolve_canonical(&self, path: &Path) -> PathBuf {
+        {
+            let dir = self.dir.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(cached) = dir.canonical_paths.get(path) {
+                return cached.clone();
+            }
+        }
+        let canon = canonicalize_cache_path(path);
+        let mut dir = self.dir.lock().unwrap_or_else(|p| p.into_inner());
+        let max_canon = dir.max_indices.saturating_mul(2).max(128);
+        if dir.canonical_paths.len() >= max_canon {
+            dir.canonical_paths.clear();
+        }
+        dir.canonical_paths
+            .insert(path.to_path_buf(), canon.clone());
+        canon
+    }
+
+    fn resolve_existing_canonical(&self, path: &Path) -> PathBuf {
+        let mut key_path = self.resolve_canonical(path);
+        if !key_path.is_file() {
+            {
+                let mut dir = self.dir.lock().unwrap_or_else(|p| p.into_inner());
+                dir.canonical_paths.remove(path);
+            }
+            let fresh = canonicalize_cache_path(path);
+            if fresh.is_file() {
+                let mut dir = self.dir.lock().unwrap_or_else(|p| p.into_inner());
+                dir.canonical_paths
+                    .insert(path.to_path_buf(), fresh.clone());
+                key_path = fresh;
+            }
+        }
+        key_path
+    }
+
+    fn with_synced_slot_canonical<R>(
+        &self,
+        agent: AgentKind,
+        key_path: &Path,
+        f: impl FnOnce(&mut TranscriptIndex) -> R,
+    ) -> Option<R> {
+        let slot = {
+            let mut dir = self.dir.lock().unwrap_or_else(|p| p.into_inner());
+            dir.get_or_insert_slot(agent, key_path)
+        };
+        let mut guard = slot.lock().unwrap_or_else(|p| p.into_inner());
+        if guard.index.agent != agent {
+            guard.index = TranscriptIndex::new(agent, 0, 0);
+        }
+        if !guard.index.sync_file(key_path) {
+            return None;
+        }
+        Some(f(&mut guard.index))
     }
 
     /// Return a cached `TranscriptResponse` page in sub-millisecond time when
     /// `(canonical_path, dev, ino, file_len, mtime_ns, full_identity, query)` is unchanged;
-    /// otherwise incrementally sync `TranscriptIndex` in O(delta), slice the page, and cache it.
+    /// otherwise incrementally sync `TranscriptIndex` in O(delta) under that path's shard lock,
+    /// slice the page, and cache it.
     pub fn get_page_or_sync(
-        &mut self,
+        &self,
         agent: AgentKind,
         path: &Path,
         query: TranscriptQuery,
         session_metrics: Option<SessionMetrics>,
         now_ms: u64,
     ) -> Option<TranscriptResponse> {
-        let mut key_path = self.resolve_canonical_path(path);
+        let mut key_path = self.resolve_canonical(path);
         let (dev, ino, mtime_ns, file_len) = match file_identity(&key_path) {
             Some(id) => id,
             None => {
-                self.canonical_paths.remove(path);
+                {
+                    let mut dir = self.dir.lock().unwrap_or_else(|p| p.into_inner());
+                    dir.canonical_paths.remove(path);
+                }
                 key_path = canonicalize_cache_path(path);
                 let id = file_identity(&key_path)?;
-                self.canonical_paths
+                let mut dir = self.dir.lock().unwrap_or_else(|p| p.into_inner());
+                dir.canonical_paths
                     .insert(path.to_path_buf(), key_path.clone());
                 id
             }
@@ -2059,89 +2202,277 @@ impl TranscriptIndexCache {
             before: query.before,
         };
 
-        if self.pages.contains_key(&page_key) {
-            let seq = self.next_seq();
-            if let Some(idx_entry) = self.entries.get_mut(&key_path) {
-                idx_entry.last_used = seq;
-            }
-            if let Some(page) = self.pages.get_mut(&page_key) {
-                page.last_used = seq;
-                let mut resp = page.response.clone();
-                resp.transcript_path = Some(path.to_string_lossy().into_owned());
-                resp.metrics =
-                    merge_transcript_metrics(session_metrics, page.parsed_metrics.clone());
-                #[cfg(test)]
-                {
-                    self.stats.page_hits += 1;
+        let (doc_registry, slot) = {
+            let mut dir = self.dir.lock().unwrap_or_else(|p| p.into_inner());
+            if dir.pages.contains_key(&page_key) {
+                let seq = dir.next_seq();
+                if let Some(slot_entry) = dir.entries.get_mut(&key_path) {
+                    slot_entry.last_used = seq;
                 }
-                return Some(resp);
+                if let Some(page) = dir.pages.get_mut(&page_key) {
+                    page.last_used = seq;
+                    let mut resp = page.response.clone();
+                    resp.transcript_path = Some(path.to_string_lossy().into_owned());
+                    resp.metrics =
+                        merge_transcript_metrics(session_metrics, page.parsed_metrics.clone());
+                    #[cfg(test)]
+                    {
+                        dir.stats.page_hits += 1;
+                    }
+                    return Some(resp);
+                }
             }
-        }
+            #[cfg(test)]
+            {
+                dir.stats.page_misses += 1;
+            }
+            let doc_registry = Arc::clone(&dir.doc_registry);
+            let slot = dir.get_or_insert_slot(agent, &key_path);
+            (doc_registry, slot)
+        };
 
-        #[cfg(test)]
+        let (mut resp, parsed_metrics) = {
+            let mut guard = slot.lock().unwrap_or_else(|p| p.into_inner());
+            if guard.index.agent != agent {
+                guard.index = TranscriptIndex::new(agent, 0, 0);
+            }
+            if !guard.index.sync_file(&key_path) {
+                return None;
+            }
+            guard.index.slice_page_with_parsed_metrics(
+                &key_path,
+                query,
+                session_metrics,
+                now_ms,
+                &doc_registry,
+            )
+        };
+        resp.transcript_path = Some(path.to_string_lossy().into_owned());
         {
-            self.stats.page_misses += 1;
+            let mut dir = self.dir.lock().unwrap_or_else(|p| p.into_inner());
+            dir.insert_page(page_key, resp.clone(), parsed_metrics);
         }
-        let doc_registry = Arc::clone(&self.doc_registry);
-        let idx = self.get_or_sync_canonical(agent, &key_path)?;
-        let (mut resp, parsed_metrics) = idx.slice_page_with_parsed_metrics(
+        Some(resp)
+    }
+
+    pub(crate) fn get_page_with_pending_cut(
+        &self,
+        agent: AgentKind,
+        path: &Path,
+        query: TranscriptQuery,
+        cut: &PendingRewindCut,
+        session_metrics: Option<SessionMetrics>,
+        now_ms: u64,
+    ) -> (TranscriptResponse, bool) {
+        let key_path = self.resolve_existing_canonical(path);
+        let file_len = std::fs::metadata(path).ok().map(|m| m.len());
+        let (doc_registry, slot) = {
+            let mut dir = self.dir.lock().unwrap_or_else(|p| p.into_inner());
+            (
+                Arc::clone(&dir.doc_registry),
+                dir.get_or_insert_slot(agent, &key_path),
+            )
+        };
+        let mut guard = slot.lock().unwrap_or_else(|p| p.into_inner());
+        if guard.index.agent != agent {
+            guard.index = TranscriptIndex::new(agent, 0, 0);
+        }
+        if !guard.index.sync_file(&key_path) {
+            return (TranscriptResponse::none(session_metrics), false);
+        }
+        let idx = &mut guard.index;
+        if should_clear_pending_rewind_cut(idx.turns.iter().map(|t| &t.msg), cut, file_len) {
+            let (mut r, _) = idx.slice_page_up_to(
+                &key_path,
+                query,
+                None,
+                session_metrics,
+                now_ms,
+                &doc_registry,
+            );
+            r.transcript_path = Some(path.to_string_lossy().into_owned());
+            return (r, true);
+        }
+        let cap = find_rewind_cut_turn_index_msgs(
+            idx.turns.iter().map(|t| &t.msg),
+            cut.cut_before_user_turn,
+        );
+        let (mut r, _) = idx.slice_page_up_to(
             &key_path,
             query,
+            cap,
             session_metrics,
             now_ms,
             &doc_registry,
         );
-        resp.transcript_path = Some(path.to_string_lossy().into_owned());
-        self.insert_page(page_key, resp.clone(), parsed_metrics);
-        Some(resp)
+        r.transcript_path = Some(path.to_string_lossy().into_owned());
+        (r, false)
+    }
+
+    /// Sync `path` once under its per-path lock, compute telemetry + watermark, and optionally
+    /// extract incremental output delta messages without scanning `linked_docs` or touching `pages`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn sync_output_delta_snapshot(
+        &self,
+        agent: AgentKind,
+        path: &Path,
+        prev_wm: Option<TranscriptWatermark>,
+        allow_emit: bool,
+        treat_none_as_default: bool,
+        max_inline_turns: usize,
+        now_ms: u64,
+    ) -> Option<OutputDeltaSnapshot> {
+        let key_path = self.resolve_existing_canonical(path);
+        self.with_synced_slot_canonical(agent, &key_path, |idx| {
+            let (metrics, model, effort) = idx.telemetry_snapshot(now_ms);
+            let wm = idx.watermark(&key_path);
+            let (file_len, mtime_ns) = idx.file_sig();
+            let fallback_ts = idx.latest_event_ts().unwrap_or(now_ms);
+            let delta = if !allow_emit {
+                None
+            } else {
+                let effective_prev = match prev_wm {
+                    Some(p) => Some(p),
+                    None if treat_none_as_default => Some(TranscriptWatermark::default()),
+                    None => None,
+                };
+                match effective_prev {
+                    Some(prev) if wm.total_messages > prev.total_messages => {
+                        let prev_last_mutated = prev.total_messages > 0
+                            && (prev.has_pending_tools
+                                || idx.turn_hash_at(&key_path, prev.total_messages - 1)
+                                    != Some(prev.last_turn_hash));
+                        let start_from = if prev_last_mutated {
+                            prev.total_messages - 1
+                        } else {
+                            prev.total_messages
+                        };
+                        let count = wm.total_messages - start_from;
+                        if count <= max_inline_turns {
+                            let (messages, start_seq, total_messages, _) =
+                                idx.slice_messages_only(&key_path, TranscriptQuery::tail(count));
+                            Some(RawOutputDelta {
+                                start_seq: Some(start_seq),
+                                total_messages: Some(total_messages),
+                                appended_messages: messages,
+                                dirty: false,
+                            })
+                        } else {
+                            Some(RawOutputDelta {
+                                start_seq: Some(start_from),
+                                total_messages: Some(wm.total_messages),
+                                appended_messages: Vec::new(),
+                                dirty: true,
+                            })
+                        }
+                    }
+                    Some(prev)
+                        if wm.total_messages == prev.total_messages
+                            && wm.total_messages > 0
+                            && (wm.last_turn_hash != prev.last_turn_hash
+                                || wm.has_pending_tools != prev.has_pending_tools) =>
+                    {
+                        let (messages, start_seq, total_messages, _) =
+                            idx.slice_messages_only(&key_path, TranscriptQuery::tail(1));
+                        Some(RawOutputDelta {
+                            start_seq: Some(start_seq),
+                            total_messages: Some(total_messages),
+                            appended_messages: messages,
+                            dirty: false,
+                        })
+                    }
+                    Some(prev) if wm.total_messages < prev.total_messages => Some(RawOutputDelta {
+                        start_seq: None,
+                        total_messages: Some(wm.total_messages),
+                        appended_messages: Vec::new(),
+                        dirty: true,
+                    }),
+                    _ => None,
+                }
+            };
+            OutputDeltaSnapshot {
+                canon_path: key_path.clone(),
+                metrics,
+                model,
+                effort,
+                watermark: wm,
+                file_len,
+                mtime_ns,
+                fallback_ts,
+                delta,
+            }
+        })
+    }
+
+    pub(crate) fn daily_usage_for_path(
+        &self,
+        agent: AgentKind,
+        canon_path: &Path,
+        tz_offset_ms: i64,
+        fallback_ts_ms: u64,
+    ) -> Option<BTreeMap<String, super::metrics::DailyTokenCounts>> {
+        self.with_synced_slot_canonical(agent, canon_path, |idx| {
+            idx.daily_usage(tz_offset_ms, Some(fallback_ts_ms))
+        })
+    }
+
+    /// Hydrate and slice all turns (within `MAX_TRANSCRIPT_LIMIT` & byte budget) for search indexing
+    /// without polluting UI `pages` LRU cache or scanning `linked_docs`.
+    pub(crate) fn load_all_turns_for_search(
+        &self,
+        agent: AgentKind,
+        path: &Path,
+    ) -> Option<(Vec<TranscriptMessage>, usize)> {
+        let key_path = self.resolve_existing_canonical(path);
+        self.with_synced_slot_canonical(agent, &key_path, |idx| {
+            let (messages, start_seq, _, _) = idx.slice_messages_only(
+                &key_path,
+                TranscriptQuery {
+                    limit: MAX_TRANSCRIPT_LIMIT,
+                    before: None,
+                    all: true,
+                },
+            );
+            (messages, start_seq)
+        })
     }
 
     pub fn sync_and_telemetry(
-        &mut self,
+        &self,
         agent: AgentKind,
         path: &Path,
         now_ms: u64,
     ) -> (Option<SessionMetrics>, Option<String>, Option<String>) {
-        let Some(idx) = self.get_or_sync(agent, path) else {
-            return (None, None, None);
-        };
-        idx.telemetry_snapshot(now_ms)
+        let key_path = self.resolve_existing_canonical(path);
+        self.with_synced_slot_canonical(agent, &key_path, |idx| idx.telemetry_snapshot(now_ms))
+            .unwrap_or((None, None, None))
     }
 
     /// Return the total indexed turn count for `path` (syncing any newly appended bytes first).
-    pub fn total_messages_for_path(&mut self, agent: AgentKind, path: &Path) -> Option<usize> {
-        let idx = self.get_or_sync(agent, path)?;
-        Some(idx.total_messages())
+    pub fn total_messages_for_path(&self, agent: AgentKind, path: &Path) -> Option<usize> {
+        let key_path = self.resolve_existing_canonical(path);
+        self.with_synced_slot_canonical(agent, &key_path, |idx| idx.total_messages())
     }
 
     /// Return the content-aware `TranscriptWatermark` for `path` (syncing newly appended bytes first).
-    pub fn watermark_for_path(
-        &mut self,
-        agent: AgentKind,
-        path: &Path,
-    ) -> Option<TranscriptWatermark> {
-        let key_path = self.resolve_canonical_path(path);
-        let idx = self.get_or_sync(agent, path)?;
-        Some(idx.watermark(&key_path))
+    pub fn watermark_for_path(&self, agent: AgentKind, path: &Path) -> Option<TranscriptWatermark> {
+        let key_path = self.resolve_existing_canonical(path);
+        self.with_synced_slot_canonical(agent, &key_path, |idx| idx.watermark(&key_path))
     }
 
     /// Return the content hash of turn `idx` for `path` (hydrating AGY turns from sibling
     /// `transcript_full.jsonl` if needed).
-    pub fn turn_hash_at_for_path(
-        &mut self,
-        agent: AgentKind,
-        path: &Path,
-        idx: usize,
-    ) -> Option<u64> {
-        let key_path = self.resolve_canonical_path(path);
-        let index = self.get_or_sync(agent, path)?;
-        index.turn_hash_at(&key_path, idx)
+    pub fn turn_hash_at_for_path(&self, agent: AgentKind, path: &Path, idx: usize) -> Option<u64> {
+        let key_path = self.resolve_existing_canonical(path);
+        self.with_synced_slot_canonical(agent, &key_path, |index| {
+            index.turn_hash_at(&key_path, idx)
+        })?
     }
 
     /// Return AGY `step_index` values in the slice selected by `query` that are not yet hydrated
     /// locally in sibling `transcript_full.jsonl`, capped at `max_steps`.
     pub fn missing_agy_hydration_steps(
-        &mut self,
+        &self,
         agent: AgentKind,
         path: &Path,
         query: TranscriptQuery,
@@ -2150,33 +2481,88 @@ impl TranscriptIndexCache {
         if agent != AgentKind::Agy || max_steps == 0 {
             return Vec::new();
         }
-        let key_path = self.resolve_canonical_path(path);
-        let Some(idx) = self.get_or_sync(agent, path) else {
-            return Vec::new();
-        };
-        idx.missing_agy_hydration_steps(&key_path, query, max_steps)
+        let key_path = self.resolve_existing_canonical(path);
+        self.with_synced_slot_canonical(agent, &key_path, |idx| {
+            idx.missing_agy_hydration_steps(&key_path, query, max_steps)
+        })
+        .unwrap_or_default()
     }
 
     /// Purge cached response pages for `path` (preserving the parsed `TranscriptIndex` so
     /// incremental hydration does not need to re-scan `transcript.jsonl`).
-    pub fn invalidate_pages(&mut self, path: &Path) {
-        let key_path = self.resolve_canonical_path(path);
-        self.purge_pages_for_path(&key_path, None);
+    pub fn invalidate_pages(&self, path: &Path) {
+        let key_path = self.resolve_canonical(path);
+        let mut dir = self.dir.lock().unwrap_or_else(|p| p.into_inner());
+        dir.purge_pages_for_path(&key_path, None);
     }
 
     /// Purge both cached response pages AND the `TranscriptIndex` entry for `path`
     /// (used after atomic prefix backfill or full mirror replacement).
-    pub fn invalidate_path(&mut self, path: &Path) {
-        let prev_canon = self.canonical_paths.remove(path);
+    pub fn invalidate_path(&self, path: &Path) {
         let key_path = canonicalize_cache_path(path);
+        let mut dir = self.dir.lock().unwrap_or_else(|p| p.into_inner());
+        let prev_canon = dir.canonical_paths.remove(path);
         if let Some(prev) = prev_canon {
             if prev != key_path {
-                self.entries.remove(&prev);
-                self.purge_pages_for_path(&prev, None);
+                dir.entries.remove(&prev);
+                dir.purge_pages_for_path(&prev, None);
             }
         }
-        self.entries.remove(&key_path);
-        self.purge_pages_for_path(&key_path, None);
+        dir.entries.remove(&key_path);
+        dir.purge_pages_for_path(&key_path, None);
+    }
+
+    #[cfg(test)]
+    fn with_synced_index<R>(
+        &self,
+        agent: AgentKind,
+        path: &Path,
+        f: impl FnOnce(&mut TranscriptIndex) -> R,
+    ) -> Option<R> {
+        let key_path = self.resolve_existing_canonical(path);
+        self.with_synced_slot_canonical(agent, &key_path, f)
+    }
+
+    #[cfg(test)]
+    fn test_stats(&self) -> (TranscriptCacheStats, usize, usize, usize, usize) {
+        let dir = self.dir.lock().unwrap_or_else(|p| p.into_inner());
+        (
+            dir.stats,
+            dir.entries.len(),
+            dir.pages.len(),
+            dir.page_bytes,
+            dir.max_indices,
+        )
+    }
+
+    #[cfg(test)]
+    fn test_contains_entry(&self, key_path: &Path) -> bool {
+        let dir = self.dir.lock().unwrap_or_else(|p| p.into_inner());
+        dir.entries.contains_key(key_path)
+    }
+
+    #[cfg(test)]
+    fn test_delta_bytes(&self, key_path: &Path) -> u64 {
+        let slot = {
+            let dir = self.dir.lock().unwrap_or_else(|p| p.into_inner());
+            Arc::clone(&dir.entries.get(key_path).unwrap().slot)
+        };
+        let v = slot.lock().unwrap().index.delta_bytes_scanned;
+        v
+    }
+
+    #[cfg(test)]
+    fn test_insert_dummy_entry(&self, path: PathBuf, agent: AgentKind, last_used: u64) {
+        let mut dir = self.dir.lock().unwrap_or_else(|p| p.into_inner());
+        dir.entries.insert(
+            path,
+            CachedSlot {
+                slot: Arc::new(Mutex::new(TranscriptSlot {
+                    index: TranscriptIndex::new(agent, 0, 0),
+                })),
+                last_used,
+            },
+        );
     }
 }
 
@@ -2360,46 +2746,19 @@ impl Core {
                     return (TranscriptResponse::none(None), false);
                 }
                 let now_ms = starfane_proto::id::now_ms();
-                let mut tc = lock(&core.inner.transcript_index);
                 if let Some(ref cut) = pending_cut {
-                    let file_len = std::fs::metadata(&path).ok().map(|m| m.len());
-                    let key_path = tc.resolve_canonical_path(&path);
-                    let doc_registry = Arc::clone(&tc.doc_registry);
-                    let Some(idx) = tc.get_or_sync(session.agent, &path) else {
-                        return (TranscriptResponse::none(session.metrics.clone()), false);
-                    };
-                    if should_clear_pending_rewind_cut(
-                        idx.turns.iter().map(|t| &t.msg),
-                        cut,
-                        file_len,
-                    ) {
-                        let (mut r, _) = idx.slice_page_up_to(
-                            &key_path,
-                            query,
-                            None,
-                            session.metrics.clone(),
-                            now_ms,
-                            &doc_registry,
-                        );
-                        r.transcript_path = Some(path.to_string_lossy().into_owned());
-                        return (r, true);
-                    }
-                    let cap = find_rewind_cut_turn_index_msgs(
-                        idx.turns.iter().map(|t| &t.msg),
-                        cut.cut_before_user_turn,
-                    );
-                    let (mut r, _) = idx.slice_page_up_to(
-                        &key_path,
+                    return core.inner.transcript_index.get_page_with_pending_cut(
+                        session.agent,
+                        &path,
                         query,
-                        cap,
+                        cut,
                         session.metrics.clone(),
                         now_ms,
-                        &doc_registry,
                     );
-                    r.transcript_path = Some(path.to_string_lossy().into_owned());
-                    return (r, false);
                 }
-                let r = tc
+                let r = core
+                    .inner
+                    .transcript_index
                     .get_page_or_sync(session.agent, &path, query, session.metrics.clone(), now_ms)
                     .unwrap_or_else(|| TranscriptResponse::none(session.metrics.clone()));
                 (r, false)
@@ -3962,50 +4321,55 @@ not valid json at all
         }
         std::fs::write(&file, &content).unwrap();
 
-        let mut cache = TranscriptIndexCache::default();
-        let idx = cache.get_or_sync(AgentKind::Claude, &file).unwrap();
-        assert_eq!(idx.turns.len(), 45);
-        assert!(idx.delta_bytes_scanned > 1_200_000);
+        let cache = TranscriptIndexCache::default();
+        let (p1, p2, p3) = cache
+            .with_synced_index(AgentKind::Claude, &file, |idx| {
+                assert_eq!(idx.turns.len(), 45);
+                assert!(idx.delta_bytes_scanned > 1_200_000);
 
-        // Page 1: tail 20 -> turns 25..45
-        let p1 = idx.slice_page(&file, TranscriptQuery::tail(20), None, 1000);
-        assert_eq!(p1.total_messages, 45);
-        assert_eq!(p1.messages.len(), 20);
-        assert_eq!(p1.start_seq, 25);
-        assert_eq!(p1.next_before, Some(25));
-        assert!(p1.has_more);
-        assert_eq!(p1.messages[0].text, "turn-25");
-        assert_eq!(p1.messages[19].text, "turn-44");
+                // Page 1: tail 20 -> turns 25..45
+                let p1 = idx.slice_page(&file, TranscriptQuery::tail(20), None, 1000);
+                assert_eq!(p1.total_messages, 45);
+                assert_eq!(p1.messages.len(), 20);
+                assert_eq!(p1.start_seq, 25);
+                assert_eq!(p1.next_before, Some(25));
+                assert!(p1.has_more);
+                assert_eq!(p1.messages[0].text, "turn-25");
+                assert_eq!(p1.messages[19].text, "turn-44");
 
-        // Page 2: before=25, limit=20 -> turns 5..25
-        let p2 = idx.slice_page(
-            &file,
-            TranscriptQuery {
-                limit: 20,
-                before: p1.next_before,
-                all: false,
-            },
-            None,
-            1000,
-        );
-        assert_eq!(p2.messages.len(), 20);
-        assert_eq!(p2.start_seq, 5);
-        assert_eq!(p2.next_before, Some(5));
-        assert!(p2.has_more);
-        assert_eq!(p2.messages[0].text, "turn-5");
-        assert_eq!(p2.messages[19].text, "turn-24");
+                // Page 2: before=25, limit=20 -> turns 5..25
+                let p2 = idx.slice_page(
+                    &file,
+                    TranscriptQuery {
+                        limit: 20,
+                        before: p1.next_before,
+                        all: false,
+                    },
+                    None,
+                    1000,
+                );
+                assert_eq!(p2.messages.len(), 20);
+                assert_eq!(p2.start_seq, 5);
+                assert_eq!(p2.next_before, Some(5));
+                assert!(p2.has_more);
+                assert_eq!(p2.messages[0].text, "turn-5");
+                assert_eq!(p2.messages[19].text, "turn-24");
 
-        // Page 3: before=5, limit=20 -> turns 0..5, reaches beginning!
-        let p3 = idx.slice_page(
-            &file,
-            TranscriptQuery {
-                limit: 20,
-                before: p2.next_before,
-                all: false,
-            },
-            None,
-            1000,
-        );
+                // Page 3: before=5, limit=20 -> turns 0..5, reaches beginning!
+                let p3 = idx.slice_page(
+                    &file,
+                    TranscriptQuery {
+                        limit: 20,
+                        before: p2.next_before,
+                        all: false,
+                    },
+                    None,
+                    1000,
+                );
+                (p1, p2, p3)
+            })
+            .unwrap();
+        let _ = (p1, p2);
         assert_eq!(p3.messages.len(), 5);
         assert_eq!(p3.start_seq, 0);
         assert!(p3.next_before.is_none());
@@ -4031,24 +4395,27 @@ not valid json at all
         .unwrap();
         drop(f);
 
-        let idx2 = cache.get_or_sync(AgentKind::Claude, &file).unwrap();
-        assert_eq!(idx2.turns.len(), 47);
-        assert!(
-            idx2.delta_bytes_scanned < 500,
-            "expected O(delta) scan, got {} bytes",
-            idx2.delta_bytes_scanned
-        );
+        let all_resp = cache
+            .with_synced_index(AgentKind::Claude, &file, |idx2| {
+                assert_eq!(idx2.turns.len(), 47);
+                assert!(
+                    idx2.delta_bytes_scanned < 500,
+                    "expected O(delta) scan, got {} bytes",
+                    idx2.delta_bytes_scanned
+                );
 
-        let all_resp = idx2.slice_page(
-            &file,
-            TranscriptQuery {
-                limit: 60,
-                before: None,
-                all: true,
-            },
-            None,
-            1000,
-        );
+                idx2.slice_page(
+                    &file,
+                    TranscriptQuery {
+                        limit: 60,
+                        before: None,
+                        all: true,
+                    },
+                    None,
+                    1000,
+                )
+            })
+            .unwrap();
         assert_eq!(all_resp.total_messages, 47);
         assert_eq!(all_resp.messages.len(), 47);
         assert!(!all_resp.has_more);
@@ -4253,7 +4620,7 @@ not valid json at all
         }
         std::fs::write(&file, &content).unwrap();
 
-        let mut cache = TranscriptIndexCache::default();
+        let cache = TranscriptIndexCache::default();
         let q_tail = TranscriptQuery::tail(60);
         let q_all = TranscriptQuery {
             limit: 60,
@@ -4267,40 +4634,32 @@ not valid json at all
             .unwrap();
         assert_eq!(r1.total_messages, 300);
         assert_eq!(r1.messages.len(), 60);
-        assert_eq!(cache.stats.page_misses, 1);
-        assert_eq!(cache.stats.page_hits, 0);
+        assert_eq!(cache.test_stats().0.page_misses, 1);
+        assert_eq!(cache.test_stats().0.page_hits, 0);
 
         // 2. Repeated request with identical (path, len, mtime, query) hits page cache directly.
         let r2 = cache
             .get_page_or_sync(AgentKind::Claude, &file, q_tail, None, 1001)
             .unwrap();
         assert_eq!(r2.messages, r1.messages);
-        assert_eq!(cache.stats.page_hits, 1);
-        assert_eq!(cache.stats.page_misses, 1);
+        assert_eq!(cache.test_stats().0.page_hits, 1);
+        assert_eq!(cache.test_stats().0.page_misses, 1);
 
         // 3. Different query (`all=1`) misses page cache, reuses indexed turns with 0 delta bytes.
         let r_all_1 = cache
             .get_page_or_sync(AgentKind::Claude, &file, q_all, None, 1002)
             .unwrap();
         assert_eq!(r_all_1.messages.len(), 300);
-        assert_eq!(cache.stats.page_misses, 2);
+        assert_eq!(cache.test_stats().0.page_misses, 2);
         let key_path = canonicalize_cache_path(&file);
-        assert_eq!(
-            cache
-                .entries
-                .get(&key_path)
-                .unwrap()
-                .index
-                .delta_bytes_scanned,
-            0
-        );
+        assert_eq!(cache.test_delta_bytes(&key_path), 0);
 
         // Second `all=1` hits page cache.
         let r_all_2 = cache
             .get_page_or_sync(AgentKind::Claude, &file, q_all, None, 1003)
             .unwrap();
         assert_eq!(r_all_2.messages.len(), 300);
-        assert_eq!(cache.stats.page_hits, 2);
+        assert_eq!(cache.test_stats().0.page_hits, 2);
 
         // 4. Append new message -> invalidates page cache via file_len/mtime, scans only delta bytes!
         use std::io::Write;
@@ -4316,13 +4675,8 @@ not valid json at all
             .unwrap();
         assert_eq!(r3.total_messages, 301);
         assert_eq!(r3.messages.last().unwrap().text, "msg-0300");
-        assert_eq!(cache.stats.page_misses, 3);
-        let delta = cache
-            .entries
-            .get(&key_path)
-            .unwrap()
-            .index
-            .delta_bytes_scanned;
+        assert_eq!(cache.test_stats().0.page_misses, 3);
+        let delta = cache.test_delta_bytes(&key_path);
         assert!(
             delta > 0 && delta < 300,
             "expected O(delta) scan, got {delta}"
@@ -4346,7 +4700,7 @@ not valid json at all
             .unwrap();
         assert_eq!(r4.total_messages, 301);
         assert_eq!(r4.messages.last().unwrap().text, "new-0300");
-        assert_eq!(cache.stats.page_misses, 4);
+        assert_eq!(cache.test_stats().0.page_misses, 4);
 
         // 6. Truncation to smaller file -> invalidates and rebuilds cleanly.
         let truncated = format!("{}\n{}\n", make_line(0, "cut"), make_line(1, "cut"));
@@ -4386,43 +4740,43 @@ not valid json at all
         let q = TranscriptQuery::tail(10);
 
         // Bound to max 2 indices and max 2 pages.
-        let mut cache = TranscriptIndexCache::with_capacity(2, 2, 1024 * 1024);
+        let cache = TranscriptIndexCache::with_capacity(2, 2, 1024 * 1024);
         assert!(cache
             .get_page_or_sync(AgentKind::Claude, &f1, q, None, 1000)
             .is_some());
         assert!(cache
             .get_page_or_sync(AgentKind::Claude, &f2, q, None, 1001)
             .is_some());
-        assert_eq!(cache.entries.len(), 2);
-        assert_eq!(cache.pages.len(), 2);
+        assert_eq!(cache.test_stats().1, 2);
+        assert_eq!(cache.test_stats().2, 2);
 
         // Touch f1 again so f2 becomes the LRU victim!
         assert!(cache
             .get_page_or_sync(AgentKind::Claude, &f1, q, None, 1002)
             .is_some());
-        assert_eq!(cache.stats.page_hits, 1);
+        assert_eq!(cache.test_stats().0.page_hits, 1);
 
         // Insert f3 -> evicts f2 (LRU), preserves f1 (MRU)!
         assert!(cache
             .get_page_or_sync(AgentKind::Claude, &f3, q, None, 1003)
             .is_some());
-        assert_eq!(cache.entries.len(), 2);
-        assert_eq!(cache.pages.len(), 2);
-        assert_eq!(cache.stats.index_evictions, 1);
+        assert_eq!(cache.test_stats().1, 2);
+        assert_eq!(cache.test_stats().2, 2);
+        assert_eq!(cache.test_stats().0.index_evictions, 1);
 
         let k1 = canonicalize_cache_path(&f1);
         let k2 = canonicalize_cache_path(&f2);
         let k3 = canonicalize_cache_path(&f3);
         assert!(
-            cache.entries.contains_key(&k1),
+            cache.test_contains_entry(&k1),
             "MRU entry f1 must stay cached"
         );
         assert!(
-            !cache.entries.contains_key(&k2),
+            !cache.test_contains_entry(&k2),
             "LRU entry f2 must be evicted"
         );
         assert!(
-            cache.entries.contains_key(&k3),
+            cache.test_contains_entry(&k3),
             "new entry f3 must be cached"
         );
 
@@ -4431,22 +4785,22 @@ not valid json at all
             .get_page_or_sync(AgentKind::Claude, &f1, q, None, 1004)
             .unwrap();
         assert_eq!(r1.messages[0].text, "alpha");
-        assert_eq!(cache.stats.page_hits, 2);
+        assert_eq!(cache.test_stats().0.page_hits, 2);
 
         // Test page byte budget eviction with a tiny 2 KiB cap.
         let big1 = make_file("big1.jsonl", &"A".repeat(1200));
         let big2 = make_file("big2.jsonl", &"B".repeat(1200));
-        let mut byte_capped = TranscriptIndexCache::with_capacity(8, 8, 2048);
+        let byte_capped = TranscriptIndexCache::with_capacity(8, 8, 2048);
         assert!(byte_capped
             .get_page_or_sync(AgentKind::Claude, &big1, q, None, 1000)
             .is_some());
-        assert_eq!(byte_capped.pages.len(), 1);
+        assert_eq!(byte_capped.test_stats().2, 1);
         assert!(byte_capped
             .get_page_or_sync(AgentKind::Claude, &big2, q, None, 1001)
             .is_some());
-        assert_eq!(byte_capped.pages.len(), 1);
-        assert!(byte_capped.page_bytes <= 2048);
-        assert_eq!(byte_capped.stats.page_evictions, 1);
+        assert_eq!(byte_capped.test_stats().2, 1);
+        assert!(byte_capped.test_stats().3 <= 2048);
+        assert_eq!(byte_capped.test_stats().0.page_evictions, 1);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -4470,7 +4824,7 @@ not valid json at all
         });
         std::fs::write(&compact, format!("{compact_line}\n")).unwrap();
 
-        let mut cache = TranscriptIndexCache::default();
+        let cache = TranscriptIndexCache::default();
         let q = TranscriptQuery::tail(10);
 
         // Before transcript_full.jsonl exists -> degraded truncated content cached.
@@ -4496,7 +4850,7 @@ not valid json at all
             r2.messages[0].text,
             "Full hydrated assistant response body."
         );
-        assert_eq!(cache.stats.page_misses, 2);
+        assert_eq!(cache.test_stats().0.page_misses, 2);
 
         // Next call hits hydrated page cache.
         let r3 = cache
@@ -4506,7 +4860,7 @@ not valid json at all
             r3.messages[0].text,
             "Full hydrated assistant response body."
         );
-        assert_eq!(cache.stats.page_hits, 1);
+        assert_eq!(cache.test_stats().0.page_hits, 1);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -4536,7 +4890,7 @@ not valid json at all
         }
         std::fs::write(&compact, &lines).unwrap();
 
-        let mut cache = TranscriptIndexCache::default();
+        let cache = TranscriptIndexCache::default();
         let q = TranscriptQuery::tail(10);
         // Capped at 3 steps: picks the 3 newest (5, 7, 9), returned sorted ascending.
         assert_eq!(
@@ -5044,7 +5398,7 @@ not valid json at all
         let p_tools = r#"{"step_index":1,"type":"PLANNER_RESPONSE","created_at":"2026-11-26T00:00:01Z","tool_calls":[{"name":"run_command","args":{"CommandLine":"cargo test"}}]}"#;
         std::fs::write(&agy_compact, format!("{u1}\n{p_tools}\n")).unwrap();
 
-        let mut cache = TranscriptIndexCache::default();
+        let cache = TranscriptIndexCache::default();
         let wm1 = cache
             .watermark_for_path(AgentKind::Agy, &agy_compact)
             .unwrap();
@@ -5115,6 +5469,8 @@ not valid json at all
                 output_tokens: Some(450),
                 duration_ms: Some(4_716),
             }],
+            recent_turn_count: 1,
+            valid_ttft_turn_count: 1,
             source: "agy_db".into(),
             updated_ms: 5_000,
         };
@@ -5131,6 +5487,8 @@ not valid json at all
             total_output_tokens: Some(12_000),
             total_cache_read_tokens: None,
             recent_turns: Vec::new(),
+            recent_turn_count: 0,
+            valid_ttft_turn_count: 0,
             source: "transcript".into(),
             updated_ms: 4_900,
         };
@@ -5173,7 +5531,7 @@ not valid json at all
             paths.push(p);
         }
 
-        let mut cache = TranscriptIndexCache::default();
+        let cache = TranscriptIndexCache::default();
         cache.ensure_min_capacity(session_count + 32);
 
         // Pass 1 (cold start): indexes all 150 files once with zero evictions.
@@ -5181,18 +5539,21 @@ not valid json at all
             let wm = cache.watermark_for_path(AgentKind::Agy, p).unwrap();
             assert_eq!(wm.total_messages, 4);
         }
-        assert_eq!(cache.stats.index_evictions, 0);
+        assert_eq!(cache.test_stats().0.index_evictions, 0);
 
         // Pass 2 & Pass 3 (steady-state 3s discovery ticks): 0 evictions, 0 bytes re-scanned.
         for _tick in 0..2 {
             for p in &paths {
-                let idx = cache.get_or_sync(AgentKind::Agy, p).unwrap();
-                assert_eq!(idx.delta_bytes_scanned, 0);
-                let wm = idx.watermark(p);
-                assert_eq!(wm.total_messages, 4);
+                cache
+                    .with_synced_index(AgentKind::Agy, p, |idx| {
+                        assert_eq!(idx.delta_bytes_scanned, 0);
+                        let wm = idx.watermark(p);
+                        assert_eq!(wm.total_messages, 4);
+                    })
+                    .unwrap();
             }
         }
-        assert_eq!(cache.stats.index_evictions, 0);
+        assert_eq!(cache.test_stats().0.index_evictions, 0);
 
         // Small append to one transcript scans ONLY the appended delta bytes, never the prefix.
         let appended = r#"{"step_index":4,"type":"PLANNER_RESPONSE","created_at":"2026-11-27T00:00:09Z","content":"incremental tail reply"}"#;
@@ -5206,16 +5567,19 @@ not valid json at all
             f.flush().unwrap();
         }
         for (i, p) in paths.iter().enumerate() {
-            let idx = cache.get_or_sync(AgentKind::Agy, p).unwrap();
-            if i == 42 {
-                assert_eq!(idx.delta_bytes_scanned, appended_line.len() as u64);
-                assert_eq!(idx.watermark(p).total_messages, 5);
-            } else {
-                assert_eq!(idx.delta_bytes_scanned, 0);
-                assert_eq!(idx.watermark(p).total_messages, 4);
-            }
+            cache
+                .with_synced_index(AgentKind::Agy, p, |idx| {
+                    if i == 42 {
+                        assert_eq!(idx.delta_bytes_scanned, appended_line.len() as u64);
+                        assert_eq!(idx.watermark(p).total_messages, 5);
+                    } else {
+                        assert_eq!(idx.delta_bytes_scanned, 0);
+                        assert_eq!(idx.watermark(p).total_messages, 4);
+                    }
+                })
+                .unwrap();
         }
-        assert_eq!(cache.stats.index_evictions, 0);
+        assert_eq!(cache.test_stats().0.index_evictions, 0);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -5240,7 +5604,7 @@ not valid json at all
         std::fs::write(&path, format!("{generic_line}\n{assistant_line}\n")).unwrap();
 
         let t0 = std::time::Instant::now();
-        let mut cache = TranscriptIndexCache::default();
+        let cache = TranscriptIndexCache::default();
         let resp = cache
             .get_page_or_sync(AgentKind::Agy, &path, TranscriptQuery::tail(10), None, 0)
             .unwrap();
@@ -5651,6 +6015,155 @@ not valid json at all
             &cut,
             Some(updated.len() as u64),
         ));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ensure_min_capacity_grows_and_smoothly_shrinks_entries() {
+        let cache = TranscriptIndexCache::default();
+        cache.ensure_min_capacity(900);
+        assert_eq!(cache.test_stats().4, 900);
+        for i in 0..700 {
+            cache.test_insert_dummy_entry(
+                PathBuf::from(format!("/tmp/fake_{i}.jsonl")),
+                AgentKind::Agy,
+                i as u64,
+            );
+        }
+        cache.ensure_min_capacity(10);
+        let (_, entries_len, _, _, max_indices) = cache.test_stats();
+        assert_eq!(max_indices, MAX_CACHED_TRANSCRIPTS);
+        assert!(entries_len <= MAX_CACHED_TRANSCRIPTS);
+    }
+
+    #[test]
+    fn linked_docs_fold_incremental_parity_on_append_hydration_and_truncate() {
+        let dir = std::env::temp_dir().join(format!(
+            "sf-linked-fold-{}",
+            starfane_proto::id::new_id("T")
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let compact = dir.join("transcript.jsonl");
+        let full = dir.join("transcript_full.jsonl");
+
+        let l1 = serde_json::json!({
+            "step_index": 0,
+            "type": "USER_INPUT",
+            "created_at": "2026-12-10T01:00:00Z",
+            "content": "<USER_REQUEST>\nSee https://acme.feishu.cn/docx/DocOne1234567890 please\n</USER_REQUEST>"
+        });
+        let l2 = serde_json::json!({
+            "step_index": 1,
+            "source": "MODEL",
+            "type": "PLANNER_RESPONSE",
+            "created_at": "2026-12-10T01:00:05Z",
+            "content": "short...<truncated 100 bytes>",
+            "truncated_fields": ["content"]
+        });
+        std::fs::write(&compact, format!("{l1}\n{l2}\n")).unwrap();
+
+        let reg = DocMatcherRegistry::from_config(&crate::config::DocsConfig::default());
+        let mut idx = TranscriptIndex::new(AgentKind::Agy, 0, 0);
+        assert!(idx.sync_file(&compact));
+        let (r1, _) =
+            idx.slice_page_up_to(&compact, TranscriptQuery::tail(20), None, None, 0, &reg);
+        let full1 =
+            reg.extract_from_messages(idx.turns.iter().enumerate().map(|(i, t)| (i, &t.msg)));
+        assert_eq!(r1.linked_docs, full1);
+
+        // Hydrate step 1 via sibling transcript_full.jsonl adding a second doc link.
+        let fl2 = serde_json::json!({
+            "step_index": 1,
+            "source": "MODEL",
+            "type": "PLANNER_RESPONSE",
+            "created_at": "2026-12-10T01:00:05Z",
+            "content": "Updated https://acme.feishu.cn/docx/DocTwo9876543210"
+        });
+        std::fs::write(&full, format!("{fl2}\n")).unwrap();
+        let (r2, _) =
+            idx.slice_page_up_to(&compact, TranscriptQuery::tail(20), None, None, 0, &reg);
+        let full2 =
+            reg.extract_from_messages(idx.turns.iter().enumerate().map(|(i, t)| (i, &t.msg)));
+        assert_eq!(r2.linked_docs, full2);
+        assert_eq!(r2.linked_docs.len(), 2);
+
+        // Append step 2 with a 3rd link -> incremental scan.
+        let l3 = serde_json::json!({
+            "step_index": 2,
+            "type": "USER_INPUT",
+            "created_at": "2026-12-10T01:01:00Z",
+            "content": "<USER_REQUEST>\nAlso https://docs.qq.com/sheet/SheetThree12345\n</USER_REQUEST>"
+        });
+        use std::io::Write;
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&compact)
+            .unwrap();
+        writeln!(f, "{l3}").unwrap();
+        drop(f);
+        assert!(idx.sync_file(&compact));
+        let (r3, _) =
+            idx.slice_page_up_to(&compact, TranscriptQuery::tail(20), None, None, 0, &reg);
+        let full3 =
+            reg.extract_from_messages(idx.turns.iter().enumerate().map(|(i, t)| (i, &t.msg)));
+        assert_eq!(r3.linked_docs, full3);
+        assert_eq!(r3.linked_docs.len(), 3);
+
+        // Rewind to step_index=1 removes DocTwo & SheetThree cleanly!
+        idx.rewind_agy_turns_to(1);
+        let (r4, _) =
+            idx.slice_page_up_to(&compact, TranscriptQuery::tail(20), None, None, 0, &reg);
+        let full4 =
+            reg.extract_from_messages(idx.turns.iter().enumerate().map(|(i, t)| (i, &t.msg)));
+        assert_eq!(r4.linked_docs, full4);
+        assert_eq!(r4.linked_docs.len(), 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sharded_cache_allows_concurrent_reads_and_syncs_output_delta() {
+        let dir = std::env::temp_dir().join(format!(
+            "sf-sharded-concurrent-{}",
+            starfane_proto::id::new_id("T")
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f1 = dir.join("p1.jsonl");
+        let f2 = dir.join("p2.jsonl");
+        let line = |txt: &str| {
+            serde_json::json!({
+                "type": "user",
+                "timestamp": "2026-12-10T02:00:00Z",
+                "message": {"role": "user", "content": txt}
+            })
+            .to_string()
+        };
+        std::fs::write(&f1, format!("{}\n", line("hello-1"))).unwrap();
+        std::fs::write(&f2, format!("{}\n", line("hello-2"))).unwrap();
+
+        let cache = Arc::new(TranscriptIndexCache::default());
+        let key1 = cache.resolve_existing_canonical(&f1);
+        let slot1 = {
+            let mut d = cache.dir.lock().unwrap();
+            d.get_or_insert_slot(AgentKind::Claude, &key1)
+        };
+        // Hold path 1's shard lock while path 2 completes `get_page_or_sync` concurrently!
+        let _hold_slot1 = slot1.lock().unwrap();
+        let snap2 = cache
+            .sync_output_delta_snapshot(
+                AgentKind::Claude,
+                &f2,
+                Some(TranscriptWatermark::default()),
+                true,
+                true,
+                16,
+                1000,
+            )
+            .unwrap();
+        let delta = snap2.delta.unwrap();
+        assert_eq!(delta.appended_messages.len(), 1);
+        assert_eq!(delta.appended_messages[0].text, "hello-2");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

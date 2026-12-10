@@ -18,14 +18,20 @@ use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, patch, post};
 use axum::Router;
+use flate2::{write::GzEncoder, Compression};
+use futures_util::stream;
 use serde::de::DeserializeOwned;
 use serde::Deserialize;
 use starfane_proto::*;
 use std::collections::{BTreeMap, HashMap};
 use std::convert::Infallible;
+use std::io::{SeekFrom, Write};
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
+use std::sync::{Mutex, OnceLock};
 use std::task::{Context, Poll};
+use std::time::{Duration, Instant};
+use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio::sync::{broadcast, mpsc};
 
 const INDEX_HTML: &[u8] = include_bytes!("../embedded/web/index.html");
@@ -369,6 +375,7 @@ pub fn router(core: Core) -> Router {
             post(dismiss_all_feishu_unread),
         )
         .route("/api/sessions/{id}/transcript", get(session_transcript))
+        .route("/api/sessions/{id}/metrics", get(session_metrics))
         .route("/api/sessions/{id}/git-diff", get(session_git_diff))
         .route("/api/sessions/{id}/checkpoints", get(session_checkpoints))
         .route("/api/sessions/{id}/rewind", post(rewind_session))
@@ -453,8 +460,130 @@ pub fn router(core: Core) -> Router {
         .route("/api/pair/redeem", post(pair_redeem))
         .merge(api)
         .fallback(not_found)
+        .layer(middleware::from_fn(gzip_middleware))
         .layer(middleware::from_fn_with_state(core.clone(), peer_ip_gate))
         .with_state(core)
+}
+
+fn accepts_gzip(headers: &HeaderMap) -> bool {
+    headers
+        .get_all(header::ACCEPT_ENCODING)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|s| s.split(','))
+        .any(|item| {
+            let mut parts = item.trim().split(';');
+            let Some(alg) = parts.next().map(str::trim) else {
+                return false;
+            };
+            if !alg.eq_ignore_ascii_case("gzip") {
+                return false;
+            }
+            for param in parts {
+                if let Some(qval) = param
+                    .trim()
+                    .strip_prefix("q=")
+                    .or_else(|| param.trim().strip_prefix("Q="))
+                {
+                    if let Ok(q) = qval.trim().parse::<f32>() {
+                        if q <= 0.0 {
+                            return false;
+                        }
+                    }
+                }
+            }
+            true
+        })
+}
+
+fn is_compressible_content_type(ct: &str) -> bool {
+    let base = ct
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    if base == "text/event-stream" || base.is_empty() {
+        return false;
+    }
+    if base.starts_with("image/") {
+        return base == "image/svg+xml";
+    }
+    if base.starts_with("video/") || base.starts_with("audio/") || base.starts_with("font/") {
+        return false;
+    }
+    !matches!(
+        base.as_str(),
+        "application/pdf"
+            | "application/zip"
+            | "application/gzip"
+            | "application/x-gzip"
+            | "application/octet-stream"
+    )
+}
+
+fn compress_gzip(bytes: &[u8], level: Compression) -> Option<Vec<u8>> {
+    let mut enc = GzEncoder::new(Vec::with_capacity(bytes.len() / 3), level);
+    enc.write_all(bytes).ok()?;
+    let out = enc.finish().ok()?;
+    (out.len() < bytes.len()).then_some(out)
+}
+
+#[derive(Clone, Copy)]
+struct SkipGzip;
+
+async fn gzip_middleware(req: Request, next: Next) -> Response {
+    let is_sse_path = req.uri().path() == "/api/events";
+    let want_gzip = !is_sse_path && accepts_gzip(req.headers());
+    let resp = next.run(req).await;
+    if !want_gzip || resp.extensions().get::<SkipGzip>().is_some() {
+        return resp;
+    }
+    let status = resp.status();
+    if !status.is_success()
+        || status == StatusCode::NO_CONTENT
+        || status == StatusCode::NOT_MODIFIED
+        || status == StatusCode::PARTIAL_CONTENT
+        || resp.headers().contains_key(header::CONTENT_ENCODING)
+    {
+        return resp;
+    }
+    let ct_ok = resp
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(is_compressible_content_type);
+    if !ct_ok {
+        return resp;
+    }
+    const MAX_GZIP_BODY_BYTES: usize = 32 * 1024 * 1024;
+    if resp
+        .headers()
+        .get(header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.parse::<usize>().ok())
+        .is_some_and(|n| !(1024..=MAX_GZIP_BODY_BYTES).contains(&n))
+    {
+        return resp;
+    }
+    let (mut parts, body) = resp.into_parts();
+    let Ok(raw) = axum::body::to_bytes(body, MAX_GZIP_BODY_BYTES).await else {
+        return Response::from_parts(parts, Body::empty());
+    };
+    if raw.len() < 1024 {
+        return Response::from_parts(parts, Body::from(raw));
+    }
+    let Some(gz) = compress_gzip(&raw, Compression::new(5)) else {
+        return Response::from_parts(parts, Body::from(raw));
+    };
+    parts.headers.remove(header::CONTENT_LENGTH);
+    parts
+        .headers
+        .insert(header::CONTENT_ENCODING, HeaderValue::from_static("gzip"));
+    parts
+        .headers
+        .append(header::VARY, HeaderValue::from_static("Accept-Encoding"));
+    Response::from_parts(parts, Body::from(gz))
 }
 
 // ---------------------------------------------------------------------------
@@ -670,8 +799,13 @@ pub(crate) fn embedded_ui_hash() -> &'static str {
         .as_str()
 }
 
-fn static_response(req_headers: &HeaderMap, bytes: Bytes, ctype: &'static str) -> Response {
-    let etag = fnv1a_etag(&bytes);
+fn static_response_cached(
+    req_headers: &HeaderMap,
+    bytes: Bytes,
+    pre_gzip: Option<Bytes>,
+    etag: String,
+    ctype: &'static str,
+) -> Response {
     let csp = HeaderValue::from_static(
         "default-src 'self'; img-src 'self' data:; font-src 'self' data:; style-src 'self' 'unsafe-inline'; connect-src 'self'",
     );
@@ -690,11 +824,18 @@ fn static_response(req_headers: &HeaderMap, bytes: Bytes, ctype: &'static str) -
         }
         resp.headers_mut()
             .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+        resp.headers_mut()
+            .append(header::VARY, HeaderValue::from_static("Accept-Encoding"));
         resp.headers_mut().insert("content-security-policy", csp);
         return resp;
     }
 
-    let mut resp = Response::new(Body::from(bytes));
+    let send_gzip = pre_gzip.is_some() && accepts_gzip(req_headers);
+    let body_bytes = match (send_gzip, pre_gzip) {
+        (true, Some(gz)) => gz,
+        _ => bytes,
+    };
+    let mut resp = Response::new(Body::from(body_bytes));
     resp.headers_mut()
         .insert(header::CONTENT_TYPE, HeaderValue::from_static(ctype));
     resp.headers_mut()
@@ -702,8 +843,84 @@ fn static_response(req_headers: &HeaderMap, bytes: Bytes, ctype: &'static str) -
     if let Ok(ev) = HeaderValue::from_str(&etag) {
         resp.headers_mut().insert(header::ETAG, ev);
     }
+    if send_gzip {
+        resp.headers_mut()
+            .insert(header::CONTENT_ENCODING, HeaderValue::from_static("gzip"));
+    }
+    resp.headers_mut()
+        .append(header::VARY, HeaderValue::from_static("Accept-Encoding"));
     resp.headers_mut().insert("content-security-policy", csp);
     resp
+}
+
+#[cfg(test)]
+fn static_response(req_headers: &HeaderMap, bytes: Bytes, ctype: &'static str) -> Response {
+    let etag = fnv1a_etag(&bytes);
+    static_response_cached(req_headers, bytes, None, etag, ctype)
+}
+
+struct CachedEmbeddedAsset {
+    raw: &'static [u8],
+    gzip: Option<Bytes>,
+    etag: String,
+    ctype: &'static str,
+}
+
+fn embedded_asset_cache() -> &'static HashMap<&'static str, CachedEmbeddedAsset> {
+    static CACHE: OnceLock<HashMap<&'static str, CachedEmbeddedAsset>> = OnceLock::new();
+    CACHE.get_or_init(|| {
+        let mut map = HashMap::with_capacity(EMBEDDED_ASSETS.len());
+        for &(name, bytes, ctype) in EMBEDDED_ASSETS {
+            let etag = fnv1a_etag(bytes);
+            let gzip = if bytes.len() >= 512 && is_compressible_content_type(ctype) {
+                compress_gzip(bytes, Compression::new(6)).map(Bytes::from)
+            } else {
+                None
+            };
+            map.insert(
+                name,
+                CachedEmbeddedAsset {
+                    raw: bytes,
+                    gzip,
+                    etag,
+                    ctype,
+                },
+            );
+        }
+        map
+    })
+}
+
+fn disk_asset_etag(path: &std::path::Path, bytes: &[u8], mtime_ns: u128, len: u64) -> String {
+    type DiskEtagCache = Mutex<HashMap<std::path::PathBuf, (u128, u64, String)>>;
+    static DISK_ETAGS: OnceLock<DiskEtagCache> = OnceLock::new();
+    let cache = DISK_ETAGS.get_or_init(|| Mutex::new(HashMap::new()));
+    if mtime_ns > 0 {
+        if let Ok(guard) = cache.lock() {
+            if let Some((cm, cl, tag)) = guard.get(path) {
+                if *cm == mtime_ns && *cl == len {
+                    return tag.clone();
+                }
+            }
+        }
+    }
+    let tag = fnv1a_etag(bytes);
+    if mtime_ns > 0 {
+        if let Ok(mut guard) = cache.lock() {
+            if guard.len() >= 256 {
+                guard.clear();
+            }
+            guard.insert(path.to_path_buf(), (mtime_ns, len, tag.clone()));
+        }
+    }
+    tag
+}
+
+struct LoadedAsset {
+    bytes: Bytes,
+    gzip: Option<Bytes>,
+    etag: String,
+    ctype: &'static str,
 }
 
 fn safe_relative_asset_path(name: &str) -> Option<&str> {
@@ -741,10 +958,24 @@ async fn has_user_term_font_in_dir(font_dir: &std::path::Path) -> bool {
 }
 
 pub(crate) async fn has_user_term_font() -> bool {
-    let Some(font_dir) = user_term_font_dir() else {
-        return false;
+    const CACHE_TTL: Duration = Duration::from_secs(30);
+    static FONT_CACHE: OnceLock<Mutex<Option<(Instant, bool)>>> = OnceLock::new();
+    let cache = FONT_CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(guard) = cache.lock() {
+        if let Some((at, val)) = *guard {
+            if at.elapsed() < CACHE_TTL {
+                return val;
+            }
+        }
+    }
+    let val = match user_term_font_dir() {
+        Some(font_dir) => has_user_term_font_in_dir(&font_dir).await,
+        None => false,
     };
-    has_user_term_font_in_dir(&font_dir).await
+    if let Ok(mut guard) = cache.lock() {
+        *guard = Some((Instant::now(), val));
+    }
+    val
 }
 
 async fn load_user_term_font_from_dir(font_dir: &std::path::Path) -> Option<(Bytes, &'static str)> {
@@ -773,10 +1004,17 @@ async fn load_user_term_font() -> Option<(Bytes, &'static str)> {
     load_user_term_font_from_dir(&font_dir).await
 }
 
-async fn load_asset(core: &Core, name: &str) -> Option<(Bytes, &'static str)> {
+async fn load_asset(core: &Core, name: &str) -> Option<LoadedAsset> {
     let clean = safe_relative_asset_path(name)?;
     if clean == "user-term-font.woff2" {
-        return load_user_term_font().await;
+        let (bytes, ctype) = load_user_term_font().await?;
+        let etag = fnv1a_etag(&bytes);
+        return Some(LoadedAsset {
+            bytes,
+            gzip: None,
+            etag,
+            ctype,
+        });
     }
     let ctype = if clean.ends_with(".js") || clean.ends_with(".mjs") {
         "text/javascript; charset=utf-8"
@@ -794,17 +1032,39 @@ async fn load_asset(core: &Core, name: &str) -> Option<(Bytes, &'static str)> {
         "application/octet-stream"
     };
     if let Some(dir) = core.web_dir() {
-        return match tokio::fs::read(dir.join(clean)).await {
-            Ok(b) => Some((Bytes::from(b), ctype)),
-            Err(_) => {
-                (clean == "logo.svg").then(|| (Bytes::from_static(LOGO_SVG), "image/svg+xml"))
+        let path = dir.join(clean);
+        return match tokio::fs::read(&path).await {
+            Ok(b) => {
+                let mtime_ns = tokio::fs::metadata(&path)
+                    .await
+                    .ok()
+                    .and_then(|m| m.modified().ok())
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0);
+                let len = b.len() as u64;
+                let etag = disk_asset_etag(&path, &b, mtime_ns, len);
+                Some(LoadedAsset {
+                    bytes: Bytes::from(b),
+                    gzip: None,
+                    etag,
+                    ctype,
+                })
             }
+            Err(_) => (clean == "logo.svg").then(|| LoadedAsset {
+                bytes: Bytes::from_static(LOGO_SVG),
+                gzip: None,
+                etag: fnv1a_etag(LOGO_SVG),
+                ctype: "image/svg+xml",
+            }),
         };
     }
-    EMBEDDED_ASSETS
-        .iter()
-        .find(|(k, _, _)| *k == clean)
-        .map(|(_, data, mime)| (Bytes::from_static(data), *mime))
+    embedded_asset_cache().get(clean).map(|entry| LoadedAsset {
+        bytes: Bytes::from_static(entry.raw),
+        gzip: entry.gzip.clone(),
+        etag: entry.etag.clone(),
+        ctype: entry.ctype,
+    })
 }
 
 fn localize_index_html(raw: Bytes, is_en: bool) -> Bytes {
@@ -832,9 +1092,16 @@ async fn index(State(core): State<Core>, headers: HeaderMap) -> Response {
         return forbidden("host not allowed");
     }
     match load_asset(&core, "index.html").await {
-        Some((b, t)) => {
-            let localized = localize_index_html(b, core.config().web.is_en());
-            static_response(&headers, localized, t)
+        Some(a) => {
+            let is_en = core.config().web.is_en();
+            let (bytes, gzip, etag) = if is_en {
+                let localized = localize_index_html(a.bytes, true);
+                let etag = fnv1a_etag(&localized);
+                (localized, None, etag)
+            } else {
+                (a.bytes, a.gzip, a.etag)
+            };
+            static_response_cached(&headers, bytes, gzip, etag, a.ctype)
         }
         None => respond(Err(ApiError::not_found("index.html"))),
     }
@@ -845,7 +1112,7 @@ async fn asset(State(core): State<Core>, headers: HeaderMap, Path(file): Path<St
         return forbidden("host not allowed");
     }
     match load_asset(&core, &file).await {
-        Some((b, t)) => static_response(&headers, b, t),
+        Some(a) => static_response_cached(&headers, a.bytes, a.gzip, a.etag, a.ctype),
         None => respond(Err(ApiError::not_found(format!("asset {file}")))),
     }
 }
@@ -897,8 +1164,21 @@ async fn health(State(core): State<Core>, headers: HeaderMap) -> Response {
     })))
 }
 
-async fn state(State(core): State<Core>) -> Response {
-    respond(Ok(core.state_json().await))
+async fn state(State(core): State<Core>, Query(q): Query<HashMap<String, String>>) -> Response {
+    let include_recent_turns = flag(&q, "include_recent_turns");
+    match core.state_json_response_bytes(include_recent_turns).await {
+        Ok(bytes) => {
+            let mut resp = (StatusCode::OK, bytes).into_response();
+            resp.headers_mut().insert(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("application/json; charset=utf-8"),
+            );
+            resp.headers_mut()
+                .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+            resp
+        }
+        Err(e) => respond(Err(e)),
+    }
 }
 
 async fn usage_summary(
@@ -1043,20 +1323,28 @@ fn flag(q: &HashMap<String, String>, key: &str) -> bool {
 }
 
 async fn sessions(State(core): State<Core>, Query(q): Query<HashMap<String, String>>) -> Response {
-    respond(
-        core.handle(DaemonCommand::ListSessions {
-            project: q.get("project").cloned().filter(|s| !s.is_empty()),
-            host_id: q
-                .get("host_id")
-                .or_else(|| q.get("host"))
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-                .map(HostId::new),
-            include_subagents: flag(&q, "subagents"),
-            include_ended: flag(&q, "ended") || flag(&q, "include_ended"),
-        })
-        .await,
-    )
+    let include_recent_turns = flag(&q, "include_recent_turns");
+    let mut list = core.list_sessions(
+        q.get("project")
+            .map(String::as_str)
+            .filter(|s| !s.is_empty()),
+        q.get("host_id")
+            .or_else(|| q.get("host"))
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .map(HostId::new)
+            .as_ref(),
+        flag(&q, "subagents"),
+        flag(&q, "ended") || flag(&q, "include_ended"),
+    );
+    if !include_recent_turns {
+        for s in &mut list {
+            if let Some(ref m) = s.metrics {
+                s.metrics = Some(m.summary_projection());
+            }
+        }
+    }
+    respond(serde_json::to_value(list).map_err(|e| ApiError::internal(e.to_string())))
 }
 
 fn enforce_peer_hop_guard(
@@ -1292,6 +1580,20 @@ async fn session_transcript(
         .await
         .and_then(|t| serde_json::to_value(t).map_err(|e| ApiError::internal(e.to_string())));
     respond(r)
+}
+
+async fn session_metrics(
+    State(core): State<Core>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    let sid = SessionId(id);
+    let r = async {
+        enforce_peer_hop_guard(&core, &headers, &sid)?;
+        let m = core.session_metrics_detail(&sid).await?;
+        serde_json::to_value(m).map_err(|e| ApiError::internal(e.to_string()))
+    };
+    respond(r.await)
 }
 
 async fn session_git_diff(
@@ -2530,6 +2832,88 @@ async fn file_open(State(core): State<Core>, body: Bytes) -> Response {
     respond(r.await)
 }
 
+fn etag_matches_header(headers: &HeaderMap, tag: &str) -> bool {
+    headers
+        .get(header::IF_NONE_MATCH)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|inm| {
+            inm.split(',').any(|part| {
+                let t = part.trim().trim_start_matches("W/");
+                t == tag || t == "*"
+            })
+        })
+}
+
+fn build_not_modified_response(tag: &str, csp: Option<&'static str>) -> Response {
+    let mut resp = Response::new(Body::empty());
+    *resp.status_mut() = StatusCode::NOT_MODIFIED;
+    if let Ok(ev) = HeaderValue::from_str(tag) {
+        resp.headers_mut().insert(header::ETAG, ev);
+    }
+    resp.headers_mut().insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("private, no-cache"),
+    );
+    resp.headers_mut().insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    if let Some(c) = csp {
+        resp.headers_mut()
+            .insert(header::CONTENT_SECURITY_POLICY, HeaderValue::from_static(c));
+    }
+    resp
+}
+
+fn apply_preview_headers(
+    resp: &mut Response,
+    content_type: &'static str,
+    csp: Option<&'static str>,
+    content_disposition: Option<String>,
+    accept_ranges: bool,
+    content_range: Option<String>,
+    etag: Option<String>,
+) {
+    resp.headers_mut()
+        .insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
+    resp.headers_mut().insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    if let Some(tag) = etag {
+        resp.headers_mut().insert(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static("private, no-cache"),
+        );
+        if let Ok(ev) = HeaderValue::from_str(&tag) {
+            resp.headers_mut().insert(header::ETAG, ev);
+        }
+    } else {
+        resp.headers_mut().insert(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static("private, no-store"),
+        );
+    }
+    if let Some(c) = csp {
+        resp.headers_mut()
+            .insert(header::CONTENT_SECURITY_POLICY, HeaderValue::from_static(c));
+    }
+    if let Some(disp) = content_disposition {
+        if let Ok(hv) = HeaderValue::from_str(&disp) {
+            resp.headers_mut().insert(header::CONTENT_DISPOSITION, hv);
+        }
+    }
+    if accept_ranges {
+        resp.headers_mut()
+            .insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+    }
+    if let Some(cr) = content_range {
+        if let Ok(hv) = HeaderValue::from_str(&cr) {
+            resp.headers_mut().insert(header::CONTENT_RANGE, hv);
+        }
+    }
+}
+
 async fn file_view(
     State(core): State<Core>,
     headers: HeaderMap,
@@ -2545,6 +2929,7 @@ async fn file_view(
         .get(header::RANGE)
         .and_then(|v| v.to_str().ok())
         .map(str::to_string);
+    let has_range = range.is_some();
     match core
         .preview_local_file(raw_path, session_id, line, end, download, raw, range)
         .await
@@ -2556,39 +2941,100 @@ async fn file_view(
             content_disposition,
             accept_ranges,
             content_range,
+            etag,
             body,
         }) => {
+            if status == 200 && !has_range {
+                if let Some(ref tag) = etag {
+                    if etag_matches_header(&headers, tag) {
+                        return build_not_modified_response(tag, csp);
+                    }
+                }
+            }
             let mut resp = Response::new(Body::from(body));
             *resp.status_mut() =
                 StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
-            resp.headers_mut()
-                .insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
-            resp.headers_mut().insert(
-                header::X_CONTENT_TYPE_OPTIONS,
-                HeaderValue::from_static("nosniff"),
+            apply_preview_headers(
+                &mut resp,
+                content_type,
+                csp,
+                content_disposition,
+                accept_ranges,
+                content_range,
+                etag,
             );
-            resp.headers_mut().insert(
-                header::CACHE_CONTROL,
-                HeaderValue::from_static("private, no-store"),
-            );
-            if let Some(c) = csp {
-                resp.headers_mut()
-                    .insert(header::CONTENT_SECURITY_POLICY, HeaderValue::from_static(c));
-            }
-            if let Some(disp) = content_disposition {
-                if let Ok(hv) = HeaderValue::from_str(&disp) {
-                    resp.headers_mut().insert(header::CONTENT_DISPOSITION, hv);
+            resp
+        }
+        Ok(crate::core::local_files::PreviewHttpPayload::FileStream {
+            status,
+            content_type,
+            csp,
+            content_disposition,
+            accept_ranges,
+            content_range,
+            etag,
+            path,
+            start,
+            length,
+        }) => {
+            if status == 200 && !has_range {
+                if let Some(ref tag) = etag {
+                    if etag_matches_header(&headers, tag) {
+                        return build_not_modified_response(tag, csp);
+                    }
                 }
             }
-            if accept_ranges {
-                resp.headers_mut()
-                    .insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
-            }
-            if let Some(cr) = content_range {
-                if let Ok(hv) = HeaderValue::from_str(&cr) {
-                    resp.headers_mut().insert(header::CONTENT_RANGE, hv);
+            let mut file = match tokio::fs::File::open(&path).await {
+                Ok(f) => f,
+                Err(e) => {
+                    return respond(Err(ApiError::internal(format!(
+                        "open {}: {e}",
+                        path.display()
+                    ))));
+                }
+            };
+            if start > 0 {
+                if let Err(e) = file.seek(SeekFrom::Start(start)).await {
+                    return respond(Err(ApiError::internal(format!(
+                        "seek {}: {e}",
+                        path.display()
+                    ))));
                 }
             }
+            let body_stream = stream::unfold((file, length), |(mut f, rem)| async move {
+                if rem == 0 {
+                    return None;
+                }
+                let to_read = (rem.min(64 * 1024)) as usize;
+                let mut buf = vec![0u8; to_read];
+                match f.read(&mut buf).await {
+                    Ok(0) => None,
+                    Ok(n) => {
+                        buf.truncate(n);
+                        Some((
+                            Ok::<Bytes, std::io::Error>(Bytes::from(buf)),
+                            (f, rem - n as u64),
+                        ))
+                    }
+                    Err(e) => Some((Err(e), (f, 0))),
+                }
+            });
+            let mut resp = Response::new(Body::from_stream(body_stream));
+            *resp.status_mut() =
+                StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+            if let Ok(cl) = HeaderValue::from_str(&length.to_string()) {
+                resp.headers_mut().insert(header::CONTENT_LENGTH, cl);
+            }
+            apply_preview_headers(
+                &mut resp,
+                content_type,
+                csp,
+                content_disposition,
+                accept_ranges,
+                content_range,
+                etag,
+            );
+            resp.extensions_mut().insert(SkipGzip);
             resp
         }
         Ok(crate::core::local_files::PreviewHttpPayload::RangeNotSatisfiable { total_len }) => {
@@ -2650,7 +3096,11 @@ async fn list_memories(
             limit,
             offset,
         };
-        let (items, stats) = core.list_or_search_memories(mq, None, false)?;
+        let c_mem = core.clone();
+        let (items, stats) =
+            tokio::task::spawn_blocking(move || c_mem.list_or_search_memories(mq, None, false))
+                .await
+                .map_err(|e| ApiError::internal(format!("list memories join: {e}")))??;
         let sync = core.memory_sync_status();
         serde_json::to_value(serde_json::json!({ "items": items, "stats": stats, "sync": sync }))
             .map_err(|e| ApiError::internal(e.to_string()))
@@ -3382,8 +3832,8 @@ impl futures_core::Stream for EventStream {
     }
 }
 
-fn to_sse(e: &DaemonEvent) -> Option<Event> {
-    let data = serde_json::to_string(e).ok()?;
+fn to_sse(e: &crate::core::BroadcastEvent) -> Option<Event> {
+    let data = e.sse_json()?;
     Some(
         Event::default()
             .id(e.seq().to_string())
@@ -3410,7 +3860,9 @@ async fn events(State(core): State<Core>, headers: HeaderMap) -> Response {
     })
     .to_string();
     let (tx, rx) = mpsc::channel::<Event>(256);
+    let sse_guard = core.register_sse_subscriber();
     tokio::spawn(async move {
+        let _sse_guard = sse_guard;
         if *shutdown_rx.borrow_and_update() {
             let _ = tx
                 .send(
@@ -3493,6 +3945,7 @@ async fn events(State(core): State<Core>, headers: HeaderMap) -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     #[test]
     fn constant_time_eq() {
@@ -3691,13 +4144,13 @@ mod tests {
         })
         .unwrap();
 
-        let (js_bytes, js_mime) = load_asset(&core, "js/custom.js").await.unwrap();
-        assert_eq!(js_bytes.as_ref(), b"export const ok = 1;");
-        assert_eq!(js_mime, "text/javascript; charset=utf-8");
+        let js_asset = load_asset(&core, "js/custom.js").await.unwrap();
+        assert_eq!(js_asset.bytes.as_ref(), b"export const ok = 1;");
+        assert_eq!(js_asset.ctype, "text/javascript; charset=utf-8");
 
-        let (logo_bytes, logo_mime) = load_asset(&core, "logo.svg").await.unwrap();
-        assert_eq!(logo_bytes.as_ref(), LOGO_SVG);
-        assert_eq!(logo_mime, "image/svg+xml");
+        let logo_asset = load_asset(&core, "logo.svg").await.unwrap();
+        assert_eq!(logo_asset.bytes.as_ref(), LOGO_SVG);
+        assert_eq!(logo_asset.ctype, "image/svg+xml");
 
         assert!(load_asset(&core, "missing.js").await.is_none());
         assert!(load_asset(&core, "../fonts/terminal.woff2").await.is_none());
@@ -3722,10 +4175,9 @@ mod tests {
         .unwrap();
 
         // Preserve @mobile-ui's manifest.webmanifest embedded asset & MIME type.
-        let (manifest_bytes, manifest_mime) =
-            load_asset(&core, "manifest.webmanifest").await.unwrap();
-        assert_eq!(manifest_mime, "application/manifest+json");
-        assert!(!manifest_bytes.is_empty());
+        let manifest_asset = load_asset(&core, "manifest.webmanifest").await.unwrap();
+        assert_eq!(manifest_asset.ctype, "application/manifest+json");
+        assert!(!manifest_asset.bytes.is_empty());
 
         // Publish a DaemonEvent::Output into replay buffer, then consume it via /api/events SSE.
         core.publish_output(
@@ -3970,6 +4422,136 @@ mod tests {
         assert_eq!(state_val["ui_hash"], embedded_ui_hash());
         assert!(state_val["uptime_ms"].as_u64().is_some());
 
+        // Inject a synthetic session with recent_turns and verify `/api/state` projects it out,
+        // `/api/state?include_recent_turns=1` keeps it, and `/api/sessions/{id}/metrics` hydrates it.
+        let sid = SessionId::new("metrics-proj-test-1");
+        let mut metrics = SessionMetrics {
+            context_used_tokens: Some(12_000),
+            context_window_tokens: Some(200_000),
+            context_used_pct: Some(6.0),
+            tps: Some(55.0),
+            ttft_ms: Some(1_100),
+            avg_ttft_ms: Some(1_100),
+            last_output_tokens: Some(110),
+            last_duration_ms: Some(2_000),
+            total_input_tokens: Some(12_000),
+            total_output_tokens: Some(110),
+            total_cache_read_tokens: None,
+            recent_turns: vec![TurnMetricSample {
+                ts_ms: 1_700_000_000_000,
+                ttft_ms: Some(1_100),
+                tps: Some(55.0),
+                output_tokens: Some(110),
+                duration_ms: Some(2_000),
+            }],
+            recent_turn_count: 0,
+            valid_ttft_turn_count: 0,
+            source: "transcript".into(),
+            updated_ms: 1_700_000_000_000,
+        };
+        metrics.populate_turn_counts();
+        core.update_session_record_for_test(SessionRecord {
+            session_id: sid.clone(),
+            agent: AgentKind::Claude,
+            custom_agent: None,
+            pane: None,
+            pane_resolution: PaneResolution::Unknown,
+            cwd: Some("/tmp".into()),
+            git_root: None,
+            model: None,
+            effort: None,
+            state: SessionState::Idle,
+            state_since_ms: 1,
+            last_event_id: None,
+            last_event_ms: 1,
+            last_message: None,
+            last_error: None,
+            parent_session_id: None,
+            is_subagent: false,
+            subagent_count: 0,
+            active_subagents: 0,
+            stage: None,
+            unread_inbox: 0,
+            confidence: Confidence::Exact,
+            tmux_target: None,
+            tmux_label: None,
+            discovered_only: false,
+            transcript_path: None,
+            metrics: Some(metrics),
+            host_id: None,
+            host_display_name: None,
+            mux_kind: None,
+            resume_id: None,
+            suspended_at_ms: None,
+            recovery: None,
+            service_tier: None,
+            agy_orchestrator: None,
+        });
+
+        let app = router(core.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let host_hdr = format!("127.0.0.1:{}", core.config().web.port);
+        let srv = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await
+            .unwrap();
+        });
+
+        let (st1, r_summary) = send_test_http(addr, &host_hdr, "GET", "/api/state", None).await;
+        assert_eq!(st1, 200);
+        let sess_sum = r_summary["data"]["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["session_id"] == sid.as_str())
+            .unwrap();
+        assert!(sess_sum["metrics"].get("recent_turns").is_none());
+        assert_eq!(sess_sum["metrics"]["recent_turn_count"], 1);
+        assert_eq!(sess_sum["metrics"]["valid_ttft_turn_count"], 1);
+
+        let (st2, r_full) = send_test_http(
+            addr,
+            &host_hdr,
+            "GET",
+            "/api/state?include_recent_turns=1",
+            None,
+        )
+        .await;
+        assert_eq!(st2, 200);
+        let sess_full = r_full["data"]["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["session_id"] == sid.as_str())
+            .unwrap();
+        assert_eq!(
+            sess_full["metrics"]["recent_turns"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+
+        let (st3, r_detail) = send_test_http(
+            addr,
+            &host_hdr,
+            "GET",
+            &format!("/api/sessions/{}/metrics", sid.as_str()),
+            None,
+        )
+        .await;
+        assert_eq!(st3, 200);
+        assert_eq!(
+            r_detail["data"]["recent_turns"].as_array().unwrap().len(),
+            1
+        );
+        assert_eq!(r_detail["data"]["recent_turns"][0]["ttft_ms"], 1_100);
+
+        srv.abort();
         let _ = tokio::fs::remove_dir_all(&root).await;
     }
 
@@ -7035,5 +7617,220 @@ exit 1
 
         server.abort();
         let _ = tokio::fs::remove_dir_all(&root).await;
+    }
+
+    #[tokio::test]
+    async fn gzip_middleware_and_file_view_etag_304_work() {
+        let root = std::env::temp_dir().join(format!(
+            "starfane_web_gzip_etag_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let proj = root.join("proj");
+        std::fs::create_dir_all(&proj).unwrap();
+        let sample = proj.join("notes.md");
+        std::fs::write(
+            &sample,
+            format!("# Title\n{}\n", "detail line\n".repeat(120)),
+        )
+        .unwrap();
+
+        let mut cfg = crate::StarfaneConfig::default();
+        cfg.paths.tmux = "/usr/bin/false".into();
+        cfg.zellij.enabled = false;
+        cfg.web.auth_enabled = false;
+        cfg.validate().unwrap();
+        let core = Core::new(&crate::DaemonConfig {
+            state_dir: root.join("state"),
+            socket: root.join("state/starfaned.sock"),
+            config: cfg,
+            web_dir: None,
+            foreground: true,
+        })
+        .unwrap();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let host_hdr = format!("127.0.0.1:{}", core.config().web.port);
+        let app = router(core.clone());
+        let server = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+            )
+            .await
+            .unwrap();
+        });
+
+        let sample_enc = crate::core::local_files::encode_uri_component(&sample.to_string_lossy());
+        let path_url = format!("/api/files/view?path={sample_enc}");
+
+        // 1. First request returns 200 + ETag + gzip compression when Accept-Encoding: gzip is sent.
+        let mut s1 = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let req1 = format!(
+            "GET {path_url} HTTP/1.1\r\nHost: {host_hdr}\r\nAccept-Encoding: gzip\r\nConnection: close\r\n\r\n"
+        );
+        s1.write_all(req1.as_bytes()).await.unwrap();
+        let mut raw1 = Vec::new();
+        s1.read_to_end(&mut raw1).await.unwrap();
+        let split1 = raw1.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+        let hdr1 = String::from_utf8_lossy(&raw1[..split1]).to_string();
+        assert!(hdr1.starts_with("HTTP/1.1 200 OK"), "{hdr1}");
+        assert!(
+            hdr1.to_ascii_lowercase().contains("content-encoding: gzip"),
+            "{hdr1}"
+        );
+        let etag = hdr1
+            .lines()
+            .find_map(|l| {
+                let (k, v) = l.split_once(':')?;
+                k.trim()
+                    .eq_ignore_ascii_case("etag")
+                    .then(|| v.trim().to_string())
+            })
+            .expect("ETag header missing");
+        let mut dec = flate2::read::GzDecoder::new(&raw1[split1 + 4..]);
+        let mut plain = String::new();
+        std::io::Read::read_to_string(&mut dec, &mut plain).unwrap();
+        assert!(plain.contains("detail line"), "decompressed HTML mismatch");
+
+        // 2. Conditional GET with matching ETag returns 304 Not Modified without body.
+        let mut s2 = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let req2 = format!(
+            "GET {path_url} HTTP/1.1\r\nHost: {host_hdr}\r\nIf-None-Match: {etag}\r\nConnection: close\r\n\r\n"
+        );
+        s2.write_all(req2.as_bytes()).await.unwrap();
+        let mut raw2 = Vec::new();
+        s2.read_to_end(&mut raw2).await.unwrap();
+        let hdr2 = String::from_utf8_lossy(&raw2);
+        assert!(hdr2.starts_with("HTTP/1.1 304 Not Modified"), "{hdr2}");
+
+        // 3. Modifying the file invalidates ETag and serves 200 OK with updated content.
+        std::fs::write(&sample, "# Updated Title\nNew body content\n").unwrap();
+        let mut s3 = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let req3 = format!(
+            "GET {path_url} HTTP/1.1\r\nHost: {host_hdr}\r\nIf-None-Match: {etag}\r\nConnection: close\r\n\r\n"
+        );
+        s3.write_all(req3.as_bytes()).await.unwrap();
+        let mut raw3 = Vec::new();
+        s3.read_to_end(&mut raw3).await.unwrap();
+        let txt3 = String::from_utf8_lossy(&raw3);
+        assert!(txt3.starts_with("HTTP/1.1 200 OK"), "{txt3}");
+        assert!(txt3.contains("New body content"), "{txt3}");
+
+        server.abort();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn file_view_streams_binary_200_206_416_and_304() {
+        let root = std::env::temp_dir().join(format!(
+            "starfane_web_filestream_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let proj = root.join("proj");
+        std::fs::create_dir_all(&proj).unwrap();
+        let bin_path = proj.join("sample.bin");
+        let payload_bytes: Vec<u8> = (0..(180 * 1024usize)).map(|i| (i % 251) as u8).collect();
+        std::fs::write(&bin_path, &payload_bytes).unwrap();
+
+        let mut cfg = crate::StarfaneConfig::default();
+        cfg.paths.tmux = "/usr/bin/false".into();
+        cfg.zellij.enabled = false;
+        cfg.web.auth_enabled = false;
+        cfg.validate().unwrap();
+        let core = Core::new(&crate::DaemonConfig {
+            state_dir: root.join("state"),
+            socket: root.join("state/starfaned.sock"),
+            config: cfg,
+            web_dir: None,
+            foreground: true,
+        })
+        .unwrap();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let host_hdr = format!("127.0.0.1:{}", core.config().web.port);
+        let app = router(core);
+        let server = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+            )
+            .await
+            .unwrap();
+        });
+
+        let enc = crate::core::local_files::encode_uri_component(&bin_path.to_string_lossy());
+        let url = format!("/api/files/view?path={enc}");
+
+        // 1. 200 OK full FileStream (no gzip even when Accept-Encoding: gzip is sent).
+        let mut s1 = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let req1 = format!(
+            "GET {url} HTTP/1.1\r\nHost: {host_hdr}\r\nAccept-Encoding: gzip\r\nConnection: close\r\n\r\n"
+        );
+        s1.write_all(req1.as_bytes()).await.unwrap();
+        let mut raw1 = Vec::new();
+        s1.read_to_end(&mut raw1).await.unwrap();
+        let split1 = raw1.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+        let hdr1 = String::from_utf8_lossy(&raw1[..split1]).to_string();
+        assert!(hdr1.starts_with("HTTP/1.1 200 OK"), "{hdr1}");
+        assert!(!hdr1.to_ascii_lowercase().contains("content-encoding: gzip"));
+        assert_eq!(&raw1[split1 + 4..], payload_bytes.as_slice());
+        let etag = hdr1
+            .lines()
+            .find_map(|l| {
+                let (k, v) = l.split_once(':')?;
+                k.trim()
+                    .eq_ignore_ascii_case("etag")
+                    .then(|| v.trim().to_string())
+            })
+            .expect("ETag missing");
+
+        // 2. 206 Partial Content byte range.
+        let mut s2 = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let req2 = format!(
+            "GET {url} HTTP/1.1\r\nHost: {host_hdr}\r\nRange: bytes=10-29\r\nConnection: close\r\n\r\n"
+        );
+        s2.write_all(req2.as_bytes()).await.unwrap();
+        let mut raw2 = Vec::new();
+        s2.read_to_end(&mut raw2).await.unwrap();
+        let split2 = raw2.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+        let hdr2 = String::from_utf8_lossy(&raw2[..split2]).to_string();
+        assert!(hdr2.starts_with("HTTP/1.1 206 Partial Content"), "{hdr2}");
+        assert_eq!(&raw2[split2 + 4..], &payload_bytes[10..30]);
+
+        // 3. 416 Range Not Satisfiable beyond EOF.
+        let mut s3 = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let req3 = format!(
+            "GET {url} HTTP/1.1\r\nHost: {host_hdr}\r\nRange: bytes=9999999-\r\nConnection: close\r\n\r\n"
+        );
+        s3.write_all(req3.as_bytes()).await.unwrap();
+        let mut raw3 = Vec::new();
+        s3.read_to_end(&mut raw3).await.unwrap();
+        let hdr3 = String::from_utf8_lossy(&raw3);
+        assert!(
+            hdr3.starts_with("HTTP/1.1 416 Range Not Satisfiable"),
+            "{hdr3}"
+        );
+
+        // 4. 304 Not Modified on If-None-Match.
+        let mut s4 = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let req4 = format!(
+            "GET {url} HTTP/1.1\r\nHost: {host_hdr}\r\nIf-None-Match: {etag}\r\nConnection: close\r\n\r\n"
+        );
+        s4.write_all(req4.as_bytes()).await.unwrap();
+        let mut raw4 = Vec::new();
+        s4.read_to_end(&mut raw4).await.unwrap();
+        let hdr4 = String::from_utf8_lossy(&raw4);
+        assert!(hdr4.starts_with("HTTP/1.1 304 Not Modified"), "{hdr4}");
+
+        server.abort();
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

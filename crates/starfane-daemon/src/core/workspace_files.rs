@@ -104,6 +104,7 @@ struct CachedWorkspaceEntry {
 #[derive(Debug)]
 pub struct WorkspaceFilesCache {
     entries: HashMap<RootCacheKey, CachedWorkspaceEntry>,
+    in_flight: HashMap<RootCacheKey, tokio::sync::watch::Receiver<Option<Arc<IndexedWorkspace>>>>,
     access_seq: u64,
     max_entries: usize,
     ttl_ms: u64,
@@ -119,6 +120,7 @@ impl WorkspaceFilesCache {
     pub fn new(max_entries: usize, ttl_ms: u64) -> Self {
         Self {
             entries: HashMap::new(),
+            in_flight: HashMap::new(),
             access_seq: 0,
             max_entries: max_entries.max(1),
             ttl_ms: ttl_ms.max(1),
@@ -348,6 +350,12 @@ where
         }
         entries.push(build_indexed_entry(clean));
     }
+    entries.sort_by(|a, b| {
+        a.depth
+            .cmp(&b.depth)
+            .then_with(|| a.path.len().cmp(&b.path.len()))
+            .then_with(|| a.path.cmp(&b.path))
+    });
     IndexedWorkspace {
         entries,
         truncated,
@@ -418,15 +426,8 @@ pub(crate) fn rank_workspace_files(
     };
     let q = normalize_file_query(raw_query);
     if q.is_empty() {
-        let mut top: Vec<&IndexedFileEntry> = entries.iter().collect();
-        top.sort_by(|a, b| {
-            a.depth
-                .cmp(&b.depth)
-                .then_with(|| a.path.len().cmp(&b.path.len()))
-                .then_with(|| a.path.cmp(&b.path))
-        });
-        return top
-            .into_iter()
+        return entries
+            .iter()
             .take(eff_limit)
             .map(|e| WorkspaceFileItem {
                 path: e.path.clone(),
@@ -798,6 +799,7 @@ pub(crate) fn parse_grep_lines(
 async fn run_capped_search_cmd(
     mut cmd: tokio::process::Command,
     max_bytes: u64,
+    max_lines: Option<usize>,
 ) -> Result<(Option<i32>, String, String), ApiError> {
     let mut child = cmd
         .stdin(Stdio::null())
@@ -816,19 +818,53 @@ async fn run_capped_search_cmd(
         .take()
         .ok_or_else(|| ApiError::internal("missing stderr pipe"))?;
 
-    let mut out_buf = Vec::with_capacity(64 * 1024);
-    let mut err_buf = Vec::new();
-    let mut out_limited = (&mut stdout).take(max_bytes);
-    let mut err_limited = (&mut stderr).take(8 * 1024);
-    let (r1, r2) = tokio::join!(
-        out_limited.read_to_end(&mut out_buf),
-        err_limited.read_to_end(&mut err_buf),
-    );
-    if r1.is_err() || r2.is_err() {
-        let _ = child.kill().await;
-        return Err(ApiError::internal("failed reading search output"));
+    let err_task = tokio::spawn(async move {
+        let mut eb = Vec::new();
+        let res = (&mut stderr).take(8 * 1024).read_to_end(&mut eb).await;
+        res.map(|_| eb)
+    });
+
+    let mut out_buf = Vec::with_capacity(32 * 1024);
+    let mut tmp = [0u8; 8 * 1024];
+    let mut line_count = 0usize;
+    let mut hit_cap = false;
+    loop {
+        let n = match stdout.read(&mut tmp).await {
+            Ok(n) => n,
+            Err(_) => {
+                let _ = child.kill().await;
+                let _ = err_task.await;
+                return Err(ApiError::internal("failed reading search output"));
+            }
+        };
+        if n == 0 {
+            break;
+        }
+        let prev_len = out_buf.len();
+        out_buf.extend_from_slice(&tmp[..n]);
+        if let Some(ml) = max_lines {
+            for (i, &b) in tmp[..n].iter().enumerate() {
+                if b == b'\n' {
+                    line_count += 1;
+                    if line_count >= ml {
+                        out_buf.truncate(prev_len + i + 1);
+                        hit_cap = true;
+                        break;
+                    }
+                }
+            }
+            if hit_cap {
+                break;
+            }
+        }
+        if out_buf.len() as u64 >= max_bytes {
+            out_buf.truncate(max_bytes as usize);
+            hit_cap = true;
+            break;
+        }
     }
-    let hit_cap = out_buf.len() as u64 >= max_bytes;
+    drop(stdout);
+
     let code = if hit_cap {
         let _ = child.kill().await;
         let _ = child.wait().await;
@@ -839,6 +875,12 @@ async fn run_capped_search_cmd(
             .await
             .map_err(|e| ApiError::internal(format!("wait search command: {e}")))?
             .code()
+    };
+    let err_buf = match err_task.await {
+        Ok(Ok(eb)) => eb,
+        _ => {
+            return Err(ApiError::internal("failed reading search output"));
+        }
     };
     Ok((
         code,
@@ -1008,7 +1050,11 @@ async fn grep_local_workspace(
         cmd.arg(path_prefix.unwrap_or("."));
         let (code, stdout, stderr) = tokio::time::timeout(
             INNER_EXEC_TIMEOUT,
-            run_capped_search_cmd(cmd, MAX_LISTING_STDOUT_BYTES),
+            run_capped_search_cmd(
+                cmd,
+                MAX_LISTING_STDOUT_BYTES,
+                Some(eff_limit.saturating_add(1)),
+            ),
         )
         .await
         .map_err(|_| ApiError::new(ErrorCode::Unavailable, "workspace git grep timed out"))??;
@@ -1044,7 +1090,11 @@ async fn grep_local_workspace(
 
     if let Ok(res) = tokio::time::timeout(
         INNER_EXEC_TIMEOUT,
-        run_capped_search_cmd(rg_cmd, MAX_LISTING_STDOUT_BYTES),
+        run_capped_search_cmd(
+            rg_cmd,
+            MAX_LISTING_STDOUT_BYTES,
+            Some(eff_limit.saturating_add(1)),
+        ),
     )
     .await
     {
@@ -1123,7 +1173,11 @@ async fn grep_local_workspace(
         ]);
     let (code, stdout, stderr) = tokio::time::timeout(
         INNER_EXEC_TIMEOUT,
-        run_capped_search_cmd(find_cmd, MAX_LISTING_STDOUT_BYTES),
+        run_capped_search_cmd(
+            find_cmd,
+            MAX_LISTING_STDOUT_BYTES,
+            Some(eff_limit.saturating_add(1)),
+        ),
     )
     .await
     .map_err(|_| ApiError::new(ErrorCode::Unavailable, "workspace grep timed out"))??;
@@ -1519,7 +1573,7 @@ impl Core {
                 return Ok(empty_files_response(sid, host_id, true, clean_query, None));
             };
 
-            if provider.kind() == HostKind::Peer || clean_prefix.is_some() {
+            if provider.kind() == HostKind::Peer {
                 return provider
                     .session_files(
                         &session,
@@ -1539,58 +1593,147 @@ impl Core {
                 root: root.clone(),
             };
             let now_ms = id::now_ms();
-            let cached = lock(cache).get_fresh(&cache_key, now_ms);
+            let cached = lock(cache)
+                .get_fresh(&cache_key, now_ms)
+                .filter(|hit| clean_prefix.is_none() || !hit.truncated);
+            if clean_prefix.is_some() && cached.is_none() {
+                return provider
+                    .session_files(
+                        &session,
+                        Some(clean_query.as_str()),
+                        None,
+                        false,
+                        clean_prefix.as_deref(),
+                        eff_limit,
+                    )
+                    .await;
+            }
             let indexed = if let Some(hit) = cached {
                 hit
             } else {
-                let script = build_remote_files_script(&root, MAX_INDEXED_PATHS);
-                let built = match tokio::time::timeout(
-                    OUTER_EXEC_TIMEOUT,
-                    provider.run_shell_cmd(&script, INNER_EXEC_TIMEOUT, false),
-                )
-                .await
+                let mut wait_rx = None;
+                let mut lead_tx = None;
                 {
-                    Ok(Ok(Some(out))) => {
-                        if !out.success() && out.stdout.is_empty() {
-                            IndexedWorkspace {
-                                entries: Vec::new(),
-                                truncated: false,
-                                source: "none".to_string(),
+                    let mut c = lock(cache);
+                    if let Some(hit) = c.get_fresh(&cache_key, id::now_ms()) {
+                        return Ok(SessionFilesResponse {
+                            session_id: sid.clone(),
+                            host_id,
+                            is_remote: true,
+                            root: Some(root),
+                            query: clean_query.clone(),
+                            grep: None,
+                            total_indexed: hit.entries.len(),
+                            truncated: hit.truncated,
+                            source: hit.source.clone(),
+                            items: rank_workspace_files(&hit.entries, &clean_query, eff_limit),
+                            matches: Vec::new(),
+                        });
+                    } else if let Some(rx) = c.in_flight.get(&cache_key).cloned() {
+                        wait_rx = Some(rx);
+                    } else {
+                        let (tx, rx) = tokio::sync::watch::channel(None);
+                        c.in_flight.insert(cache_key.clone(), rx);
+                        lead_tx = Some(tx);
+                    }
+                }
+                if let Some(mut rx) = wait_rx {
+                    let waited = rx
+                        .wait_for(|v| v.is_some())
+                        .await
+                        .ok()
+                        .and_then(|v| v.clone());
+                    if let Some(hit) = waited {
+                        hit
+                    } else {
+                        Arc::new(IndexedWorkspace {
+                            entries: Vec::new(),
+                            truncated: false,
+                            source: "none".to_string(),
+                        })
+                    }
+                } else {
+                    let tx = lead_tx.expect("lead_tx set");
+                    struct InFlightGuard {
+                        cache: &'static Mutex<WorkspaceFilesCache>,
+                        key: RootCacheKey,
+                        done: bool,
+                    }
+                    impl Drop for InFlightGuard {
+                        fn drop(&mut self) {
+                            if !self.done {
+                                lock(self.cache).in_flight.remove(&self.key);
                             }
-                        } else {
-                            let stdout_capped = &out.stdout
-                                [..out.stdout.len().min(MAX_LISTING_STDOUT_BYTES as usize)];
-                            let text = String::from_utf8_lossy(stdout_capped);
-                            parse_remote_files_output(&text, MAX_INDEXED_PATHS)
                         }
                     }
-                    Ok(Ok(None)) => {
-                        // Mock / non-shell provider: delegate directly to `NodeProvider::session_files`.
-                        return provider
-                            .session_files(
-                                &session,
-                                Some(clean_query.as_str()),
-                                None,
-                                false,
-                                None,
-                                eff_limit,
-                            )
-                            .await;
+                    let mut guard = InFlightGuard {
+                        cache,
+                        key: cache_key.clone(),
+                        done: false,
+                    };
+                    let script = build_remote_files_script(&root, MAX_INDEXED_PATHS);
+                    let built = match tokio::time::timeout(
+                        OUTER_EXEC_TIMEOUT,
+                        provider.run_shell_cmd(&script, INNER_EXEC_TIMEOUT, false),
+                    )
+                    .await
+                    {
+                        Ok(Ok(Some(out))) => {
+                            if !out.success() && out.stdout.is_empty() {
+                                IndexedWorkspace {
+                                    entries: Vec::new(),
+                                    truncated: false,
+                                    source: "none".to_string(),
+                                }
+                            } else {
+                                let stdout_capped = &out.stdout
+                                    [..out.stdout.len().min(MAX_LISTING_STDOUT_BYTES as usize)];
+                                let text = String::from_utf8_lossy(stdout_capped);
+                                parse_remote_files_output(&text, MAX_INDEXED_PATHS)
+                            }
+                        }
+                        Ok(Ok(None)) => {
+                            drop(guard);
+                            let _ = tx.send(None);
+                            // Mock / non-shell provider: delegate directly to `NodeProvider::session_files`.
+                            return provider
+                                .session_files(
+                                    &session,
+                                    Some(clean_query.as_str()),
+                                    None,
+                                    false,
+                                    None,
+                                    eff_limit,
+                                )
+                                .await;
+                        }
+                        _ => IndexedWorkspace {
+                            entries: Vec::new(),
+                            truncated: false,
+                            source: "none".to_string(),
+                        },
+                    };
+                    let arc = Arc::new(built);
+                    {
+                        let mut c = lock(cache);
+                        c.in_flight.remove(&cache_key);
+                        if arc.source != "none" {
+                            c.insert(cache_key.clone(), Arc::clone(&arc), id::now_ms());
+                        }
                     }
-                    _ => IndexedWorkspace {
-                        entries: Vec::new(),
-                        truncated: false,
-                        source: "none".to_string(),
-                    },
-                };
-                let arc = Arc::new(built);
-                if arc.source != "none" {
-                    lock(cache).insert(cache_key, Arc::clone(&arc), id::now_ms());
+                    guard.done = true;
+                    let _ = tx.send(Some(Arc::clone(&arc)));
+                    arc
                 }
-                arc
             };
 
-            let items = rank_workspace_files(&indexed.entries, &clean_query, eff_limit);
+            let items = match clean_prefix.as_deref() {
+                Some(prefix) => {
+                    let filtered = filter_entries_by_prefix(&indexed.entries, prefix);
+                    rank_workspace_files(&filtered, &clean_query, eff_limit)
+                }
+                None => rank_workspace_files(&indexed.entries, &clean_query, eff_limit),
+            };
             return Ok(SessionFilesResponse {
                 session_id: sid.clone(),
                 host_id,
@@ -1606,8 +1749,21 @@ impl Core {
             });
         }
 
-        // Local file listing: use TTL cache when `path_prefix` is None.
-        let indexed = if clean_prefix.is_some() {
+        // Local file listing: reuse non-truncated TTL root cache even when `path_prefix` is Some,
+        // and coalesce concurrent cold index builds via Singleflight.
+        let core_id = Arc::as_ptr(&self.inner) as usize;
+        let cache_key = RootCacheKey {
+            core_id,
+            host_id: host_id.clone(),
+            root: root.clone(),
+        };
+        let now_ms = id::now_ms();
+        let cached = lock(cache)
+            .get_fresh(&cache_key, now_ms)
+            .filter(|hit| clean_prefix.is_none() || !hit.truncated);
+        let indexed = if let Some(hit) = cached {
+            hit
+        } else if clean_prefix.is_some() {
             let built = tokio::time::timeout(
                 OUTER_EXEC_TIMEOUT,
                 index_local_workspace(root.clone(), clean_prefix.clone()),
@@ -1620,17 +1776,64 @@ impl Core {
             });
             Arc::new(built)
         } else {
-            let core_id = Arc::as_ptr(&self.inner) as usize;
-            let cache_key = RootCacheKey {
-                core_id,
-                host_id: host_id.clone(),
-                root: root.clone(),
-            };
-            let now_ms = id::now_ms();
-            let cached = lock(cache).get_fresh(&cache_key, now_ms);
-            if let Some(hit) = cached {
-                hit
+            let mut wait_rx = None;
+            let mut lead_tx = None;
+            {
+                let mut c = lock(cache);
+                if let Some(hit) = c.get_fresh(&cache_key, id::now_ms()) {
+                    let items = rank_workspace_files(&hit.entries, &clean_query, eff_limit);
+                    return Ok(SessionFilesResponse {
+                        session_id: sid.clone(),
+                        host_id,
+                        is_remote: false,
+                        root: Some(root),
+                        query: clean_query,
+                        grep: None,
+                        total_indexed: hit.entries.len(),
+                        truncated: hit.truncated,
+                        source: hit.source.clone(),
+                        items,
+                        matches: Vec::new(),
+                    });
+                } else if let Some(rx) = c.in_flight.get(&cache_key).cloned() {
+                    wait_rx = Some(rx);
+                } else {
+                    let (tx, rx) = tokio::sync::watch::channel(None);
+                    c.in_flight.insert(cache_key.clone(), rx);
+                    lead_tx = Some(tx);
+                }
+            }
+            if let Some(mut rx) = wait_rx {
+                rx.wait_for(|v| v.is_some())
+                    .await
+                    .ok()
+                    .and_then(|v| v.clone())
+                    .unwrap_or_else(|| {
+                        Arc::new(IndexedWorkspace {
+                            entries: Vec::new(),
+                            truncated: false,
+                            source: "none".to_string(),
+                        })
+                    })
             } else {
+                let tx = lead_tx.expect("lead_tx set");
+                struct InFlightGuard {
+                    cache: &'static Mutex<WorkspaceFilesCache>,
+                    key: RootCacheKey,
+                    done: bool,
+                }
+                impl Drop for InFlightGuard {
+                    fn drop(&mut self) {
+                        if !self.done {
+                            lock(self.cache).in_flight.remove(&self.key);
+                        }
+                    }
+                }
+                let mut guard = InFlightGuard {
+                    cache,
+                    key: cache_key.clone(),
+                    done: false,
+                };
                 let built = tokio::time::timeout(
                     OUTER_EXEC_TIMEOUT,
                     index_local_workspace(root.clone(), None),
@@ -1642,9 +1845,15 @@ impl Core {
                     source: "none".to_string(),
                 });
                 let arc = Arc::new(built);
-                if arc.source != "none" {
-                    lock(cache).insert(cache_key, Arc::clone(&arc), id::now_ms());
+                {
+                    let mut c = lock(cache);
+                    c.in_flight.remove(&cache_key);
+                    if arc.source != "none" {
+                        c.insert(cache_key.clone(), Arc::clone(&arc), id::now_ms());
+                    }
                 }
+                guard.done = true;
+                let _ = tx.send(Some(Arc::clone(&arc)));
                 arc
             }
         };

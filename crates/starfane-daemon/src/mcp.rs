@@ -804,12 +804,35 @@ impl<T: Transport> McpServer<T> {
             .map(HostId::new);
         let include_subagents = opt_bool(args, "include_subagents")?.unwrap_or(false);
         let include_ended = opt_bool(args, "include_ended")?.unwrap_or(false);
-        let sessions = self.call(DaemonCommand::ListSessions {
+        let mut sessions = self.call(DaemonCommand::ListSessions {
             project,
             host_id,
             include_subagents,
             include_ended,
         })?;
+        if let Some(arr) = sessions.as_array_mut() {
+            for rec in arr {
+                if let Some(m_obj) = rec.get_mut("metrics").and_then(Value::as_object_mut) {
+                    if let Some(turns) = m_obj.remove("recent_turns").and_then(|v| match v {
+                        Value::Array(a) => Some(a),
+                        _ => None,
+                    }) {
+                        let valid_cnt = turns
+                            .iter()
+                            .filter(|t| {
+                                t.get("ttft_ms")
+                                    .and_then(Value::as_u64)
+                                    .is_some_and(|v| v > 0)
+                            })
+                            .count();
+                        if !turns.is_empty() {
+                            m_obj.insert("recent_turn_count".into(), json!(turns.len()));
+                            m_obj.insert("valid_ttft_turn_count".into(), json!(valid_cnt));
+                        }
+                    }
+                }
+            }
+        }
         Ok(json!({ "sessions": sessions }))
     }
 

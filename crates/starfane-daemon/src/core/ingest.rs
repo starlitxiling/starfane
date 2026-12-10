@@ -78,9 +78,7 @@ impl Core {
             );
             return;
         }
-        if let Err(e) = self.inner.store.append_event(&ev) {
-            log::error!("event log write failed: {e}");
-        }
+        self.enqueue_event(ev.clone());
 
         let git_root = match ev.cwd.clone() {
             Some(cwd) => self.git_root_cached(cwd).await,
@@ -1214,9 +1212,14 @@ fn apply_event_with_ctx(
             return applied;
         }
     }
+    let is_root = !rec.is_subagent;
     let next = rec.state.next(ev.kind);
     touch(rec, ev, next);
     let snapshot = rec.clone();
+    if is_root && next == SessionState::Ended {
+        let ended_kids = st.cascade_end_subagents_of(&root_id, ev.ts_ms);
+        applied.updated.extend(ended_kids);
+    }
     if applied.bound_now.is_some()
         || matches!(ev.kind, EventKind::TurnComplete | EventKind::SessionEnd)
     {

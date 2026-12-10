@@ -133,7 +133,10 @@ impl Store {
 
     /// Query the persisted state string (`"idle"`, `"ended"`, etc.) for `session_id` in `starfane.db`.
     pub fn db_session_state(&self, session_id: &str) -> io::Result<Option<String>> {
-        let Some(st) = self.load_state()? else {
+        if self.db_path().is_file() {
+            return self.db()?.load_session_state(session_id);
+        }
+        let Some(st) = self.load_snapshot::<State>()? else {
             return Ok(None);
         };
         let Some(rec) = st.sessions.get(&starfane_proto::SessionId::new(session_id)) else {
@@ -315,6 +318,11 @@ impl Store {
         self.db()?.append_event(ev)
     }
 
+    /// Persist a batch of normalized hook events inside one SQLite transaction.
+    pub fn append_events_batch(&self, events: &[NormalizedEvent]) -> io::Result<()> {
+        self.db()?.append_events_batch(events)
+    }
+
     pub fn append_audit(&self, entry: &serde_json::Value) -> io::Result<()> {
         self.migrate_legacy_audit_if_needed()?;
         self.db()?.append_audit(entry)
@@ -328,6 +336,12 @@ impl Store {
         let removed_legacy_event_files =
             cleanup_old_legacy_event_files(&self.events_dir(), now_ms, LEGACY_EVENTS_MAX_AGE_MS)?;
         let removed_stale_tmp_files = cleanup_stale_state_tmp(&self.state_dir, now_ms)?;
+        if let Err(e) = crate::remote_mirror::prune_remote_cache_dir(
+            &self.state_dir.join("remote-cache"),
+            crate::remote_mirror::MAX_REMOTE_CACHE_TOTAL_BYTES,
+        ) {
+            log::warn!("remote cache prune failed: {e}");
+        }
         Ok(StoreMaintenanceReport {
             db,
             removed_input_files,

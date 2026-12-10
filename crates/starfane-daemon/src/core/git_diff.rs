@@ -16,11 +16,11 @@ use serde::Deserialize;
 use starfane_proto::*;
 use starfane_tmux::{ExecTransport, SshExec, REMOTE_SHELL_ENV_BOOTSTRAP};
 use std::collections::{BTreeMap, HashSet};
-use std::io::{Read, Write};
+use std::io::Read;
 use std::path::{Component, Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 /// Default unified diff context lines (`-U3`).
 pub const DEFAULT_DIFF_CONTEXT: usize = 3;
@@ -415,18 +415,24 @@ pub(crate) fn build_ssh_exec_for_host(
     Ok((exec, ssh_target))
 }
 
-pub(super) fn is_allowed_local_workspace_dir(canon_dir: &Path, session: &SessionRecord) -> bool {
-    if canon_dir == Path::new("/") {
-        return false;
-    }
+static STATIC_WORKSPACE_ROOTS: std::sync::LazyLock<Vec<PathBuf>> = std::sync::LazyLock::new(|| {
     let mut roots: Vec<PathBuf> = Vec::new();
     if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
         if let Ok(c) = std::fs::canonicalize(&home) {
-            roots.push(c);
-        } else {
+            if c != Path::new("/") {
+                roots.push(c);
+            }
+        } else if home != Path::new("/") {
             roots.push(home);
         }
     }
+    let mut push_root = |p: &Path| {
+        if let Ok(c) = std::fs::canonicalize(p) {
+            if c != Path::new("/") && !roots.contains(&c) {
+                roots.push(c);
+            }
+        }
+    };
     for sys_tmp in [
         std::env::temp_dir(),
         PathBuf::from("/tmp"),
@@ -438,22 +444,74 @@ pub(super) fn is_allowed_local_workspace_dir(canon_dir: &Path, session: &Session
         PathBuf::from("/workspace"),
         PathBuf::from("/workspaces"),
     ] {
-        if let Ok(c) = std::fs::canonicalize(&sys_tmp) {
-            if c != Path::new("/") && !roots.contains(&c) {
-                roots.push(c);
-            }
-        }
+        push_root(&sys_tmp);
+    }
+    roots
+});
+
+pub(super) fn is_allowed_local_workspace_dir(canon_dir: &Path, session: &SessionRecord) -> bool {
+    if canon_dir == Path::new("/") {
+        return false;
+    }
+    if STATIC_WORKSPACE_ROOTS
+        .iter()
+        .any(|r| canon_dir.starts_with(r))
+    {
+        return true;
     }
     for extra in [&session.git_root, &session.cwd] {
         if let Some(raw) = extra.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             if let Ok(c) = std::fs::canonicalize(raw) {
-                if c != Path::new("/") && !roots.contains(&c) {
-                    roots.push(c);
+                if c != Path::new("/") && canon_dir.starts_with(&c) {
+                    return true;
                 }
             }
         }
     }
-    roots.iter().any(|r| canon_dir.starts_with(r))
+    false
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct ParsedPorcelainBranch {
+    pub(super) branch: Option<String>,
+    pub(super) head_exists: Option<bool>,
+}
+
+pub(super) fn parse_porcelain_branch_header(porcelain: &str) -> (ParsedPorcelainBranch, &str) {
+    let (first_raw, rest) = porcelain.split_once('\n').unwrap_or((porcelain, ""));
+    let first = first_raw.trim_end_matches('\r');
+    let Some(header) = first.strip_prefix("## ") else {
+        return (
+            ParsedPorcelainBranch {
+                branch: None,
+                head_exists: None,
+            },
+            porcelain,
+        );
+    };
+    let h = header.trim();
+    let parsed = if h.eq_ignore_ascii_case("HEAD (no branch)") {
+        ParsedPorcelainBranch {
+            branch: None,
+            head_exists: Some(true),
+        }
+    } else if let Some(unborn) = h
+        .strip_prefix("No commits yet on ")
+        .or_else(|| h.strip_prefix("Initial commit on "))
+    {
+        let b = unborn.trim();
+        ParsedPorcelainBranch {
+            branch: (!b.is_empty()).then(|| b.to_string()),
+            head_exists: Some(false),
+        }
+    } else {
+        let local = h.split("...").next().unwrap_or(h).trim();
+        ParsedPorcelainBranch {
+            branch: (!local.is_empty()).then(|| local.to_string()),
+            head_exists: Some(true),
+        }
+    };
+    (parsed, rest)
 }
 
 pub(super) struct CappedCmdOut {
@@ -492,96 +550,20 @@ pub(super) fn run_local_git_with_env_and_stdin(
     for (k, v) in envs {
         cmd.env(k, v);
     }
-    let mut child = cmd
-        .stdin(if stdin_bytes.is_some() {
-            Stdio::piped()
-        } else {
-            Stdio::null()
-        })
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("spawn git: {e}"))?;
-
-    if let Some(input) = stdin_bytes {
-        if let Some(mut stdin_pipe) = child.stdin.take() {
-            let owned = input.to_vec();
-            std::thread::spawn(move || {
-                let _ = stdin_pipe.write_all(&owned);
-            });
-        }
-    }
-
-    let mut stdout_pipe = child.stdout.take().ok_or("missing git stdout pipe")?;
-    let stderr_pipe = child.stderr.take().ok_or("missing git stderr pipe")?;
-
-    let out_handle = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        let mut chunk = [0u8; 8192];
-        let mut truncated = false;
-        loop {
-            match stdout_pipe.read(&mut chunk) {
-                Ok(0) => break,
-                Ok(n) => {
-                    let rem = max_stdout.saturating_sub(buf.len());
-                    if n <= rem {
-                        buf.extend_from_slice(&chunk[..n]);
-                    } else {
-                        if rem > 0 {
-                            buf.extend_from_slice(&chunk[..rem]);
-                        }
-                        truncated = true;
-                        break;
-                    }
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(_) => break,
-            }
-        }
-        (buf, truncated)
-    });
-
-    let err_handle = std::thread::spawn(move || {
-        let mut sink = Vec::new();
-        let _ = stderr_pipe.take(8 * 1024).read_to_end(&mut sink);
-    });
-
-    let deadline = Instant::now() + timeout;
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(st)) => break Some(st),
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    break None;
-                }
-                std::thread::sleep(Duration::from_millis(8));
-            }
-            Err(e) => {
-                let _ = child.kill();
-                return Err(format!("wait git: {e}"));
-            }
-        }
-    };
-
-    if status.is_none() {
-        return Err(format!(
+    match starfane_tmux::run_command_polled(&mut cmd, stdin_bytes, timeout, max_stdout, 8 * 1024) {
+        Ok(res) => Ok(CappedCmdOut {
+            stdout: res.stdout,
+            exit_code: res.exit_code,
+            truncated: res.stdout_truncated,
+        }),
+        Err(starfane_tmux::PolledExecError::Timeout) => Err(format!(
             "git command timed out after {}ms",
             timeout.as_millis()
-        ));
+        )),
+        Err(starfane_tmux::PolledExecError::Io { what, source }) => {
+            Err(format!("{what} git: {source}"))
+        }
     }
-    let (stdout, truncated) = out_handle.join().unwrap_or_else(|_| (Vec::new(), false));
-    if truncated {
-        let _ = child.kill();
-        let _ = child.wait();
-    }
-    let _ = err_handle.join();
-    Ok(CappedCmdOut {
-        stdout,
-        exit_code: status.and_then(|s| s.code()),
-        truncated,
-    })
 }
 
 fn parse_numstat_z(raw: &[u8]) -> Vec<NumstatEntry> {
@@ -696,56 +678,56 @@ fn collect_local_git_snapshot(
         ));
     }
 
-    let branch = {
-        let sym = run_local_git_capped(
+    let mut status_args = vec!["status", "--porcelain=v1", "--branch", "-uall"];
+    if let Some(f) = file_filter {
+        status_args.push("--");
+        status_args.push(f);
+    }
+    let status_out = run_local_git_with_env_and_stdin(
+        &canon_repo,
+        &status_args,
+        &[("LC_MESSAGES", "C"), ("LANGUAGE", "C")],
+        None,
+        512 * 1024,
+        LOCAL_GIT_TIMEOUT,
+    )
+    .map_err(ApiError::internal)?;
+    let raw_porcelain = String::from_utf8_lossy(&status_out.stdout);
+    let (parsed_branch, status_body) = parse_porcelain_branch_header(&raw_porcelain);
+    let porcelain_status = status_body.to_string();
+
+    let branch = if let Some(b) = parsed_branch.branch {
+        b
+    } else {
+        run_local_git_capped(
             &canon_repo,
-            &["symbolic-ref", "--quiet", "--short", "HEAD"],
+            &["rev-parse", "--short", "HEAD"],
             1024,
             LOCAL_GIT_TIMEOUT,
         )
         .ok()
         .filter(|o| o.exit_code == Some(0))
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-        .filter(|s| !s.is_empty());
-        if let Some(b) = sym {
-            b
-        } else {
-            run_local_git_capped(
-                &canon_repo,
-                &["rev-parse", "--short", "HEAD"],
-                1024,
-                LOCAL_GIT_TIMEOUT,
-            )
-            .ok()
-            .filter(|o| o.exit_code == Some(0))
-            .map(|o| {
-                let sha = String::from_utf8_lossy(&o.stdout).trim().to_string();
-                if sha.is_empty() {
-                    "HEAD".to_string()
-                } else {
-                    format!("HEAD ({sha})")
-                }
-            })
-            .unwrap_or_else(|| "HEAD".to_string())
-        }
+        .map(|o| {
+            let sha = String::from_utf8_lossy(&o.stdout).trim().to_string();
+            if sha.is_empty() {
+                "HEAD".to_string()
+            } else {
+                format!("HEAD ({sha})")
+            }
+        })
+        .unwrap_or_else(|| "HEAD".to_string())
     };
 
-    let mut status_args = vec!["status", "--porcelain=v1", "-uall"];
-    if let Some(f) = file_filter {
-        status_args.push("--");
-        status_args.push(f);
-    }
-    let status_out = run_local_git_capped(&canon_repo, &status_args, 512 * 1024, LOCAL_GIT_TIMEOUT)
-        .map_err(ApiError::internal)?;
-    let porcelain_status = String::from_utf8_lossy(&status_out.stdout).into_owned();
-
-    let head_exists = run_local_git_capped(
-        &canon_repo,
-        &["rev-parse", "--verify", "--quiet", "HEAD"],
-        256,
-        LOCAL_GIT_TIMEOUT,
-    )
-    .is_ok_and(|o| o.exit_code == Some(0));
+    let head_exists = match parsed_branch.head_exists {
+        Some(v) => v,
+        None => run_local_git_capped(
+            &canon_repo,
+            &["rev-parse", "--verify", "--quiet", "HEAD"],
+            256,
+            LOCAL_GIT_TIMEOUT,
+        )
+        .is_ok_and(|o| o.exit_code == Some(0)),
+    };
 
     let unified_arg = format!("--unified={context}");
     let (diff_text, diff_truncated, numstat_records) = if stat_only {
@@ -1474,7 +1456,11 @@ pub(crate) fn extract_untracked_paths(porcelain: &str, file_filter: Option<&str>
 fn parse_porcelain_tracked_status(porcelain: &str) -> BTreeMap<String, (String, Option<String>)> {
     let mut map = BTreeMap::new();
     for line in porcelain.lines() {
-        if line.len() < 4 || line.starts_with("?? ") || line.starts_with("!! ") {
+        if line.len() < 4
+            || line.starts_with("## ")
+            || line.starts_with("?? ")
+            || line.starts_with("!! ")
+        {
             continue;
         }
         let Some((xy, rest)) = line
@@ -2125,35 +2111,45 @@ impl Core {
         let sess_clone = session.clone();
         let wd = workdir.clone();
         let ff = file_filter.clone();
-        let snapshot_opt = tokio::task::spawn_blocking(move || {
-            collect_local_git_snapshot(
-                &sess_clone,
-                &wd,
-                ff.as_deref(),
-                context,
-                query.stat_only,
-                query.exclude_secrets,
-            )
-        })
+        let sid_str = session_id.as_str().to_string();
+        let hid_for_asm = host_id.clone();
+        let stat_only = query.stat_only;
+        let exclude_secrets = query.exclude_secrets;
+        let resp_opt = tokio::task::spawn_blocking(
+            move || -> Result<Option<SessionGitDiffResponse>, ApiError> {
+                let Some(snapshot) = collect_local_git_snapshot(
+                    &sess_clone,
+                    &wd,
+                    ff.as_deref(),
+                    context,
+                    stat_only,
+                    exclude_secrets,
+                )?
+                else {
+                    return Ok(None);
+                };
+                Ok(Some(assemble_git_diff_response(
+                    sid_str,
+                    hid_for_asm,
+                    snapshot,
+                    stat_only,
+                )))
+            },
+        )
         .await
         .map_err(|e| ApiError::internal(format!("local git-diff join: {e}")))??;
 
-        let Some(snapshot) = snapshot_opt else {
-            return Ok(not_git_repo_response(session_id.as_str(), &host_id));
-        };
-
-        Ok(assemble_git_diff_response(
-            session_id.as_str().to_string(),
-            host_id,
-            snapshot,
-            query.stat_only,
-        ))
+        match resp_opt {
+            Some(resp) => Ok(resp),
+            None => Ok(not_git_repo_response(session_id.as_str(), &host_id)),
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::process::Stdio;
 
     #[test]
     fn validates_relative_file_filter_and_blocks_traversal_or_flags() {
@@ -2407,5 +2403,25 @@ mod tests {
         assert!(!att.patch.as_deref().unwrap_or("").contains("API_KEY"));
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn parse_porcelain_branch_header_variants() {
+        let (b1, rest1) =
+            parse_porcelain_branch_header("## main...origin/main [ahead 1]\n M foo.rs\n");
+        assert_eq!(b1.branch.as_deref(), Some("main"));
+        assert_eq!(b1.head_exists, Some(true));
+        assert_eq!(rest1, " M foo.rs\n");
+
+        let (b2, rest2) =
+            parse_porcelain_branch_header("## No commits yet on feature/x\n?? a.txt\n");
+        assert_eq!(b2.branch.as_deref(), Some("feature/x"));
+        assert_eq!(b2.head_exists, Some(false));
+        assert_eq!(rest2, "?? a.txt\n");
+
+        let (b3, rest3) = parse_porcelain_branch_header("## HEAD (no branch)\n");
+        assert_eq!(b3.branch, None);
+        assert_eq!(b3.head_exists, Some(true));
+        assert_eq!(rest3, "");
     }
 }

@@ -29,9 +29,9 @@ use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+#[cfg(test)]
 use std::thread;
 
 /// Cold-start tail window for giant remote transcripts (2 MiB).
@@ -44,6 +44,8 @@ pub const MAX_REMOTE_MIRROR_BYTES: u64 = 64 * 1024 * 1024;
 pub const GZIP_COMPRESS_THRESHOLD: u64 = 16 * 1024;
 /// Strict zip-bomb output ceiling when decompressing `GZ1` deltas on the Hub (16 MiB).
 pub const MAX_DECOMPRESSED_CHUNK_BYTES: usize = 16 * 1024 * 1024;
+/// Maximum total disk footprint allowed for mirrored remote transcript cache (`remote-cache`: 2 GiB).
+pub const MAX_REMOTE_CACHE_TOTAL_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 /// Maximum AGY `step_index` lines selectively hydrated in one remote round-trip.
 pub const MAX_AGY_HYDRATE_STEPS: usize = 20;
 /// Maximum bytes accepted per hydrated AGY step line (512 KiB).
@@ -149,6 +151,8 @@ pub type RemoteTelemetryOutcome = (
 type KeyLockMap = HashMap<(String, String), Arc<Mutex<()>>>;
 type AsyncKeyLockMap = HashMap<(String, String), Arc<tokio::sync::Mutex<()>>>;
 
+const MAX_META_CACHE_ENTRIES: usize = 512;
+
 /// Hub-side incremental mirror manager for remote SSH host transcripts.
 ///
 /// Cheaply `Clone`able and `Send + Sync`; internally serializes concurrent pulls per
@@ -158,6 +162,7 @@ pub struct RemoteTranscriptMirror {
     cache_root: PathBuf,
     key_locks: Arc<Mutex<KeyLockMap>>,
     async_key_locks: Arc<Mutex<AsyncKeyLockMap>>,
+    meta_cache: Arc<Mutex<HashMap<PathBuf, MirrorMeta>>>,
 }
 
 impl RemoteTranscriptMirror {
@@ -166,7 +171,48 @@ impl RemoteTranscriptMirror {
             cache_root: state_dir.join("remote-cache"),
             key_locks: Arc::new(Mutex::new(HashMap::new())),
             async_key_locks: Arc::new(Mutex::new(HashMap::new())),
+            meta_cache: Arc::new(Mutex::new(HashMap::new())),
         }
+    }
+
+    fn load_valid_meta_cached(
+        &self,
+        local_path: &Path,
+        meta_path: &Path,
+        remote_path: &str,
+    ) -> Option<MirrorMeta> {
+        let cached = {
+            let guard = lock_mutex(&self.meta_cache);
+            guard.get(meta_path).cloned()
+        };
+        if let Some(meta) = cached {
+            if meta.remote_path == remote_path && meta.base_offset <= meta.synced_offset {
+                let expected_len = meta.synced_offset.saturating_sub(meta.base_offset);
+                if let Ok(file_meta) = fs::metadata(local_path) {
+                    if file_meta.is_file() && file_meta.len() == expected_len {
+                        return Some(meta);
+                    }
+                }
+            }
+            lock_mutex(&self.meta_cache).remove(meta_path);
+        }
+        let meta = load_valid_meta(local_path, meta_path, remote_path)?;
+        let mut guard = lock_mutex(&self.meta_cache);
+        if guard.len() >= MAX_META_CACHE_ENTRIES && !guard.contains_key(meta_path) {
+            guard.clear();
+        }
+        guard.insert(meta_path.to_path_buf(), meta.clone());
+        Some(meta)
+    }
+
+    fn save_meta_cached(&self, meta_path: &Path, meta: &MirrorMeta) -> Result<(), TmuxError> {
+        save_meta(meta_path, meta)?;
+        let mut guard = lock_mutex(&self.meta_cache);
+        if guard.len() >= MAX_META_CACHE_ENTRIES && !guard.contains_key(meta_path) {
+            guard.clear();
+        }
+        guard.insert(meta_path.to_path_buf(), meta.clone());
+        Ok(())
     }
 
     /// Strictly validate that `remote_path` is a safe regular transcript JSONL path under
@@ -279,7 +325,7 @@ impl RemoteTranscriptMirror {
         remote_path: &str,
     ) -> Option<(u64, u64)> {
         let paths = self.cache_paths(host_id, agent, remote_path);
-        let meta = load_valid_meta(&paths.local_path, &paths.meta_path, remote_path)?;
+        let meta = self.load_valid_meta_cached(&paths.local_path, &paths.meta_path, remote_path)?;
         Some((meta.remote_ino, meta.synced_offset))
     }
 
@@ -292,7 +338,7 @@ impl RemoteTranscriptMirror {
         remote_path: &str,
     ) -> Option<RemoteFileStat> {
         let paths = self.cache_paths(host_id, agent, remote_path);
-        let meta = load_valid_meta(&paths.local_path, &paths.meta_path, remote_path)?;
+        let meta = self.load_valid_meta_cached(&paths.local_path, &paths.meta_path, remote_path)?;
         (meta.remote_ino != 0).then_some(RemoteFileStat {
             ino: meta.remote_ino,
             size: meta.remote_size,
@@ -344,7 +390,8 @@ impl RemoteTranscriptMirror {
         let _guard = lock_mutex(&key_lock);
 
         let paths = self.cache_paths(host_id, agent, remote_path);
-        let existing_meta = load_valid_meta(&paths.local_path, &paths.meta_path, remote_path);
+        let existing_meta =
+            self.load_valid_meta_cached(&paths.local_path, &paths.meta_path, remote_path);
 
         if let Some(meta) = existing_meta {
             if meta.remote_ino != 0
@@ -372,7 +419,7 @@ impl RemoteTranscriptMirror {
                     {
                         next_meta.remote_size = stat.size;
                         next_meta.remote_mtime_s = stat.mtime_s;
-                        save_meta(&paths.meta_path, &next_meta)?;
+                        self.save_meta_cached(&paths.meta_path, &next_meta)?;
                     }
                     return Ok(MirrorSyncResult {
                         local_path: paths.local_path,
@@ -404,7 +451,7 @@ impl RemoteTranscriptMirror {
                     base_offset: meta.base_offset,
                     synced_offset: new_synced,
                 };
-                save_meta(&paths.meta_path, &next_meta)?;
+                self.save_meta_cached(&paths.meta_path, &next_meta)?;
                 return Ok(MirrorSyncResult {
                     local_path: paths.local_path,
                     base_offset: next_meta.base_offset,
@@ -447,7 +494,7 @@ impl RemoteTranscriptMirror {
                 base_offset: 0,
                 synced_offset: new_synced,
             };
-            save_meta(&paths.meta_path, &next_meta)?;
+            self.save_meta_cached(&paths.meta_path, &next_meta)?;
             return Ok(MirrorSyncResult {
                 local_path: paths.local_path,
                 base_offset: 0,
@@ -637,7 +684,7 @@ impl RemoteTranscriptMirror {
     pub fn sync_telemetry(
         &self,
         ssh: &SshExec,
-        cache: &Mutex<TranscriptIndexCache>,
+        cache: &TranscriptIndexCache,
         host_id: &str,
         remote_home: &str,
         agent: AgentKind,
@@ -654,10 +701,7 @@ impl RemoteTranscriptMirror {
             latest_stat,
             false,
         )?;
-        let (metrics, model, effort) = {
-            let mut guard = lock_mutex(cache);
-            guard.sync_and_telemetry(agent, &sync.local_path, now_ms)
-        };
+        let (metrics, model, effort) = cache.sync_and_telemetry(agent, &sync.local_path, now_ms);
         Ok((metrics, model, effort, sync))
     }
 
@@ -670,13 +714,11 @@ impl RemoteTranscriptMirror {
     ///    selectively hydrates them (`<= 20` steps, `<= 512 KiB`/step) into sibling
     ///    `transcript_full.jsonl`, and re-hydrates the page.
     /// 4. Sets `has_more = resp.has_more || sync.base_offset > 0` and `transcript_path = Some(remote_path)`.
-    ///
-    /// Never holds `cache`'s mutex across SSH network I/O.
     #[allow(clippy::too_many_arguments)]
     pub fn read_page_and_metrics(
         &self,
         ssh: &SshExec,
-        cache: &Mutex<TranscriptIndexCache>,
+        cache: &TranscriptIndexCache,
         host_id: &str,
         remote_home: &str,
         agent: AgentKind,
@@ -707,21 +749,15 @@ impl RemoteTranscriptMirror {
         // invoke `backfill_prefix` once and adjust the `before` cursor by newly prepended turns.
         let reaches_start = query.all || query.before.is_some_and(|b| b <= effective_limit);
         if sync.base_offset > 0 && reaches_start {
-            let old_total = {
-                let mut guard = lock_mutex(cache);
-                guard
-                    .total_messages_for_path(agent, &sync.local_path)
-                    .unwrap_or(0)
-            };
+            let old_total = cache
+                .total_messages_for_path(agent, &sync.local_path)
+                .unwrap_or(0);
             let backfilled = self.backfill_prefix(ssh, host_id, remote_home, agent, remote_path)?;
             if backfilled.changed {
-                let new_total = {
-                    let mut guard = lock_mutex(cache);
-                    guard.invalidate_path(&backfilled.local_path);
-                    guard
-                        .total_messages_for_path(agent, &backfilled.local_path)
-                        .unwrap_or(old_total)
-                };
+                cache.invalidate_path(&backfilled.local_path);
+                let new_total = cache
+                    .total_messages_for_path(agent, &backfilled.local_path)
+                    .unwrap_or(old_total);
                 if let Some(b) = effective_query.before {
                     let prefix_delta = new_total.saturating_sub(old_total);
                     effective_query.before = Some(b.saturating_add(prefix_delta));
@@ -732,15 +768,12 @@ impl RemoteTranscriptMirror {
 
         // For AGY, detect unhydrated steps in the target page and selectively fetch them from remote.
         if agent == AgentKind::Agy {
-            let missing = {
-                let mut guard = lock_mutex(cache);
-                guard.missing_agy_hydration_steps(
-                    agent,
-                    &sync.local_path,
-                    effective_query,
-                    MAX_AGY_HYDRATE_STEPS,
-                )
-            };
+            let missing = cache.missing_agy_hydration_steps(
+                agent,
+                &sync.local_path,
+                effective_query,
+                MAX_AGY_HYDRATE_STEPS,
+            );
             if !missing.is_empty() {
                 match self.hydrate_remote_agy_steps(
                     ssh,
@@ -750,8 +783,7 @@ impl RemoteTranscriptMirror {
                     &missing,
                 ) {
                     Ok(hydrated_count) if hydrated_count > 0 => {
-                        let mut guard = lock_mutex(cache);
-                        guard.invalidate_pages(&sync.local_path);
+                        cache.invalidate_pages(&sync.local_path);
                     }
                     Ok(_) => {}
                     Err(e) => {
@@ -763,20 +795,16 @@ impl RemoteTranscriptMirror {
             }
         }
 
-        let (mut resp, model, effort) = {
-            let mut guard = lock_mutex(cache);
-            let resp = guard
-                .get_page_or_sync(
-                    agent,
-                    &sync.local_path,
-                    effective_query,
-                    session_metrics.clone(),
-                    now_ms,
-                )
-                .unwrap_or_else(|| TranscriptResponse::none(session_metrics));
-            let (_, model, effort) = guard.sync_and_telemetry(agent, &sync.local_path, now_ms);
-            (resp, model, effort)
-        };
+        let mut resp = cache
+            .get_page_or_sync(
+                agent,
+                &sync.local_path,
+                effective_query,
+                session_metrics.clone(),
+                now_ms,
+            )
+            .unwrap_or_else(|| TranscriptResponse::none(session_metrics));
+        let (_, model, effort) = cache.sync_and_telemetry(agent, &sync.local_path, now_ms);
 
         if resp.source == "transcript" {
             resp.transcript_path = Some(remote_path.to_string());
@@ -966,7 +994,7 @@ impl RemoteTranscriptMirror {
         &self,
         pool: &SshConduitPool,
         lane: ConduitLane,
-        cache: &Mutex<TranscriptIndexCache>,
+        cache: &TranscriptIndexCache,
         host_id: &str,
         remote_home: &str,
         agent: AgentKind,
@@ -986,21 +1014,17 @@ impl RemoteTranscriptMirror {
                 false,
             )
             .await?;
-        let (metrics, model, effort) = {
-            let mut guard = lock_mutex(cache);
-            guard.sync_and_telemetry(agent, &sync.local_path, now_ms)
-        };
+        let (metrics, model, effort) = cache.sync_and_telemetry(agent, &sync.local_path, now_ms);
         Ok((metrics, model, effort, sync))
     }
 
     /// Persistent-conduit equivalent of [`RemoteTranscriptMirror::read_page_and_metrics`].
-    /// Never holds `cache`'s mutex across async conduit I/O.
     #[allow(clippy::too_many_arguments)]
     pub async fn read_page_and_metrics_conduit(
         &self,
         pool: &SshConduitPool,
         lane: ConduitLane,
-        cache: &Mutex<TranscriptIndexCache>,
+        cache: &TranscriptIndexCache,
         host_id: &str,
         remote_home: &str,
         agent: AgentKind,
@@ -1032,23 +1056,17 @@ impl RemoteTranscriptMirror {
 
         let reaches_start = query.all || query.before.is_some_and(|b| b <= effective_limit);
         if sync.base_offset > 0 && reaches_start {
-            let old_total = {
-                let mut guard = lock_mutex(cache);
-                guard
-                    .total_messages_for_path(agent, &sync.local_path)
-                    .unwrap_or(0)
-            };
+            let old_total = cache
+                .total_messages_for_path(agent, &sync.local_path)
+                .unwrap_or(0);
             let backfilled = self
                 .backfill_prefix_conduit(pool, lane, host_id, remote_home, agent, remote_path)
                 .await?;
             if backfilled.changed {
-                let new_total = {
-                    let mut guard = lock_mutex(cache);
-                    guard.invalidate_path(&backfilled.local_path);
-                    guard
-                        .total_messages_for_path(agent, &backfilled.local_path)
-                        .unwrap_or(old_total)
-                };
+                cache.invalidate_path(&backfilled.local_path);
+                let new_total = cache
+                    .total_messages_for_path(agent, &backfilled.local_path)
+                    .unwrap_or(old_total);
                 if let Some(b) = effective_query.before {
                     let prefix_delta = new_total.saturating_sub(old_total);
                     effective_query.before = Some(b.saturating_add(prefix_delta));
@@ -1058,15 +1076,12 @@ impl RemoteTranscriptMirror {
         }
 
         if agent == AgentKind::Agy {
-            let missing = {
-                let mut guard = lock_mutex(cache);
-                guard.missing_agy_hydration_steps(
-                    agent,
-                    &sync.local_path,
-                    effective_query,
-                    MAX_AGY_HYDRATE_STEPS,
-                )
-            };
+            let missing = cache.missing_agy_hydration_steps(
+                agent,
+                &sync.local_path,
+                effective_query,
+                MAX_AGY_HYDRATE_STEPS,
+            );
             if !missing.is_empty() {
                 match self
                     .hydrate_remote_agy_steps_conduit(
@@ -1080,8 +1095,7 @@ impl RemoteTranscriptMirror {
                     .await
                 {
                     Ok(hydrated_count) if hydrated_count > 0 => {
-                        let mut guard = lock_mutex(cache);
-                        guard.invalidate_pages(&sync.local_path);
+                        cache.invalidate_pages(&sync.local_path);
                     }
                     Ok(_) => {}
                     Err(e) => {
@@ -1093,20 +1107,16 @@ impl RemoteTranscriptMirror {
             }
         }
 
-        let (mut resp, model, effort) = {
-            let mut guard = lock_mutex(cache);
-            let resp = guard
-                .get_page_or_sync(
-                    agent,
-                    &sync.local_path,
-                    effective_query,
-                    session_metrics.clone(),
-                    now_ms,
-                )
-                .unwrap_or_else(|| TranscriptResponse::none(session_metrics));
-            let (_, model, effort) = guard.sync_and_telemetry(agent, &sync.local_path, now_ms);
-            (resp, model, effort)
-        };
+        let mut resp = cache
+            .get_page_or_sync(
+                agent,
+                &sync.local_path,
+                effective_query,
+                session_metrics.clone(),
+                now_ms,
+            )
+            .unwrap_or_else(|| TranscriptResponse::none(session_metrics));
+        let (_, model, effort) = cache.sync_and_telemetry(agent, &sync.local_path, now_ms);
 
         if resp.source == "transcript" {
             resp.transcript_path = Some(remote_path.to_string());
@@ -1138,7 +1148,8 @@ impl RemoteTranscriptMirror {
         need_full_history: bool,
     ) -> Result<MirrorSyncResult, TmuxError> {
         let paths = self.cache_paths(host_id, agent, remote_path);
-        let existing_meta = load_valid_meta(&paths.local_path, &paths.meta_path, remote_path);
+        let existing_meta =
+            self.load_valid_meta_cached(&paths.local_path, &paths.meta_path, remote_path);
 
         // 0-RTT fast path: `latest_stat` proves remote file has identical (ino, size) and we
         // already satisfy `need_full_history`.
@@ -1169,8 +1180,11 @@ impl RemoteTranscriptMirror {
                 if meta.base_offset > 0 && compatible {
                     let bf = self.backfill_prefix_locked(ssh, host_id, agent, remote_path)?;
                     any_changed |= bf.changed;
-                    current_meta =
-                        load_valid_meta(&paths.local_path, &paths.meta_path, remote_path);
+                    current_meta = self.load_valid_meta_cached(
+                        &paths.local_path,
+                        &paths.meta_path,
+                        remote_path,
+                    );
                     // If the remote size already matches `synced_offset` (either via `latest_stat`
                     // or via the live `sf_stat` returned by `backfill_prefix`), we are done in 1 RTT!
                     if let Some(ref updated) = current_meta {
@@ -1266,7 +1280,7 @@ impl RemoteTranscriptMirror {
                     base_offset,
                     synced_offset,
                 };
-                save_meta(&paths.meta_path, &next_meta)?;
+                self.save_meta_cached(&paths.meta_path, &next_meta)?;
                 current_meta = Some(next_meta);
                 any_changed = true;
             } else if hdr.raw_len == 0 {
@@ -1277,7 +1291,7 @@ impl RemoteTranscriptMirror {
                 if meta.remote_mtime_s != hdr.stat.mtime_s || meta.remote_size != hdr.stat.size {
                     meta.remote_size = hdr.stat.size;
                     meta.remote_mtime_s = hdr.stat.mtime_s;
-                    save_meta(&paths.meta_path, meta)?;
+                    self.save_meta_cached(&paths.meta_path, meta)?;
                 }
                 break;
             } else {
@@ -1324,7 +1338,7 @@ impl RemoteTranscriptMirror {
                     base_offset: meta.base_offset,
                     synced_offset,
                 };
-                save_meta(&paths.meta_path, &next_meta)?;
+                self.save_meta_cached(&paths.meta_path, &next_meta)?;
                 current_meta = Some(next_meta);
                 any_changed = true;
             }
@@ -1358,7 +1372,9 @@ impl RemoteTranscriptMirror {
         remote_path: &str,
     ) -> Result<MirrorSyncResult, TmuxError> {
         let paths = self.cache_paths(host_id, agent, remote_path);
-        let Some(meta) = load_valid_meta(&paths.local_path, &paths.meta_path, remote_path) else {
+        let Some(meta) =
+            self.load_valid_meta_cached(&paths.local_path, &paths.meta_path, remote_path)
+        else {
             return self.ensure_fresh_locked(ssh, host_id, agent, remote_path, None, true);
         };
         if meta.base_offset == 0 {
@@ -1441,7 +1457,7 @@ impl RemoteTranscriptMirror {
             base_offset: new_base_offset,
             synced_offset: meta.synced_offset,
         };
-        save_meta(&paths.meta_path, &updated_meta)?;
+        self.save_meta_cached(&paths.meta_path, &updated_meta)?;
 
         Ok(MirrorSyncResult {
             local_path: paths.local_path,
@@ -1466,7 +1482,7 @@ impl RemoteTranscriptMirror {
         let existing_meta = {
             let key_lock = self.lock_for(host_id, remote_path);
             let _g = lock_mutex(&key_lock);
-            load_valid_meta(&paths.local_path, &paths.meta_path, remote_path)
+            self.load_valid_meta_cached(&paths.local_path, &paths.meta_path, remote_path)
         };
 
         if let (Some(stat), Some(meta)) = (latest_stat, existing_meta.as_ref()) {
@@ -1499,7 +1515,11 @@ impl RemoteTranscriptMirror {
                     current_meta = {
                         let key_lock = self.lock_for(host_id, remote_path);
                         let _g = lock_mutex(&key_lock);
-                        load_valid_meta(&paths.local_path, &paths.meta_path, remote_path)
+                        self.load_valid_meta_cached(
+                            &paths.local_path,
+                            &paths.meta_path,
+                            remote_path,
+                        )
                     };
                     if let Some(ref updated) = current_meta {
                         let up_to_date = match latest_stat {
@@ -1593,7 +1613,7 @@ impl RemoteTranscriptMirror {
                     base_offset,
                     synced_offset,
                 };
-                save_meta(&paths.meta_path, &next_meta)?;
+                self.save_meta_cached(&paths.meta_path, &next_meta)?;
                 current_meta = Some(next_meta);
                 any_changed = true;
             } else if hdr.raw_len == 0 {
@@ -1603,7 +1623,7 @@ impl RemoteTranscriptMirror {
                 if meta.remote_mtime_s != hdr.stat.mtime_s || meta.remote_size != hdr.stat.size {
                     meta.remote_size = hdr.stat.size;
                     meta.remote_mtime_s = hdr.stat.mtime_s;
-                    save_meta(&paths.meta_path, meta)?;
+                    self.save_meta_cached(&paths.meta_path, meta)?;
                 }
                 break;
             } else {
@@ -1648,7 +1668,7 @@ impl RemoteTranscriptMirror {
                     base_offset: meta.base_offset,
                     synced_offset,
                 };
-                save_meta(&paths.meta_path, &next_meta)?;
+                self.save_meta_cached(&paths.meta_path, &next_meta)?;
                 current_meta = Some(next_meta);
                 any_changed = true;
             }
@@ -1689,7 +1709,7 @@ impl RemoteTranscriptMirror {
             let meta_opt = {
                 let key_lock = self.lock_for(host_id, remote_path);
                 let _g = lock_mutex(&key_lock);
-                load_valid_meta(&paths.local_path, &paths.meta_path, remote_path)
+                self.load_valid_meta_cached(&paths.local_path, &paths.meta_path, remote_path)
             };
             let Some(meta) = meta_opt else {
                 return self
@@ -1797,7 +1817,7 @@ impl RemoteTranscriptMirror {
                 base_offset: new_base_offset,
                 synced_offset: meta.synced_offset,
             };
-            save_meta(&paths.meta_path, &updated_meta)?;
+            self.save_meta_cached(&paths.meta_path, &updated_meta)?;
 
             Ok(MirrorSyncResult {
                 local_path: paths.local_path,
@@ -1810,6 +1830,9 @@ impl RemoteTranscriptMirror {
 
     fn lock_for(&self, host_id: &str, remote_path: &str) -> Arc<Mutex<()>> {
         let mut map = lock_mutex(&self.key_locks);
+        if map.len() > 256 {
+            map.retain(|_, v| Arc::strong_count(v) > 1);
+        }
         let key = (host_id.to_string(), remote_path.to_string());
         map.entry(key)
             .or_insert_with(|| Arc::new(Mutex::new(())))
@@ -1818,6 +1841,9 @@ impl RemoteTranscriptMirror {
 
     fn async_lock_for(&self, host_id: &str, remote_path: &str) -> Arc<tokio::sync::Mutex<()>> {
         let mut map = lock_mutex(&self.async_key_locks);
+        if map.len() > 256 {
+            map.retain(|_, v| Arc::strong_count(v) > 1);
+        }
         let key = (host_id.to_string(), remote_path.to_string());
         map.entry(key)
             .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
@@ -2335,77 +2361,110 @@ pub(crate) fn decompress_gzip_bounded(
 }
 
 fn decompress_gzip_bounded_untyped(compressed: &[u8], max_bytes: usize) -> Result<Vec<u8>, String> {
-    let mut child = Command::new("gzip")
-        .arg("-dc")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("spawn gzip -dc: {e}"))?;
-
-    let stdin_pipe = child
-        .stdin
-        .take()
-        .ok_or_else(|| "gzip stdin pipe unavailable".to_string())?;
-    let stdout_pipe = child
-        .stdout
-        .take()
-        .ok_or_else(|| "gzip stdout pipe unavailable".to_string())?;
-    let stderr_pipe = child.stderr.take();
-
-    let input = compressed.to_vec();
-    let writer = thread::spawn(move || -> std::io::Result<()> {
-        let mut pipe = stdin_pipe;
-        pipe.write_all(&input)?;
-        pipe.flush()
-    });
-    let err_reader = thread::spawn(move || -> String {
-        let mut buf = Vec::new();
-        if let Some(p) = stderr_pipe {
-            let _ = p.take(4096).read_to_end(&mut buf);
-        }
-        String::from_utf8_lossy(&buf).into_owned()
-    });
-
+    let mut decoder = flate2::read::GzDecoder::new(compressed);
     let mut out = Vec::new();
     let cap_plus_one = (max_bytes as u64).saturating_add(1);
-    let read_res = stdout_pipe.take(cap_plus_one).read_to_end(&mut out);
-
+    decoder
+        .by_ref()
+        .take(cap_plus_one)
+        .read_to_end(&mut out)
+        .map_err(|e| format!("decompress gzip payload: {e}"))?;
     if out.len() > max_bytes {
-        let _ = child.kill();
-        let _ = child.wait();
-        let _ = writer.join();
-        let _ = err_reader.join();
         return Err(format!(
             "gzip output exceeded zip-bomb cap of {max_bytes} bytes"
         ));
     }
-
-    if let Err(e) = read_res {
-        let _ = child.kill();
-        let _ = child.wait();
-        let _ = writer.join();
-        let _ = err_reader.join();
-        return Err(format!("read gzip stdout: {e}"));
-    }
-
-    let status = child.wait().map_err(|e| format!("wait gzip -dc: {e}"))?;
-    let stderr_text = err_reader.join().unwrap_or_default();
-
-    if let Ok(Err(e)) = writer.join() {
-        if e.kind() != std::io::ErrorKind::BrokenPipe {
-            return Err(format!("write gzip stdin: {e}"));
-        }
-    }
-    if !status.success() {
+    let mut tail = [0u8; 64];
+    let trailing = decoder
+        .read(&mut tail)
+        .map_err(|e| format!("decompress gzip trailer: {e}"))?;
+    if trailing > 0 {
         return Err(format!(
-            "gzip -dc failed (exit {:?}): {}",
-            status.code(),
-            stderr_text.trim()
+            "gzip output exceeded zip-bomb cap of {max_bytes} bytes"
         ));
     }
-
     Ok(out)
+}
+
+/// Evict the oldest mirrored remote cache files until total size under `cache_root` is `<= max_bytes`.
+pub fn prune_remote_cache_dir(cache_root: &Path, max_bytes: u64) -> std::io::Result<(usize, u64)> {
+    if !cache_root.exists() {
+        return Ok((0, 0));
+    }
+    #[derive(Debug)]
+    struct CacheFile {
+        path: PathBuf,
+        len: u64,
+        modified: std::time::SystemTime,
+    }
+    fn collect_files(
+        dir: &Path,
+        depth: usize,
+        files: &mut Vec<CacheFile>,
+        subdirs: &mut Vec<PathBuf>,
+    ) -> std::io::Result<()> {
+        if depth > 4 {
+            return Ok(());
+        }
+        let entries = match fs::read_dir(dir) {
+            Ok(e) => e,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e),
+        };
+        for entry in entries.flatten() {
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() {
+                continue;
+            }
+            let path = entry.path();
+            if ft.is_dir() {
+                subdirs.push(path.clone());
+                collect_files(&path, depth + 1, files, subdirs)?;
+            } else if ft.is_file() {
+                if let Ok(meta) = entry.metadata() {
+                    let modified = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+                    files.push(CacheFile {
+                        path,
+                        len: meta.len(),
+                        modified,
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
+
+    let mut files = Vec::new();
+    let mut subdirs = Vec::new();
+    collect_files(cache_root, 0, &mut files, &mut subdirs)?;
+    let mut total: u64 = files.iter().map(|f| f.len).sum();
+    if total <= max_bytes {
+        return Ok((0, 0));
+    }
+    files.sort_by(|a, b| {
+        a.modified
+            .cmp(&b.modified)
+            .then_with(|| a.path.cmp(&b.path))
+    });
+    let mut removed = 0usize;
+    let mut freed = 0u64;
+    for f in files {
+        if total <= max_bytes {
+            break;
+        }
+        if fs::remove_file(&f.path).is_ok() {
+            total = total.saturating_sub(f.len);
+            removed += 1;
+            freed = freed.saturating_add(f.len);
+        }
+    }
+    subdirs.sort_by(|a, b| b.cmp(a));
+    for dir in subdirs {
+        let _ = fs::remove_dir(dir);
+    }
+    Ok((removed, freed))
 }
 
 // ---------------------------------------------------------------------------
@@ -2972,7 +3031,7 @@ exit $RC
     fn cold_tail_window_fast_path_gz1_delta_and_seamless_prefix_backfill() {
         let fx = FakeSshFixture::new("cold-delta-backfill");
         let mirror = RemoteTranscriptMirror::new(fx.state_dir.clone());
-        let cache = Mutex::new(TranscriptIndexCache::default());
+        let cache = TranscriptIndexCache::default();
 
         let cl_dir = fx.remote_home.join(".claude/projects/-home-ubuntu-work");
         fs::create_dir_all(&cl_dir).unwrap();
@@ -3142,9 +3201,8 @@ exit $RC
         // 4. Upward pagination reaching start of mirrored tail window (`before = 15, limit = 40`):
         //    automatically triggers 1-RTT prefix backfill, stitches exact full file, and shifts cursor seamlessly!
         let tail_total_before_backfill = p3.response.total_messages;
-        let first_tail_msg = {
-            let mut c = lock_mutex(&cache);
-            c.get_page_or_sync(
+        let first_tail_msg = cache
+            .get_page_or_sync(
                 AgentKind::Claude,
                 &p3.sync.local_path,
                 TranscriptQuery {
@@ -3156,8 +3214,7 @@ exit $RC
                 0,
             )
             .unwrap()
-            .messages
-        };
+            .messages;
         assert_eq!(first_tail_msg.len(), 15);
 
         let p4 = mirror
@@ -3287,23 +3344,12 @@ exit $RC
     #[test]
     fn gzip_zip_bomb_cap_and_length_mismatch_rejected() {
         // Generate a real gzip zip bomb: 20 MiB of zero bytes compresses down to ~20 KiB.
-        let mut child = Command::new("gzip")
-            .args(["-1", "-c"])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()
-            .expect("spawn gzip");
-        let mut stdin = child.stdin.take().unwrap();
-        let writer = thread::spawn(move || {
-            let chunk = vec![0u8; 1024 * 1024];
-            for _ in 0..20 {
-                stdin.write_all(&chunk).unwrap();
-            }
-        });
-        let mut bomb = Vec::new();
-        child.stdout.take().unwrap().read_to_end(&mut bomb).unwrap();
-        writer.join().unwrap();
-        assert!(child.wait().unwrap().success());
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        let chunk = vec![0u8; 1024 * 1024];
+        for _ in 0..20 {
+            encoder.write_all(&chunk).unwrap();
+        }
+        let bomb = encoder.finish().unwrap();
         assert!(
             bomb.len() < 100_000,
             "20 MiB zeros should compress tightly (got {})",
@@ -3319,21 +3365,9 @@ exit $RC
 
         // Length mismatch on valid gzip payload is also rejected.
         let payload = b"hello starfane mirror\n".repeat(1000);
-        let mut gz_child = Command::new("gzip")
-            .args(["-1", "-c"])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap();
-        gz_child.stdin.take().unwrap().write_all(&payload).unwrap();
-        let mut compressed = Vec::new();
-        gz_child
-            .stdout
-            .take()
-            .unwrap()
-            .read_to_end(&mut compressed)
-            .unwrap();
-        assert!(gz_child.wait().unwrap().success());
+        let mut gz_enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        gz_enc.write_all(&payload).unwrap();
+        let compressed = gz_enc.finish().unwrap();
 
         assert_eq!(
             decompress_gzip_bounded(&compressed, payload.len(), MAX_DECOMPRESSED_CHUNK_BYTES)
@@ -3393,7 +3427,7 @@ cat "{}"
     fn agy_selective_step_hydration_and_cache_reuse() {
         let fx = FakeSshFixture::new("agy-hydrate");
         let mirror = RemoteTranscriptMirror::new(fx.state_dir.clone());
-        let cache = Mutex::new(TranscriptIndexCache::default());
+        let cache = TranscriptIndexCache::default();
 
         let conv_id = "81166b09-793d-4380-9ff7-637632489fcf";
         let agy_dir = fx
@@ -3571,7 +3605,7 @@ cat "{}"
     fn half_written_trailing_line_resumes_cleanly_on_next_raw_delta() {
         let fx = FakeSshFixture::new("half-line");
         let mirror = RemoteTranscriptMirror::new(fx.state_dir.clone());
-        let cache = Mutex::new(TranscriptIndexCache::default());
+        let cache = TranscriptIndexCache::default();
 
         let cl_dir = fx.remote_home.join(".claude/projects/half");
         fs::create_dir_all(&cl_dir).unwrap();
@@ -3797,7 +3831,7 @@ exec /bin/sh -c "$1"
             .with_timeout(Duration::from_secs(10));
         let pool = SshConduitPool::new(ssh);
         let mirror = RemoteTranscriptMirror::new(state_dir);
-        let cache = Mutex::new(TranscriptIndexCache::default());
+        let cache = TranscriptIndexCache::default();
 
         let tr_path = remote_home.join(".claude/projects/-home-u-demo/conduit-s1.jsonl");
         let pad = "a".repeat(2048);
@@ -3900,6 +3934,30 @@ exec /bin/sh -c "$1"
         );
 
         pool.reset().await;
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prune_remote_cache_dir_evicts_oldest_until_under_cap() {
+        let dir = std::env::temp_dir().join(format!("sf-prune-cache-{}", std::process::id()));
+        let host_dir = dir.join("h-test");
+        fs::create_dir_all(&host_dir).unwrap();
+        let f_old = host_dir.join("old.jsonl");
+        let f_mid = host_dir.join("mid.jsonl");
+        let f_new = host_dir.join("new.jsonl");
+        fs::write(&f_old, vec![b'a'; 100]).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(25));
+        fs::write(&f_mid, vec![b'b'; 100]).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(25));
+        fs::write(&f_new, vec![b'c'; 100]).unwrap();
+
+        let (removed, freed) = prune_remote_cache_dir(&dir, 150).unwrap();
+        assert_eq!(removed, 2);
+        assert_eq!(freed, 200);
+        assert!(!f_old.exists());
+        assert!(!f_mid.exists());
+        assert!(f_new.exists());
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

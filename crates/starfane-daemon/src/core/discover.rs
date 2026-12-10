@@ -88,6 +88,8 @@ pub(crate) struct DiscoveryScanCache {
     auto_suspend_cooldown: HashMap<SessionId, u64>,
     /// Fingerprinted metadata cache for `~/.dsh/sessions/*/*/session.v4.jsonl.zstd`.
     dsh_desktop_cache: HashMap<PathBuf, (u64, u64, Option<DshDesktopMeta>)>,
+    /// True once `dsh_desktop_cache` has been reconciled into `State.sessions`.
+    dsh_desktop_synced: bool,
     pub(crate) home_override: Option<PathBuf>,
 }
 
@@ -95,6 +97,7 @@ pub(crate) struct DiscoveryScanCache {
 pub(crate) struct DshDesktopMeta {
     pub session_id: String,
     pub cwd: Option<String>,
+    pub git_root: Option<String>,
     pub created_ms: u64,
     pub updated_ms: u64,
     pub title: Option<String>,
@@ -249,7 +252,7 @@ pub(crate) struct SyncDelta {
 }
 
 #[derive(Debug, Clone)]
-struct ClaimedSessionRef {
+pub(crate) struct ClaimedSessionRef {
     sid: SessionId,
     match_sid: SessionId,
     agent: AgentKind,
@@ -258,7 +261,7 @@ struct ClaimedSessionRef {
     transcript_path: Option<String>,
 }
 
-fn snapshot_claim_refs_for_host(st: &State, host_id: &str) -> Vec<ClaimedSessionRef> {
+pub(crate) fn snapshot_claim_refs_for_host(st: &State, host_id: &str) -> Vec<ClaimedSessionRef> {
     st.sessions
         .values()
         .filter(|s| !s.is_subagent && s.effective_host_id() == host_id)
@@ -279,7 +282,7 @@ fn snapshot_claim_refs(st: &State) -> Vec<ClaimedSessionRef> {
     snapshot_claim_refs_for_host(st, LOCAL_HOST_ID)
 }
 
-fn is_transcript_claimed_in_refs(
+pub(crate) fn is_transcript_claimed_in_refs(
     refs: &[ClaimedSessionRef],
     owner_sid: &SessionId,
     owner_pane: Option<&PaneId>,
@@ -670,24 +673,33 @@ pub(crate) fn reconcile_discovered_panes_with_restarts(
         // If a brand-new agent process PID replaced an earlier CLI inside the same live shell pane,
         // retire any leftover real session from the exited PID before binding the new process.
         if restarted_panes.contains(&dp.pane_id) {
-            for s in st.sessions.values_mut() {
-                if !s.is_subagent
-                    && !s.discovered_only
-                    && s.is_local_host()
-                    && s.pane.as_ref() == Some(&dp.pane_id)
-                    && s.state != SessionState::Ended
-                    && s.state != SessionState::Suspended
-                    && !(s.state == SessionState::Starting
-                        && s.resume_id.is_some()
-                        && now_ms.saturating_sub(s.state_since_ms) < LEGACY_SPAWN_GRACE_MS)
-                    && now_ms.saturating_sub(s.last_event_ms) >= 1_000
-                {
+            let retired_roots: Vec<SessionId> = st
+                .sessions
+                .values()
+                .filter(|s| {
+                    !s.is_subagent
+                        && !s.discovered_only
+                        && s.is_local_host()
+                        && s.pane.as_ref() == Some(&dp.pane_id)
+                        && s.state != SessionState::Ended
+                        && s.state != SessionState::Suspended
+                        && !(s.state == SessionState::Starting
+                            && s.resume_id.is_some()
+                            && now_ms.saturating_sub(s.state_since_ms) < LEGACY_SPAWN_GRACE_MS)
+                        && now_ms.saturating_sub(s.last_event_ms) >= 1_000
+                })
+                .map(|s| s.session_id.clone())
+                .collect();
+            for rid in retired_roots {
+                if let Some(s) = st.sessions.get_mut(&rid) {
                     s.state = SessionState::Ended;
                     super::state::clear_tmux_binding(s);
                     s.state_since_ms = now_ms;
                     updated.push(s.clone());
                     changed = true;
                 }
+                let ended_kids = st.cascade_end_subagents_of(&rid, now_ms);
+                updated.extend(ended_kids);
             }
         }
         // Check if a real (hook-backed) live root session is already bound to this pane.
@@ -1029,6 +1041,8 @@ pub(crate) fn reconcile_discovered_panes_with_restarts(
                 updated.push(rec.clone());
                 changed = true;
             }
+            let ended_kids = st.cascade_end_subagents_of(&sid, now_ms);
+            updated.extend(ended_kids);
         }
     }
 
@@ -1633,135 +1647,69 @@ fn sync_transcript_and_output_delta_with_label(
     Option<String>,
     Option<TranscriptOutputDelta>,
 ) {
-    let (metrics, model, effort, wm, file_len, mtime_ns, canon_path, fallback_ts) = {
-        let mut tc = lock(&core.inner.transcript_index);
-        let canon_path = tc.resolve_canonical(path);
-        let Some(idx) = tc.get_or_sync(agent, path) else {
-            return (None, None, None, None);
-        };
-        let (metrics, model, effort) = idx.telemetry_snapshot(now_ms);
-        let wm = idx.watermark(path);
-        let (file_len, mtime_ns) = idx.file_sig();
-        let fallback_ts = idx.latest_event_ts().unwrap_or(now_ms);
-        (
-            metrics,
-            model,
-            effort,
-            wm,
-            file_len,
-            mtime_ns,
-            canon_path,
-            fallback_ts,
-        )
-    };
     let prev_opt = lock(&core.inner.discovery_cache)
         .last_output_watermarks
-        .insert(sid.clone(), wm);
-    let need_usage_check = file_len > 0 && prev_opt.is_none_or(|p| p != wm);
+        .get(sid)
+        .copied();
+    let Some(snap) = core.inner.transcript_index.sync_output_delta_snapshot(
+        agent,
+        path,
+        prev_opt,
+        true,
+        false,
+        super::MAX_INLINE_OUTPUT_MESSAGES,
+        now_ms,
+    ) else {
+        return (None, None, None, None);
+    };
+    lock(&core.inner.discovery_cache)
+        .last_output_watermarks
+        .insert(sid.clone(), snap.watermark);
+
+    let need_usage_check = snap.file_len > 0 && prev_opt.is_none_or(|p| p != snap.watermark);
     if need_usage_check {
-        let key_str = canon_path.to_string_lossy();
-        let already_recorded =
-            lock(&core.inner.usage_ledger).source_matches_sig(&key_str, file_len, mtime_ns);
+        let key_str = snap.canon_path.to_string_lossy();
+        let already_recorded = lock(&core.inner.usage_ledger).source_matches_sig(
+            &key_str,
+            snap.file_len,
+            snap.mtime_ns,
+        );
         if !already_recorded {
             let (tz_ms, _) = super::metrics::local_tz_offset_info();
-            let daily_opt = {
-                let mut tc = lock(&core.inner.transcript_index);
-                tc.get_or_sync(agent, &canon_path)
-                    .map(|idx| idx.daily_usage(tz_ms, Some(fallback_ts)))
-            };
-            if let Some(daily) = daily_opt {
+            if let Some(daily) = core.inner.transcript_index.daily_usage_for_path(
+                agent,
+                &snap.canon_path,
+                tz_ms,
+                snap.fallback_ts,
+            ) {
                 core.record_transcript_usage(super::usage::TranscriptUsageRecord {
-                    source_path: &canon_path,
+                    source_path: &snap.canon_path,
                     agent,
                     session_id: sid.as_str(),
                     label: label_hint,
-                    model: model.as_deref(),
-                    file_len,
-                    mtime_ns,
-                    last_active_ms: fallback_ts,
+                    model: snap.model.as_deref(),
+                    file_len: snap.file_len,
+                    mtime_ns: snap.mtime_ns,
+                    last_active_ms: snap.fallback_ts,
                     daily,
                 });
             }
         }
     }
-    let delta = {
-        let mut tc = lock(&core.inner.transcript_index);
-        let Some(idx) = tc.get_or_sync(agent, path) else {
-            return (metrics, model, effort, None);
-        };
-        match prev_opt {
-            Some(prev) if wm.total_messages > prev.total_messages => {
-                let prev_last_mutated = prev.total_messages > 0
-                    && (prev.has_pending_tools
-                        || idx.turn_hash_at(path, prev.total_messages - 1)
-                            != Some(prev.last_turn_hash));
-                let start_from = if prev_last_mutated {
-                    prev.total_messages - 1
-                } else {
-                    prev.total_messages
-                };
-                let count = wm.total_messages - start_from;
-                if count <= super::MAX_INLINE_OUTPUT_MESSAGES {
-                    let page = idx.slice_page(
-                        path,
-                        super::transcript::TranscriptQuery::tail(count),
-                        None,
-                        now_ms,
-                    );
-                    let appended_messages: Vec<serde_json::Value> = page
-                        .messages
-                        .iter()
-                        .filter_map(|m| serde_json::to_value(m).ok())
-                        .collect();
-                    Some(TranscriptOutputDelta {
-                        start_seq: Some(page.start_seq),
-                        total_messages: Some(wm.total_messages),
-                        appended_messages,
-                        dirty: false,
-                    })
-                } else {
-                    Some(TranscriptOutputDelta {
-                        start_seq: Some(start_from),
-                        total_messages: Some(wm.total_messages),
-                        appended_messages: Vec::new(),
-                        dirty: true,
-                    })
-                }
-            }
-            Some(prev)
-                if wm.total_messages == prev.total_messages
-                    && wm.total_messages > 0
-                    && (wm.last_turn_hash != prev.last_turn_hash
-                        || wm.has_pending_tools != prev.has_pending_tools) =>
-            {
-                let page = idx.slice_page(
-                    path,
-                    super::transcript::TranscriptQuery::tail(1),
-                    None,
-                    now_ms,
-                );
-                let appended_messages: Vec<serde_json::Value> = page
-                    .messages
-                    .iter()
-                    .filter_map(|m| serde_json::to_value(m).ok())
-                    .collect();
-                Some(TranscriptOutputDelta {
-                    start_seq: Some(page.start_seq),
-                    total_messages: Some(wm.total_messages),
-                    appended_messages,
-                    dirty: false,
-                })
-            }
-            Some(prev) if wm.total_messages < prev.total_messages => Some(TranscriptOutputDelta {
-                start_seq: None,
-                total_messages: Some(wm.total_messages),
-                appended_messages: Vec::new(),
-                dirty: true,
-            }),
-            _ => None,
+    let delta = snap.delta.map(|d| {
+        let appended_messages: Vec<serde_json::Value> = d
+            .appended_messages
+            .iter()
+            .filter_map(|m| serde_json::to_value(m).ok())
+            .collect();
+        TranscriptOutputDelta {
+            start_seq: d.start_seq,
+            total_messages: d.total_messages,
+            appended_messages,
+            dirty: d.dirty,
         }
-    };
-    (metrics, model, effort, delta)
+    });
+    (snap.metrics, snap.model, snap.effort, delta)
 }
 
 /// Detect interactive TUI prompts (multi-choice questions, trust/MCP dialogs, Codex update modals)
@@ -2039,6 +1987,7 @@ impl Core {
             claimed_claude_entries,
             live_claimed_codex_entries,
             claimed_agy_entries,
+            discovered_tp_paths,
         ) = {
             let mut st = lock(&self.inner.state);
             let delta = reconcile_discovered_panes_with_restarts(
@@ -2064,12 +2013,24 @@ impl Core {
             let live_claimed_codex_entries =
                 collect_live_claimed_agent_entries(&st, AgentKind::Codex);
             let claimed_agy_entries = collect_claimed_agent_entries(&st, AgentKind::Agy);
+            let discovered_tp_paths: Vec<String> = st
+                .sessions
+                .values()
+                .filter(|s| {
+                    s.discovered_only
+                        && !s.is_subagent
+                        && s.is_local_host()
+                        && s.state != SessionState::Ended
+                })
+                .filter_map(|s| s.transcript_path.clone())
+                .collect();
             (
                 delta,
                 resolved_panes,
                 claimed_claude_entries,
                 live_claimed_codex_entries,
                 claimed_agy_entries,
+                discovered_tp_paths,
             )
         };
 
@@ -2143,6 +2104,7 @@ impl Core {
             agy_lock_conv_by_pane: HashMap<PaneId, String>,
             pane_birth_by_pane: HashMap<PaneId, u64>,
             spawned_meta_by_pane: HashMap<PaneId, SpawnedPaneMeta>,
+            tp_checks: HashMap<String, (bool, Option<u64>)>,
         }
 
         struct AgyScanTarget {
@@ -2562,6 +2524,29 @@ impl Core {
                 dc.codex_title_bindings = codex_new_title_bindings;
             }
 
+            let mut tp_checks: HashMap<String, (bool, Option<u64>)> =
+                HashMap::with_capacity(discovered_tp_paths.len() + exact_paths.len());
+            for tp in discovered_tp_paths {
+                if let std::collections::hash_map::Entry::Vacant(v) = tp_checks.entry(tp) {
+                    let p = Path::new(v.key());
+                    let exists = p.is_file();
+                    let birth = exists
+                        .then(|| core_cap.cached_transcript_birth_ms(p))
+                        .flatten();
+                    v.insert((exists, birth));
+                }
+            }
+            for p in exact_paths.values() {
+                let s = p.to_string_lossy().into_owned();
+                tp_checks.entry(s).or_insert_with(|| {
+                    let exists = p.is_file();
+                    let birth = exists
+                        .then(|| core_cap.cached_transcript_birth_ms(p))
+                        .flatten();
+                    (exists, birth)
+                });
+            }
+
             OffLockScanResult {
                 tails,
                 exact_paths,
@@ -2570,6 +2555,7 @@ impl Core {
                 agy_lock_conv_by_pane,
                 pane_birth_by_pane,
                 spawned_meta_by_pane,
+                tp_checks,
             }
         })
         .await;
@@ -2582,6 +2568,7 @@ impl Core {
             agy_lock_conv_by_pane,
             pane_birth_by_pane,
             spawned_meta_by_pane,
+            tp_checks,
         }) = off_lock
         else {
             return;
@@ -2649,19 +2636,28 @@ impl Core {
                         metrics_updated.push(rec.clone());
                     }
                 }
-                for s in st.sessions.values_mut() {
-                    if s.session_id != real_id
-                        && s.session_id != leg_id
-                        && !s.is_subagent
-                        && s.agent == AgentKind::Agy
-                        && s.pane.as_ref() == Some(pane)
-                        && s.state != SessionState::Ended
-                    {
+                let displaced_roots: Vec<SessionId> = st
+                    .sessions
+                    .values()
+                    .filter(|s| {
+                        s.session_id != real_id
+                            && s.session_id != leg_id
+                            && !s.is_subagent
+                            && s.agent == AgentKind::Agy
+                            && s.pane.as_ref() == Some(pane)
+                            && s.state != SessionState::Ended
+                    })
+                    .map(|s| s.session_id.clone())
+                    .collect();
+                for sid in displaced_roots {
+                    if let Some(s) = st.sessions.get_mut(&sid) {
                         s.state = SessionState::Ended;
                         super::state::clear_tmux_binding(s);
                         s.state_since_ms = poll_now;
                         metrics_updated.push(s.clone());
                     }
+                    let ended_kids = st.cascade_end_subagents_of(&sid, poll_now);
+                    metrics_updated.extend(ended_kids);
                 }
             }
 
@@ -2790,13 +2786,17 @@ impl Core {
                         rec.agent,
                         tp,
                     );
-                    let p = Path::new(tp);
-                    let missing = !p.is_file();
+                    let (exists, birth_ms) = tp_checks.get(tp).copied().unwrap_or_else(|| {
+                        let p = Path::new(tp);
+                        let e = p.is_file();
+                        let b = e.then(|| self.cached_transcript_birth_ms(p)).flatten();
+                        (e, b)
+                    });
+                    let missing = !exists;
                     let pre_birth = !is_auth
                         && !missing
                         && min_birth.is_some_and(|b| {
-                            self.cached_transcript_birth_ms(p)
-                                .is_none_or(|tb| !is_post_birth_timestamp(tb, b))
+                            birth_ms.is_none_or(|tb| !is_post_birth_timestamp(tb, b))
                         });
                     claimed_elsewhere || missing || pre_birth
                 });
@@ -2994,6 +2994,9 @@ impl Core {
                         && s.is_local_host()
                         && !s.agent.is_shell()
                         && !matches!(s.state, SessionState::Ended | SessionState::Suspended)
+                        && !(s.state == SessionState::Idle
+                            && poll_now.saturating_sub(s.last_event_ms.max(s.state_since_ms))
+                                >= 30_000)
                 })
                 .filter_map(|s| {
                     resolve_transcript_path_with_home(home_dir.as_deref(), s).map(|tp| {
@@ -3091,7 +3094,10 @@ impl Core {
                 .saturating_add(live_subagents.len())
                 .saturating_add(agy_kid_count)
                 .saturating_add(64);
-            lock(&core_tel.inner.transcript_index).ensure_min_capacity(working_set);
+            core_tel
+                .inner
+                .transcript_index
+                .ensure_min_capacity(working_set);
 
             let mut computed = Vec::with_capacity(live_roots.len());
             for item in live_roots {
@@ -3595,11 +3601,13 @@ impl Core {
                 return None;
             }
 
-            let prev_cache: HashMap<PathBuf, (u64, u64, Option<DshDesktopMeta>)> =
-                { lock(&core.inner.discovery_cache).dsh_desktop_cache.clone() };
+            let (prev_cache, already_synced) = {
+                let dc = lock(&core.inner.discovery_cache);
+                (dc.dsh_desktop_cache.clone(), dc.dsh_desktop_synced)
+            };
             let mut parsed_list: Vec<(PathBuf, u64, u64, Option<DshDesktopMeta>)> =
                 Vec::with_capacity(zstd_files.len());
-            let mut any_cache_miss = false;
+            let mut any_cache_miss = zstd_files.len() != prev_cache.len();
             for (path, mtime_ns, len) in zstd_files {
                 if let Some((cm, cl, cmeta)) = prev_cache.get(&path) {
                     if *cm == mtime_ns && *cl == len {
@@ -3611,13 +3619,19 @@ impl Core {
                 let meta = parse_dsh_desktop_meta(&path, mtime_ns);
                 parsed_list.push((path, mtime_ns, len, meta));
             }
-            if any_cache_miss {
+            if !any_cache_miss && already_synced {
+                return None;
+            }
+            {
                 let mut dc = lock(&core.inner.discovery_cache);
-                dc.dsh_desktop_cache.clear();
-                for (path, mtime_ns, len, meta) in &parsed_list {
-                    dc.dsh_desktop_cache
-                        .insert(path.clone(), (*mtime_ns, *len, meta.clone()));
+                if any_cache_miss {
+                    dc.dsh_desktop_cache.clear();
+                    for (path, mtime_ns, len, meta) in &parsed_list {
+                        dc.dsh_desktop_cache
+                            .insert(path.clone(), (*mtime_ns, *len, meta.clone()));
+                    }
                 }
+                dc.dsh_desktop_synced = true;
             }
 
             let mut updated = Vec::new();
@@ -3640,10 +3654,7 @@ impl Core {
                         continue;
                     }
                     let sid = SessionId::new(meta.session_id.clone());
-                    let git_root = meta
-                        .cwd
-                        .as_deref()
-                        .and_then(|c| crate::core::util::git_root(Path::new(c)));
+                    let git_root = meta.git_root.clone();
                     let default_lbl = {
                         let short: String = meta
                             .session_id
@@ -3725,7 +3736,7 @@ impl Core {
                             changed = true;
                         }
                     }
-                    if changed || any_cache_miss {
+                    if changed {
                         updated.push(rec.clone());
                     }
                 }
@@ -3867,9 +3878,26 @@ impl Core {
         }
     }
 
-    /// Fetch live terminal output (tail, cursor-paginated scrollback, or full `-S -`) for `pane`
-    /// across local tmux/zellij or federated SSH/Peer hosts.
-    pub async fn capture_pane(
+    /// Invalidate cached terminal capture entries and in-flight singleflight joins for `pane`.
+    pub(crate) fn invalidate_pane_capture(&self, pane: &PaneId) {
+        let mut cc = lock(&self.inner.capture_cache);
+        let g = cc.gen.entry(pane.clone()).or_insert(0);
+        *g = g.wrapping_add(1);
+        cc.entries.retain(|(p, _), _| p != pane);
+        cc.in_flight.retain(|(p, _), _| p != pane);
+        if cc.gen.len() > super::CAPTURE_CACHE_MAX_ENTRIES * 4 {
+            let live_entries = &cc.entries;
+            let live_inflight = &cc.in_flight;
+            let active: HashSet<PaneId> = live_entries
+                .keys()
+                .chain(live_inflight.keys())
+                .map(|(p, _)| p.clone())
+                .collect();
+            cc.gen.retain(|p, _| p == pane || active.contains(p));
+        }
+    }
+
+    async fn fetch_pane_capture_uncached(
         &self,
         pane: &PaneId,
         req: CaptureRequest,
@@ -3898,6 +3926,111 @@ impl Core {
             })
     }
 
+    /// Fetch live terminal output (tail, cursor-paginated scrollback, or full `-S -`) for `pane`
+    /// across local tmux/zellij or federated SSH/Peer hosts, coalesced via singleflight and 40ms TTL cache.
+    pub async fn capture_pane(
+        &self,
+        pane: &PaneId,
+        req: CaptureRequest,
+    ) -> Result<PanePreview, ApiError> {
+        struct CaptureFlightGuard {
+            core: Core,
+            key: (PaneId, CaptureRequest),
+            start_gen: u64,
+            finished: bool,
+        }
+        impl Drop for CaptureFlightGuard {
+            fn drop(&mut self) {
+                if !self.finished {
+                    let mut cc = lock(&self.core.inner.capture_cache);
+                    if cc.gen.get(&self.key.0).copied().unwrap_or(0) == self.start_gen {
+                        cc.in_flight.remove(&self.key);
+                    }
+                }
+            }
+        }
+        enum Lookup {
+            Hit(PanePreview),
+            Wait(tokio::sync::watch::Receiver<Option<Result<PanePreview, ApiError>>>),
+            Lead(
+                u64,
+                tokio::sync::watch::Sender<Option<Result<PanePreview, ApiError>>>,
+            ),
+        }
+
+        let key = (pane.clone(), req.clone());
+        for _attempt in 0..2 {
+            let lookup = {
+                let mut cc = lock(&self.inner.capture_cache);
+                let cur_gen = cc.gen.get(pane).copied().unwrap_or(0);
+                let now = std::time::Instant::now();
+                let hit = cc.entries.get(&key).and_then(|(g, at, pv)| {
+                    (*g == cur_gen && now.duration_since(*at) < super::CAPTURE_CACHE_TTL)
+                        .then(|| pv.clone())
+                });
+                if let Some(pv) = hit {
+                    Lookup::Hit(pv)
+                } else if let Some(rx) = cc.in_flight.get(&key).cloned() {
+                    Lookup::Wait(rx)
+                } else {
+                    let (tx, rx) = tokio::sync::watch::channel(None);
+                    cc.in_flight.insert(key.clone(), rx);
+                    Lookup::Lead(cur_gen, tx)
+                }
+            };
+
+            match lookup {
+                Lookup::Hit(pv) => return Ok(pv),
+                Lookup::Wait(mut rx) => {
+                    if let Ok(val) = rx.wait_for(|v| v.is_some()).await {
+                        if let Some(res) = val.as_ref() {
+                            return res.clone();
+                        }
+                    }
+                }
+                Lookup::Lead(start_gen, tx) => {
+                    let mut guard = CaptureFlightGuard {
+                        core: self.clone(),
+                        key: key.clone(),
+                        start_gen,
+                        finished: false,
+                    };
+                    let res = self.fetch_pane_capture_uncached(pane, req.clone()).await;
+                    {
+                        let mut cc = lock(&self.inner.capture_cache);
+                        let cur_gen = cc.gen.get(pane).copied().unwrap_or(0);
+                        if cur_gen == start_gen {
+                            cc.in_flight.remove(&key);
+                            if let Ok(ref pv) = res {
+                                let now = std::time::Instant::now();
+                                if cc.entries.len() >= super::CAPTURE_CACHE_MAX_ENTRIES {
+                                    cc.entries.retain(|_, (_, at, _)| {
+                                        now.duration_since(*at) < super::CAPTURE_CACHE_TTL
+                                    });
+                                }
+                                if cc.entries.len() >= super::CAPTURE_CACHE_MAX_ENTRIES {
+                                    if let Some(oldest_key) = cc
+                                        .entries
+                                        .iter()
+                                        .min_by_key(|(_, (_, at, _))| *at)
+                                        .map(|(k, _)| k.clone())
+                                    {
+                                        cc.entries.remove(&oldest_key);
+                                    }
+                                }
+                                cc.entries.insert(key.clone(), (start_gen, now, pv.clone()));
+                            }
+                        }
+                    }
+                    guard.finished = true;
+                    let _ = tx.send(Some(res.clone()));
+                    return res;
+                }
+            }
+        }
+        self.fetch_pane_capture_uncached(pane, req).await
+    }
+
     /// Fetch live terminal tail preview for `pane`.
     pub async fn preview_pane(&self, pane: &PaneId, lines: usize) -> Result<PanePreview, ApiError> {
         self.capture_pane(pane, CaptureRequest::tail(lines)).await
@@ -3915,26 +4048,32 @@ impl Core {
         if let Some(host) = host_opt {
             let hid = HostId::new(host);
             if let Some(provider) = self.inner.remote_nodes.get(&hid).cloned() {
-                return provider
+                let res = provider
                     .resize_pane(&PaneId::new(local_pane), cols, rows)
                     .await;
+                self.invalidate_pane_capture(pane);
+                return res;
             }
             return Err(ApiError::not_found(format!("unknown remote host {host}")));
         }
         let core = self.clone();
-        let pane = pane.clone();
-        tokio::task::spawn_blocking(move || core.inner.mux.resize_pane(&pane, cols, rows))
-            .await
-            .map_err(|e| ApiError::internal(e.to_string()))?
-            .map_err(|e| match e {
-                starfane_tmux::TmuxError::InvalidRequest(m) => ApiError::bad_request(m),
-                starfane_tmux::TmuxError::Command { stderr, .. }
-                    if stderr.contains("not found") || stderr.contains("can't find pane") =>
-                {
-                    ApiError::not_found(stderr)
-                }
-                other => ApiError::new(ErrorCode::Unavailable, other.to_string()),
-            })
+        let pane_clone = pane.clone();
+        let res = tokio::task::spawn_blocking(move || {
+            core.inner.mux.resize_pane(&pane_clone, cols, rows)
+        })
+        .await
+        .map_err(|e| ApiError::internal(e.to_string()))?
+        .map_err(|e| match e {
+            starfane_tmux::TmuxError::InvalidRequest(m) => ApiError::bad_request(m),
+            starfane_tmux::TmuxError::Command { stderr, .. }
+                if stderr.contains("not found") || stderr.contains("can't find pane") =>
+            {
+                ApiError::not_found(stderr)
+            }
+            other => ApiError::new(ErrorCode::Unavailable, other.to_string()),
+        });
+        self.invalidate_pane_capture(pane);
+        res
     }
 
     /// Resolve the working directory for direct interactive spawns (`~/.agent_session` by default,
@@ -6297,9 +6436,13 @@ fn parse_dsh_desktop_meta(path: &Path, mtime_ns: u64) -> Option<DshDesktopMeta> 
             .and_then(|s| s.to_str())
             .map(str::to_string)
     })?;
+    let git_root = cwd
+        .as_deref()
+        .and_then(|c| crate::core::util::git_root(Path::new(c)));
     Some(DshDesktopMeta {
         session_id: sid,
         cwd,
+        git_root,
         created_ms,
         updated_ms,
         title,
@@ -7633,7 +7776,7 @@ esc to cancel                 auto · Gemini 4 Neon · xhigh
         core.refresh_session_metrics(&sid).await;
         while let Ok(ev) = rx.try_recv() {
             assert!(
-                !matches!(ev, DaemonEvent::Output { .. }),
+                !matches!(&ev.event, DaemonEvent::Output { .. }),
                 "baseline sync must not flood Output: {ev:?}"
             );
         }
@@ -7645,11 +7788,14 @@ esc to cancel                 auto · Gemini 4 Neon · xhigh
 
         let mut saw_small = None;
         while let Ok(ev) = rx.try_recv() {
-            if matches!(ev, DaemonEvent::Output { .. }) {
+            if matches!(&ev.event, DaemonEvent::Output { .. }) {
                 saw_small = Some(ev);
             }
         }
-        match saw_small.expect("expected inline DaemonEvent::Output") {
+        match &saw_small
+            .expect("expected inline DaemonEvent::Output")
+            .event
+        {
             DaemonEvent::Output {
                 session_id,
                 start_seq,
@@ -7658,9 +7804,9 @@ esc to cancel                 auto · Gemini 4 Neon · xhigh
                 dirty,
                 ..
             } => {
-                assert_eq!(session_id, sid);
-                assert_eq!(start_seq, Some(1));
-                assert_eq!(total_messages, Some(2));
+                assert_eq!(*session_id, sid);
+                assert_eq!(*start_seq, Some(1));
+                assert_eq!(*total_messages, Some(2));
                 assert_eq!(appended_messages.len(), 1);
                 assert_eq!(appended_messages[0]["text"], "inline reply");
                 assert!(!dirty);
@@ -7671,7 +7817,7 @@ esc to cancel                 auto · Gemini 4 Neon · xhigh
         // Repeated sync with no new messages emits NO duplicate DaemonEvent::Output.
         core.refresh_session_metrics(&sid).await;
         while let Ok(ev) = rx.try_recv() {
-            assert!(!matches!(ev, DaemonEvent::Output { .. }));
+            assert!(!matches!(&ev.event, DaemonEvent::Output { .. }));
         }
 
         // Append an oversized (> 32 KiB) turn -> omits appended_messages and sets dirty=true!
@@ -7691,11 +7837,14 @@ esc to cancel                 auto · Gemini 4 Neon · xhigh
 
         let mut saw_large = None;
         while let Ok(ev) = rx.try_recv() {
-            if matches!(ev, DaemonEvent::Output { .. }) {
+            if matches!(&ev.event, DaemonEvent::Output { .. }) {
                 saw_large = Some(ev);
             }
         }
-        match saw_large.expect("expected dirty DaemonEvent::Output for >32 KiB turn") {
+        match &saw_large
+            .expect("expected dirty DaemonEvent::Output for >32 KiB turn")
+            .event
+        {
             DaemonEvent::Output {
                 session_id,
                 start_seq,
@@ -7704,9 +7853,9 @@ esc to cancel                 auto · Gemini 4 Neon · xhigh
                 dirty,
                 ..
             } => {
-                assert_eq!(session_id, sid);
-                assert_eq!(start_seq, Some(2));
-                assert_eq!(total_messages, Some(3));
+                assert_eq!(*session_id, sid);
+                assert_eq!(*start_seq, Some(2));
+                assert_eq!(*total_messages, Some(3));
                 assert!(appended_messages.is_empty());
                 assert!(dirty);
             }
@@ -7939,7 +8088,7 @@ esc to cancel                 auto · Gemini 4 Neon · xhigh
             d.dirty,
         );
         let ev = rx.try_recv().unwrap();
-        match ev {
+        match &ev.event {
             DaemonEvent::Output {
                 session_id,
                 start_seq,
@@ -7947,9 +8096,9 @@ esc to cancel                 auto · Gemini 4 Neon · xhigh
                 appended_messages,
                 ..
             } => {
-                assert_eq!(session_id, sub_sid);
-                assert_eq!(start_seq, Some(1));
-                assert_eq!(total_messages, Some(2));
+                assert_eq!(*session_id, sub_sid);
+                assert_eq!(*start_seq, Some(1));
+                assert_eq!(*total_messages, Some(2));
                 assert_eq!(appended_messages[0]["text"], "subagent done");
             }
             other => panic!("unexpected {other:?}"),
@@ -8030,6 +8179,8 @@ esc to cancel                 auto · Gemini 4 Neon · xhigh
                     total_output_tokens: None,
                     total_cache_read_tokens: None,
                     recent_turns: Vec::new(),
+                    recent_turn_count: 0,
+                    valid_ttft_turn_count: 0,
                     source: "transcript".into(),
                     updated_ms: 1_000,
                 }),
@@ -8188,6 +8339,8 @@ esc to cancel                 auto · Gemini 4 Neon · xhigh
                     total_output_tokens: Some(2_000),
                     total_cache_read_tokens: Some(50_000),
                     recent_turns: Vec::new(),
+                    recent_turn_count: 0,
+                    valid_ttft_turn_count: 0,
                     source: "transcript".into(),
                     updated_ms: 9_000,
                 }),

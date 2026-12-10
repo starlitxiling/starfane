@@ -1488,7 +1488,7 @@ exit 0
     // 1. Live SSE broadcast MUST immediately deliver DaemonEvent::Session for the new window!
     let mut saw_new_win = false;
     while let Ok(ev) = sub.try_recv() {
-        if let DaemonEvent::Session { session, .. } = ev {
+        if let DaemonEvent::Session { session, .. } = &ev.event {
             if session.session_id.as_str() == "tmux-%88"
                 && session.tmux_target.as_deref() == Some("prome:8.0")
                 && session.tmux_label.as_deref() == Some("prome-new-win")
@@ -1526,7 +1526,7 @@ exit 0
     env.core.sync_discovered_panes().await;
     let mut saw_rename = false;
     while let Ok(ev) = sub.try_recv() {
-        if let DaemonEvent::Session { session, .. } = ev {
+        if let DaemonEvent::Session { session, .. } = &ev.event {
             if session.session_id.as_str() == "tmux-%88"
                 && session.tmux_label.as_deref() == Some("prome-renamed-win")
             {

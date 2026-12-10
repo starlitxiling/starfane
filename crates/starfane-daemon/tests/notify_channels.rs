@@ -1499,7 +1499,7 @@ async fn unified_global_and_per_channel_mute_enforcement_http_api_and_sse() {
             global_mute_until_ms,
             channel_mutes,
             ..
-        } = ev
+        } = &ev.event
         {
             if global_mute_until_ms.is_none() && channel_mutes.contains_key("discord-ops") {
                 saw_sse_ch = true;

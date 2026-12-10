@@ -25,6 +25,7 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, BufWriter, Lines};
 
 const LOCAL_CKPT_TIMEOUT: Duration = Duration::from_secs(4);
 const REMOTE_CKPT_TIMEOUT: Duration = Duration::from_secs(6);
+const MAX_CHECKPOINT_DIFF_CACHE_ENTRIES: usize = 512;
 const MAX_UNTRACKED_CKPT_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_UNTRACKED_CKPT_FILES: usize = 400;
 const MAX_STORED_PROMPT_BYTES: usize = 8 * 1024;
@@ -427,6 +428,26 @@ fn capture_local_git_tree_in_repo(canon_root: &Path) -> Result<CapturedGitTree, 
     })
 }
 
+fn parse_numstat_record<'a, I>(rec: &'a str, rest: &mut I) -> Option<(usize, usize, String)>
+where
+    I: Iterator<Item = &'a str>,
+{
+    let mut cols = rec.splitn(3, '\t');
+    let ins_s = cols.next()?;
+    let del_s = cols.next()?;
+    let path_part = cols.next()?;
+    // Renamed records under `-z` leave path_part empty and put old/new in next two NUL fields.
+    let file_path = if path_part.is_empty() {
+        let _old = rest.next();
+        rest.next().unwrap_or("").to_string()
+    } else {
+        path_part.to_string()
+    };
+    let ins = ins_s.parse::<usize>().unwrap_or(0);
+    let del = del_s.parse::<usize>().unwrap_or(0);
+    Some((ins, del, file_path))
+}
+
 fn parse_numstat_z(stdout: &[u8]) -> (usize, usize, usize, Vec<String>) {
     let raw = String::from_utf8_lossy(stdout);
     let mut files_changed = 0usize;
@@ -438,29 +459,99 @@ fn parse_numstat_z(stdout: &[u8]) -> (usize, usize, usize, Vec<String>) {
         if rec.is_empty() {
             continue;
         }
-        let mut cols = rec.splitn(3, '\t');
-        let ins_s = cols.next().unwrap_or("");
-        let del_s = cols.next().unwrap_or("");
-        let path_part = cols.next().unwrap_or("");
-        // Renamed records under `-z` leave path_part empty and put old/new in next two NUL fields.
-        let file_path = if path_part.is_empty() {
-            let _old = parts.next();
-            parts.next().unwrap_or("").to_string()
-        } else {
-            path_part.to_string()
+        let Some((ins, del, file_path)) = parse_numstat_record(rec, &mut parts) else {
+            continue;
         };
         files_changed += 1;
-        if let Ok(n) = ins_s.parse::<usize>() {
-            insertions += n;
-        }
-        if let Ok(n) = del_s.parse::<usize>() {
-            deletions += n;
-        }
+        insertions += ins;
+        deletions += del;
         if !file_path.is_empty() && files.len() < 20 {
             files.push(file_path);
         }
     }
     (files_changed, insertions, deletions, files)
+}
+
+#[derive(Default)]
+struct CheckpointDiffCache {
+    seq: u64,
+    entries: HashMap<(PathBuf, String, String), (u64, CheckpointDiffStats)>,
+}
+
+impl CheckpointDiffCache {
+    fn get(&mut self, key: &(PathBuf, String, String)) -> Option<CheckpointDiffStats> {
+        self.seq = self.seq.wrapping_add(1);
+        let seq = self.seq;
+        let entry = self.entries.get_mut(key)?;
+        entry.0 = seq;
+        Some(entry.1.clone())
+    }
+
+    fn insert(&mut self, key: (PathBuf, String, String), val: CheckpointDiffStats) {
+        self.seq = self.seq.wrapping_add(1);
+        let seq = self.seq;
+        if !self.entries.contains_key(&key)
+            && self.entries.len() >= MAX_CHECKPOINT_DIFF_CACHE_ENTRIES
+        {
+            if let Some(victim) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, (s, _))| *s)
+                .map(|(k, _)| k.clone())
+            {
+                self.entries.remove(&victim);
+            }
+        }
+        self.entries.insert(key, (seq, val));
+    }
+}
+
+fn diff_tree_cache() -> &'static std::sync::Mutex<CheckpointDiffCache> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<CheckpointDiffCache>> =
+        std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(CheckpointDiffCache::default()))
+}
+
+fn parse_batch_numstat_z(stdout: &[u8]) -> HashMap<String, (usize, usize, usize, Vec<String>)> {
+    let raw = String::from_utf8_lossy(stdout);
+    let mut results: HashMap<String, (usize, usize, usize, Vec<String>)> = HashMap::new();
+    let mut active_sha: Option<String> = None;
+    let mut parts = raw.split('\0');
+    while let Some(mut chunk) = parts.next() {
+        loop {
+            let Some(nl) = chunk.find('\n') else {
+                break;
+            };
+            let line = &chunk[..nl];
+            if !line.contains('\t') {
+                if let Some((lhs, rhs)) = line.split_once(' ') {
+                    if is_valid_git_sha(lhs) && is_valid_git_sha(rhs) {
+                        active_sha = Some(lhs.to_string());
+                        results.entry(lhs.to_string()).or_default();
+                        chunk = &chunk[nl + 1..];
+                        continue;
+                    }
+                }
+            }
+            break;
+        }
+        if chunk.is_empty() {
+            continue;
+        }
+        let Some((ins, del, file_path)) = parse_numstat_record(chunk, &mut parts) else {
+            continue;
+        };
+        if let Some(ref sha) = active_sha {
+            let acc = results.entry(sha.clone()).or_default();
+            acc.0 += 1;
+            acc.1 += ins;
+            acc.2 += del;
+            if !file_path.is_empty() && acc.3.len() < 20 {
+                acc.3.push(file_path);
+            }
+        }
+    }
+    results
 }
 
 type DiffStatsBatch = (bool, Option<String>, HashMap<String, CheckpointDiffStats>);
@@ -476,63 +567,145 @@ fn local_diff_stats(
     let repo_root = canon_root.to_string_lossy().into_owned();
     let cur = capture_local_git_tree_in_repo(&canon_root)?;
     let mut out = HashMap::new();
+    let mut unique_valid: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
     for sha in tree_shas {
-        if out.contains_key(sha) || !is_valid_git_sha(sha) {
-            continue;
+        if is_valid_git_sha(sha) && seen.insert(sha.clone()) {
+            unique_valid.push(sha.clone());
         }
-        let spec = format!("{sha}^{{tree}}");
-        let valid = run_local_git_capped(
+    }
+    if unique_valid.is_empty() {
+        return Ok((true, Some(repo_root), out));
+    }
+
+    // 1. Validate all candidate trees with a single `git cat-file --batch-check`.
+    let mut batch_stdin = String::with_capacity(unique_valid.len() * 49);
+    for sha in &unique_valid {
+        batch_stdin.push_str(sha);
+        batch_stdin.push_str("^{tree}\n");
+    }
+    let check_out = run_local_git_with_env_and_stdin(
+        &canon_root,
+        &["cat-file", "--batch-check"],
+        &[],
+        Some(batch_stdin.as_bytes()),
+        512 * 1024,
+        LOCAL_CKPT_TIMEOUT,
+    )
+    .map_err(ApiError::internal)?;
+    let check_str = String::from_utf8_lossy(&check_out.stdout);
+    let check_lines: Vec<&str> = check_str.lines().collect();
+
+    let mut uncached: Vec<String> = Vec::new();
+    {
+        let mut cache = lock(diff_tree_cache());
+        for (idx, sha) in unique_valid.iter().enumerate() {
+            let line = check_lines.get(idx).copied().unwrap_or("");
+            let is_valid = check_out.exit_code == Some(0)
+                && !line.ends_with(" missing")
+                && line.contains(" tree ");
+            if !is_valid {
+                out.insert(
+                    sha.clone(),
+                    CheckpointDiffStats {
+                        valid: false,
+                        files_changed: 0,
+                        insertions: 0,
+                        deletions: 0,
+                        files: Vec::new(),
+                    },
+                );
+                continue;
+            }
+            if sha == &cur.tree_sha {
+                out.insert(
+                    sha.clone(),
+                    CheckpointDiffStats {
+                        valid: true,
+                        files_changed: 0,
+                        insertions: 0,
+                        deletions: 0,
+                        files: Vec::new(),
+                    },
+                );
+                continue;
+            }
+            if let Some(hit) = cache.get(&(canon_root.clone(), sha.clone(), cur.tree_sha.clone())) {
+                out.insert(sha.clone(), hit);
+            } else {
+                uncached.push(sha.clone());
+            }
+        }
+    }
+
+    if !uncached.is_empty() {
+        // 2. Compute diffs for all uncached valid trees in one `git diff-tree --stdin` invocation.
+        let mut diff_stdin = String::with_capacity(uncached.len() * 84);
+        for sha in &uncached {
+            diff_stdin.push_str(sha);
+            diff_stdin.push(' ');
+            diff_stdin.push_str(&cur.tree_sha);
+            diff_stdin.push('\n');
+        }
+        let batch_diff = run_local_git_with_env_and_stdin(
             &canon_root,
-            &["cat-file", "-e", &spec],
-            64,
-            LOCAL_CKPT_TIMEOUT,
-        )
-        .is_ok_and(|o| o.exit_code == Some(0));
-        if !valid {
-            out.insert(
-                sha.clone(),
-                CheckpointDiffStats {
-                    valid: false,
-                    files_changed: 0,
-                    insertions: 0,
-                    deletions: 0,
-                    files: Vec::new(),
-                },
-            );
-            continue;
-        }
-        if sha == &cur.tree_sha {
-            out.insert(
-                sha.clone(),
-                CheckpointDiffStats {
-                    valid: true,
-                    files_changed: 0,
-                    insertions: 0,
-                    deletions: 0,
-                    files: Vec::new(),
-                },
-            );
-            continue;
-        }
-        let diff_out = run_local_git_capped(
-            &canon_root,
-            &["diff-tree", "--numstat", "-r", "-z", sha, &cur.tree_sha],
-            512 * 1024,
+            &["diff-tree", "--numstat", "-r", "-z", "--stdin"],
+            &[],
+            Some(diff_stdin.as_bytes()),
+            4 * 1024 * 1024,
             LOCAL_CKPT_TIMEOUT,
         )
         .map_err(ApiError::internal)?;
-        let (files_changed, insertions, deletions, files) = parse_numstat_z(&diff_out.stdout);
-        out.insert(
-            sha.clone(),
-            CheckpointDiffStats {
-                valid: true,
-                files_changed,
-                insertions,
-                deletions,
-                files,
-            },
-        );
+
+        let mut parsed = if batch_diff.exit_code == Some(0) && !batch_diff.truncated {
+            parse_batch_numstat_z(&batch_diff.stdout)
+        } else {
+            HashMap::new()
+        };
+
+        let mut new_entries: Vec<(String, CheckpointDiffStats)> =
+            Vec::with_capacity(uncached.len());
+        for sha in uncached {
+            let stats =
+                if let Some((files_changed, insertions, deletions, files)) = parsed.remove(&sha) {
+                    CheckpointDiffStats {
+                        valid: true,
+                        files_changed,
+                        insertions,
+                        deletions,
+                        files,
+                    }
+                } else {
+                    // Fallback for truncated huge multi-tree responses: run bounded single-tree diff.
+                    let diff_out = run_local_git_with_env_and_stdin(
+                        &canon_root,
+                        &["diff-tree", "--numstat", "-r", "-z", &sha, &cur.tree_sha],
+                        &[],
+                        None,
+                        512 * 1024,
+                        LOCAL_CKPT_TIMEOUT,
+                    )
+                    .map_err(ApiError::internal)?;
+                    let (files_changed, insertions, deletions, files) =
+                        parse_numstat_z(&diff_out.stdout);
+                    CheckpointDiffStats {
+                        valid: true,
+                        files_changed,
+                        insertions,
+                        deletions,
+                        files,
+                    }
+                };
+            out.insert(sha.clone(), stats.clone());
+            new_entries.push((sha, stats));
+        }
+
+        let mut cache = lock(diff_tree_cache());
+        for (sha, stats) in new_entries {
+            cache.insert((canon_root.clone(), sha, cur.tree_sha.clone()), stats);
+        }
     }
+
     Ok((true, Some(repo_root), out))
 }
 
@@ -2027,6 +2200,14 @@ impl Core {
         &self,
         sid: &SessionId,
     ) -> Result<SessionCheckpointsResponse, ApiError> {
+        self.load_session_checkpoints_view(sid, true).await
+    }
+
+    async fn load_session_checkpoints_view(
+        &self,
+        sid: &SessionId,
+        compute_diffs: bool,
+    ) -> Result<SessionCheckpointsResponse, ApiError> {
         let (session, persisted) = {
             let st = lock(&self.inner.state);
             let s = st
@@ -2063,14 +2244,17 @@ impl Core {
         let (matched, unmatched) = match_persisted_to_turns(&turns, &persisted_turns);
         let last_turn_ts = turns.iter().filter_map(|t| t.ts_ms).max().unwrap_or(0);
 
-        let mut tree_shas: Vec<String> = persisted
-            .iter()
-            .filter_map(|c| c.tree_sha.clone())
-            .collect();
-        tree_shas.sort();
-        tree_shas.dedup();
-        let (is_git_repo, repo_root, diff_map) =
-            fetch_diff_stats_for_trees(self, &session, &tree_shas).await;
+        let (is_git_repo, repo_root, diff_map) = if compute_diffs {
+            let mut tree_shas: Vec<String> = persisted
+                .iter()
+                .filter_map(|c| c.tree_sha.clone())
+                .collect();
+            tree_shas.sort();
+            tree_shas.dedup();
+            fetch_diff_stats_for_trees(self, &session, &tree_shas).await
+        } else {
+            (false, None, HashMap::new())
+        };
 
         let mut items: Vec<CheckpointView> = Vec::new();
         for ck in pre_rewind_ckpts {
@@ -2263,9 +2447,11 @@ impl Core {
                 let mirror = RemoteTranscriptMirror::new(self.inner.state_dir.clone())
                     .local_mirror_path(host_id, session.agent, tr_path);
                 let _ = std::fs::remove_file(&mirror);
-                lock(&self.inner.transcript_index).invalidate_path(&mirror);
+                self.inner.transcript_index.invalidate_path(&mirror);
             }
-            lock(&self.inner.transcript_index).invalidate_path(Path::new(tr_path));
+            self.inner
+                .transcript_index
+                .invalidate_path(Path::new(tr_path));
         }
         lock(&self.inner.discovery_cache).evict_session_output_cache(&session.session_id);
     }
@@ -2364,7 +2550,7 @@ impl Core {
                     .is_some_and(|s| !s.is_empty())
                     || req.turn_index.is_some();
                 let (list_opt, target_cp_opt) = if mode == "both" || has_target_ref {
-                    let list = self.session_checkpoints(sid).await?;
+                    let list = self.load_session_checkpoints_view(sid, false).await?;
                     let cp = resolve_target_checkpoint(&list.checkpoints, &req)?;
                     if cp.kind == "pre_rewind" {
                         return Err(ApiError::bad_request(
@@ -2393,6 +2579,7 @@ impl Core {
                         ));
                     }
                     lock(&self.inner.discovery_cache).invalidate_tail_cache(&pane);
+                    self.invalidate_pane_capture(&pane);
                     return Ok(RewindSessionResponse {
                         ok: true,
                         session_id: sid.as_str().to_string(),
@@ -2703,6 +2890,7 @@ impl Core {
                     }
                     self.invalidate_session_transcript_caches(&session);
                     lock(&self.inner.discovery_cache).invalidate_tail_cache(&pane);
+                    self.invalidate_pane_capture(&pane);
                     self.mark_dirty();
 
                     let target_prompt = target_cp.prompt_text.or(Some(target_cp.prompt_preview));
@@ -2725,6 +2913,7 @@ impl Core {
                 }
 
                 lock(&self.inner.discovery_cache).invalidate_tail_cache(&pane);
+                self.invalidate_pane_capture(&pane);
                 return Ok(RewindSessionResponse {
                     ok: true,
                     session_id: sid.as_str().to_string(),
@@ -2752,7 +2941,7 @@ impl Core {
                 let thread_id = self.resolve_session_resume_id(&session).ok_or_else(|| {
                     ApiError::bad_request("未找到该 Codex 会话的 thread_id，请改用「新建延续分支」")
                 })?;
-                let list = self.session_checkpoints(sid).await?;
+                let list = self.load_session_checkpoints_view(sid, false).await?;
                 let target_cp = resolve_target_checkpoint(&list.checkpoints, &req)?;
                 if target_cp.kind == "pre_rewind" {
                     return Err(ApiError::bad_request(
@@ -2860,7 +3049,7 @@ impl Core {
             ));
         }
 
-        let list = self.session_checkpoints(sid).await?;
+        let list = self.load_session_checkpoints_view(sid, false).await?;
         let target_cp = resolve_target_checkpoint(&list.checkpoints, &req)?;
 
         let mut backup_checkpoint_id: Option<String> = None;
@@ -3587,5 +3776,83 @@ esc to cancel    auto · Orchestrator · Gemini 4 Neon · xhigh\n";
             AgentKind::Agy,
             modal_negative_guard
         ));
+    }
+
+    #[test]
+    fn batched_local_diff_stats_matches_single_diff_tree_and_hits_cache() {
+        let dir = std::env::temp_dir().join(format!(
+            "starfane_rewind_batch_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let git = |args: &[&str]| {
+            let st = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&dir)
+                .args(args)
+                .env("GIT_AUTHOR_NAME", "t")
+                .env("GIT_AUTHOR_EMAIL", "t@example.com")
+                .env("GIT_COMMITTER_NAME", "t")
+                .env("GIT_COMMITTER_EMAIL", "t@example.com")
+                .output()
+                .unwrap();
+            assert!(
+                st.status.success(),
+                "{args:?}: {}",
+                String::from_utf8_lossy(&st.stderr)
+            );
+            String::from_utf8_lossy(&st.stdout).trim().to_string()
+        };
+        git(&["init", "-q"]);
+        std::fs::write(dir.join("a.txt"), "line1\nline2\n").unwrap();
+        std::fs::write(dir.join("old.txt"), "rename content line 1\nline 2\n").unwrap();
+        git(&["add", "-A"]);
+        git(&["commit", "-q", "-m", "c1"]);
+        let t1 = git(&["rev-parse", "HEAD^{tree}"]);
+
+        // Commit 2: no changes (empty diff against t1? Actually modify binary + rename + edit)
+        std::fs::write(dir.join("a.txt"), "line1\nline2_mod\nline3\n").unwrap();
+        std::fs::rename(dir.join("old.txt"), dir.join("renamed.txt")).unwrap();
+        std::fs::write(dir.join("bin.dat"), [0u8, 1, 2, 0, 255]).unwrap();
+        git(&["add", "-A"]);
+        git(&["commit", "-q", "-m", "c2"]);
+        let t2 = git(&["rev-parse", "HEAD^{tree}"]);
+
+        // Working tree matches t2; create a commit c3 then empty t3 == working tree
+        let t_missing = "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef".to_string();
+        let dir_str = dir.to_string_lossy().into_owned();
+        let sess = mk_local_session(&dir);
+
+        let shas = vec![t1.clone(), t2.clone(), t_missing.clone()];
+        let (is_repo, _root, map1) = local_diff_stats(&sess, &dir_str, &shas).unwrap();
+        assert!(is_repo);
+        assert!(!map1[&t_missing].valid);
+        assert!(map1[&t2].valid);
+        assert_eq!(map1[&t2].files_changed, 0);
+
+        let d1 = &map1[&t1];
+        assert!(d1.valid);
+        // Compare against direct single `git diff-tree`
+        let direct = run_local_git_capped(
+            &dir,
+            &["diff-tree", "--numstat", "-r", "-z", &t1, &t2],
+            512 * 1024,
+            LOCAL_CKPT_TIMEOUT,
+        )
+        .unwrap();
+        let (exp_fc, exp_ins, exp_del, exp_files) = parse_numstat_z(&direct.stdout);
+        assert_eq!(d1.files_changed, exp_fc);
+        assert_eq!(d1.insertions, exp_ins);
+        assert_eq!(d1.deletions, exp_del);
+        assert_eq!(d1.files, exp_files);
+
+        // Second call should hit 512-entry LRU cache cleanly with identical result.
+        let (_, _, map2) = local_diff_stats(&sess, &dir_str, &shas).unwrap();
+        assert_eq!(map1, map2);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

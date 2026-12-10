@@ -4,7 +4,8 @@
 use super::{lock, Core};
 use serde::Serialize;
 use starfane_proto::{ApiError, ErrorCode, SessionFileReadResponse, SessionId, SessionRecord};
-use std::io::{Read, Seek, SeekFrom};
+use std::fmt::Write as _;
+use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 
@@ -230,6 +231,26 @@ fn hex_val(b: u8) -> Option<u8> {
 }
 
 /// Resolve and boundary-check a local path against allowed workspace/user roots.
+static STATIC_ALLOWED_LOCAL_ROOTS: std::sync::LazyLock<Vec<PathBuf>> =
+    std::sync::LazyLock::new(|| {
+        let mut roots: Vec<PathBuf> = Vec::new();
+        let mut push_root = |p: &Path| {
+            if let Ok(c) = std::fs::canonicalize(p) {
+                if !roots.iter().any(|existing| existing == &c) {
+                    roots.push(c);
+                }
+            }
+        };
+        if let Some(home) = std::env::var_os("HOME") {
+            push_root(Path::new(&home));
+        }
+        push_root(&std::env::temp_dir());
+        push_root(Path::new("/tmp"));
+        push_root(Path::new("/private/tmp"));
+        push_root(Path::new("/Volumes"));
+        roots
+    });
+
 pub fn resolve_allowed_local_path(
     raw: &str,
     session: Option<&SessionRecord>,
@@ -247,34 +268,28 @@ pub fn resolve_allowed_local_path(
         _ => ApiError::internal(format!("resolve path {}: {e}", parsed.path.display())),
     })?;
 
-    let mut allowed: Vec<PathBuf> = Vec::new();
-    let mut push_root = |p: &Path| {
-        if let Ok(c) = std::fs::canonicalize(p) {
-            if !allowed.iter().any(|existing| existing == &c) {
-                allowed.push(c);
+    let mut is_allowed = STATIC_ALLOWED_LOCAL_ROOTS
+        .iter()
+        .any(|root| canon.starts_with(root));
+    if !is_allowed {
+        let check_root =
+            |p: &Path| -> bool { std::fs::canonicalize(p).is_ok_and(|c| canon.starts_with(&c)) };
+        if let Some(s) = session {
+            if let Some(ref cwd) = s.cwd {
+                is_allowed |= check_root(Path::new(cwd));
+            }
+            if !is_allowed {
+                if let Some(ref root) = s.git_root {
+                    is_allowed |= check_root(Path::new(root));
+                }
             }
         }
-    };
-    if let Some(s) = session {
-        if let Some(ref cwd) = s.cwd {
-            push_root(Path::new(cwd));
+        if !is_allowed {
+            is_allowed = extra_roots.iter().any(|root| check_root(root));
         }
-        if let Some(ref root) = s.git_root {
-            push_root(Path::new(root));
-        }
-    }
-    if let Some(home) = std::env::var_os("HOME") {
-        push_root(Path::new(&home));
-    }
-    push_root(&std::env::temp_dir());
-    push_root(Path::new("/tmp"));
-    push_root(Path::new("/private/tmp"));
-    push_root(Path::new("/Volumes"));
-    for root in extra_roots {
-        push_root(root);
     }
 
-    if !allowed.iter().any(|root| canon.starts_with(root)) {
+    if !is_allowed {
         return Err(ApiError::new(
             ErrorCode::GateRejected,
             format!(
@@ -1228,11 +1243,59 @@ pub enum PreviewHttpPayload {
         content_disposition: Option<String>,
         accept_ranges: bool,
         content_range: Option<String>,
+        etag: Option<String>,
         body: Vec<u8>,
+    },
+    FileStream {
+        status: u16,
+        content_type: &'static str,
+        csp: Option<&'static str>,
+        content_disposition: Option<String>,
+        accept_ranges: bool,
+        content_range: Option<String>,
+        etag: Option<String>,
+        path: PathBuf,
+        start: u64,
+        length: u64,
     },
     RangeNotSatisfiable {
         total_len: u64,
     },
+}
+
+fn fnv1a_etag_feed(h: &mut u64, bytes: &[u8]) {
+    for &b in bytes {
+        *h ^= b as u64;
+        *h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+}
+
+fn compute_local_file_etag(
+    canon: &Path,
+    meta: &std::fs::Metadata,
+    line_start: Option<u32>,
+    line_end: Option<u32>,
+    download: bool,
+    raw_inline: bool,
+    session_id: Option<&str>,
+) -> String {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    fnv1a_etag_feed(&mut h, canon.to_string_lossy().as_bytes());
+    let mtime_ns = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    fnv1a_etag_feed(&mut h, &mtime_ns.to_le_bytes());
+    fnv1a_etag_feed(&mut h, &meta.len().to_le_bytes());
+    fnv1a_etag_feed(&mut h, &line_start.unwrap_or(0).to_le_bytes());
+    fnv1a_etag_feed(&mut h, &line_end.unwrap_or(0).to_le_bytes());
+    fnv1a_etag_feed(&mut h, &[download as u8, raw_inline as u8]);
+    if let Some(sid) = session_id {
+        fnv1a_etag_feed(&mut h, sid.as_bytes());
+    }
+    format!("\"{h:016x}\"")
 }
 
 pub fn build_preview_response(
@@ -1246,6 +1309,11 @@ pub fn build_preview_response(
 ) -> Result<PreviewHttpPayload, ApiError> {
     let meta = std::fs::metadata(canon)
         .map_err(|e| ApiError::internal(format!("stat {}: {e}", canon.display())))?;
+    let local_etag = range_header.is_none().then(|| {
+        compute_local_file_etag(
+            canon, &meta, line_start, line_end, download, raw_inline, session_id,
+        )
+    });
     if meta.is_dir() {
         let html = render_directory_html(canon)?;
         return Ok(PreviewHttpPayload::Bytes {
@@ -1255,6 +1323,7 @@ pub fn build_preview_response(
             content_disposition: None,
             accept_ranges: false,
             content_range: None,
+            etag: local_etag,
             body: html.into_bytes(),
         });
     }
@@ -1276,20 +1345,21 @@ pub fn build_preview_response(
                 ),
             ));
         }
-        let bytes = std::fs::read(canon)
-            .map_err(|e| ApiError::internal(format!("read {}: {e}", canon.display())))?;
         let disp = format!(
             "attachment; filename=\"{}\"",
             sanitize_header_filename(file_name)
         );
-        return Ok(PreviewHttpPayload::Bytes {
+        return Ok(PreviewHttpPayload::FileStream {
             status: 200,
             content_type: "application/octet-stream",
             csp: None,
             content_disposition: Some(disp),
             accept_ranges: true,
             content_range: None,
-            body: bytes,
+            etag: local_etag,
+            path: canon.to_path_buf(),
+            start: 0,
+            length: total_len,
         });
     }
 
@@ -1312,6 +1382,7 @@ pub fn build_preview_response(
             content_disposition: None,
             accept_ranges: false,
             content_range: None,
+            etag: local_etag,
             body: bytes,
         });
     }
@@ -1325,16 +1396,17 @@ pub fn build_preview_response(
                 // Return first slice with 206 so media players immediately switch to Range requests.
                 return serve_ranged_raw(canon, total_len, "bytes=0-", mime, None);
             }
-            let bytes = std::fs::read(canon)
-                .map_err(|e| ApiError::internal(format!("read {}: {e}", canon.display())))?;
-            Ok(PreviewHttpPayload::Bytes {
+            Ok(PreviewHttpPayload::FileStream {
                 status: 200,
                 content_type: mime,
                 csp: None,
                 content_disposition: None,
                 accept_ranges: true,
                 content_range: None,
-                body: bytes,
+                etag: local_etag,
+                path: canon.to_path_buf(),
+                start: 0,
+                length: total_len,
             })
         }
         cat @ (FileCategory::Markdown | FileCategory::CodeOrText) => {
@@ -1348,7 +1420,7 @@ pub fn build_preview_response(
             let truncated = total_len > MAX_PREVIEW_TEXT_BYTES as u64;
             let text = String::from_utf8_lossy(&buf);
             Ok(build_text_or_markdown_preview(
-                cat, canon, &text, line_start, line_end, truncated, session_id, None,
+                cat, canon, &text, line_start, line_end, truncated, session_id, None, local_etag,
             ))
         }
         FileCategory::Dir | FileCategory::Binary => unreachable!(),
@@ -1370,21 +1442,17 @@ fn serve_ranged_raw(
     };
     let len = (end - start + 1).min(MAX_RANGE_SLICE_BYTES);
     let actual_end = start + len - 1;
-    let mut file = std::fs::File::open(canon)
-        .map_err(|e| ApiError::internal(format!("open {}: {e}", canon.display())))?;
-    file.seek(SeekFrom::Start(start))
-        .map_err(|e| ApiError::internal(format!("seek {}: {e}", canon.display())))?;
-    let mut buf = vec![0u8; len as usize];
-    file.read_exact(&mut buf)
-        .map_err(|e| ApiError::internal(format!("read {}: {e}", canon.display())))?;
-    Ok(PreviewHttpPayload::Bytes {
+    Ok(PreviewHttpPayload::FileStream {
         status: 206,
         content_type: mime,
         csp: None,
         content_disposition: disp,
         accept_ranges: true,
         content_range: Some(format!("bytes {start}-{actual_end}/{total_len}")),
-        body: buf,
+        etag: None,
+        path: canon.to_path_buf(),
+        start,
+        length: len,
     })
 }
 
@@ -1433,18 +1501,32 @@ fn sanitize_header_filename(name: &str) -> String {
         .collect()
 }
 
+fn push_html_escaped(out: &mut String, s: &str) {
+    let bytes = s.as_bytes();
+    let mut last = 0usize;
+    for (i, &b) in bytes.iter().enumerate() {
+        let rep = match b {
+            b'&' => "&amp;",
+            b'<' => "&lt;",
+            b'>' => "&gt;",
+            b'"' => "&quot;",
+            b'\'' => "&#39;",
+            _ => continue,
+        };
+        if i > last {
+            out.push_str(&s[last..i]);
+        }
+        out.push_str(rep);
+        last = i + 1;
+    }
+    if last < bytes.len() {
+        out.push_str(&s[last..]);
+    }
+}
+
 pub fn escape_html(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
-    for ch in s.chars() {
-        match ch {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            '\'' => out.push_str("&#39;"),
-            _ => out.push(ch),
-        }
-    }
+    push_html_escaped(&mut out, s);
     out
 }
 
@@ -1493,16 +1575,37 @@ fn is_svg_path(path: &Path) -> bool {
 }
 
 fn escape_json_for_script_tag(raw_json: &str) -> String {
-    raw_json
-        .replace('&', "\\u0026")
-        .replace('<', "\\u003c")
-        .replace('>', "\\u003e")
-        .replace('\u{2028}', "\\u2028")
-        .replace('\u{2029}', "\\u2029")
+    let mut out: Option<String> = None;
+    let mut last = 0usize;
+    for (i, ch) in raw_json.char_indices() {
+        let rep = match ch {
+            '&' => "\\u0026",
+            '<' => "\\u003c",
+            '>' => "\\u003e",
+            '\u{2028}' => "\\u2028",
+            '\u{2029}' => "\\u2029",
+            _ => continue,
+        };
+        let buf = out.get_or_insert_with(|| String::with_capacity(raw_json.len() + 16));
+        if i > last {
+            buf.push_str(&raw_json[last..i]);
+        }
+        buf.push_str(rep);
+        last = i + ch.len_utf8();
+    }
+    match out {
+        Some(mut buf) => {
+            if last < raw_json.len() {
+                buf.push_str(&raw_json[last..]);
+            }
+            buf
+        }
+        None => raw_json.to_string(),
+    }
 }
 
 fn render_text_preview_rows(text: &str, line_start: Option<u32>, line_end: Option<u32>) -> String {
-    let mut rows = String::new();
+    let mut rows = String::with_capacity(text.len() + text.len() / 2 + 64);
     for (idx, line) in text.split('\n').enumerate() {
         let ln = (idx + 1) as u32;
         let is_hl = match (line_start, line_end) {
@@ -1510,12 +1613,17 @@ fn render_text_preview_rows(text: &str, line_start: Option<u32>, line_end: Optio
             (Some(s), None) => ln == s,
             _ => false,
         };
-        let cls = if is_hl { " class=\"hl\"" } else { "" };
         let clean_line = line.strip_suffix('\r').unwrap_or(line);
-        rows.push_str(&format!(
-            "<tr id=\"L{ln}\"{cls}><td class=\"ln\"><a href=\"#L{ln}\">{ln}</a></td><td class=\"code\">{}</td></tr>\n",
-            escape_html(clean_line)
-        ));
+        let _ = write!(rows, "<tr id=\"L{ln}\"");
+        if is_hl {
+            rows.push_str(" class=\"hl\"");
+        }
+        let _ = write!(
+            rows,
+            "><td class=\"ln\"><a href=\"#L{ln}\">{ln}</a></td><td class=\"code\">"
+        );
+        push_html_escaped(&mut rows, clean_line);
+        rows.push_str("</td></tr>\n");
     }
     rows
 }
@@ -1530,6 +1638,7 @@ fn build_text_or_markdown_preview(
     truncated: bool,
     session_id: Option<&str>,
     host_badge: Option<&str>,
+    etag: Option<String>,
 ) -> PreviewHttpPayload {
     let (html, csp) = match category {
         FileCategory::Markdown => (
@@ -1552,6 +1661,7 @@ fn build_text_or_markdown_preview(
         content_disposition: None,
         accept_ranges: false,
         content_range: None,
+        etag,
         body: html.into_bytes(),
     }
 }
@@ -2278,6 +2388,7 @@ impl Core {
                     content_disposition: None,
                     accept_ranges: false,
                     content_range: None,
+                    etag: None,
                     body: html.into_bytes(),
                 });
             }
@@ -2292,6 +2403,7 @@ impl Core {
                 truncated,
                 Some(sid_str),
                 Some(host_badge),
+                None,
             ));
         }
 
@@ -2318,6 +2430,7 @@ impl Core {
                 content_disposition: None,
                 accept_ranges: false,
                 content_range: None,
+                etag: None,
                 body: html.into_bytes(),
             });
         }
@@ -2358,6 +2471,7 @@ impl Core {
                 content_disposition: None,
                 accept_ranges: true,
                 content_range: Some(format!("bytes {start}-{actual_end}/{total_len}")),
+                etag: None,
                 body: slice_read.data,
             });
         }
@@ -2388,6 +2502,7 @@ impl Core {
                 content_disposition: Some(disp),
                 accept_ranges: true,
                 content_range: None,
+                etag: None,
                 body: bytes,
             });
         }
@@ -2414,6 +2529,7 @@ impl Core {
                 content_disposition: None,
                 accept_ranges: false,
                 content_range: None,
+                etag: None,
                 body: bytes,
             });
         }
@@ -2433,6 +2549,7 @@ impl Core {
                         content_disposition: None,
                         accept_ranges: true,
                         content_range: Some(format!("bytes 0-{actual_end}/{total_len}")),
+                        etag: None,
                         body: slice_read.data,
                     });
                 }
@@ -2457,6 +2574,7 @@ impl Core {
                     content_disposition: None,
                     accept_ranges: true,
                     content_range: None,
+                    etag: None,
                     body: bytes,
                 })
             }
@@ -2481,6 +2599,7 @@ impl Core {
                     truncated,
                     Some(sid_str),
                     Some(host_badge),
+                    None,
                 ))
             }
             FileCategory::Dir | FileCategory::Binary => unreachable!(),
@@ -2554,7 +2673,8 @@ mod tests {
                 assert!(!html.contains("<script>alert(1)"));
                 assert!(html.contains("<tr id=\"L2\" class=\"hl\">"));
             }
-            PreviewHttpPayload::RangeNotSatisfiable { .. } => panic!("unexpected 416"),
+            PreviewHttpPayload::RangeNotSatisfiable { .. }
+            | PreviewHttpPayload::FileStream { .. } => panic!("unexpected non-bytes payload"),
         }
 
         // HTTP Range math.

@@ -236,12 +236,16 @@ if [ "$1" = "/bin/sh -s" ]; then
       continue
     fi
     _op=${{_line%% *}}
-    if [ "$_op" = "PING" ] || [ "$_op" = "EXEC" ]; then
+    if [ "$_op" = "PING" ] || [ "$_op" = "EXEC" ] || [ "$_op" = "EXECN" ]; then
       _cur_mode="normal"
       if [ -f "$MODE_FILE" ]; then
         _cur_mode=$(head -n 1 "$MODE_FILE" | tr -d '\r\n')
       fi
-      printf '%s|%s\n' "$_op" "$ORIG_ARGS" >> "$LOG"
+      if [ "$_op" = "EXECN" ]; then
+        printf 'EXEC|%s\n' "$ORIG_ARGS" >> "$LOG"
+      else
+        printf '%s|%s\n' "$_op" "$ORIG_ARGS" >> "$LOG"
+      fi
       case "$_cur_mode" in
         exit255_once)
           printf 'normal\n' > "$MODE_FILE"
@@ -1350,10 +1354,11 @@ async fn test_04_incremental_mirror_cold_tail_zero_rtt_gzip_delta_backfill_and_m
     )
     .await;
     assert_eq!(st_bf, 200, "{r_bf}");
-    assert_eq!(
-        remote.cmd_call_count(),
+    assert!(
+        remote.cmd_call_count() <= cmds_before_bf + 1,
+        "prefix backfill lazily opens at most the Interactive tier ({} -> {})",
         cmds_before_bf,
-        "prefix backfill must reuse persistent conduit (0 new ssh spawns)"
+        remote.cmd_call_count()
     );
     assert_eq!(
         remote.exec_call_count() - execs_before_bf,
@@ -2104,7 +2109,7 @@ async fn test_08_independent_circuit_breaker_hung_host_isolation_and_probe_auth(
 
     let mut saw_online_sse = false;
     while let Ok(ev) = sse.try_recv() {
-        if let DaemonEvent::Host { host, .. } = ev {
+        if let DaemonEvent::Host { host, .. } = &ev.event {
             if host.id.as_str() == "host-dead" && host.status == HostStatus::Online {
                 saw_online_sse = true;
             }
@@ -2292,7 +2297,7 @@ async fn test_10_remote_close_pane_kills_evicts_marks_ended_and_broadcasts_sse()
     // 3. SSE broadcast `DaemonEvent::Session` with `Ended` state.
     let mut saw_ended_sse = false;
     while let Ok(ev) = sse.try_recv() {
-        if let DaemonEvent::Session { session, .. } = ev {
+        if let DaemonEvent::Session { session, .. } = &ev.event {
             if session.session_id.as_str() == sid && session.state == SessionState::Ended {
                 saw_ended_sse = true;
             }

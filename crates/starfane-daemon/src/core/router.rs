@@ -913,48 +913,34 @@ impl Core {
         ev: &NormalizedEvent,
     ) -> Option<String> {
         let ev_ts = ev.ts_ms;
-        let from_tr = if session.is_local_host() {
-            let sess_clone = session.clone();
-            tokio::task::spawn_blocking(move || {
-                let tr = load_session_transcript(&sess_clone, 6);
-                tr.messages
-                    .into_iter()
-                    .rev()
-                    .find(|m| {
-                        m.role == TranscriptRole::Assistant
-                            && !m.text.trim().is_empty()
-                            && m.ts_ms.is_none_or(|msg_ts| {
-                                ev_ts < 1_700_000_000_000
-                                    || ev_ts.saturating_sub(msg_ts) <= 1_800_000
-                            })
-                    })
-                    .map(|m| m.text)
-            })
-            .await
-            .ok()
-            .flatten()
-        } else {
-            self.session_transcript(
+        let pick_recent_assistant = |tr: super::transcript::TranscriptResponse| -> Option<String> {
+            tr.messages
+                .into_iter()
+                .rev()
+                .find(|m| {
+                    m.role == TranscriptRole::Assistant
+                        && !m.text.trim().is_empty()
+                        && m.ts_ms.is_none_or(|msg_ts| {
+                            ev_ts < 1_700_000_000_000 || ev_ts.saturating_sub(msg_ts) <= 1_800_000
+                        })
+                })
+                .map(|m| m.text)
+        };
+        let mut from_tr = self
+            .session_transcript(
                 &session.session_id,
                 super::transcript::TranscriptQuery::tail(6),
             )
             .await
             .ok()
-            .and_then(|tr| {
-                tr.messages
-                    .into_iter()
-                    .rev()
-                    .find(|m| {
-                        m.role == TranscriptRole::Assistant
-                            && !m.text.trim().is_empty()
-                            && m.ts_ms.is_none_or(|msg_ts| {
-                                ev_ts < 1_700_000_000_000
-                                    || ev_ts.saturating_sub(msg_ts) <= 1_800_000
-                            })
-                    })
-                    .map(|m| m.text)
-            })
-        };
+            .and_then(pick_recent_assistant);
+        if from_tr.is_none() && session.is_local_host() {
+            let sess_clone = session.clone();
+            from_tr = tokio::task::spawn_blocking(move || load_session_transcript(&sess_clone, 6))
+                .await
+                .ok()
+                .and_then(pick_recent_assistant);
+        }
         if let Some(txt) = from_tr {
             return Some(txt);
         }
@@ -2384,7 +2370,7 @@ esac
             .any(|a| a.kind == attention::FEISHU_UNREAD));
         let mut saw_sse_clear = false;
         while let Ok(ev) = rx_sse.try_recv() {
-            if let DaemonEvent::Attention { items, .. } = ev {
+            if let DaemonEvent::Attention { items, .. } = &ev.event {
                 if !items.iter().any(|a| a.kind == attention::FEISHU_UNREAD) {
                     saw_sse_clear = true;
                 }

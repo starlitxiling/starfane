@@ -673,6 +673,74 @@ impl DocMatcherRegistry {
     }
 }
 
+#[derive(Debug, Clone, Default)]
+pub(crate) struct LinkedDocsFold {
+    registry_ptr: usize,
+    acc: HashMap<(String, String, String, String), (LinkedDocRef, u8)>,
+    scanned_turns: usize,
+    cached: Vec<LinkedDocRef>,
+    dirty: bool,
+}
+
+impl LinkedDocsFold {
+    pub(crate) fn invalidate(&mut self) {
+        self.acc.clear();
+        self.scanned_turns = 0;
+        self.cached.clear();
+        self.dirty = true;
+    }
+
+    pub(crate) fn scanned_turns(&self) -> usize {
+        self.scanned_turns
+    }
+
+    pub(crate) fn extract_incremental<'a>(
+        &mut self,
+        total_turns: usize,
+        mut msg_at: impl FnMut(usize) -> &'a TranscriptMessage,
+        reg: &DocMatcherRegistry,
+    ) -> Vec<LinkedDocRef> {
+        if !reg.enabled {
+            return Vec::new();
+        }
+        let ptr = reg as *const DocMatcherRegistry as usize;
+        if self.registry_ptr != ptr || self.dirty || self.scanned_turns > total_turns {
+            self.acc.clear();
+            self.cached.clear();
+            self.scanned_turns = 0;
+            self.registry_ptr = ptr;
+            self.dirty = false;
+        }
+        if self.scanned_turns < total_turns {
+            for turn_idx in self.scanned_turns..total_turns {
+                let msg = msg_at(turn_idx);
+                if msg.role == TranscriptRole::System
+                    || msg.kind == Some(TranscriptMessageKind::Plan)
+                {
+                    continue;
+                }
+                if !msg.text.is_empty() {
+                    let visible = strip_fenced_code_blocks(&msg.text);
+                    if !visible.is_empty() {
+                        scan_text_with_registry(reg, &visible, turn_idx, &mut self.acc);
+                    }
+                }
+            }
+            self.scanned_turns = total_turns;
+            let mut out: Vec<LinkedDocRef> = self.acc.values().map(|(r, _)| r.clone()).collect();
+            out.sort_by(|a, b| {
+                b.last_turn_idx
+                    .cmp(&a.last_turn_idx)
+                    .then_with(|| b.mention_count.cmp(&a.mention_count))
+                    .then_with(|| a.url.cmp(&b.url))
+            });
+            out.truncate(MAX_LINKED_DOCS);
+            self.cached = out;
+        }
+        self.cached.clone()
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Prose extraction + fenced code block stripping
 // ---------------------------------------------------------------------------

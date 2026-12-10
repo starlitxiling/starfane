@@ -492,9 +492,7 @@ impl Core {
         self.mirror_tmux_status(&updated);
         let synth_ev = synthetic_error_event(&updated, &decision.summary, now_ms);
         if !already_emitted_event {
-            if let Err(e) = self.inner.store.append_event(&synth_ev) {
-                log::warn!("recovery event log write failed: {e}");
-            }
+            self.enqueue_event(synth_ev.clone());
             self.publish(|seq| DaemonEvent::Event {
                 seq,
                 event: synth_ev.clone(),

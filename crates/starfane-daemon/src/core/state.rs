@@ -300,6 +300,16 @@ pub(crate) struct State {
     /// Per-session live model-switch pin protecting against stale discovery/transcript overwrites.
     #[serde(skip)]
     pub model_switch_pins: HashMap<SessionId, ModelSwitchPin>,
+    /// Insertion order for bounded pruning of `feishu_msgs` (max 2,048 entries).
+    #[serde(skip)]
+    pub feishu_msg_order: VecDeque<String>,
+    /// Secondary O(1) index from external message / thread IDs (`root_message_id`,
+    /// `external_thread_id`) to `notifier_threads` map key.
+    #[serde(skip)]
+    pub notifier_threads_by_ext: HashMap<String, String>,
+    /// Handoff IDs whose `body_md` has been demoted to cold SQLite storage (`Done > 24h`, >2 KiB).
+    #[serde(skip)]
+    pub cold_handoff_ids: HashSet<HandoffId>,
 }
 
 /// Lightweight clone of ONLY the serialized fields of `State` so snapshot serialization and
@@ -309,6 +319,8 @@ pub(crate) struct PersistentStateSnapshot {
     pub sessions: BTreeMap<SessionId, SessionRecord>,
     pub pipelines: BTreeMap<PipelineId, PipelineSpec>,
     pub handoffs: BTreeMap<HandoffId, HandoffPacket>,
+    #[serde(skip)]
+    pub cold_handoff_ids: HashSet<HandoffId>,
     pub inbox: BTreeMap<SessionId, Vec<InboxEntry>>,
     pub artifacts: BTreeMap<ArtifactId, StoredArtifact>,
     pub reviews: BTreeMap<ReviewId, StoredReview>,
@@ -398,6 +410,7 @@ impl State {
             sessions: self.sessions.clone(),
             pipelines: self.pipelines.clone(),
             handoffs: self.handoffs.clone(),
+            cold_handoff_ids: self.cold_handoff_ids.clone(),
             inbox: self.inbox.clone(),
             artifacts: self.artifacts.clone(),
             reviews: self.reviews.clone(),
@@ -512,7 +525,40 @@ impl State {
         changed
     }
 
-    /// Purge legacy Codex memory/suggestion probes and expired non-pipeline `Ended` sessions
+    /// Cascade `SessionState::Ended` to all live non-ended subagents belonging to `parent_id`
+    /// when the parent session exits naturally (hook `SessionEnd`, pane exit, or replacement).
+    pub fn cascade_end_subagents_of(
+        &mut self,
+        parent_id: &SessionId,
+        now_ms: u64,
+    ) -> Vec<SessionRecord> {
+        let child_ids: Vec<SessionId> = self
+            .sessions
+            .values()
+            .filter(|s| {
+                s.is_subagent
+                    && s.parent_session_id.as_ref() == Some(parent_id)
+                    && s.state != SessionState::Ended
+            })
+            .map(|s| s.session_id.clone())
+            .collect();
+        let mut ended_children = Vec::with_capacity(child_ids.len());
+        for cid in child_ids {
+            if let Some(child) = self.sessions.get_mut(&cid) {
+                child.state = SessionState::Ended;
+                child.state_since_ms = now_ms;
+                child.pane = None;
+                ended_children.push(child.clone());
+            }
+        }
+        if let Some(parent) = self.sessions.get_mut(parent_id) {
+            parent.active_subagents = 0;
+        }
+        ended_children
+    }
+
+    /// Purge legacy Codex memory/suggestion probes, expired non-pipeline `Ended` sessions,
+    /// and orphaned subagents whose parent session no longer exists (>24h silent)
     /// along with all associated per-session runtime/metadata maps.
     pub fn prune_stale_sessions(&mut self, now_ms: u64) -> usize {
         let mut purged_ids: Vec<SessionId> = self
@@ -536,6 +582,17 @@ impl State {
                     };
                     let last_activity_ms = s.last_event_ms.max(s.state_since_ms);
                     return now_ms.saturating_sub(last_activity_ms) > retention_ms;
+                }
+                if s.is_subagent && s.stage.is_none() {
+                    let parent_missing = s
+                        .parent_session_id
+                        .as_ref()
+                        .is_none_or(|pid| !self.sessions.contains_key(pid));
+                    if parent_missing {
+                        let last_activity_ms = s.last_event_ms.max(s.state_since_ms);
+                        return now_ms.saturating_sub(last_activity_ms)
+                            > ENDED_SESSION_RETENTION_MS;
+                    }
                 }
                 false
             })
@@ -876,8 +933,105 @@ impl State {
         changed
     }
 
-    /// Prune already-delivered or pre-v0.1.11 already-injected (`poke_pending == false`)
-    /// `InboxKind::Message` ghost entries from persisted snapshots and refresh `unread_inbox`.
+    pub fn insert_feishu_msg(&mut self, mid: String, pid: PipelineId) {
+        const MAX_FEISHU_MSGS: usize = 2048;
+        if !self.feishu_msgs.contains_key(&mid) {
+            self.feishu_msg_order.push_back(mid.clone());
+        }
+        self.feishu_msgs.insert(mid, pid);
+        while self.feishu_msg_order.len() > MAX_FEISHU_MSGS {
+            if let Some(oldest) = self.feishu_msg_order.pop_front() {
+                self.feishu_msgs.remove(&oldest);
+            }
+        }
+    }
+
+    pub fn rebuild_notifier_thread_ext_index(&mut self) {
+        self.notifier_threads_by_ext.clear();
+        for (mk, entry) in &self.notifier_threads {
+            if !entry.root_message_id.is_empty() {
+                self.notifier_threads_by_ext
+                    .insert(entry.root_message_id.clone(), mk.clone());
+            }
+            if let Some(ref ext) = entry.external_thread_id {
+                if !ext.is_empty() {
+                    self.notifier_threads_by_ext.insert(ext.clone(), mk.clone());
+                }
+            }
+        }
+    }
+
+    pub fn upsert_notifier_thread_entry(&mut self, map_key: String, entry: NotifierThreadEntry) {
+        const MAX_NOTIFIER_THREADS: usize = 512;
+        if let Some(prev) = self.notifier_threads.get(&map_key) {
+            self.notifier_threads_by_ext.remove(&prev.root_message_id);
+            if let Some(ref ext) = prev.external_thread_id {
+                self.notifier_threads_by_ext.remove(ext);
+            }
+        }
+        if !self.notifier_threads.contains_key(&map_key) {
+            self.notifier_thread_order.push(map_key.clone());
+        }
+        if !entry.root_message_id.is_empty() {
+            self.notifier_threads_by_ext
+                .insert(entry.root_message_id.clone(), map_key.clone());
+        }
+        if let Some(ref ext) = entry.external_thread_id {
+            if !ext.is_empty() {
+                self.notifier_threads_by_ext
+                    .insert(ext.clone(), map_key.clone());
+            }
+        }
+        self.notifier_threads.insert(map_key, entry);
+        while self.notifier_thread_order.len() > MAX_NOTIFIER_THREADS {
+            let oldest = self.notifier_thread_order.remove(0);
+            self.remove_notifier_thread_ext_only(&oldest);
+            self.notifier_threads.remove(&oldest);
+        }
+    }
+
+    fn remove_notifier_thread_ext_only(&mut self, map_key: &str) {
+        if let Some(prev) = self.notifier_threads.get(map_key) {
+            self.notifier_threads_by_ext.remove(&prev.root_message_id);
+            if let Some(ref ext) = prev.external_thread_id {
+                self.notifier_threads_by_ext.remove(ext);
+            }
+        }
+    }
+
+    pub fn remove_notifier_thread_entry(&mut self, map_key: &str) -> Option<NotifierThreadEntry> {
+        self.notifier_thread_order.retain(|k| k != map_key);
+        let removed = self.notifier_threads.remove(map_key)?;
+        self.notifier_threads_by_ext
+            .remove(&removed.root_message_id);
+        if let Some(ref ext) = removed.external_thread_id {
+            self.notifier_threads_by_ext.remove(ext);
+        }
+        Some(removed)
+    }
+
+    /// Demote `body_md` (> 2 KiB) from `Done` handoffs older than 24h after they are safely
+    /// stored in SQLite; full bodies are hydrated transparently on demand from SQLite.
+    pub fn demote_cold_handoffs(&mut self, now_ms: u64) -> usize {
+        const COLD_AFTER_MS: u64 = 24 * 3_600_000;
+        const COLD_BODY_MIN_BYTES: usize = 2048;
+        let mut demoted = 0usize;
+        for (id, h) in &mut self.handoffs {
+            if h.status == HandoffStatus::Done
+                && now_ms.saturating_sub(h.created_ms) > COLD_AFTER_MS
+                && h.body_md.len() > COLD_BODY_MIN_BYTES
+            {
+                h.body_md.clear();
+                h.body_md.shrink_to_fit();
+                self.cold_handoff_ids.insert(id.clone());
+                demoted += 1;
+            }
+        }
+        demoted
+    }
+
+    /// Prune already-delivered inbox items (`Message` or `Handoff`, since full handoff records
+    /// live in `State::handoffs` / SQLite) and pre-v0.1.11 ghost entries, refreshing `unread_inbox`.
     pub fn cleanup_stale_message_inbox(&mut self) -> bool {
         let mut changed = false;
         let sids: Vec<SessionId> = self.inbox.keys().cloned().collect();
@@ -885,7 +1039,7 @@ impl State {
             if let Some(entries) = self.inbox.get_mut(&sid) {
                 let before = entries.len();
                 entries.retain(|e| {
-                    !(e.item.kind == InboxKind::Message && (e.delivered || !e.poke_pending))
+                    !(e.delivered || (e.item.kind == InboxKind::Message && !e.poke_pending))
                 });
                 if entries.len() != before {
                     changed = true;
@@ -1540,5 +1694,39 @@ mod tests {
         assert!(!st
             .session_checkpoints
             .contains_key(&SessionId::new("disc-old-ended")));
+
+        // 5. Orphaned idle subagent >24h with missing parent is pruned; live-parent subagent stays.
+        let mut orphan_sub = mk_rec("sub-orphan-old", AgentKind::Agy, None, false);
+        orphan_sub.is_subagent = true;
+        orphan_sub.parent_session_id = Some(SessionId::new("missing-parent"));
+        orphan_sub.state = SessionState::Idle;
+        orphan_sub.last_event_ms = now_ms - ENDED_SESSION_RETENTION_MS - 1_000;
+        orphan_sub.state_since_ms = orphan_sub.last_event_ms;
+        st.sessions
+            .insert(orphan_sub.session_id.clone(), orphan_sub);
+
+        let mut active_parent_sub = mk_rec("sub-attached", AgentKind::Agy, None, false);
+        active_parent_sub.is_subagent = true;
+        active_parent_sub.parent_session_id = Some(SessionId::new("live-idle"));
+        active_parent_sub.state = SessionState::Idle;
+        active_parent_sub.last_event_ms = now_ms - ENDED_SESSION_RETENTION_MS - 1_000;
+        active_parent_sub.state_since_ms = active_parent_sub.last_event_ms;
+        st.sessions
+            .insert(active_parent_sub.session_id.clone(), active_parent_sub);
+
+        assert_eq!(st.prune_stale_sessions(now_ms), 1);
+        assert!(!st.sessions.contains_key(&SessionId::new("sub-orphan-old")));
+        assert!(st.sessions.contains_key(&SessionId::new("sub-attached")));
+
+        let cascaded = st.cascade_end_subagents_of(&SessionId::new("live-idle"), now_ms);
+        assert_eq!(cascaded.len(), 1);
+        assert_eq!(cascaded[0].state, SessionState::Ended);
+        assert_eq!(
+            st.sessions
+                .get(&SessionId::new("sub-attached"))
+                .unwrap()
+                .state,
+            SessionState::Ended
+        );
     }
 }

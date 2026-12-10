@@ -107,6 +107,9 @@ pub(crate) struct UsageLedger {
     dirty_keys: HashSet<String>,
     tz_dirty: bool,
     last_flushed_ms: u64,
+    today_cache_ymd: String,
+    today_cache_totals: TokenUsageTotals,
+    today_cache_valid: bool,
 }
 
 impl UsageLedger {
@@ -140,6 +143,9 @@ impl UsageLedger {
             dirty_keys: HashSet::new(),
             tz_dirty,
             last_flushed_ms: 0,
+            today_cache_ymd: String::new(),
+            today_cache_totals: TokenUsageTotals::default(),
+            today_cache_valid: false,
         }
     }
 
@@ -179,6 +185,7 @@ impl UsageLedger {
         }
         self.data.sources.insert(source_key.clone(), entry);
         self.dirty_keys.insert(source_key);
+        self.today_cache_valid = false;
         true
     }
 
@@ -245,6 +252,7 @@ impl UsageLedger {
                 }
                 if changed {
                     self.dirty_keys.insert(upd.source_key);
+                    self.today_cache_valid = false;
                 }
                 changed
             }
@@ -272,14 +280,18 @@ impl UsageLedger {
                     },
                 );
                 self.dirty_keys.insert(upd.source_key);
+                self.today_cache_valid = false;
                 true
             }
         }
     }
 
-    pub fn today_totals(&self, now_ms: u64) -> TokenUsageTotals {
+    pub fn today_totals(&mut self, now_ms: u64) -> TokenUsageTotals {
         let (tz_ms, _) = local_tz_offset_info();
         let today = epoch_ms_to_ymd(now_ms, tz_ms);
+        if self.today_cache_valid && self.today_cache_ymd == today {
+            return self.today_cache_totals.clone();
+        }
         let mut tot = TokenUsageTotals::default();
         for src in self.data.sources.values() {
             if let Some(d) = src.daily.get(&today) {
@@ -290,7 +302,34 @@ impl UsageLedger {
                 ));
             }
         }
+        self.today_cache_ymd = today;
+        self.today_cache_totals = tot.clone();
+        self.today_cache_valid = true;
         tot
+    }
+
+    pub(crate) fn prune_old_empty_sources(&mut self, now_ms: u64) -> usize {
+        const EMPTY_SOURCE_RETENTION_MS: u64 = 30 * 86_400_000;
+        let before = self.data.sources.len();
+        let mut removed_keys = Vec::new();
+        self.data.sources.retain(|k, src| {
+            let empty_and_stale = src.daily.values().all(|d| d.is_zero())
+                && now_ms.saturating_sub(src.last_active_ms) > EMPTY_SOURCE_RETENTION_MS;
+            if empty_and_stale {
+                removed_keys.push(k.clone());
+                false
+            } else {
+                true
+            }
+        });
+        for k in removed_keys {
+            self.dirty_keys.remove(&k);
+        }
+        let removed = before.saturating_sub(self.data.sources.len());
+        if removed > 0 {
+            self.today_cache_valid = false;
+        }
+        removed
     }
 
     pub fn build_summary(
@@ -829,24 +868,51 @@ impl Core {
                 }
             }
         }
-        let mut live_by_path: HashMap<String, LiveSessionMeta> =
-            HashMap::with_capacity(path_rows.len());
-        for (raw_tp, meta) in path_rows {
-            let canon_key = std::fs::canonicalize(&raw_tp)
-                .map(|p| p.to_string_lossy().into_owned())
-                .unwrap_or_else(|_| raw_tp.clone());
-            live_by_path
-                .entry(canon_key)
-                .or_insert_with(|| meta.clone());
-            live_by_path.entry(raw_tp).or_insert(meta);
-        }
-        lock(&self.inner.usage_ledger).build_summary(days, id::now_ms(), &live_meta, &live_by_path)
+        let live_meta = std::sync::Arc::new(live_meta);
+        let live_meta_bg = std::sync::Arc::clone(&live_meta);
+        let core = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut live_by_path: HashMap<String, LiveSessionMeta> =
+                HashMap::with_capacity(path_rows.len());
+            for (raw_tp, meta) in path_rows {
+                let canon_key = core
+                    .inner
+                    .transcript_index
+                    .resolve_canonical(Path::new(&raw_tp))
+                    .to_string_lossy()
+                    .into_owned();
+                live_by_path
+                    .entry(canon_key)
+                    .or_insert_with(|| meta.clone());
+                live_by_path.entry(raw_tp).or_insert(meta);
+            }
+            lock(&core.inner.usage_ledger).build_summary(
+                days,
+                id::now_ms(),
+                &live_meta_bg,
+                &live_by_path,
+            )
+        })
+        .await
+        .unwrap_or_else(|_| {
+            lock(&self.inner.usage_ledger).build_summary(
+                days,
+                id::now_ms(),
+                &live_meta,
+                &HashMap::new(),
+            )
+        })
     }
 
     pub(crate) async fn flush_usage_async(&self) {
         let now_ms = id::now_ms();
-        let Some(delta) = lock(&self.inner.usage_ledger).take_flush_delta(false, now_ms) else {
-            return;
+        let delta = {
+            let mut ledger = lock(&self.inner.usage_ledger);
+            ledger.prune_old_empty_sources(now_ms);
+            match ledger.take_flush_delta(false, now_ms) {
+                Some(d) => d,
+                None => return,
+            }
         };
         let restore_tz = delta.tz_offset.is_some();
         let restore_keys: Vec<String> = delta.sources.iter().map(|(k, _)| k.clone()).collect();

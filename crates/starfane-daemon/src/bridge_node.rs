@@ -53,9 +53,9 @@ use starfane_tmux::{
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::fs::{self, OpenOptions};
-use std::io::{Read, Write};
+use std::io::Write;
 use std::path::{Component, Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -487,91 +487,28 @@ fn run_local_argv_with_timeout(
     timeout: Duration,
 ) -> Result<ExecBytesOutput, TmuxError> {
     let shown = format!("{} {}", bin.display(), args.join(" "));
-    let mut child = Command::new(bin)
-        .args(args)
-        .stdin(if stdin.is_some() {
-            Stdio::piped()
-        } else {
-            Stdio::null()
-        })
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|source| TmuxError::Io {
-            what: format!("spawn bridge command: {shown}"),
+    let mut cmd = Command::new(bin);
+    cmd.args(args);
+    match starfane_tmux::run_command_polled(
+        &mut cmd,
+        stdin,
+        timeout,
+        MAX_BRIDGE_PROCESS_STDOUT_BYTES,
+        MAX_BRIDGE_PROCESS_STDERR_BYTES,
+    ) {
+        Ok(res) => Ok(ExecBytesOutput {
+            stdout: res.stdout,
+            stderr: String::from_utf8_lossy(&res.stderr).into_owned(),
+            exit_code: res.exit_code,
+        }),
+        Err(starfane_tmux::PolledExecError::Timeout) => Err(TmuxError::Timeout {
+            args: shown,
+            secs: timeout.as_secs().max(1),
+        }),
+        Err(starfane_tmux::PolledExecError::Io { what, source }) => Err(TmuxError::Io {
+            what: format!("{what} bridge command: {shown}"),
             source,
-        })?;
-
-    if let Some(input_bytes) = stdin {
-        if let Some(mut child_in) = child.stdin.take() {
-            let payload = input_bytes.to_vec();
-            thread::spawn(move || {
-                let _ = child_in.write_all(&payload);
-                let _ = child_in.flush();
-            });
-        }
-    }
-
-    let mut out_pipe = child.stdout.take().ok_or_else(|| TmuxError::Io {
-        what: "take bridge stdout".into(),
-        source: std::io::Error::other("missing stdout pipe"),
-    })?;
-    let mut err_pipe = child.stderr.take().ok_or_else(|| TmuxError::Io {
-        what: "take bridge stderr".into(),
-        source: std::io::Error::other("missing stderr pipe"),
-    })?;
-
-    let out_handle = thread::spawn(move || {
-        let mut buf = Vec::new();
-        let _ = (&mut out_pipe)
-            .take(MAX_BRIDGE_PROCESS_STDOUT_BYTES as u64)
-            .read_to_end(&mut buf);
-        buf
-    });
-    let err_handle = thread::spawn(move || {
-        let mut buf = Vec::new();
-        let _ = (&mut err_pipe)
-            .take(MAX_BRIDGE_PROCESS_STDERR_BYTES as u64)
-            .read_to_end(&mut buf);
-        buf
-    });
-
-    let deadline = Instant::now() + timeout;
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                let stdout = out_handle.join().unwrap_or_default();
-                let stderr_bytes = err_handle.join().unwrap_or_default();
-                return Ok(ExecBytesOutput {
-                    stdout,
-                    stderr: String::from_utf8_lossy(&stderr_bytes).into_owned(),
-                    exit_code: status.code(),
-                });
-            }
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    let _ = out_handle.join();
-                    let _ = err_handle.join();
-                    return Err(TmuxError::Timeout {
-                        args: shown,
-                        secs: timeout.as_secs().max(1),
-                    });
-                }
-                thread::sleep(Duration::from_millis(8));
-            }
-            Err(source) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                let _ = out_handle.join();
-                let _ = err_handle.join();
-                return Err(TmuxError::Io {
-                    what: format!("wait bridge command: {shown}"),
-                    source,
-                });
-            }
-        }
+        }),
     }
 }
 
@@ -626,7 +563,7 @@ pub struct BridgeNodeProvider {
     agy_bin: String,
     dsh_bin: String,
     mirror: Arc<RemoteTranscriptMirror>,
-    transcript_index: Arc<Mutex<TranscriptIndexCache>>,
+    transcript_index: Arc<TranscriptIndexCache>,
     io_sem: Arc<Semaphore>,
     interactive_sem: Arc<Semaphore>,
     circuit: Arc<Mutex<HostCircuitBreaker>>,
@@ -642,7 +579,7 @@ impl BridgeNodeProvider {
             cfg,
             state_dir,
             Arc::new(RemoteTranscriptMirror::new(state_dir.to_path_buf())),
-            Arc::new(Mutex::new(TranscriptIndexCache::default())),
+            Arc::new(TranscriptIndexCache::default()),
         )
     }
 
@@ -650,7 +587,7 @@ impl BridgeNodeProvider {
         cfg: &NodeConfig,
         state_dir: &Path,
         mirror: Arc<RemoteTranscriptMirror>,
-        transcript_index: Arc<Mutex<TranscriptIndexCache>>,
+        transcript_index: Arc<TranscriptIndexCache>,
     ) -> Self {
         let host_id = HostId::new(cfg.id.trim());
         let bridge_provider = cfg
@@ -1798,22 +1735,30 @@ printf '\n__SF_TR_END__\n'
         };
 
         if !need_mirror.is_empty() && !remote_home.is_empty() {
-            for (pane, agent, remote_path, stat_opt) in need_mirror {
-                if RemoteTranscriptMirror::validate_remote_transcript_path(
-                    &remote_home,
-                    &remote_path,
-                )
-                .is_err()
-                {
-                    continue;
-                }
-                let synced_path =
-                    if let (Some(stat), Some(hd)) = (stat_opt, hot_deltas.get(&remote_path)) {
+            use futures_util::stream::{self, StreamExt};
+            let valid_targets: Vec<_> = need_mirror
+                .into_iter()
+                .filter(|(_, _, remote_path, _)| {
+                    RemoteTranscriptMirror::validate_remote_transcript_path(
+                        &remote_home,
+                        remote_path,
+                    )
+                    .is_ok()
+                })
+                .collect();
+            let hot_deltas_ref = &hot_deltas;
+            let remote_home_ref = remote_home.as_str();
+            let host_id_ref = self.host_id.as_str();
+            let synced_results = stream::iter(valid_targets.into_iter().map(
+                |(pane, agent, remote_path, stat_opt)| async move {
+                    let synced_path = if let (Some(stat), Some(hd)) =
+                        (stat_opt, hot_deltas_ref.get(&remote_path))
+                    {
                         if hd.stat.ino == stat.ino && hd.stat.size == stat.size {
                             self.mirror
                                 .ingest_inline_delta(
-                                    self.host_id.as_str(),
-                                    &remote_home,
+                                    host_id_ref,
+                                    remote_home_ref,
                                     agent,
                                     &remote_path,
                                     hd.stat,
@@ -1829,55 +1774,63 @@ printf '\n__SF_TR_END__\n'
                         None
                     };
 
-                let local_path = match synced_path {
-                    Some(p) => p,
-                    None => match self
-                        .sync_transcript_to_local_cache(&remote_home, agent, &remote_path)
-                        .await
-                    {
-                        Ok(p) => p,
-                        Err(e) => {
-                            log::debug!(
-                                "bridge {} transcript sync skipped for {remote_path}: {e}",
-                                self.host_id
-                            );
-                            continue;
-                        }
-                    },
-                };
-
-                if local_path.is_file() {
-                    let (metrics, model, effort) = {
-                        let mut guard = self
-                            .transcript_index
-                            .lock()
-                            .unwrap_or_else(|p| p.into_inner());
-                        guard.sync_and_telemetry(agent, &local_path, now_hub)
+                    let local_path = match synced_path {
+                        Some(p) => p,
+                        None => match self
+                            .sync_transcript_to_local_cache(remote_home_ref, agent, &remote_path)
+                            .await
+                        {
+                            Ok(p) => p,
+                            Err(e) => {
+                                log::debug!(
+                                    "bridge {} transcript sync skipped for {remote_path}: {e}",
+                                    host_id_ref
+                                );
+                                return None;
+                            }
+                        },
                     };
-                    let qualified_pane = qualify_host_pane(&self.host_id, &pane);
-                    for s in &mut sessions {
-                        if s.pane.as_ref() == Some(&qualified_pane) && !s.is_subagent {
-                            if metrics.is_some() {
-                                s.metrics = metrics.clone();
-                            }
-                            if s.model.is_none() {
-                                s.model = model.clone();
-                            }
-                            if s.effort.is_none() {
-                                s.effort = effort.clone();
-                            }
+                    if !local_path.is_file() {
+                        return None;
+                    }
+                    let ti = Arc::clone(&self.transcript_index);
+                    let (metrics, model, effort) = tokio::task::spawn_blocking(move || {
+                        ti.sync_and_telemetry(agent, &local_path, now_hub)
+                    })
+                    .await
+                    .ok()?;
+                    Some((pane, stat_opt, metrics, model, effort))
+                },
+            ))
+            .buffer_unordered(4)
+            .collect::<Vec<_>>()
+            .await;
+
+            for item in synced_results.into_iter().flatten() {
+                let (pane, stat_opt, metrics, model, effort) = item;
+                let qualified_pane = qualify_host_pane(&self.host_id, &pane);
+                for s in &mut sessions {
+                    if s.pane.as_ref() == Some(&qualified_pane) && !s.is_subagent {
+                        if metrics.is_some() {
+                            s.metrics = metrics.clone();
+                        }
+                        if s.model.is_none() {
+                            s.model = model.clone();
+                        }
+                        if s.effort.is_none() {
+                            s.effort = effort.clone();
                         }
                     }
-                    let mut ds = self.discovery.lock().unwrap_or_else(|p| p.into_inner());
-                    if let Some(res) = ds.resolved_by_pane.get_mut(&pane) {
-                        res.last_stat = stat_opt;
-                        res.metrics = metrics;
-                        if model.is_some() {
-                            res.model = model;
-                        }
-                        if effort.is_some() {
-                            res.effort = effort;
-                        }
+                }
+                let mut ds = self.discovery.lock().unwrap_or_else(|p| p.into_inner());
+                if let Some(res) = ds.resolved_by_pane.get_mut(&pane) {
+                    res.last_stat = stat_opt;
+                    res.metrics = metrics;
+                    if model.is_some() {
+                        res.model = model;
+                    }
+                    if effort.is_some() {
+                        res.effort = effort;
                     }
                 }
             }
@@ -2866,11 +2819,8 @@ printf 'START_IDX:%s\n__SF_CAP_BODY__\n' "$START_IDX"
                 return Ok(r);
             }
 
-            let mut guard = self
+            let mut resp = self
                 .transcript_index
-                .lock()
-                .unwrap_or_else(|p| p.into_inner());
-            let mut resp = guard
                 .get_page_or_sync(info.agent, &local_path, query, info.metrics.clone(), now_ms)
                 .unwrap_or_else(|| TranscriptResponse::none(info.metrics));
             resp.transcript_path = Some(info.remote_path);
@@ -4069,23 +4019,26 @@ printf '\n__SF_RF_B64_END__\n'
                 .unwrap_or_else(|p| p.into_inner())
                 .record_success();
 
-            let snap_opt = crate::core::git_diff::parse_remote_git_diff_output(
-                &out.stdout,
-                stat_only,
-                exclude_secrets,
-            )?;
-            let Some(snap) = snap_opt else {
-                return Ok(crate::core::git_diff::not_git_repo_response(
-                    sid.as_str(),
-                    &host_id,
-                ));
-            };
-            Ok(crate::core::git_diff::assemble_git_diff_response(
-                sid.as_str().to_string(),
-                host_id,
-                snap,
-                stat_only,
-            ))
+            let stdout_owned = out.stdout;
+            let sid_owned = sid.as_str().to_string();
+            let hid_owned = host_id;
+            tokio::task::spawn_blocking(move || {
+                let snap_opt = crate::core::git_diff::parse_remote_git_diff_output(
+                    &stdout_owned,
+                    stat_only,
+                    exclude_secrets,
+                )?;
+                let Some(snap) = snap_opt else {
+                    return Ok(crate::core::git_diff::not_git_repo_response(
+                        &sid_owned, &hid_owned,
+                    ));
+                };
+                Ok(crate::core::git_diff::assemble_git_diff_response(
+                    sid_owned, hid_owned, snap, stat_only,
+                ))
+            })
+            .await
+            .map_err(|e| ApiError::internal(format!("bridge git-diff join: {e}")))?
         })
     }
 }

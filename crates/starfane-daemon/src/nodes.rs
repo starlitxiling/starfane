@@ -60,7 +60,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::sync::Semaphore;
+use tokio::sync::{Notify, Semaphore};
 
 const SSH_SPLIT_MARKER: &str = "__SF_SSH_PS_SPLIT__";
 
@@ -94,6 +94,7 @@ const SSH_WARM_TOP_N: usize = 8;
 const SSH_INLINE_OUTPUT_MAX_BYTES: usize = 32 * 1024;
 const SSH_INLINE_OUTPUT_MAX_TURNS: usize = 32;
 const WATCH_DEBOUNCE_MS: u64 = 75;
+const WATCH_DEBOUNCE_IDLE_MS: u64 = 400;
 const WATCH_DIGEST_ACTIVE_MS: u64 = 1_000;
 const WATCH_DIGEST_IDLE_MS: u64 = 3_000;
 const WATCH_MAX_LINE_KEEP_BYTES: usize = 4 * 1024;
@@ -846,6 +847,13 @@ pub trait NodeProvider: Send + Sync {
         })
     }
 
+    fn session_metrics<'a>(
+        &'a self,
+        _remote_session: &'a SessionId,
+    ) -> BoxFuture<'a, Result<Option<SessionMetrics>, ApiError>> {
+        Box::pin(async { Ok(None) })
+    }
+
     fn focus_pane<'a>(
         &'a self,
         remote_session: &'a SessionId,
@@ -1152,14 +1160,25 @@ pub fn build_remote_providers(
     nodes: &[NodeConfig],
     state_dir: &Path,
 ) -> HashMap<HostId, Arc<dyn NodeProvider>> {
-    let shared_idx = Arc::new(Mutex::new(TranscriptIndexCache::default()));
+    let shared_idx = Arc::new(TranscriptIndexCache::default());
     build_remote_providers_with_transcript_cache(nodes, state_dir, shared_idx)
 }
+
+pub type SseActivityHandle = (Arc<std::sync::atomic::AtomicUsize>, Arc<Notify>);
 
 pub fn build_remote_providers_with_transcript_cache(
     nodes: &[NodeConfig],
     state_dir: &Path,
-    transcript_index: Arc<Mutex<TranscriptIndexCache>>,
+    transcript_index: Arc<TranscriptIndexCache>,
+) -> HashMap<HostId, Arc<dyn NodeProvider>> {
+    build_remote_providers_with_caches(nodes, state_dir, transcript_index, None)
+}
+
+pub fn build_remote_providers_with_caches(
+    nodes: &[NodeConfig],
+    state_dir: &Path,
+    transcript_index: Arc<TranscriptIndexCache>,
+    sse_activity: Option<SseActivityHandle>,
 ) -> HashMap<HostId, Arc<dyn NodeProvider>> {
     let shared_mirror = Arc::new(RemoteTranscriptMirror::new(state_dir.to_path_buf()));
     let mut map: HashMap<HostId, Arc<dyn NodeProvider>> = HashMap::new();
@@ -1172,12 +1191,15 @@ pub fn build_remote_providers_with_transcript_cache(
             continue;
         }
         let provider: Arc<dyn NodeProvider> = match cfg.kind {
-            NodeKindConfig::Ssh => Arc::new(SshMuxNodeProvider::with_shared_caches(
-                cfg,
-                state_dir,
-                shared_mirror.clone(),
-                transcript_index.clone(),
-            )),
+            NodeKindConfig::Ssh => Arc::new(
+                SshMuxNodeProvider::with_shared_caches(
+                    cfg,
+                    state_dir,
+                    shared_mirror.clone(),
+                    transcript_index.clone(),
+                )
+                .with_sse_activity(sse_activity.clone()),
+            ),
             NodeKindConfig::Peer => {
                 Arc::new(PeerDaemonNodeProvider::with_state_dir(cfg, state_dir))
             }
@@ -3838,7 +3860,7 @@ pub struct SshMuxNodeProvider {
     agy_bin: String,
     dsh_bin: String,
     mirror: Arc<RemoteTranscriptMirror>,
-    transcript_index: Arc<Mutex<TranscriptIndexCache>>,
+    transcript_index: Arc<TranscriptIndexCache>,
     /// Bounds background SSH channels and >64 KiB one-shot `stage_input_files` uploads.
     io_sem: Arc<Semaphore>,
     /// Dedicated interactive SSH lane guard (`dispatch_interactive`, `spawn_session`, `focus_pane`, `close_pane`, `probe_now`).
@@ -3849,6 +3871,7 @@ pub struct SshMuxNodeProvider {
     last_sync_ms: AtomicU64,
     last_ping_ms: AtomicU64,
     warm_in_flight: Arc<AtomicBool>,
+    sse_activity: Option<SseActivityHandle>,
 }
 
 fn is_retryable_conduit_err(err: &TmuxError) -> bool {
@@ -3900,7 +3923,7 @@ impl SshMuxNodeProvider {
             cfg,
             &state_dir,
             Arc::new(RemoteTranscriptMirror::new(state_dir.clone())),
-            Arc::new(Mutex::new(TranscriptIndexCache::default())),
+            Arc::new(TranscriptIndexCache::default()),
         )
     }
 
@@ -3908,7 +3931,7 @@ impl SshMuxNodeProvider {
         cfg: &NodeConfig,
         state_dir: &Path,
         mirror: Arc<RemoteTranscriptMirror>,
-        transcript_index: Arc<Mutex<TranscriptIndexCache>>,
+        transcript_index: Arc<TranscriptIndexCache>,
     ) -> Self {
         let host_id = HostId::new(cfg.id.trim());
         let display = cfg
@@ -3982,7 +4005,13 @@ impl SshMuxNodeProvider {
             last_sync_ms: AtomicU64::new(RTT_UNSET),
             last_ping_ms: AtomicU64::new(0),
             warm_in_flight: Arc::new(AtomicBool::new(false)),
+            sse_activity: None,
         }
+    }
+
+    pub(crate) fn with_sse_activity(mut self, sse_activity: Option<SseActivityHandle>) -> Self {
+        self.sse_activity = sse_activity;
+        self
     }
 
     pub fn conduit_pool(&self) -> &Arc<SshConduitPool> {
@@ -4965,7 +4994,7 @@ python3 - "$_bin" {payload_q} <<'__SFCODEX_PY_EOF__'
         let out = self
             .conduit_pool
             .exec_bytes(
-                ConduitLane::Interactive,
+                ConduitLane::Background,
                 &script,
                 None,
                 Duration::from_secs(20),
@@ -5720,13 +5749,9 @@ printf 'POST_META:%s\n__SF_POST__\n%s\n__SF_POST_END__\n' "$POST_META" "$POST"
                             &hd.bytes,
                         ) {
                             Ok(sync_res) => {
-                                let (metrics, model, effort) = {
-                                    let mut guard = self
-                                        .transcript_index
-                                        .lock()
-                                        .unwrap_or_else(|p| p.into_inner());
-                                    guard.sync_and_telemetry(agent, &sync_res.local_path, now_hub)
-                                };
+                                let (metrics, model, effort) = self
+                                    .transcript_index
+                                    .sync_and_telemetry(agent, &sync_res.local_path, now_hub);
                                 inline_synced.push((
                                     pane,
                                     agent,
@@ -6085,81 +6110,51 @@ fi
         metrics: Option<SessionMetrics>,
         now_ms: u64,
     ) -> Option<DaemonEvent> {
-        let mut cache = self
-            .transcript_index
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
-        let wm = cache.watermark_for_path(agent, local_path)?;
-        let prev_opt = ds.last_emitted_watermarks.insert(qualified_sid.clone(), wm);
-        if !allow_emit {
-            return None;
-        }
-        let prev = prev_opt.unwrap_or_default();
-
-        let (start_from, count) = if wm.total_messages > prev.total_messages {
-            let prev_last_mutated = prev.total_messages > 0
-                && (prev.has_pending_tools
-                    || cache.turn_hash_at_for_path(agent, local_path, prev.total_messages - 1)
-                        != Some(prev.last_turn_hash));
-            let sf = if prev_last_mutated {
-                prev.total_messages - 1
-            } else {
-                prev.total_messages
-            };
-            (sf, wm.total_messages - sf)
-        } else if wm.total_messages == prev.total_messages
-            && wm.total_messages > 0
-            && (wm.last_turn_hash != prev.last_turn_hash
-                || wm.has_pending_tools != prev.has_pending_tools)
-        {
-            (wm.total_messages - 1, 1)
-        } else if wm.total_messages < prev.total_messages {
+        let prev_opt = ds.last_emitted_watermarks.get(qualified_sid).copied();
+        let snap = self.transcript_index.sync_output_delta_snapshot(
+            agent,
+            local_path,
+            prev_opt,
+            allow_emit,
+            true,
+            SSH_INLINE_OUTPUT_MAX_TURNS,
+            now_ms,
+        )?;
+        ds.last_emitted_watermarks
+            .insert(qualified_sid.clone(), snap.watermark);
+        let d = snap.delta?;
+        if d.dirty || d.appended_messages.is_empty() {
             return Some(DaemonEvent::Output {
                 seq: 0,
                 session_id: qualified_sid.clone(),
-                start_seq: None,
-                total_messages: Some(wm.total_messages),
+                start_seq: d.start_seq,
+                total_messages: d.total_messages,
                 appended_messages: Vec::new(),
                 live_tail,
                 metrics,
                 dirty: true,
             });
-        } else {
-            return None;
-        };
-
-        if count <= SSH_INLINE_OUTPUT_MAX_TURNS {
-            if let Some(resp) = cache.get_page_or_sync(
-                agent,
-                local_path,
-                TranscriptQuery::tail(count),
-                metrics.clone(),
-                now_ms,
-            ) {
-                if resp.start_seq == start_from {
-                    if let Some(values) = Self::serialize_inline_output_messages(
-                        &resp.messages,
-                        SSH_INLINE_OUTPUT_MAX_BYTES,
-                    ) {
-                        return Some(DaemonEvent::Output {
-                            seq: 0,
-                            session_id: qualified_sid.clone(),
-                            start_seq: Some(resp.start_seq),
-                            total_messages: Some(wm.total_messages),
-                            appended_messages: values,
-                            live_tail,
-                            metrics,
-                            dirty: false,
-                        });
-                    }
-                }
-            }
+        }
+        if let Some(values) = Self::serialize_inline_output_messages(
+            &d.appended_messages,
+            SSH_INLINE_OUTPUT_MAX_BYTES,
+        ) {
+            return Some(DaemonEvent::Output {
+                seq: 0,
+                session_id: qualified_sid.clone(),
+                start_seq: d.start_seq,
+                total_messages: d.total_messages,
+                appended_messages: values,
+                live_tail,
+                metrics,
+                dirty: false,
+            });
         }
         Some(DaemonEvent::Output {
             seq: 0,
             session_id: qualified_sid.clone(),
-            start_seq: Some(start_from),
-            total_messages: Some(wm.total_messages),
+            start_seq: d.start_seq,
+            total_messages: d.total_messages,
             appended_messages: Vec::new(),
             live_tail,
             metrics,
@@ -6254,8 +6249,7 @@ fi
                     )
                     .await
                 {
-                    let mut guard = tr_cache.lock().unwrap_or_else(|p| p.into_inner());
-                    let _ = guard.get_page_or_sync(
+                    let _ = tr_cache.get_page_or_sync(
                         agent,
                         &sync_res.local_path,
                         TranscriptQuery::tail(60),
@@ -6464,8 +6458,10 @@ fi
             .unwrap_or_else(|p| p.into_inner())
             .record_success();
 
-        // Ingest inline hot deltas or fall back to conduit delta pull for >64 KiB updates.
-        let mut mirror_updates: Vec<DirtyMirrorUpdate> = Vec::new();
+        // Offload inline delta mirror writes & JSONL indexing onto blocking pool so async runtime
+        // never stalls on sync file I/O.
+        let mut inline_jobs = Vec::new();
+        let mut fallback_targets = Vec::new();
         for target in &targets {
             let pane = &target.pane;
             let agent = target.agent;
@@ -6492,36 +6488,63 @@ fi
             }
             if let Some(hd) = parsed.hot_deltas.get(remote_path) {
                 if hd.stat.ino == stat.ino && hd.stat.size == stat.size {
-                    if let Ok(sync_res) = self.mirror.ingest_inline_delta(
-                        self.host_id.as_str(),
-                        &remote_home,
+                    inline_jobs.push((
+                        pane.clone(),
                         agent,
-                        remote_path,
+                        remote_path.clone(),
+                        stat,
                         hd.stat,
                         hd.base_offset,
-                        &hd.bytes,
+                        hd.bytes.clone(),
+                    ));
+                    continue;
+                }
+            }
+            fallback_targets.push((pane.clone(), agent, remote_path.clone(), stat));
+        }
+        let mut mirror_updates: Vec<DirtyMirrorUpdate> = Vec::new();
+        if !inline_jobs.is_empty() {
+            let mirror = self.mirror.clone();
+            let tr_index = self.transcript_index.clone();
+            let host_id = self.host_id.clone();
+            let rhome = remote_home.clone();
+            let (done_updates, failed_jobs) = tokio::task::spawn_blocking(move || {
+                let mut ok_updates = Vec::new();
+                let mut err_fallbacks = Vec::new();
+                for (pane, agent, remote_path, stat, hd_stat, base_offset, bytes) in inline_jobs {
+                    if let Ok(sync_res) = mirror.ingest_inline_delta(
+                        host_id.as_str(),
+                        &rhome,
+                        agent,
+                        &remote_path,
+                        hd_stat,
+                        base_offset,
+                        &bytes,
                     ) {
-                        let (metrics, model, effort) = {
-                            let mut guard = self
-                                .transcript_index
-                                .lock()
-                                .unwrap_or_else(|p| p.into_inner());
-                            guard.sync_and_telemetry(agent, &sync_res.local_path, now_hub)
-                        };
-                        mirror_updates.push(DirtyMirrorUpdate {
-                            pane: pane.clone(),
+                        let (metrics, model, effort) =
+                            tr_index.sync_and_telemetry(agent, &sync_res.local_path, now_hub);
+                        ok_updates.push(DirtyMirrorUpdate {
+                            pane,
                             agent,
-                            remote_path: remote_path.clone(),
+                            remote_path,
                             stat,
                             local_path: sync_res.local_path,
                             metrics,
                             model,
                             effort,
                         });
-                        continue;
+                    } else {
+                        err_fallbacks.push((pane, agent, remote_path, stat));
                     }
                 }
-            }
+                (ok_updates, err_fallbacks)
+            })
+            .await
+            .unwrap_or_default();
+            mirror_updates.extend(done_updates);
+            fallback_targets.extend(failed_jobs);
+        }
+        for (pane, agent, remote_path, stat) in fallback_targets {
             if let Ok((metrics, model, effort, sync_res)) = self
                 .mirror
                 .sync_telemetry_conduit(
@@ -6531,16 +6554,16 @@ fi
                     self.host_id.as_str(),
                     &remote_home,
                     agent,
-                    remote_path,
+                    &remote_path,
                     Some(stat),
                     now_hub,
                 )
                 .await
             {
                 mirror_updates.push(DirtyMirrorUpdate {
-                    pane: pane.clone(),
+                    pane,
                     agent,
-                    remote_path: remote_path.clone(),
+                    remote_path,
                     stat,
                     local_path: sync_res.local_path,
                     metrics,
@@ -6792,6 +6815,29 @@ fi
             .iter()
             .filter(|s| !s.is_subagent && s.state != SessionState::Ended)
             .count();
+        let dirty_panes_set: HashSet<PaneId> = targets.iter().map(|t| t.pane.clone()).collect();
+        let mut dirty_sids: HashSet<SessionId> = sessions
+            .iter()
+            .filter(|s| s.pane.as_ref().is_some_and(|p| dirty_panes_set.contains(p)))
+            .map(|s| s.session_id.clone())
+            .collect();
+        for ev in &events {
+            dirty_sids.insert(ev.session_id.clone());
+        }
+        for delta in &output_deltas {
+            if let DaemonEvent::Output { session_id, .. } = delta {
+                dirty_sids.insert(session_id.clone());
+            }
+        }
+        let partial_sessions: Vec<SessionRecord> = sessions
+            .into_iter()
+            .filter(|s| {
+                dirty_sids.contains(&s.session_id)
+                    || s.parent_session_id
+                        .as_ref()
+                        .is_some_and(|pid| dirty_sids.contains(pid))
+            })
+            .collect();
         Ok(NodeSnapshot {
             host: HostRecord {
                 id: self.host_id.clone(),
@@ -6810,7 +6856,7 @@ fi
                 auto_suspend_idle_mins: self.auto_suspend_idle_mins,
                 available_agents: avail_agents_dirty,
             },
-            sessions,
+            sessions: partial_sessions,
             live_pane_ids,
             events,
             output_deltas,
@@ -7136,6 +7182,24 @@ struct SshTmuxControlWatcher {
     include_shell_panes: bool,
     circuit: Arc<Mutex<HostCircuitBreaker>>,
     discovery: Arc<Mutex<SshDiscoveryState>>,
+    sse_activity: Option<SseActivityHandle>,
+}
+
+impl SshTmuxControlWatcher {
+    fn sse_active(&self) -> bool {
+        match self.sse_activity {
+            None => true,
+            Some((ref cnt, _)) => cnt.load(Ordering::Acquire) > 0,
+        }
+    }
+
+    fn debounce_ms(&self) -> u64 {
+        if self.sse_active() {
+            WATCH_DEBOUNCE_MS
+        } else {
+            WATCH_DEBOUNCE_IDLE_MS
+        }
+    }
 }
 
 async fn shutdown_control_watch_child(
@@ -7285,17 +7349,45 @@ impl SshTmuxControlWatcher {
 
         let digest_cmd = "list-panes -a -F '#{pane_id}|#{history_size}|#{cursor_x}|#{cursor_y}|#{pane_in_mode}|#{pane_dead}|#{pane_current_command}'\n";
 
+        let sse_wake_notify = self.sse_activity.as_ref().map(|(_, n)| n);
+
         loop {
+            if self.sse_active() {
+                if let Some(dl) = debounce_deadline {
+                    let cap =
+                        tokio::time::Instant::now() + Duration::from_millis(WATCH_DEBOUNCE_MS);
+                    if dl > cap {
+                        debounce_deadline = Some(cap);
+                    }
+                }
+            }
             let debounce_fut = async {
                 match debounce_deadline {
                     Some(dl) => tokio::time::sleep_until(dl).await,
                     None => std::future::pending::<()>().await,
                 }
             };
+            let wake_fut = async {
+                match sse_wake_notify {
+                    Some(n) if debounce_deadline.is_some() && !self.sse_active() => {
+                        n.notified().await
+                    }
+                    _ => std::future::pending::<()>().await,
+                }
+            };
             tokio::select! {
                 _ = tx.closed() => {
                     shutdown_control_watch_child(child, Some(stdin)).await;
                     return handshake_done;
+                }
+                _ = wake_fut => {
+                    if let Some(dl) = debounce_deadline {
+                        let cap = tokio::time::Instant::now()
+                            + Duration::from_millis(WATCH_DEBOUNCE_MS);
+                        if dl > cap {
+                            debounce_deadline = Some(cap);
+                        }
+                    }
                 }
                 _ = debounce_fut => {
                     debounce_deadline = None;
@@ -7374,7 +7466,7 @@ impl SshTmuxControlWatcher {
                                         pending_full_sync = true;
                                         debounce_deadline.get_or_insert_with(|| {
                                             tokio::time::Instant::now()
-                                                + Duration::from_millis(WATCH_DEBOUNCE_MS)
+                                                + Duration::from_millis(self.debounce_ms())
                                         });
                                     } else {
                                         let mut any = false;
@@ -7387,7 +7479,7 @@ impl SshTmuxControlWatcher {
                                         if any {
                                             debounce_deadline.get_or_insert_with(|| {
                                                 tokio::time::Instant::now()
-                                                    + Duration::from_millis(WATCH_DEBOUNCE_MS)
+                                                    + Duration::from_millis(self.debounce_ms())
                                             });
                                         }
                                     }
@@ -7419,7 +7511,7 @@ impl SshTmuxControlWatcher {
                                     pending_dirty.insert(pane);
                                     debounce_deadline.get_or_insert_with(|| {
                                         tokio::time::Instant::now()
-                                            + Duration::from_millis(WATCH_DEBOUNCE_MS)
+                                            + Duration::from_millis(self.debounce_ms())
                                     });
                                 }
                             }
@@ -7430,7 +7522,7 @@ impl SshTmuxControlWatcher {
                                 }
                                 debounce_deadline.get_or_insert_with(|| {
                                     tokio::time::Instant::now()
-                                        + Duration::from_millis(WATCH_DEBOUNCE_MS)
+                                        + Duration::from_millis(self.debounce_ms())
                                 });
                             }
                             TmuxControlEvent::Continue(_) => {}
@@ -7440,14 +7532,14 @@ impl SshTmuxControlWatcher {
                                         pending_dirty.insert(p);
                                         debounce_deadline.get_or_insert_with(|| {
                                             tokio::time::Instant::now()
-                                                + Duration::from_millis(WATCH_DEBOUNCE_MS)
+                                                + Duration::from_millis(self.debounce_ms())
                                         });
                                     }
                                 } else {
                                     pending_full_sync = true;
                                     debounce_deadline.get_or_insert_with(|| {
                                         tokio::time::Instant::now()
-                                            + Duration::from_millis(WATCH_DEBOUNCE_MS)
+                                            + Duration::from_millis(self.debounce_ms())
                                     });
                                 }
                             }
@@ -8218,6 +8310,7 @@ impl NodeProvider for SshMuxNodeProvider {
             include_shell_panes: self.include_shell_panes,
             circuit: self.circuit.clone(),
             discovery: self.discovery.clone(),
+            sse_activity: self.sse_activity.clone(),
         };
         Some(tokio::spawn(async move {
             watcher.run(tx).await;
@@ -9036,7 +9129,7 @@ printf 'OK:%s:%s\n' "{cols}" "{out_h}"
             );
             let out = self
                 .exec_conduit_idempotent(
-                    ConduitLane::Interactive,
+                    ConduitLane::ControlFast,
                     &script,
                     None,
                     self.transport.timeout(),
@@ -9382,7 +9475,7 @@ printf 'OK:%s:%s\n' "{cols}" "{out_h}"
             let out = self
                 .conduit_pool
                 .exec_bytes(
-                    ConduitLane::Interactive,
+                    ConduitLane::ControlFast,
                     &script,
                     Some(clean_text.as_bytes()),
                     timeout,
@@ -9546,7 +9639,7 @@ printf 'OK:%s:%s\n' "{cols}" "{out_h}"
                                 let r_out = self
                                     .conduit_pool
                                     .exec_bytes(
-                                        ConduitLane::Interactive,
+                                        ConduitLane::ControlFast,
                                         &r_script,
                                         None,
                                         self.transport.timeout(),
@@ -9727,7 +9820,7 @@ printf '%s\n' "$META"
             );
             let out = self
                 .exec_conduit_idempotent(
-                    ConduitLane::Interactive,
+                    ConduitLane::ControlFast,
                     &script,
                     None,
                     self.transport.timeout(),
@@ -9826,7 +9919,7 @@ printf '%s\n' "$META"
             let out = self
                 .conduit_pool
                 .exec_bytes(
-                    ConduitLane::Interactive,
+                    ConduitLane::ControlFast,
                     &script,
                     None,
                     self.transport.timeout(),
@@ -10045,7 +10138,7 @@ printf '%s\n' "$META"
             let out = self
                 .conduit_pool
                 .exec_bytes(
-                    ConduitLane::Interactive,
+                    ConduitLane::ControlFast,
                     &script,
                     None,
                     self.transport.timeout(),
@@ -10309,7 +10402,7 @@ printf 'STATUS:OK\n'
             let out = self
                 .conduit_pool
                 .exec_bytes(
-                    ConduitLane::Interactive,
+                    ConduitLane::ControlFast,
                     &script,
                     text_owned.as_deref().map(str::as_bytes),
                     self.transport.timeout(),
@@ -11546,12 +11639,14 @@ printf 'STATUS:OK\n'
                 py_q = py_q,
             );
 
-            let transport = self.transport.clone();
-            let raw_res = tokio::task::spawn_blocking(move || {
-                transport.run_shell_bytes(&script, Some(&stdin_bytes), Duration::from_secs(20))
-            })
-            .await
-            .map_err(|e| ApiError::internal(format!("ssh file read join: {e}")))?;
+            let raw_res = self
+                .exec_conduit_idempotent(
+                    ConduitLane::Interactive,
+                    &script,
+                    Some(&stdin_bytes),
+                    Duration::from_secs(20),
+                )
+                .await;
 
             let out = match raw_res {
                 Ok(o) => o,
@@ -11877,23 +11972,26 @@ printf 'STATUS:OK\n'
                 .unwrap_or_else(|p| p.into_inner())
                 .record_success();
 
-            let snap_opt = crate::core::git_diff::parse_remote_git_diff_output(
-                &out.stdout,
-                stat_only,
-                exclude_secrets,
-            )?;
-            let Some(snap) = snap_opt else {
-                return Ok(crate::core::git_diff::not_git_repo_response(
-                    sid.as_str(),
-                    &host_id,
-                ));
-            };
-            Ok(crate::core::git_diff::assemble_git_diff_response(
-                sid.as_str().to_string(),
-                host_id,
-                snap,
-                stat_only,
-            ))
+            let stdout_owned = out.stdout;
+            let sid_owned = sid.as_str().to_string();
+            let hid_owned = host_id;
+            tokio::task::spawn_blocking(move || {
+                let snap_opt = crate::core::git_diff::parse_remote_git_diff_output(
+                    &stdout_owned,
+                    stat_only,
+                    exclude_secrets,
+                )?;
+                let Some(snap) = snap_opt else {
+                    return Ok(crate::core::git_diff::not_git_repo_response(
+                        &sid_owned, &hid_owned,
+                    ));
+                };
+                Ok(crate::core::git_diff::assemble_git_diff_response(
+                    sid_owned, hid_owned, snap, stat_only,
+                ))
+            })
+            .await
+            .map_err(|e| ApiError::internal(format!("remote git-diff join: {e}")))?
         })
     }
 }
@@ -13934,6 +14032,27 @@ impl NodeProvider for PeerDaemonNodeProvider {
         })
     }
 
+    fn session_metrics<'a>(
+        &'a self,
+        remote_session: &'a SessionId,
+    ) -> BoxFuture<'a, Result<Option<SessionMetrics>, ApiError>> {
+        let encoded_sid = pct_encode(remote_session.as_str());
+        let path = format!("/api/sessions/{encoded_sid}/metrics");
+        Box::pin(async move {
+            {
+                let cb = self.circuit.lock().unwrap_or_else(|p| p.into_inner());
+                cb.fast_fail_if_offline(&self.host_id, id::now_ms())?;
+            }
+            let (_, env) = self
+                .request_json("GET", &path, None)
+                .await
+                .map_err(|e| e.into_api_error("peer session metrics failed"))?;
+            let data = env.get("data").cloned().unwrap_or(env);
+            serde_json::from_value(data)
+                .map_err(|e| ApiError::internal(format!("decode peer session metrics: {e}")))
+        })
+    }
+
     fn focus_pane<'a>(
         &'a self,
         remote_session: &'a SessionId,
@@ -15915,7 +16034,7 @@ exec /bin/sh -c "$1"
             &cfg,
             &state_dir,
             Arc::new(RemoteTranscriptMirror::new(state_dir.clone())),
-            Arc::new(Mutex::new(TranscriptIndexCache::default())),
+            Arc::new(TranscriptIndexCache::default()),
         );
 
         // 1. Stage a local file via ControlMaster stdin -> 0600 atomic write + dedup cache hit.
@@ -16622,7 +16741,7 @@ EOF
     fn ssh_build_transcript_output_delta_handles_watermark_mutations_shrink_and_caps() {
         let dir = std::env::temp_dir().join(format!("starfane-ssh-wm-{}", id::new_id("T")));
         std::fs::create_dir_all(&dir).unwrap();
-        let tr_cache = Arc::new(Mutex::new(TranscriptIndexCache::default()));
+        let tr_cache = Arc::new(TranscriptIndexCache::default());
         let provider = SshMuxNodeProvider::with_shared_caches(
             &NodeConfig {
                 id: "ssh-wm".into(),
@@ -16951,7 +17070,7 @@ EOF
     fn ssh_spawn_preflight_create_dir_script_and_errors() {
         let dir = std::env::temp_dir().join(format!("starfane-ssh-mkdir-{}", id::new_id("T")));
         std::fs::create_dir_all(&dir).unwrap();
-        let tr_cache = Arc::new(Mutex::new(TranscriptIndexCache::default()));
+        let tr_cache = Arc::new(TranscriptIndexCache::default());
         let provider = SshMuxNodeProvider::with_shared_caches(
             &NodeConfig {
                 id: "ssh-mk".into(),
@@ -17444,7 +17563,7 @@ exit 1
             &cfg,
             &dir,
             Arc::new(RemoteTranscriptMirror::new(dir.clone())),
-            Arc::new(Mutex::new(TranscriptIndexCache::default())),
+            Arc::new(TranscriptIndexCache::default()),
         )
         .with_zellij_transport(mock.clone());
 
@@ -17746,7 +17865,7 @@ exit 1
             &cfg,
             &dir,
             Arc::new(RemoteTranscriptMirror::new(dir.clone())),
-            Arc::new(Mutex::new(TranscriptIndexCache::default())),
+            Arc::new(TranscriptIndexCache::default()),
         )
         .with_tmux_transport(tm_mock.clone())
         .with_zellij_transport(zj_mock);

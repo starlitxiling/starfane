@@ -13,6 +13,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::io::ErrorKind;
 use std::process::Stdio;
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::process::Command;
 
@@ -215,10 +216,13 @@ impl MutagenRawSession {
     }
 }
 
+type VersionCacheEntry = (std::time::Instant, Option<String>);
+
 /// Async CLI client wrapping the local `mutagen` executable.
 #[derive(Debug, Clone)]
 pub struct MutagenClient {
     cfg: SyncConfig,
+    version_cache: Arc<std::sync::Mutex<Option<VersionCacheEntry>>>,
 }
 
 #[derive(Debug)]
@@ -245,7 +249,10 @@ impl MutagenExecError {
 impl MutagenClient {
     /// Construct a new [`MutagenClient`] using the given [`SyncConfig`].
     pub fn new(cfg: SyncConfig) -> Self {
-        Self { cfg }
+        Self {
+            cfg,
+            version_cache: Arc::new(std::sync::Mutex::new(None)),
+        }
     }
 
     /// Borrow the underlying [`SyncConfig`].
@@ -257,17 +264,34 @@ impl MutagenClient {
     ///
     /// Degrades quietly to `None` when `mutagen` is missing, non-executable, fails, or times out.
     pub async fn probe_version(&self) -> Option<String> {
-        let args = vec!["version".to_string()];
-        let out = self.run_mutagen(&args).await.ok()?;
-        if !out.status.success() {
-            return None;
+        {
+            let guard = self.version_cache.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some((ts, ref cached)) = *guard {
+                let ttl = if cached.is_some() {
+                    Duration::from_secs(60)
+                } else {
+                    Duration::from_secs(15)
+                };
+                if ts.elapsed() < ttl {
+                    return cached.clone();
+                }
+            }
         }
-        let stdout = String::from_utf8_lossy(&out.stdout);
-        stdout
-            .lines()
-            .map(str::trim)
-            .find(|line| !line.is_empty())
-            .map(ToString::to_string)
+        let args = vec!["version".to_string()];
+        let ver = match self.run_mutagen(&args).await {
+            Ok(out) if out.status.success() => {
+                let stdout = String::from_utf8_lossy(&out.stdout);
+                stdout
+                    .lines()
+                    .map(str::trim)
+                    .find(|line| !line.is_empty())
+                    .map(ToString::to_string)
+            }
+            _ => None,
+        };
+        *self.version_cache.lock().unwrap_or_else(|p| p.into_inner()) =
+            Some((std::time::Instant::now(), ver.clone()));
+        ver
     }
 
     /// Build a complete [`SyncOverview`] with graceful degradation if `mutagen` is unavailable.

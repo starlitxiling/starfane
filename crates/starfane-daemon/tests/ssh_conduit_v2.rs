@@ -538,7 +538,7 @@ if [ "$1" = "/bin/sh -s" ]; then
     _op=${{_line%% *}}
     if [ "$_op" = "PING" ]; then
       printf 'PING\n' >> "$LOG"
-    elif [ "$_op" = "EXEC" ]; then
+    elif [ "$_op" = "EXEC" ] || [ "$_op" = "EXECN" ]; then
       printf 'EXEC\n' >> "$LOG"
       _d=$(head -n 1 "$DELAY_FILE" 2>/dev/null | tr -d '\r\n')
       if [ -n "$_d" ] && [ "$_d" != "0" ]; then
@@ -699,8 +699,8 @@ exec /bin/sh -c "$1"
     let pings = log_text.lines().filter(|l| *l == "PING").count();
     let execs = log_text.lines().filter(|l| *l == "EXEC").count();
     assert!(
-        spawns <= 2,
-        "dual-lane persistent conduit must spawn at most 2 ssh children (got {spawns}; pings={pings}, execs={execs})"
+        spawns <= 3,
+        "3-tier persistent conduit must spawn at most 3 primary ssh children (got {spawns}; pings={pings}, execs={execs})"
     );
     assert!(
         pings + execs >= 8,
@@ -891,8 +891,12 @@ if [ "$1" = "/bin/sh -s" ]; then
       continue
     fi
     _op=${{_line%% *}}
-    if [ "$_op" = "PING" ] || [ "$_op" = "EXEC" ]; then
-      printf '%s\n' "$_op" >> "$LOG"
+    if [ "$_op" = "PING" ] || [ "$_op" = "EXEC" ] || [ "$_op" = "EXECN" ]; then
+      if [ "$_op" = "EXECN" ]; then
+        printf 'EXEC\n' >> "$LOG"
+      else
+        printf '%s\n' "$_op" >> "$LOG"
+      fi
     fi
     printf '%s\n' "$_line" >&8 || break
   done
@@ -1212,6 +1216,26 @@ if [ "$1" = "/bin/sh -s" ]; then
         *__SF_SEC_PANES__*) printf 'FULL_V3\n' >> "$KIND_LOG" ;;
         *) printf 'OTHER_EXEC\n' >> "$KIND_LOG" ;;
       esac
+    elif [ "$_op" = "EXECN" ]; then
+      _rest=${{_line#* }}
+      _rest=${{_rest#* }}
+      _cnt=${{_rest%% *}}
+      printf '%s\n' "$_line" >&8 || break
+      _dec=""
+      _i=0
+      while [ "$_i" -lt "$_cnt" ]; do
+        IFS= read -r _body_ln || break 2
+        _dec="$_dec$_body_ln
+"
+        printf '%s\n' "$_body_ln" >&8 || break 2
+        _i=$((_i + 1))
+      done
+      case "$_dec" in
+        *__SF_DIRTY_META__*) printf 'DIRTY_SYNC\n' >> "$KIND_LOG" ;;
+        *__SF_SEC_PANES__*) printf 'FULL_V3\n' >> "$KIND_LOG" ;;
+        *) printf 'OTHER_EXEC\n' >> "$KIND_LOG" ;;
+      esac
+      continue
     fi
     printf '%s\n' "$_line" >&8 || break
   done

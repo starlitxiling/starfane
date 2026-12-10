@@ -121,16 +121,33 @@ impl Core {
         session: Option<&SessionId>,
         pipeline: Option<&PipelineId>,
     ) -> Vec<HandoffPacket> {
-        lock(&self.inner.state)
-            .handoffs
-            .values()
-            .filter(|h| {
-                session
-                    .is_none_or(|s| &h.from.session_id == s || h.to.session_id.as_ref() == Some(s))
-            })
-            .filter(|h| pipeline.is_none_or(|p| h.pipeline_id.as_ref() == Some(p)))
-            .cloned()
-            .collect()
+        let (mut list, cold_ids) = {
+            let st = lock(&self.inner.state);
+            let list: Vec<HandoffPacket> = st
+                .handoffs
+                .values()
+                .filter(|h| {
+                    session.is_none_or(|s| {
+                        &h.from.session_id == s || h.to.session_id.as_ref() == Some(s)
+                    })
+                })
+                .filter(|h| pipeline.is_none_or(|p| h.pipeline_id.as_ref() == Some(p)))
+                .cloned()
+                .collect();
+            (list, st.cold_handoff_ids.clone())
+        };
+        if !cold_ids.is_empty() {
+            if let Ok(db) = self.inner.store.db() {
+                for h in &mut list {
+                    if cold_ids.contains(&h.id) && h.body_md.is_empty() {
+                        if let Ok(Some(full)) = db.load_handoff_packet(&h.id) {
+                            *h = full;
+                        }
+                    }
+                }
+            }
+        }
+        list
     }
 
     pub(crate) async fn resolve_identity_with_pid_tree(
@@ -343,7 +360,7 @@ impl Core {
                     })
                     .collect();
                 if mark {
-                    entries.retain(|e| !(e.delivered && e.item.kind == InboxKind::Message));
+                    entries.retain(|e| !e.delivered);
                 }
                 out
             }

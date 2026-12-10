@@ -36,7 +36,7 @@ pub(crate) mod workspace_files;
 use crate::access::AccessGate;
 use crate::config::{StarfaneConfig, TeamConfig};
 use crate::nodes::{
-    build_remote_providers_with_transcript_cache, HostProbeOutcome, HostPushSignal, LocalMuxPool,
+    build_remote_providers_with_caches, HostProbeOutcome, HostPushSignal, LocalMuxPool,
     NodeProvider, NodeSnapshot,
 };
 use crate::notice::{FeishuSender, Notice, NoticeKind};
@@ -47,8 +47,8 @@ use starfane_proto::*;
 use state::State;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, RwLock};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 use tokio::sync::{broadcast, mpsc, oneshot, watch, Notify};
 
@@ -132,6 +132,60 @@ pub struct Core {
     pub(crate) inner: Arc<Inner>,
 }
 
+/// Shared SSE broadcast payload with lazy single-serialization `OnceLock` cache.
+#[derive(Debug)]
+pub struct BroadcastEvent {
+    pub event: DaemonEvent,
+    sse_json: OnceLock<Option<String>>,
+}
+
+impl BroadcastEvent {
+    pub fn new(event: DaemonEvent) -> Self {
+        Self {
+            event,
+            sse_json: OnceLock::new(),
+        }
+    }
+
+    pub fn sse_json(&self) -> Option<&str> {
+        self.sse_json
+            .get_or_init(|| serde_json::to_string(&self.event).ok())
+            .as_deref()
+    }
+}
+
+impl std::ops::Deref for BroadcastEvent {
+    type Target = DaemonEvent;
+
+    fn deref(&self) -> &Self::Target {
+        &self.event
+    }
+}
+
+pub(crate) struct SseSubscriberGuard {
+    count: Arc<AtomicUsize>,
+}
+
+impl Drop for SseSubscriberGuard {
+    fn drop(&mut self) {
+        self.count.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+pub(crate) const CAPTURE_CACHE_TTL: Duration = Duration::from_millis(40);
+pub(crate) const CAPTURE_CACHE_MAX_ENTRIES: usize = 64;
+
+pub(crate) type CaptureKey = (PaneId, starfane_tmux::CaptureRequest);
+pub(crate) type CaptureWaiter =
+    watch::Receiver<Option<Result<starfane_tmux::PanePreview, ApiError>>>;
+
+#[derive(Default)]
+pub(crate) struct CaptureCache {
+    pub(crate) entries: HashMap<CaptureKey, (u64, Instant, starfane_tmux::PanePreview)>,
+    pub(crate) gen: HashMap<PaneId, u64>,
+    pub(crate) in_flight: HashMap<CaptureKey, CaptureWaiter>,
+}
+
 pub(crate) struct Inner {
     pub cfg: StarfaneConfig,
     pub state_dir: PathBuf,
@@ -139,9 +193,11 @@ pub(crate) struct Inner {
     pub started_ms: u64,
     pub web_token: String,
     pub state: Mutex<State>,
-    pub events: broadcast::Sender<DaemonEvent>,
-    pub replay: Mutex<VecDeque<DaemonEvent>>,
+    pub events: broadcast::Sender<Arc<BroadcastEvent>>,
+    pub replay: Mutex<VecDeque<Arc<BroadcastEvent>>>,
     pub seq: AtomicU64,
+    pub(crate) sse_subscribers: Arc<AtomicUsize>,
+    pub(crate) sse_wake: Arc<Notify>,
     pub notice_tx: mpsc::UnboundedSender<Notice>,
     pub notice_rx: Mutex<Option<mpsc::UnboundedReceiver<Notice>>>,
     pub im_notice_tx: broadcast::Sender<crate::im::ImOutboundNotice>,
@@ -166,7 +222,7 @@ pub(crate) struct Inner {
     pub slash_cache: Mutex<slash::SlashCache>,
     pub remote_slash_cache: Mutex<RemoteSlashCacheMap>,
     pub telemetry: Mutex<TelemetryCaches>,
-    pub transcript_index: Arc<Mutex<transcript::TranscriptIndexCache>>,
+    pub transcript_index: Arc<transcript::TranscriptIndexCache>,
     pub(crate) doc_registry: Arc<linked_docs::DocMatcherRegistry>,
     pub(crate) doc_resolvers: Vec<Arc<dyn linked_docs::DocTitleResolver>>,
     pub(crate) doc_title_cache: Arc<linked_docs::DocTitleCache>,
@@ -181,6 +237,16 @@ pub(crate) struct Inner {
     pub(crate) memory_sync: Mutex<memory::MemorySyncRuntime>,
     pub(crate) pairing: pairing::PairingService,
     pub(crate) ports_cache: Mutex<ports::PortsCache>,
+    pub(crate) capture_cache: Mutex<CaptureCache>,
+    pub(crate) event_batch_tx: OnceLock<mpsc::UnboundedSender<EventBatchMsg>>,
+}
+
+const EVENT_BATCH_MAX_SIZE: usize = 64;
+const EVENT_BATCH_WINDOW: Duration = Duration::from_millis(100);
+
+pub(crate) enum EventBatchMsg {
+    Event(Box<NormalizedEvent>),
+    Flush(oneshot::Sender<()>),
 }
 
 /// Level-triggered shutdown waiter whose future is unconditionally `Send`
@@ -191,6 +257,45 @@ pub(crate) async fn wait_shutdown(rx: &mut watch::Receiver<bool>) {
             return;
         }
     }
+}
+
+#[derive(serde::Serialize)]
+struct DiscoveryPolicyView {
+    global_auto_suspend_idle_mins: u64,
+    auto_spawned_idle_suspend_mins: u64,
+    auto_spawned_max_awake_idle_per_host: usize,
+}
+
+#[derive(serde::Serialize)]
+struct StateApiData<'a> {
+    v: u32,
+    version: &'static str,
+    started_ms: u64,
+    sessions: Vec<SessionRecord>,
+    pipelines: Vec<PipelineSpec>,
+    attention: Vec<AttentionItem>,
+    event_seq: u64,
+    handoff_statuses: BTreeMap<HandoffId, HandoffStatusEntry>,
+    feishu_muted_until_ms: Option<u64>,
+    global_mute_until_ms: Option<u64>,
+    channel_mutes: BTreeMap<String, u64>,
+    any_muted: bool,
+    notifiers: Vec<crate::notify::NotifierStatus>,
+    hosts: Vec<HostRecord>,
+    agent_policies: &'a crate::config::AgentsConfig,
+    custom_agents: Vec<starfane_adapters::CustomAgentSpec>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    terminal_font: Option<&'a str>,
+    has_user_term_font: bool,
+    lang: &'static str,
+    today_usage: starfane_proto::TokenUsageTotals,
+    quota_snapshots: HashMap<String, quota::QuotaSnapshotResponse>,
+    memory_count: usize,
+    memory_sync: starfane_proto::MemoryAutoSyncStatus,
+    ui_hash: &'a str,
+    uptime_ms: u64,
+    auto_spawned_ids: Vec<String>,
+    discovery_policy: DiscoveryPolicyView,
 }
 
 pub(crate) fn session_state_zh(state: SessionState) -> &'static str {
@@ -469,16 +574,19 @@ impl Core {
             }));
         }
         let doc_title_cache = Arc::new(linked_docs::DocTitleCache::default());
-        let transcript_index = Arc::new(Mutex::new({
-            let mut tc = transcript::TranscriptIndexCache::default();
+        let transcript_index = Arc::new({
+            let tc = transcript::TranscriptIndexCache::default();
             tc.set_doc_registry(Arc::clone(&doc_registry));
             tc
-        }));
+        });
         let usage_ledger = Mutex::new(usage::UsageLedger::load_from_store(&store));
-        let remote_nodes = build_remote_providers_with_transcript_cache(
+        let sse_subscribers = Arc::new(AtomicUsize::new(0));
+        let sse_wake = Arc::new(Notify::new());
+        let remote_nodes = build_remote_providers_with_caches(
             &cfg.config.nodes,
             &cfg.state_dir,
             transcript_index.clone(),
+            Some((Arc::clone(&sse_subscribers), Arc::clone(&sse_wake))),
         );
         let remote_wake: HashMap<HostId, Arc<Notify>> = remote_nodes
             .keys()
@@ -601,6 +709,8 @@ impl Core {
                 events,
                 replay: Mutex::new(VecDeque::with_capacity(SSE_REPLAY_CAPACITY)),
                 seq: AtomicU64::new(0),
+                sse_subscribers,
+                sse_wake,
                 notice_tx,
                 notice_rx: Mutex::new(Some(notice_rx)),
                 im_notice_tx,
@@ -640,6 +750,8 @@ impl Core {
                 memory_sync,
                 pairing: pairing::PairingService::new(),
                 ports_cache: Mutex::new(ports::PortsCache::default()),
+                capture_cache: Mutex::new(CaptureCache::default()),
+                event_batch_tx: OnceLock::new(),
             }),
         })
     }
@@ -725,17 +837,27 @@ impl Core {
         provider.stage_input_files(files).await
     }
 
-    pub fn subscribe(&self) -> broadcast::Receiver<DaemonEvent> {
+    pub fn subscribe(&self) -> broadcast::Receiver<Arc<BroadcastEvent>> {
         self.inner.events.subscribe()
     }
 
     /// Buffered events with `seq > last_seq` (for `Last-Event-ID`).
-    pub fn replay_since(&self, last_seq: u64) -> Vec<DaemonEvent> {
+    pub fn replay_since(&self, last_seq: u64) -> Vec<Arc<BroadcastEvent>> {
         lock(&self.inner.replay)
             .iter()
             .filter(|e| e.seq() > last_seq)
             .cloned()
             .collect()
+    }
+
+    pub(crate) fn register_sse_subscriber(&self) -> SseSubscriberGuard {
+        let prev = self.inner.sse_subscribers.fetch_add(1, Ordering::AcqRel);
+        if prev == 0 {
+            self.inner.sse_wake.notify_waiters();
+        }
+        SseSubscriberGuard {
+            count: Arc::clone(&self.inner.sse_subscribers),
+        }
     }
 
     pub fn take_notice_rx(&self) -> Option<mpsc::UnboundedReceiver<Notice>> {
@@ -758,7 +880,7 @@ impl Core {
         let Some(pid) = pipeline else { return };
         let updated = {
             let mut st = lock(&self.inner.state);
-            st.feishu_msgs.insert(message_id.to_string(), pid.clone());
+            st.insert_feishu_msg(message_id.to_string(), pid.clone());
             match st.pipelines.get_mut(pid) {
                 Some(p) if p.feishu_thread.is_none() => {
                     p.feishu_thread = Some(FeishuThreadRef {
@@ -780,8 +902,7 @@ impl Core {
     pub fn replace_feishu_thread(&self, pipeline: &PipelineId, chat_id: &str, message_id: &str) {
         let updated = {
             let mut st = lock(&self.inner.state);
-            st.feishu_msgs
-                .insert(message_id.to_string(), pipeline.clone());
+            st.insert_feishu_msg(message_id.to_string(), pipeline.clone());
             match st.pipelines.get_mut(pipeline) {
                 Some(p) => {
                     p.feishu_thread = Some(FeishuThreadRef {
@@ -852,9 +973,21 @@ impl Core {
         let st = lock(&self.inner.state);
         let candidate = if let Some(hit) = st.feishu_session_msgs.get(message_id) {
             Some(hit.clone())
-        } else if let Some(entry) = st.notifier_threads.values().find(|e| {
-            e.root_message_id == message_id || e.external_thread_id.as_deref() == Some(message_id)
-        }) {
+        } else if let Some(entry) = st
+            .notifier_threads_by_ext
+            .get(message_id)
+            .and_then(|mk| st.notifier_threads.get(mk))
+            .or_else(|| {
+                if st.notifier_threads_by_ext.is_empty() && !st.notifier_threads.is_empty() {
+                    st.notifier_threads.values().find(|e| {
+                        e.root_message_id == message_id
+                            || e.external_thread_id.as_deref() == Some(message_id)
+                    })
+                } else {
+                    None
+                }
+            })
+        {
             st.sessions
                 .get(&entry.active_session_id)
                 .map(|s| session_reply_target_from_state(&st, s))
@@ -1083,29 +1216,16 @@ impl Core {
     }
 
     pub(crate) fn upsert_notifier_thread(&self, entry: state::NotifierThreadEntry) {
-        const MAX_NOTIFIER_THREADS: usize = 512;
         let map_key = format!("{}|{}", entry.notifier_id, entry.thread_key);
-        {
-            let mut st = lock(&self.inner.state);
-            if !st.notifier_threads.contains_key(&map_key) {
-                st.notifier_thread_order.push(map_key.clone());
-            }
-            st.notifier_threads.insert(map_key, entry);
-            while st.notifier_thread_order.len() > MAX_NOTIFIER_THREADS {
-                let oldest = st.notifier_thread_order.remove(0);
-                st.notifier_threads.remove(&oldest);
-            }
-        }
+        lock(&self.inner.state).upsert_notifier_thread_entry(map_key, entry);
         self.mark_dirty();
     }
 
     pub(crate) fn remove_notifier_thread(&self, notifier_id: &str, thread_key: &str) {
         let map_key = format!("{notifier_id}|{thread_key}");
-        let removed = {
-            let mut st = lock(&self.inner.state);
-            st.notifier_thread_order.retain(|k| k != &map_key);
-            st.notifier_threads.remove(&map_key).is_some()
-        };
+        let removed = lock(&self.inner.state)
+            .remove_notifier_thread_entry(&map_key)
+            .is_some();
         if removed {
             self.mark_dirty();
         }
@@ -1223,8 +1343,7 @@ impl Core {
                     .map(|(k, _)| k.clone())
             })?;
 
-            let mut entry = st.notifier_threads.remove(&old_map_key)?;
-            st.notifier_thread_order.retain(|k| k != &old_map_key);
+            let mut entry = st.remove_notifier_thread_entry(&old_map_key)?;
 
             let migrated_pane_id = st
                 .sessions
@@ -1256,15 +1375,7 @@ impl Core {
             }
             entry.updated_ms = id::now_ms();
 
-            const MAX_NOTIFIER_THREADS: usize = 512;
-            if !st.notifier_threads.contains_key(&exact_key) {
-                st.notifier_thread_order.push(exact_key.clone());
-            }
-            st.notifier_threads.insert(exact_key, entry.clone());
-            while st.notifier_thread_order.len() > MAX_NOTIFIER_THREADS {
-                let oldest = st.notifier_thread_order.remove(0);
-                st.notifier_threads.remove(&oldest);
-            }
+            st.upsert_notifier_thread_entry(exact_key, entry.clone());
             entry
         };
         self.mark_dirty();
@@ -1547,47 +1658,64 @@ impl Core {
         let mut agents = Vec::with_capacity(target_agents.len());
         let mut updated_ms: Option<u64> = None;
 
-        for ag in target_agents {
-            let report = if let Some(ref node) = remote_provider {
-                let host_owned = host.clone();
-                let node_cloned = node.clone();
-                self.inner
-                    .quota
-                    .refresh_agent_with(&host, ag, move || async move {
-                        match node_cloned.fetch_quota(ag).await {
-                            Ok(mut rep) => {
-                                rep.host_id = host_owned;
-                                rep
-                            }
-                            Err(err) => {
-                                quota::error_report(ag, &host_owned, "remote", err.message, None)
-                            }
-                        }
-                    })
-                    .await
-            } else {
-                let ctx = quota::QuotaQueryContext {
-                    host_id: host.clone(),
-                    agy_bin: self.inner.cfg.agent_bin(AgentKind::Agy),
-                    codex_bin: self.inner.cfg.agent_bin(AgentKind::Codex),
-                };
-                if let Some(provider) = self.inner.quota.provider(ag).cloned() {
-                    self.inner
-                        .quota
-                        .refresh_agent_with(
-                            &host,
-                            ag,
-                            move || async move { provider.fetch(&ctx).await },
-                        )
-                        .await
-                } else {
-                    quota::not_implemented_report(ag, &host)
+        if target_agents.len() <= 1 {
+            for ag in target_agents {
+                let report = self
+                    .fetch_single_agent_quota(&host, remote_provider.as_ref(), ag)
+                    .await;
+                if let Some(ts) = report.fetched_at_ms {
+                    updated_ms = Some(updated_ms.map_or(ts, |prev| prev.max(ts)));
                 }
-            };
-            if let Some(ts) = report.fetched_at_ms {
-                updated_ms = Some(updated_ms.map_or(ts, |prev| prev.max(ts)));
+                agents.push(report);
             }
-            agents.push(report);
+        } else {
+            let mut join_set = tokio::task::JoinSet::new();
+            for (idx, &ag) in target_agents.iter().enumerate() {
+                let core = self.clone();
+                let host_owned = host.clone();
+                let node_opt = remote_provider.clone();
+                join_set.spawn(async move {
+                    let report = core
+                        .fetch_single_agent_quota(&host_owned, node_opt.as_ref(), ag)
+                        .await;
+                    (idx, report)
+                });
+            }
+            let mut slots: Vec<Option<quota::AgentQuotaReport>> = vec![None; target_agents.len()];
+            while let Some(joined) = join_set.join_next().await {
+                match joined {
+                    Ok((idx, report)) => {
+                        if let Some(slot) = slots.get_mut(idx) {
+                            *slot = Some(report);
+                        }
+                    }
+                    Err(e) => {
+                        log::warn!("refresh_quota agent task join error on {host}: {e}");
+                    }
+                }
+            }
+            for (idx, ag) in target_agents.into_iter().enumerate() {
+                let report = slots
+                    .get_mut(idx)
+                    .and_then(Option::take)
+                    .unwrap_or_else(|| {
+                        quota::error_report(
+                            ag,
+                            &host,
+                            if remote_provider.is_some() {
+                                "remote"
+                            } else {
+                                "internal"
+                            },
+                            "quota task terminated unexpectedly",
+                            None,
+                        )
+                    });
+                if let Some(ts) = report.fetched_at_ms {
+                    updated_ms = Some(updated_ms.map_or(ts, |prev| prev.max(ts)));
+                }
+                agents.push(report);
+            }
         }
 
         Ok(quota::QuotaSnapshotResponse {
@@ -1595,6 +1723,46 @@ impl Core {
             agents,
             updated_ms,
         })
+    }
+
+    async fn fetch_single_agent_quota(
+        &self,
+        host: &str,
+        remote_provider: Option<&Arc<dyn crate::nodes::NodeProvider>>,
+        ag: AgentKind,
+    ) -> quota::AgentQuotaReport {
+        if let Some(node) = remote_provider {
+            let host_owned = host.to_string();
+            let node_cloned = node.clone();
+            return self
+                .inner
+                .quota
+                .refresh_agent_with(host, ag, move || async move {
+                    match node_cloned.fetch_quota(ag).await {
+                        Ok(mut rep) => {
+                            rep.host_id = host_owned;
+                            rep
+                        }
+                        Err(err) => {
+                            quota::error_report(ag, &host_owned, "remote", err.message, None)
+                        }
+                    }
+                })
+                .await;
+        }
+        let ctx = quota::QuotaQueryContext {
+            host_id: host.to_string(),
+            agy_bin: self.inner.cfg.agent_bin(AgentKind::Agy),
+            codex_bin: self.inner.cfg.agent_bin(AgentKind::Codex),
+        };
+        if let Some(provider) = self.inner.quota.provider(ag).cloned() {
+            self.inner
+                .quota
+                .refresh_agent_with(host, ag, move || async move { provider.fetch(&ctx).await })
+                .await
+        } else {
+            quota::not_implemented_report(ag, host)
+        }
     }
 
     /// Explicitly redeem one Codex rate-limit reset credit (`account/rateLimitResetCredit/consume`),
@@ -2050,9 +2218,10 @@ impl Core {
                 starfane_tmux::TmuxError::InvalidRequest(m) => ApiError::bad_request(m),
                 other => ApiError::new(ErrorCode::Unavailable, format!("send key: {other}")),
             })?;
-            // Invalidate local tail cache unconditionally because in-place checkbox toggles
+            // Invalidate local tail & capture cache unconditionally because in-place checkbox toggles
             // (`Space` flipping `[ ]` <-> `[x]`) often leave `(history_size, cursor_x, cursor_y)` unchanged.
             lock(&self.inner.discovery_cache).invalidate_tail_cache(&pane);
+            self.invalidate_pane_capture(&pane);
             None
         };
         drop(pane_guard);
@@ -2147,6 +2316,10 @@ impl Core {
     /// Return all known hosts (local + federated remote hosts) with live session counts.
     pub fn hosts(&self) -> Vec<HostRecord> {
         let st = lock(&self.inner.state);
+        self.hosts_from_state(&st)
+    }
+
+    fn hosts_from_state(&self, st: &State) -> Vec<HostRecord> {
         let mut counts: HashMap<String, usize> = HashMap::new();
         for s in st.sessions.values() {
             if !s.is_subagent && s.state != SessionState::Ended {
@@ -2204,6 +2377,13 @@ impl Core {
     /// Return a cloned session record by id (in-memory only).
     pub(crate) fn session(&self, sid: &SessionId) -> Option<SessionRecord> {
         lock(&self.inner.state).sessions.get(sid).cloned()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn update_session_record_for_test(&self, s: SessionRecord) {
+        lock(&self.inner.state)
+            .sessions
+            .insert(s.session_id.clone(), s);
     }
 
     /// Return structured hosts, known project roots, `[agents]` routing policies, and in-memory
@@ -3646,123 +3826,194 @@ impl Core {
         }
     }
 
-    /// State snapshot as JSON (includes `feishu_muted_until_ms`, `hosts`, and `terminal_font`).
-    pub async fn state_json(&self) -> serde_json::Value {
-        let snap = self.snapshot();
-        let hosts = self.hosts();
+    /// Build typed `/api/state` payload under ONE `Mutex<State>` acquisition and project
+    /// `SessionMetrics` unless `include_recent_turns` is requested.
+    async fn build_state_api_data(&self, include_recent_turns: bool) -> StateApiData<'_> {
         let has_user_font = crate::web::has_user_term_font().await;
-        let mut v = serde_json::to_value(&snap).unwrap_or_else(|_| serde_json::json!({}));
-        if let Some(obj) = v.as_object_mut() {
-            let now_ms = id::now_ms();
-            let mutes = self.mute_snapshot();
-            let feishu_eff =
-                mutes.effective_mute_until(crate::notify::DEFAULT_FEISHU_NOTIFIER_ID, now_ms);
-            let notifiers = self.inner.notify_router.list_statuses(&mutes, now_ms);
-            obj.insert(
-                "feishu_muted_until_ms".into(),
-                feishu_eff
-                    .map(serde_json::Value::from)
-                    .unwrap_or(serde_json::Value::Null),
-            );
-            obj.insert(
-                "global_mute_until_ms".into(),
-                mutes
-                    .global_mute_until_ms
-                    .map(serde_json::Value::from)
-                    .unwrap_or(serde_json::Value::Null),
-            );
-            obj.insert(
-                "channel_mutes".into(),
-                serde_json::to_value(&mutes.channel_mutes)
-                    .unwrap_or_else(|_| serde_json::json!({})),
-            );
-            obj.insert(
-                "any_muted".into(),
-                serde_json::Value::Bool(mutes.any_muted(now_ms)),
-            );
-            obj.insert(
-                "notifiers".into(),
-                serde_json::to_value(&notifiers).unwrap_or(serde_json::Value::Array(Vec::new())),
-            );
-            obj.insert(
-                "hosts".into(),
-                serde_json::to_value(&hosts).unwrap_or(serde_json::Value::Array(Vec::new())),
-            );
-            obj.insert(
-                "agent_policies".into(),
-                serde_json::to_value(&self.inner.cfg.agents)
-                    .unwrap_or_else(|_| serde_json::json!({})),
-            );
-            obj.insert(
-                "custom_agents".into(),
-                serde_json::to_value(self.inner.cfg.resolved_custom_agents())
-                    .unwrap_or(serde_json::Value::Array(Vec::new())),
-            );
-            if !self.inner.cfg.web.terminal_font.trim().is_empty() {
-                obj.insert(
-                    "terminal_font".into(),
-                    serde_json::Value::String(self.inner.cfg.web.terminal_font.trim().to_string()),
-                );
-            }
-            obj.insert(
-                "has_user_term_font".into(),
-                serde_json::Value::Bool(has_user_font),
-            );
-            obj.insert(
-                "lang".into(),
-                serde_json::Value::String(self.inner.cfg.web.effective_lang().to_string()),
-            );
-            obj.insert(
-                "today_usage".into(),
-                serde_json::to_value(self.today_usage()).unwrap_or(serde_json::Value::Null),
-            );
-            obj.insert(
-                "quota_snapshots".into(),
-                serde_json::to_value(self.quota_snapshots_map()).unwrap_or(serde_json::Value::Null),
-            );
-            obj.insert(
-                "memory_count".into(),
-                serde_json::Value::from(self.memory_active_count()),
-            );
-            obj.insert(
-                "memory_sync".into(),
-                serde_json::to_value(self.memory_sync_status()).unwrap_or(serde_json::Value::Null),
-            );
-            obj.insert(
-                "ui_hash".into(),
-                serde_json::Value::String(crate::web::embedded_ui_hash().to_string()),
-            );
-            obj.insert(
-                "uptime_ms".into(),
-                serde_json::Value::from(id::now_ms().saturating_sub(self.started_ms())),
-            );
-            let (auto_ids, policy_json) = {
-                let st = lock(&self.inner.state);
-                let mut ids: Vec<String> = st
-                    .sessions
-                    .values()
-                    .filter(|s| {
-                        !s.is_subagent
-                            && s.state != SessionState::Ended
-                            && st.is_auto_spawned(Some(&s.session_id), s.pane.as_ref())
-                    })
-                    .map(|s| s.session_id.as_str().to_string())
-                    .collect();
-                ids.sort();
-                (ids, self.discovery_policy_json_locked(&st))
-            };
-            obj.insert(
-                "auto_spawned_ids".into(),
-                serde_json::Value::Array(
-                    auto_ids
-                        .into_iter()
-                        .map(serde_json::Value::String)
-                        .collect(),
+        let now_ms = id::now_ms();
+        let mutes = self.mute_snapshot();
+        let feishu_muted_until_ms =
+            mutes.effective_mute_until(crate::notify::DEFAULT_FEISHU_NOTIFIER_ID, now_ms);
+        let notifiers = self.inner.notify_router.list_statuses(&mutes, now_ms);
+        let any_muted = mutes.any_muted(now_ms);
+        let today_usage = self.today_usage();
+        let quota_snapshots = self.quota_snapshots_map();
+        let memory_count = self.memory_active_count();
+        let memory_sync = self.memory_sync_status();
+
+        let (
+            sessions,
+            pipelines,
+            attention,
+            handoff_statuses,
+            hosts,
+            auto_spawned_ids,
+            discovery_policy,
+            event_seq,
+        ) = {
+            let st = lock(&self.inner.state);
+            let sessions: Vec<SessionRecord> = st
+                .sessions
+                .values()
+                .map(|s| {
+                    if include_recent_turns {
+                        s.clone()
+                    } else {
+                        let mut out = s.clone();
+                        if let Some(ref m) = out.metrics {
+                            out.metrics = Some(m.summary_projection());
+                        }
+                        out
+                    }
+                })
+                .collect();
+            let pipelines: Vec<PipelineSpec> = st.pipelines.values().cloned().collect();
+            let attention = compute_attention(&st);
+            let handoff_statuses = Self::collect_handoff_statuses_from_state(&st);
+            let hosts = self.hosts_from_state(&st);
+            let mut auto_ids: Vec<String> = st
+                .sessions
+                .values()
+                .filter(|s| {
+                    !s.is_subagent
+                        && s.state != SessionState::Ended
+                        && st.is_auto_spawned(Some(&s.session_id), s.pane.as_ref())
+                })
+                .map(|s| s.session_id.as_str().to_string())
+                .collect();
+            auto_ids.sort();
+            let ov_mins = st
+                .auto_spawn_policy_override
+                .as_ref()
+                .and_then(|o| o.idle_suspend_mins);
+            let ov_cap = st
+                .auto_spawn_policy_override
+                .as_ref()
+                .and_then(|o| o.max_awake_idle_per_host);
+            let policy = DiscoveryPolicyView {
+                global_auto_suspend_idle_mins: self.inner.cfg.discovery.auto_suspend_idle_mins,
+                auto_spawned_idle_suspend_mins: ov_mins
+                    .unwrap_or(self.inner.cfg.discovery.auto_spawned_idle_suspend_mins),
+                auto_spawned_max_awake_idle_per_host: ov_cap.unwrap_or(
+                    self.inner
+                        .cfg
+                        .discovery
+                        .auto_spawned_max_awake_idle_per_host,
                 ),
-            );
-            obj.insert("discovery_policy".into(), policy_json);
+            };
+            (
+                sessions,
+                pipelines,
+                attention,
+                handoff_statuses,
+                hosts,
+                auto_ids,
+                policy,
+                self.inner.seq.load(Ordering::SeqCst),
+            )
+        };
+
+        let term_font = self.inner.cfg.web.terminal_font.trim();
+        StateApiData {
+            v: PROTO_VERSION,
+            version: VERSION,
+            started_ms: self.inner.started_ms,
+            sessions,
+            pipelines,
+            attention,
+            event_seq,
+            handoff_statuses,
+            feishu_muted_until_ms,
+            global_mute_until_ms: mutes.global_mute_until_ms,
+            channel_mutes: mutes.channel_mutes,
+            any_muted,
+            notifiers,
+            hosts,
+            agent_policies: &self.inner.cfg.agents,
+            custom_agents: self.inner.cfg.resolved_custom_agents(),
+            terminal_font: (!term_font.is_empty()).then_some(term_font),
+            has_user_term_font: has_user_font,
+            lang: self.inner.cfg.web.effective_lang(),
+            today_usage,
+            quota_snapshots,
+            memory_count,
+            memory_sync,
+            ui_hash: crate::web::embedded_ui_hash(),
+            uptime_ms: now_ms.saturating_sub(self.started_ms()),
+            auto_spawned_ids,
+            discovery_policy,
         }
-        v
+    }
+
+    /// Direct JSON byte serialization of `{"ok":true,"data":...}` for `GET /api/state`
+    /// without building an intermediate `serde_json::Value` tree.
+    pub async fn state_json_response_bytes(
+        &self,
+        include_recent_turns: bool,
+    ) -> Result<Vec<u8>, ApiError> {
+        #[derive(serde::Serialize)]
+        struct OkEnvelope<T> {
+            ok: bool,
+            data: T,
+        }
+        let data = self.build_state_api_data(include_recent_turns).await;
+        serde_json::to_vec(&OkEnvelope { ok: true, data })
+            .map_err(|e| ApiError::internal(format!("serialize state: {e}")))
+    }
+
+    /// State snapshot as JSON (summary projection; kept for internal `DaemonCommand::GetState`).
+    pub async fn state_json(&self) -> serde_json::Value {
+        let data = self.build_state_api_data(false).await;
+        serde_json::to_value(&data).unwrap_or_else(|_| serde_json::json!({}))
+    }
+
+    /// Return full `SessionMetrics` (including up to 20 `recent_turns`) for the session detail
+    /// drawer, transparently proxying Peer hosts if summary state omitted `recent_turns`.
+    pub async fn session_metrics_detail(
+        &self,
+        sid: &SessionId,
+    ) -> Result<Option<SessionMetrics>, ApiError> {
+        let session = lock(&self.inner.state)
+            .sessions
+            .get(sid)
+            .cloned()
+            .ok_or_else(|| ApiError::not_found(format!("unknown session {sid}")))?;
+        if let Some(ref m) = session.metrics {
+            if !m.recent_turns.is_empty() || m.recent_turn_count == 0 {
+                return Ok(Some(m.clone()));
+            }
+        } else {
+            return Ok(None);
+        }
+
+        if !session.is_local_host() {
+            let hid = HostId::new(session.effective_host_id());
+            if let Some(provider) = self.inner.remote_nodes.get(&hid).cloned() {
+                if provider.kind() == HostKind::Peer {
+                    let raw_sid = state::unqualified_session_id(hid.as_str(), sid);
+                    match provider.session_metrics(&raw_sid).await {
+                        Ok(Some(hydrated)) => {
+                            let mut st = lock(&self.inner.state);
+                            if let Some(rec) = st.sessions.get_mut(sid) {
+                                rec.metrics = Some(hydrated.clone());
+                            }
+                            return Ok(Some(hydrated));
+                        }
+                        Ok(None) => {}
+                        Err(e) => {
+                            log::debug!(
+                                "peer metrics detail fetch failed for {} on {}: {}",
+                                sid,
+                                hid,
+                                e.message
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        Ok(session.metrics)
     }
 
     fn discovery_policy_json_locked(&self, st: &State) -> serde_json::Value {
@@ -4627,19 +4878,22 @@ printf '__SF_DIR_OK__:%s\n' "$CANON"
     /// Assign a seq, buffer for replay and broadcast.
     pub(crate) fn publish(&self, make: impl FnOnce(u64) -> DaemonEvent) {
         let seq = self.inner.seq.fetch_add(1, Ordering::SeqCst) + 1;
-        let ev = make(seq);
+        let ev = Arc::new(BroadcastEvent::new(make(seq)));
         {
             let mut buf = lock(&self.inner.replay);
             if buf.len() >= SSE_REPLAY_CAPACITY {
                 buf.pop_front();
             }
-            buf.push_back(ev.clone());
+            buf.push_back(Arc::clone(&ev));
         }
         // Err only means "no subscribers right now", which is a normal state.
         let _no_subscribers_is_fine = self.inner.events.send(ev);
     }
 
-    pub(crate) fn publish_session(&self, s: SessionRecord) {
+    pub(crate) fn publish_session(&self, mut s: SessionRecord) {
+        if let Some(ref m) = s.metrics {
+            s.metrics = Some(m.summary_projection());
+        }
         self.publish(|seq| DaemonEvent::Session { seq, session: s });
     }
 
@@ -5091,11 +5345,14 @@ printf '__SF_DIR_OK__:%s\n' "$CANON"
         }
         self.inner.dirty.store(false, Ordering::SeqCst);
         let snap = lock(&self.inner.state).persistent_snapshot();
+        let demote_now = id::now_ms();
         let store = self.inner.store.clone();
         let res = tokio::task::spawn_blocking(move || store.save_state_snapshot(&snap)).await;
         self.inner.snapshot_in_flight.store(false, Ordering::SeqCst);
         match res {
-            Ok(Ok(())) => {}
+            Ok(Ok(())) => {
+                lock(&self.inner.state).demote_cold_handoffs(demote_now);
+            }
             Ok(Err(e)) => {
                 log::error!("snapshot write failed: {e}");
                 self.inner.dirty.store(true, Ordering::SeqCst);
@@ -5115,6 +5372,122 @@ printf '__SF_DIR_OK__:%s\n' "$CANON"
         if let Err(e) = self.inner.store.save_state_snapshot(&snap) {
             log::error!("snapshot write failed: {e}");
             self.inner.dirty.store(true, Ordering::SeqCst);
+        }
+    }
+
+    pub(crate) fn enqueue_event(&self, ev: NormalizedEvent) {
+        if let Some(tx) = self.inner.event_batch_tx.get() {
+            if tx.send(EventBatchMsg::Event(Box::new(ev.clone()))).is_ok() {
+                return;
+            }
+        }
+        if tokio::runtime::Handle::try_current().is_ok() {
+            let tx = self.inner.event_batch_tx.get_or_init(|| {
+                let (tx, mut rx) = mpsc::unbounded_channel::<EventBatchMsg>();
+                let store = self.inner.store.clone();
+                let mut shut = self.inner.shutdown_tx.subscribe();
+                tokio::spawn(async move {
+                    let mut buf: Vec<NormalizedEvent> = Vec::with_capacity(EVENT_BATCH_MAX_SIZE);
+                    let mut flush_deadline: Option<tokio::time::Instant> = None;
+                    let flush_buf = |store: Store, buf: &mut Vec<NormalizedEvent>| {
+                        if buf.is_empty() {
+                            return None;
+                        }
+                        let batch = std::mem::take(buf);
+                        Some(tokio::task::spawn_blocking(move || {
+                            if let Err(e) = store.append_events_batch(&batch) {
+                                log::error!("event batch write failed: {e}");
+                            }
+                        }))
+                    };
+                    loop {
+                        let deadline_fut = async {
+                            match flush_deadline {
+                                Some(d) => tokio::time::sleep_until(d).await,
+                                None => std::future::pending::<()>().await,
+                            }
+                        };
+                        tokio::select! {
+                            biased;
+                            _ = wait_shutdown(&mut shut) => {
+                                while let Ok(msg) = rx.try_recv() {
+                                    match msg {
+                                        EventBatchMsg::Event(e) => buf.push(*e),
+                                        EventBatchMsg::Flush(ack) => {
+                                            if let Some(h) = flush_buf(store.clone(), &mut buf) {
+                                                let _ = h.await;
+                                            }
+                                            let _ = ack.send(());
+                                        }
+                                    }
+                                }
+                                if let Some(h) = flush_buf(store.clone(), &mut buf) {
+                                    let _ = h.await;
+                                }
+                                return;
+                            }
+                            msg = rx.recv() => {
+                                match msg {
+                                    Some(EventBatchMsg::Event(e)) => {
+                                        buf.push(*e);
+                                        if buf.len() >= EVENT_BATCH_MAX_SIZE {
+                                            flush_deadline = None;
+                                            if let Some(h) = flush_buf(store.clone(), &mut buf) {
+                                                let _ = h.await;
+                                            }
+                                        } else {
+                                            flush_deadline.get_or_insert_with(|| {
+                                                tokio::time::Instant::now() + EVENT_BATCH_WINDOW
+                                            });
+                                        }
+                                    }
+                                    Some(EventBatchMsg::Flush(ack)) => {
+                                        flush_deadline = None;
+                                        while let Ok(m2) = rx.try_recv() {
+                                            if let EventBatchMsg::Event(e) = m2 {
+                                                buf.push(*e);
+                                            }
+                                        }
+                                        if let Some(h) = flush_buf(store.clone(), &mut buf) {
+                                            let _ = h.await;
+                                        }
+                                        let _ = ack.send(());
+                                    }
+                                    None => {
+                                        if let Some(h) = flush_buf(store.clone(), &mut buf) {
+                                            let _ = h.await;
+                                        }
+                                        return;
+                                    }
+                                }
+                            }
+                            _ = deadline_fut, if flush_deadline.is_some() => {
+                                flush_deadline = None;
+                                if let Some(h) = flush_buf(store.clone(), &mut buf) {
+                                    let _ = h.await;
+                                }
+                            }
+                        }
+                    }
+                });
+                tx
+            });
+            if tx.send(EventBatchMsg::Event(Box::new(ev.clone()))).is_ok() {
+                return;
+            }
+        }
+        if let Err(e) = self.inner.store.append_event(&ev) {
+            log::error!("event log write failed: {e}");
+        }
+    }
+
+    pub async fn flush_pending_events(&self) {
+        let Some(tx) = self.inner.event_batch_tx.get() else {
+            return;
+        };
+        let (ack_tx, ack_rx) = oneshot::channel();
+        if tx.send(EventBatchMsg::Flush(ack_tx)).is_ok() {
+            let _ = tokio::time::timeout(Duration::from_secs(5), ack_rx).await;
         }
     }
 
@@ -5742,7 +6115,7 @@ pub(crate) fn make_output_event(
         total_messages,
         appended_messages: final_appended,
         live_tail: final_tail,
-        metrics,
+        metrics: metrics.map(|m| m.summary_projection()),
         dirty: final_dirty,
     }
 }
@@ -6140,6 +6513,7 @@ pub(crate) async fn run(cfg: DaemonConfig) -> Result<(), DaemonError> {
                         }
                     }
                     _ = maint_tick.tick() => {
+                        c.flush_pending_events().await;
                         let store = c.inner.store.clone();
                         match tokio::task::spawn_blocking(move || store.run_maintenance(id::now_ms())).await {
                             Ok(Ok(rep)) => {
@@ -6186,6 +6560,7 @@ pub(crate) async fn run(cfg: DaemonConfig) -> Result<(), DaemonError> {
     // Signal graceful Web/SSE + UDS teardown immediately so SSE clients reconnect without stall
     // and TCP port releases rapidly.
     core.request_shutdown();
+    core.flush_pending_events().await;
     core.mark_dirty();
     core.flush_snapshot_sync();
     core.flush_usage_sync();
@@ -6274,6 +6649,8 @@ pub(crate) fn build_core_with_mock_provider<P: NodeProvider + 'static>(
             events,
             replay: Mutex::new(VecDeque::with_capacity(SSE_REPLAY_CAPACITY)),
             seq: AtomicU64::new(0),
+            sse_subscribers: Arc::new(AtomicUsize::new(0)),
+            sse_wake: Arc::new(Notify::new()),
             notice_tx,
             notice_rx: Mutex::new(Some(notice_rx)),
             im_notice_tx,
@@ -6298,7 +6675,7 @@ pub(crate) fn build_core_with_mock_provider<P: NodeProvider + 'static>(
             slash_cache: Mutex::new(slash::SlashCache::default()),
             remote_slash_cache: Mutex::new(HashMap::new()),
             telemetry: Mutex::new(TelemetryCaches::default()),
-            transcript_index: Arc::new(Mutex::new(transcript::TranscriptIndexCache::default())),
+            transcript_index: Arc::new(transcript::TranscriptIndexCache::default()),
             doc_registry: Arc::new(linked_docs::DocMatcherRegistry::default()),
             doc_resolvers: Vec::new(),
             doc_title_cache: Arc::new(linked_docs::DocTitleCache::default()),
@@ -6313,6 +6690,8 @@ pub(crate) fn build_core_with_mock_provider<P: NodeProvider + 'static>(
             memory_sync: Mutex::new(memory::MemorySyncRuntime::new(&base.inner.cfg.memory, 0)),
             pairing: pairing::PairingService::new(),
             ports_cache: Mutex::new(ports::PortsCache::default()),
+            capture_cache: Mutex::new(CaptureCache::default()),
+            event_batch_tx: OnceLock::new(),
         }),
     }
 }
@@ -6355,6 +6734,9 @@ mod push_tests {
         full_syncs: AtomicUsize,
         dirty_syncs: Mutex<Vec<Vec<PaneId>>>,
         sent_keys: Mutex<Vec<(SessionId, PaneId, Vec<String>)>>,
+        capture_calls: AtomicUsize,
+        capture_ok: AtomicBool,
+        capture_delay_ms: AtomicU64,
     }
 
     impl MockPushProvider {
@@ -6366,6 +6748,9 @@ mod push_tests {
                 full_syncs: AtomicUsize::new(0),
                 dirty_syncs: Mutex::new(Vec::new()),
                 sent_keys: Mutex::new(Vec::new()),
+                capture_calls: AtomicUsize::new(0),
+                capture_ok: AtomicBool::new(false),
+                capture_delay_ms: AtomicU64::new(0),
             }
         }
 
@@ -6559,10 +6944,37 @@ mod push_tests {
         }
         fn capture_pane<'a>(
             &'a self,
-            _local_pane: &'a PaneId,
-            _req: &'a CaptureRequest,
+            local_pane: &'a PaneId,
+            req: &'a CaptureRequest,
         ) -> BoxFuture<'a, Result<PanePreview, ApiError>> {
-            Box::pin(async { Err(ApiError::internal("unused")) })
+            let calls = self.capture_calls.fetch_add(1, Ordering::SeqCst) + 1;
+            let delay_ms = self.capture_delay_ms.load(Ordering::Acquire);
+            let ok = self.capture_ok.load(Ordering::Acquire);
+            let pane = local_pane.clone();
+            let lines = req.lines;
+            Box::pin(async move {
+                if !ok {
+                    return Err(ApiError::internal("unused"));
+                }
+                if delay_ms > 0 {
+                    tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                }
+                Ok(PanePreview {
+                    pane_id: pane,
+                    lines,
+                    text: format!("capture-{calls}"),
+                    in_mode: false,
+                    dead: false,
+                    total_lines: 1,
+                    start_line: 0,
+                    has_more: false,
+                    next_before_line: None,
+                    truncated: false,
+                    pane_width: Some(80),
+                    pane_height: Some(24),
+                    can_resize: Some(false),
+                })
+            })
         }
         fn fetch_transcript<'a>(
             &'a self,
@@ -6667,6 +7079,8 @@ mod push_tests {
                 events,
                 replay: Mutex::new(VecDeque::with_capacity(SSE_REPLAY_CAPACITY)),
                 seq: AtomicU64::new(0),
+                sse_subscribers: Arc::new(AtomicUsize::new(0)),
+                sse_wake: Arc::new(Notify::new()),
                 notice_tx,
                 notice_rx: Mutex::new(Some(notice_rx)),
                 im_notice_tx,
@@ -6691,7 +7105,7 @@ mod push_tests {
                 slash_cache: Mutex::new(slash::SlashCache::default()),
                 remote_slash_cache: Mutex::new(HashMap::new()),
                 telemetry: Mutex::new(TelemetryCaches::default()),
-                transcript_index: Arc::new(Mutex::new(transcript::TranscriptIndexCache::default())),
+                transcript_index: Arc::new(transcript::TranscriptIndexCache::default()),
                 doc_registry: Arc::new(linked_docs::DocMatcherRegistry::default()),
                 doc_resolvers: Vec::new(),
                 doc_title_cache: Arc::new(linked_docs::DocTitleCache::default()),
@@ -6708,6 +7122,8 @@ mod push_tests {
                 memory_sync: Mutex::new(memory::MemorySyncRuntime::new(&base.inner.cfg.memory, 0)),
                 pairing: pairing::PairingService::new(),
                 ports_cache: Mutex::new(ports::PortsCache::default()),
+                capture_cache: Mutex::new(CaptureCache::default()),
+                event_batch_tx: OnceLock::new(),
             }),
         };
         (core, hid, wake)
@@ -6805,12 +7221,12 @@ mod push_tests {
             tokio::select! {
                 _ = &mut deadline => panic!("timed out waiting for DirtyPanes output/host SSE"),
                 Ok(ev) = sse.recv() => {
-                    match ev {
+                    match &ev.event {
                         DaemonEvent::Output { session_id, start_seq, total_messages, appended_messages, dirty, .. }
                             if session_id.as_str() == "mac-xiling:tmux-%1" =>
                         {
-                            assert_eq!(start_seq, Some(3));
-                            assert_eq!(total_messages, Some(4));
+                            assert_eq!(*start_seq, Some(3));
+                            assert_eq!(*total_messages, Some(4));
                             assert_eq!(appended_messages.len(), 1);
                             assert!(!dirty);
                             saw_dirty_output = true;
@@ -6864,7 +7280,7 @@ mod push_tests {
             tokio::select! {
                 _ = &mut deadline2 => panic!("timed out waiting for PeerEvent output SSE"),
                 Ok(ev) = sse.recv() => {
-                    if let DaemonEvent::Output { session_id, appended_messages, .. } = ev {
+                    if let DaemonEvent::Output { session_id, appended_messages, .. } = &ev.event {
                         assert_ne!(session_id.as_str(), "other-host:tmux-%9");
                         if session_id.as_str() == "mac-xiling:tmux-%2" {
                             assert_eq!(appended_messages[0]["text"], "peer push");
@@ -7170,6 +7586,8 @@ mod push_tests {
                 events,
                 replay: Mutex::new(VecDeque::with_capacity(SSE_REPLAY_CAPACITY)),
                 seq: AtomicU64::new(0),
+                sse_subscribers: Arc::new(AtomicUsize::new(0)),
+                sse_wake: Arc::new(Notify::new()),
                 notice_tx,
                 notice_rx: Mutex::new(Some(notice_rx)),
                 im_notice_tx,
@@ -7194,7 +7612,7 @@ mod push_tests {
                 slash_cache: Mutex::new(slash::SlashCache::default()),
                 remote_slash_cache: Mutex::new(HashMap::new()),
                 telemetry: Mutex::new(TelemetryCaches::default()),
-                transcript_index: Arc::new(Mutex::new(transcript::TranscriptIndexCache::default())),
+                transcript_index: Arc::new(transcript::TranscriptIndexCache::default()),
                 doc_registry: Arc::new(linked_docs::DocMatcherRegistry::default()),
                 doc_resolvers: Vec::new(),
                 doc_title_cache: Arc::new(linked_docs::DocTitleCache::default()),
@@ -7211,6 +7629,8 @@ mod push_tests {
                 memory_sync: Mutex::new(memory::MemorySyncRuntime::new(&base.inner.cfg.memory, 0)),
                 pairing: pairing::PairingService::new(),
                 ports_cache: Mutex::new(ports::PortsCache::default()),
+                capture_cache: Mutex::new(CaptureCache::default()),
+                event_batch_tx: OnceLock::new(),
             }),
         };
 
@@ -7240,7 +7660,7 @@ mod push_tests {
             tokio::select! {
                 _ = &mut deadline => panic!("timed out waiting for 900ms follow-up output"),
                 Ok(ev) = sse.recv() => {
-                    if let DaemonEvent::Output { session_id, appended_messages, .. } = ev {
+                    if let DaemonEvent::Output { session_id, appended_messages, .. } = &ev.event {
                         if session_id.as_str() == "ssh-follow:tmux-%1"
                             && appended_messages.first().and_then(|m| m["text"].as_str()) == Some("late flush")
                         {
@@ -7514,6 +7934,8 @@ mod push_tests {
                 events,
                 replay: Mutex::new(VecDeque::with_capacity(SSE_REPLAY_CAPACITY)),
                 seq: AtomicU64::new(0),
+                sse_subscribers: Arc::new(AtomicUsize::new(0)),
+                sse_wake: Arc::new(Notify::new()),
                 notice_tx,
                 notice_rx: Mutex::new(Some(notice_rx)),
                 im_notice_tx,
@@ -7538,7 +7960,7 @@ mod push_tests {
                 slash_cache: Mutex::new(slash::SlashCache::default()),
                 remote_slash_cache: Mutex::new(HashMap::new()),
                 telemetry: Mutex::new(TelemetryCaches::default()),
-                transcript_index: Arc::new(Mutex::new(transcript::TranscriptIndexCache::default())),
+                transcript_index: Arc::new(transcript::TranscriptIndexCache::default()),
                 doc_registry: Arc::new(linked_docs::DocMatcherRegistry::default()),
                 doc_resolvers: Vec::new(),
                 doc_title_cache: Arc::new(linked_docs::DocTitleCache::default()),
@@ -7555,6 +7977,8 @@ mod push_tests {
                 memory_sync: Mutex::new(memory::MemorySyncRuntime::new(&base.inner.cfg.memory, 0)),
                 pairing: pairing::PairingService::new(),
                 ports_cache: Mutex::new(ports::PortsCache::default()),
+                capture_cache: Mutex::new(CaptureCache::default()),
+                event_batch_tx: OnceLock::new(),
             }),
         };
 
@@ -7590,7 +8014,7 @@ mod push_tests {
             tokio::select! {
                 _ = &mut sse_deadline => panic!("timed out waiting for paused SSE host event"),
                 Ok(ev) = sse.recv() => {
-                    if let DaemonEvent::Host { host, .. } = ev {
+                    if let DaemonEvent::Host { host, .. } = &ev.event {
                         if host.id == hid && host.retry_paused && host.next_retry_ms.is_none() {
                             saw_paused_sse = true;
                         }
@@ -8693,6 +9117,85 @@ mod push_tests {
         );
         assert_eq!(lock(&core.inner.state).sessions[&to_sid].unread_inbox, 0);
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn enqueue_event_and_flush_pending_events_persist_losslessly() {
+        let dir = std::env::temp_dir().join(format!("starfane-enqueue-batch-{}", id::new_id("T")));
+        let core = Core::new(&DaemonConfig {
+            state_dir: dir.join("state"),
+            socket: dir.join("state/starfaned.sock"),
+            config: StarfaneConfig::default(),
+            web_dir: None,
+            foreground: true,
+        })
+        .unwrap();
+        for i in 0..5u64 {
+            core.enqueue_event(NormalizedEvent {
+                v: 1,
+                id: starfane_proto::EventId::new(format!("ev-batch-{i}")),
+                ts_ms: 1_700_000_000_000 + i,
+                agent: AgentKind::Codex,
+                custom_agent: None,
+                kind: EventKind::TurnComplete,
+                confidence: starfane_proto::Confidence::Exact,
+                session_id: SessionId::new("batch-s1"),
+                subagent_id: None,
+                pane: None,
+                cwd: Some(dir.to_string_lossy().into_owned()),
+                model: None,
+                native_event: "Stop".into(),
+                transcript_path: None,
+                bind_token: None,
+                detail: EventDetail::default(),
+            });
+        }
+        core.flush_pending_events().await;
+        let db = core.inner.store.db().unwrap();
+        let count = db.count_events_for_session("batch-s1").unwrap();
+        assert_eq!(count, 5);
+        core.request_shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn capture_pane_cache_singleflight_and_invalidation() {
+        let dir = std::env::temp_dir().join(format!("starfane-cap-cache-{}", id::new_id("T")));
+        let provider = Arc::new(MockPushProvider::new("cap-host", HostKind::Ssh));
+        provider.capture_ok.store(true, Ordering::Release);
+        provider.capture_delay_ms.store(35, Ordering::Release);
+        let mut cfg = StarfaneConfig::default();
+        cfg.paths.tmux = "/usr/bin/false".into();
+        cfg.zellij.enabled = false;
+        let core = super::build_core_with_mock_provider(&dir, cfg, provider.clone());
+
+        let qpane = PaneId::new("cap-host:%1");
+        let req = CaptureRequest::tail(80);
+
+        // Concurrent identical requests coalesce via Singleflight into 1 provider call.
+        let (r1, r2) = tokio::join!(
+            core.capture_pane(&qpane, req.clone()),
+            core.capture_pane(&qpane, req.clone())
+        );
+        let p1 = r1.unwrap();
+        let p2 = r2.unwrap();
+        assert_eq!(p1.text, "capture-1");
+        assert_eq!(p2.text, "capture-1");
+        assert_eq!(provider.capture_calls.load(Ordering::SeqCst), 1);
+
+        // Immediate follow-up within 40ms TTL hits cache (still 1 provider call).
+        let p3 = core.capture_pane(&qpane, req.clone()).await.unwrap();
+        assert_eq!(p3.text, "capture-1");
+        assert_eq!(provider.capture_calls.load(Ordering::SeqCst), 1);
+
+        // Invalidation clears cache and forces a fresh capture.
+        core.invalidate_pane_capture(&qpane);
+        let p4 = core.capture_pane(&qpane, req).await.unwrap();
+        assert_eq!(p4.text, "capture-2");
+        assert_eq!(provider.capture_calls.load(Ordering::SeqCst), 2);
+
+        core.request_shutdown();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

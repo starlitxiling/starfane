@@ -683,6 +683,7 @@ impl Core {
                                 settle_ms,
                             )
                             .await?;
+                        self.invalidate_pane_capture(&pane);
                         if let Some(sid) = sid_opt.as_ref() {
                             if matches!(
                                 report.status,
@@ -899,7 +900,7 @@ impl Core {
                 }
             }
 
-            return provider
+            let rep = provider
                 .dispatch_interactive(
                     remote_sid.as_ref(),
                     &PaneId::new(local_pane),
@@ -907,6 +908,8 @@ impl Core {
                     settle_ms,
                 )
                 .await;
+            self.invalidate_pane_capture(&pane);
+            return rep;
         }
 
         let probe_pane = |pane_target: PaneId| {
@@ -1060,6 +1063,7 @@ impl Core {
             Err(e) => Err(e),
         };
 
+        self.invalidate_pane_capture(&pane);
         match injected {
             Ok(()) => {
                 // Post-injection verification for TUI agents with a real visible screen capture:
@@ -1867,9 +1871,14 @@ impl Core {
                 None
             };
             let tier2_packet = if !session.is_local_host() {
-                poked_handoff_ids
-                    .first()
-                    .and_then(|hid| st.handoffs.get(hid).cloned())
+                poked_handoff_ids.first().and_then(|hid| {
+                    let pkt = st.handoffs.get(hid).cloned()?;
+                    if st.cold_handoff_ids.contains(hid) && pkt.body_md.is_empty() {
+                        Some((hid.clone(), pkt, true))
+                    } else {
+                        Some((hid.clone(), pkt, false))
+                    }
+                })
             } else {
                 None
             };
@@ -1941,7 +1950,14 @@ impl Core {
                     pane: Some(pane.clone()),
                     ack: Some("remote_user_watching".into()),
                 }
-            } else if let Some(packet) = tier2_packet {
+            } else if let Some((hid, mut packet, is_cold)) = tier2_packet {
+                if is_cold {
+                    if let Ok(db) = self.inner.store.db() {
+                        if let Ok(Some(full)) = db.load_handoff_packet(&hid) {
+                            packet = full;
+                        }
+                    }
+                }
                 tier2_inline_handoff_id = Some(packet.id.clone());
                 self.deliver_handoff_tier2_inline_now(
                     &session,

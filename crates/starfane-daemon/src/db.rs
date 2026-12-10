@@ -52,6 +52,7 @@ pub struct DbMaintenanceReport {
 #[derive(Debug, Clone, Default)]
 struct StateSyncCache {
     initialized: bool,
+    init_marker: Option<String>,
     scalars_hash: Option<u64>,
     sessions: HashMap<String, u64>,
     pipelines: HashMap<String, u64>,
@@ -78,6 +79,7 @@ pub struct SqliteDb {
     conn: Mutex<Connection>,
     db_path: PathBuf,
     sync_cache: Mutex<StateSyncCache>,
+    snapshot_op_lock: Mutex<()>,
 }
 
 struct Fnv1a64(u64);
@@ -298,6 +300,7 @@ CREATE TABLE IF NOT EXISTS feishu_msgs (
     message_id TEXT PRIMARY KEY,
     pipeline_id TEXT NOT NULL
 );
+CREATE INDEX IF NOT EXISTS idx_feishu_msgs_pipeline ON feishu_msgs (pipeline_id);
 
 CREATE TABLE IF NOT EXISTS feishu_session_msgs (
     message_id TEXT PRIMARY KEY,
@@ -327,6 +330,7 @@ CREATE TABLE IF NOT EXISTS notifier_threads (
 );
 CREATE INDEX IF NOT EXISTS idx_notifier_threads_resume ON notifier_threads (notifier_id, resume_id);
 CREATE INDEX IF NOT EXISTS idx_notifier_threads_target ON notifier_threads (notifier_id, tmux_target);
+CREATE INDEX IF NOT EXISTS idx_notifier_threads_root ON notifier_threads (root_message_id);
 
 CREATE TABLE IF NOT EXISTS unconfirmed_attention (
     idx INTEGER PRIMARY KEY,
@@ -580,6 +584,7 @@ impl SqliteDb {
             conn: Mutex::new(conn),
             db_path,
             sync_cache: Mutex::new(StateSyncCache::default()),
+            snapshot_op_lock: Mutex::new(()),
         })
     }
 
@@ -611,21 +616,22 @@ impl SqliteDb {
         snap: &PersistentStateSnapshot,
         init_marker: &str,
     ) -> io::Result<()> {
-        let mut conn = self.conn.lock().unwrap_or_else(|p| p.into_inner());
+        let _op_guard = self
+            .snapshot_op_lock
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
         let prev = self
             .sync_cache
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .clone();
         let force_all = !prev.initialized;
+        let need_init_meta = force_all || prev.init_marker.as_deref() != Some(init_marker);
         let mut next = prev.clone();
         next.initialized = true;
+        next.init_marker = Some(init_marker.to_string());
 
-        let tx = conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(map_sql_err("begin state snapshot tx"))?;
-
-        // 1. Scalar metadata keys.
+        // All JSON serialization, hashing, and diffing runs OUTSIDE `self.conn.lock()` & `BEGIN IMMEDIATE`.
         let p2p_json = snap.feishu_p2p_fallback.as_ref().map(to_json).transpose()?;
         let scalars_hash = {
             let mut h = Fnv1a64::new();
@@ -634,8 +640,305 @@ impl SqliteDb {
             p2p_json.hash(&mut h);
             h.finish_u64()
         };
-        if force_all || prev.scalars_hash != Some(scalars_hash) {
-            if meta_get_tx(&tx, META_STATE_INIT)?.is_none() || init_marker != "1" {
+        let scalars_changed = force_all || prev.scalars_hash != Some(scalars_hash);
+        if scalars_changed {
+            next.scalars_hash = Some(scalars_hash);
+        }
+
+        let sessions_diff = {
+            let mut rows = Vec::with_capacity(snap.sessions.len());
+            for (sid, rec) in &snap.sessions {
+                let json = to_json(rec)?;
+                let h = hash_str(&json);
+                let host_id = rec.effective_host_id().to_string();
+                let state_str = enum_tag(&rec.state);
+                rows.push((
+                    sid.as_str().to_string(),
+                    h,
+                    (
+                        host_id,
+                        rec.agent.as_str().to_string(),
+                        state_str,
+                        rec.tmux_label.clone(),
+                        rec.cwd.clone(),
+                        rec.pane.as_ref().map(|p| p.as_str().to_string()),
+                        rec.resume_id.clone(),
+                        rec.model.clone(),
+                        u64_to_i64(rec.state_since_ms),
+                        u64_to_i64(rec.last_event_ms),
+                        json,
+                    ),
+                ));
+            }
+            prepare_keyed_diff(&prev.sessions, &mut next.sessions, rows, force_all)
+        };
+
+        let pipelines_diff = {
+            let mut rows = Vec::with_capacity(snap.pipelines.len());
+            for (pid, p) in &snap.pipelines {
+                let json = to_json(p)?;
+                let h = hash_str(&json);
+                let st = enum_tag(&p.status);
+                rows.push((
+                    pid.as_str().to_string(),
+                    h,
+                    (st, u64_to_i64(p.updated_ms), json),
+                ));
+            }
+            prepare_keyed_diff(&prev.pipelines, &mut next.pipelines, rows, force_all)
+        };
+
+        let handoffs_diff = {
+            let cold_rows: Vec<(String, u64, String)> = Vec::new();
+            let mut hot_iter = Vec::with_capacity(snap.handoffs.len());
+            for (k, v) in &snap.handoffs {
+                let key = k.as_str().to_string();
+                if snap.cold_handoff_ids.contains(k) {
+                    if let Some(&prev_h) = prev.handoffs.get(&key) {
+                        next.handoffs.insert(key, prev_h);
+                        continue;
+                    }
+                    // No prior hash cached; avoid overwriting existing SQLite row with empty body.
+                    if v.body_md.is_empty() {
+                        next.handoffs.insert(key, 0);
+                        continue;
+                    }
+                }
+                let json = to_json(v)?;
+                let h = hash_str(&json);
+                hot_iter.push((key, h, json));
+            }
+            let _ = cold_rows;
+            // Start with diff over non-cold entries, while ensuring removals delete from SQLite.
+            let mut diff = PreparedKeyedDiff {
+                deletes: Vec::new(),
+                upserts: Vec::new(),
+            };
+            for old_key in prev.handoffs.keys() {
+                if !next.handoffs.contains_key(old_key)
+                    && !hot_iter.iter().any(|(k, _, _)| k == old_key)
+                {
+                    diff.deletes.push(old_key.clone());
+                }
+            }
+            for (key, h, json) in hot_iter {
+                next.handoffs.insert(key.clone(), h);
+                if force_all || prev.handoffs.get(&key) != Some(&h) {
+                    diff.upserts.push((key, json));
+                }
+            }
+            diff
+        };
+        let inbox_diff = prepare_json_blob_diff(
+            &prev.inbox,
+            &mut next.inbox,
+            snap.inbox.iter().map(|(k, v)| (k.as_str().to_string(), v)),
+            force_all,
+        )?;
+        let artifacts_diff = prepare_json_blob_diff(
+            &prev.artifacts,
+            &mut next.artifacts,
+            snap.artifacts
+                .iter()
+                .map(|(k, v)| (k.as_str().to_string(), v)),
+            force_all,
+        )?;
+        let reviews_diff = prepare_json_blob_diff(
+            &prev.reviews,
+            &mut next.reviews,
+            snap.reviews
+                .iter()
+                .map(|(k, v)| (k.as_str().to_string(), v)),
+            force_all,
+        )?;
+
+        let binds_diff = {
+            let mut rows = Vec::with_capacity(snap.binds.len());
+            for (tok, b) in &snap.binds {
+                let json = to_json(b)?;
+                let h = hash_str(&json);
+                rows.push((
+                    tok.as_str().to_string(),
+                    h,
+                    (u64_to_i64(b.created_ms), json),
+                ));
+            }
+            prepare_keyed_diff(&prev.binds, &mut next.binds, rows, force_all)
+        };
+
+        let worktrees_diff = prepare_json_blob_diff(
+            &prev.worktrees,
+            &mut next.worktrees,
+            snap.worktrees
+                .iter()
+                .map(|(k, v)| (k.as_str().to_string(), v)),
+            force_all,
+        )?;
+
+        let mutes_diff = {
+            let mut rows = Vec::with_capacity(snap.channel_mutes.len());
+            for (ch, &until_ms) in &snap.channel_mutes {
+                rows.push((ch.clone(), until_ms, u64_to_i64(until_ms)));
+            }
+            prepare_keyed_diff(
+                &prev.channel_mutes,
+                &mut next.channel_mutes,
+                rows,
+                force_all,
+            )
+        };
+
+        let feishu_msgs_diff = {
+            let mut rows = Vec::with_capacity(snap.feishu_msgs.len());
+            for (mid, pid) in &snap.feishu_msgs {
+                rows.push((
+                    mid.clone(),
+                    hash_str(pid.as_str()),
+                    pid.as_str().to_string(),
+                ));
+            }
+            prepare_keyed_diff(&prev.feishu_msgs, &mut next.feishu_msgs, rows, force_all)
+        };
+
+        let feishu_session_msgs_diff = {
+            let order_map = compute_order_map(
+                snap.feishu_session_msg_order.iter().map(String::as_str),
+                snap.feishu_session_msgs.keys().map(String::as_str),
+            );
+            let mut rows = Vec::with_capacity(snap.feishu_session_msgs.len());
+            for (mid, target) in &snap.feishu_session_msgs {
+                let seq = order_map[mid.as_str()];
+                let json = to_json(target)?;
+                let h = hash_str_with_seq(&json, seq);
+                rows.push((mid.clone(), h, (seq, json)));
+            }
+            prepare_keyed_diff(
+                &prev.feishu_session_msgs,
+                &mut next.feishu_session_msgs,
+                rows,
+                force_all,
+            )
+        };
+
+        let feishu_session_threads_diff = {
+            let order_map = compute_order_map(
+                snap.feishu_session_thread_order.iter().map(|s| s.as_str()),
+                snap.feishu_session_threads.keys().map(|s| s.as_str()),
+            );
+            let mut rows = Vec::with_capacity(snap.feishu_session_threads.len());
+            for (sid, root_mid) in &snap.feishu_session_threads {
+                let seq = order_map[sid.as_str()];
+                let h = hash_str_with_seq(root_mid, seq);
+                rows.push((sid.as_str().to_string(), h, (seq, root_mid.clone())));
+            }
+            prepare_keyed_diff(
+                &prev.feishu_session_threads,
+                &mut next.feishu_session_threads,
+                rows,
+                force_all,
+            )
+        };
+
+        let notifier_threads_diff = {
+            let order_map = compute_order_map(
+                snap.notifier_thread_order.iter().map(String::as_str),
+                snap.notifier_threads.keys().map(String::as_str),
+            );
+            let mut rows = Vec::with_capacity(snap.notifier_threads.len());
+            for (mk, entry) in &snap.notifier_threads {
+                let seq = order_map[mk.as_str()];
+                let json = to_json(entry)?;
+                let h = hash_str_with_seq(&json, seq);
+                rows.push((
+                    mk.clone(),
+                    h,
+                    (
+                        seq,
+                        entry.notifier_id.clone(),
+                        entry.thread_key.clone(),
+                        entry.chat_id.clone(),
+                        entry.root_message_id.clone(),
+                        entry.active_session_id.as_str().to_string(),
+                        entry.pane_id.as_ref().map(|p| p.as_str().to_string()),
+                        entry.tmux_target.clone(),
+                        entry.resume_id.clone(),
+                        u64_to_i64(entry.updated_ms),
+                        json,
+                    ),
+                ));
+            }
+            prepare_keyed_diff(
+                &prev.notifier_threads,
+                &mut next.notifier_threads,
+                rows,
+                force_all,
+            )
+        };
+
+        let host_display_names_diff = {
+            let mut rows = Vec::with_capacity(snap.host_display_names.len());
+            for (hid, name) in &snap.host_display_names {
+                rows.push((hid.as_str().to_string(), hash_str(name), name.clone()));
+            }
+            prepare_keyed_diff(
+                &prev.host_display_names,
+                &mut next.host_display_names,
+                rows,
+                force_all,
+            )
+        };
+
+        let managed_syncs_diff = prepare_json_blob_diff(
+            &prev.managed_syncs,
+            &mut next.managed_syncs,
+            snap.syncs.iter().map(|(k, v)| (k.clone(), v)),
+            force_all,
+        )?;
+
+        let (unconf_json, unconf_hash) = hash_json_list(&snap.unconfirmed)?;
+        let unconf_changed = force_all || prev.unconfirmed_hash != Some(unconf_hash);
+        if unconf_changed {
+            next.unconfirmed_hash = Some(unconf_hash);
+        }
+
+        let unread_hash = hash_list(&snap.feishu_unread_inbox);
+        let unread_changed = force_all || prev.feishu_unread_inbox_hash != Some(unread_hash);
+        if unread_changed {
+            next.feishu_unread_inbox_hash = Some(unread_hash);
+        }
+
+        let any_dirty = force_all
+            || need_init_meta
+            || scalars_changed
+            || !sessions_diff.is_empty()
+            || !pipelines_diff.is_empty()
+            || !handoffs_diff.is_empty()
+            || !inbox_diff.is_empty()
+            || !artifacts_diff.is_empty()
+            || !reviews_diff.is_empty()
+            || !binds_diff.is_empty()
+            || !worktrees_diff.is_empty()
+            || !mutes_diff.is_empty()
+            || !feishu_msgs_diff.is_empty()
+            || !feishu_session_msgs_diff.is_empty()
+            || !feishu_session_threads_diff.is_empty()
+            || !notifier_threads_diff.is_empty()
+            || !host_display_names_diff.is_empty()
+            || !managed_syncs_diff.is_empty()
+            || unconf_changed
+            || unread_changed;
+
+        if !any_dirty {
+            return Ok(());
+        }
+
+        let mut conn = self.conn.lock().unwrap_or_else(|p| p.into_inner());
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(map_sql_err("begin state snapshot tx"))?;
+
+        if scalars_changed {
+            if need_init_meta || meta_get_tx(&tx, META_STATE_INIT)?.is_none() {
                 meta_set_tx(&tx, META_STATE_INIT, init_marker)?;
             }
             match snap.feishu_muted_until {
@@ -650,302 +953,139 @@ impl SqliteDb {
                 Some(v) => meta_set_tx(&tx, META_STATE_P2P_FALLBACK, v)?,
                 None => meta_del_tx(&tx, META_STATE_P2P_FALLBACK)?,
             }
-            next.scalars_hash = Some(scalars_hash);
-        } else if meta_get_tx(&tx, META_STATE_INIT)?.is_none() {
+        } else if need_init_meta || meta_get_tx(&tx, META_STATE_INIT)?.is_none() {
             meta_set_tx(&tx, META_STATE_INIT, init_marker)?;
         }
 
-        // 2. Keyed domain tables.
-        {
-            let mut rows = Vec::with_capacity(snap.sessions.len());
-            for (sid, rec) in &snap.sessions {
-                let json = to_json(rec)?;
-                let h = hash_str(&json);
-                rows.push((sid.as_str().to_string(), h, (rec, json)));
-            }
-            sync_keyed_rows(
-                &tx,
-                "DELETE FROM sessions WHERE session_id = ?1",
-                &prev.sessions,
-                &mut next.sessions,
-                rows,
-                force_all,
-                "INSERT OR REPLACE INTO sessions (session_id, host_id, agent, state, label, cwd, pane_id, resume_id, model, state_since_ms, last_event_ms, data_json)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
-                |stmt, key, (rec, json)| {
-                    let state_str = enum_tag(&rec.state);
-                    stmt.execute(params![
-                        key,
-                        rec.effective_host_id(),
-                        rec.agent.as_str(),
-                        state_str,
-                        rec.tmux_label.as_deref(),
-                        rec.cwd.as_deref(),
-                        rec.pane.as_ref().map(|p| p.as_str()),
-                        rec.resume_id.as_deref(),
-                        rec.model.as_deref(),
-                        u64_to_i64(rec.state_since_ms),
-                        u64_to_i64(rec.last_event_ms),
-                        json,
-                    ])
-                },
-            )?;
-        }
-
-        {
-            let mut rows = Vec::with_capacity(snap.pipelines.len());
-            for (pid, p) in &snap.pipelines {
-                let json = to_json(p)?;
-                let h = hash_str(&json);
-                rows.push((pid.as_str().to_string(), h, (p, json)));
-            }
-            sync_keyed_rows(
-                &tx,
-                "DELETE FROM pipelines WHERE pipeline_id = ?1",
-                &prev.pipelines,
-                &mut next.pipelines,
-                rows,
-                force_all,
-                "INSERT OR REPLACE INTO pipelines (pipeline_id, status, updated_ms, data_json) VALUES (?1, ?2, ?3, ?4)",
-                |stmt, key, (p, json)| {
-                    let st = enum_tag(&p.status);
-                    stmt.execute(params![key, st, u64_to_i64(p.updated_ms), json])
-                },
-            )?;
-        }
-
-        sync_json_blob_table(
+        apply_keyed_diff(
             &tx,
-            "handoffs",
-            "handoff_id",
-            &prev.handoffs,
-            &mut next.handoffs,
-            snap.handoffs
-                .iter()
-                .map(|(k, v)| (k.as_str().to_string(), v)),
+            "DELETE FROM sessions WHERE session_id = ?1",
+            sessions_diff,
             force_all,
-        )?;
-        sync_json_blob_table(
-            &tx,
-            "inbox_entries",
-            "session_id",
-            &prev.inbox,
-            &mut next.inbox,
-            snap.inbox.iter().map(|(k, v)| (k.as_str().to_string(), v)),
-            force_all,
-        )?;
-        sync_json_blob_table(
-            &tx,
-            "artifacts",
-            "artifact_id",
-            &prev.artifacts,
-            &mut next.artifacts,
-            snap.artifacts
-                .iter()
-                .map(|(k, v)| (k.as_str().to_string(), v)),
-            force_all,
-        )?;
-        sync_json_blob_table(
-            &tx,
-            "reviews",
-            "review_id",
-            &prev.reviews,
-            &mut next.reviews,
-            snap.reviews
-                .iter()
-                .map(|(k, v)| (k.as_str().to_string(), v)),
-            force_all,
+            "INSERT OR REPLACE INTO sessions (session_id, host_id, agent, state, label, cwd, pane_id, resume_id, model, state_since_ms, last_event_ms, data_json)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+            |stmt, key, row| {
+                stmt.execute(params![
+                    key,
+                    row.0,
+                    row.1,
+                    row.2,
+                    row.3.as_deref(),
+                    row.4.as_deref(),
+                    row.5.as_deref(),
+                    row.6.as_deref(),
+                    row.7.as_deref(),
+                    row.8,
+                    row.9,
+                    row.10,
+                ])
+            },
         )?;
 
-        {
-            let mut rows = Vec::with_capacity(snap.binds.len());
-            for (tok, b) in &snap.binds {
-                let json = to_json(b)?;
-                let h = hash_str(&json);
-                rows.push((tok.as_str().to_string(), h, (b.created_ms, json)));
-            }
-            sync_keyed_rows(
-                &tx,
-                "DELETE FROM binds WHERE bind_token = ?1",
-                &prev.binds,
-                &mut next.binds,
-                rows,
-                force_all,
-                "INSERT OR REPLACE INTO binds (bind_token, created_ms, data_json) VALUES (?1, ?2, ?3)",
-                |stmt, key, (created_ms, json)| {
-                    stmt.execute(params![key, u64_to_i64(created_ms), json])
-                },
-            )?;
-        }
-
-        sync_json_blob_table(
+        apply_keyed_diff(
             &tx,
-            "worktrees",
-            "pipeline_id",
-            &prev.worktrees,
-            &mut next.worktrees,
-            snap.worktrees
-                .iter()
-                .map(|(k, v)| (k.as_str().to_string(), v)),
+            "DELETE FROM pipelines WHERE pipeline_id = ?1",
+            pipelines_diff,
             force_all,
+            "INSERT OR REPLACE INTO pipelines (pipeline_id, status, updated_ms, data_json) VALUES (?1, ?2, ?3, ?4)",
+            |stmt, key, (st, updated_ms, json)| stmt.execute(params![key, st, updated_ms, json]),
         )?;
 
-        {
-            let mut rows = Vec::with_capacity(snap.channel_mutes.len());
-            for (ch, &until_ms) in &snap.channel_mutes {
-                rows.push((ch.clone(), until_ms, until_ms));
-            }
-            sync_keyed_rows(
-                &tx,
-                "DELETE FROM channel_mutes WHERE channel_id = ?1",
-                &prev.channel_mutes,
-                &mut next.channel_mutes,
-                rows,
-                force_all,
-                "INSERT OR REPLACE INTO channel_mutes (channel_id, muted_until_ms) VALUES (?1, ?2)",
-                |stmt, key, until_ms| stmt.execute(params![key, u64_to_i64(until_ms)]),
-            )?;
-        }
+        apply_json_blob_diff(&tx, "handoffs", "handoff_id", handoffs_diff, force_all)?;
+        apply_json_blob_diff(&tx, "inbox_entries", "session_id", inbox_diff, force_all)?;
+        apply_json_blob_diff(&tx, "artifacts", "artifact_id", artifacts_diff, force_all)?;
+        apply_json_blob_diff(&tx, "reviews", "review_id", reviews_diff, force_all)?;
 
-        {
-            let mut rows = Vec::with_capacity(snap.feishu_msgs.len());
-            for (mid, pid) in &snap.feishu_msgs {
-                rows.push((
-                    mid.clone(),
-                    hash_str(pid.as_str()),
-                    pid.as_str().to_string(),
-                ));
-            }
-            sync_keyed_rows(
-                &tx,
-                "DELETE FROM feishu_msgs WHERE message_id = ?1",
-                &prev.feishu_msgs,
-                &mut next.feishu_msgs,
-                rows,
-                force_all,
-                "INSERT OR REPLACE INTO feishu_msgs (message_id, pipeline_id) VALUES (?1, ?2)",
-                |stmt, key, pid| stmt.execute(params![key, pid]),
-            )?;
-        }
+        apply_keyed_diff(
+            &tx,
+            "DELETE FROM binds WHERE bind_token = ?1",
+            binds_diff,
+            force_all,
+            "INSERT OR REPLACE INTO binds (bind_token, created_ms, data_json) VALUES (?1, ?2, ?3)",
+            |stmt, key, (created_ms, json)| stmt.execute(params![key, created_ms, json]),
+        )?;
 
-        // Ordered maps (`*_order` sequence preserved via `seq INTEGER`).
-        {
-            let order_map = compute_order_map(
-                snap.feishu_session_msg_order.iter().map(String::as_str),
-                snap.feishu_session_msgs.keys().map(String::as_str),
-            );
-            let mut rows = Vec::with_capacity(snap.feishu_session_msgs.len());
-            for (mid, target) in &snap.feishu_session_msgs {
-                let seq = order_map[mid.as_str()];
-                let json = to_json(target)?;
-                let h = hash_str_with_seq(&json, seq);
-                rows.push((mid.clone(), h, (seq, json)));
-            }
-            sync_keyed_rows(
-                &tx,
-                "DELETE FROM feishu_session_msgs WHERE message_id = ?1",
-                &prev.feishu_session_msgs,
-                &mut next.feishu_session_msgs,
-                rows,
-                force_all,
-                "INSERT OR REPLACE INTO feishu_session_msgs (message_id, seq, data_json) VALUES (?1, ?2, ?3)",
-                |stmt, key, (seq, json)| stmt.execute(params![key, seq, json]),
-            )?;
-        }
+        apply_json_blob_diff(&tx, "worktrees", "pipeline_id", worktrees_diff, force_all)?;
 
-        {
-            let order_map = compute_order_map(
-                snap.feishu_session_thread_order.iter().map(|s| s.as_str()),
-                snap.feishu_session_threads.keys().map(|s| s.as_str()),
-            );
-            let mut rows = Vec::with_capacity(snap.feishu_session_threads.len());
-            for (sid, root_mid) in &snap.feishu_session_threads {
-                let seq = order_map[sid.as_str()];
-                let h = hash_str_with_seq(root_mid, seq);
-                rows.push((sid.as_str().to_string(), h, (seq, root_mid.clone())));
-            }
-            sync_keyed_rows(
-                &tx,
-                "DELETE FROM feishu_session_threads WHERE session_id = ?1",
-                &prev.feishu_session_threads,
-                &mut next.feishu_session_threads,
-                rows,
-                force_all,
-                "INSERT OR REPLACE INTO feishu_session_threads (session_id, seq, root_message_id) VALUES (?1, ?2, ?3)",
-                |stmt, key, (seq, root_mid)| stmt.execute(params![key, seq, root_mid]),
-            )?;
-        }
+        apply_keyed_diff(
+            &tx,
+            "DELETE FROM channel_mutes WHERE channel_id = ?1",
+            mutes_diff,
+            force_all,
+            "INSERT OR REPLACE INTO channel_mutes (channel_id, muted_until_ms) VALUES (?1, ?2)",
+            |stmt, key, until_ms| stmt.execute(params![key, until_ms]),
+        )?;
 
-        {
-            let order_map = compute_order_map(
-                snap.notifier_thread_order.iter().map(String::as_str),
-                snap.notifier_threads.keys().map(String::as_str),
-            );
-            let mut rows = Vec::with_capacity(snap.notifier_threads.len());
-            for (mk, entry) in &snap.notifier_threads {
-                let seq = order_map[mk.as_str()];
-                let json = to_json(entry)?;
-                let h = hash_str_with_seq(&json, seq);
-                rows.push((mk.clone(), h, (seq, entry, json)));
-            }
-            sync_keyed_rows(
-                &tx,
-                "DELETE FROM notifier_threads WHERE map_key = ?1",
-                &prev.notifier_threads,
-                &mut next.notifier_threads,
-                rows,
-                force_all,
-                "INSERT OR REPLACE INTO notifier_threads (map_key, seq, notifier_id, thread_key, chat_id, root_message_id, active_session_id, pane_id, tmux_target, resume_id, updated_ms, data_json)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
-                |stmt, key, (seq, e, json)| {
-                    stmt.execute(params![
-                        key,
-                        seq,
-                        e.notifier_id,
-                        e.thread_key,
-                        e.chat_id,
-                        e.root_message_id,
-                        e.active_session_id.as_str(),
-                        e.pane_id.as_ref().map(|p| p.as_str()),
-                        e.tmux_target.as_deref(),
-                        e.resume_id.as_deref(),
-                        u64_to_i64(e.updated_ms),
-                        json,
-                    ])
-                },
-            )?;
-        }
+        apply_keyed_diff(
+            &tx,
+            "DELETE FROM feishu_msgs WHERE message_id = ?1",
+            feishu_msgs_diff,
+            force_all,
+            "INSERT OR REPLACE INTO feishu_msgs (message_id, pipeline_id) VALUES (?1, ?2)",
+            |stmt, key, pid| stmt.execute(params![key, pid]),
+        )?;
 
-        {
-            let mut rows = Vec::with_capacity(snap.host_display_names.len());
-            for (hid, name) in &snap.host_display_names {
-                rows.push((hid.as_str().to_string(), hash_str(name), name.clone()));
-            }
-            sync_keyed_rows(
-                &tx,
-                "DELETE FROM host_display_names WHERE host_id = ?1",
-                &prev.host_display_names,
-                &mut next.host_display_names,
-                rows,
-                force_all,
-                "INSERT OR REPLACE INTO host_display_names (host_id, display_name) VALUES (?1, ?2)",
-                |stmt, key, name| stmt.execute(params![key, name]),
-            )?;
-        }
+        apply_keyed_diff(
+            &tx,
+            "DELETE FROM feishu_session_msgs WHERE message_id = ?1",
+            feishu_session_msgs_diff,
+            force_all,
+            "INSERT OR REPLACE INTO feishu_session_msgs (message_id, seq, data_json) VALUES (?1, ?2, ?3)",
+            |stmt, key, (seq, json)| stmt.execute(params![key, seq, json]),
+        )?;
 
-        sync_json_blob_table(
+        apply_keyed_diff(
+            &tx,
+            "DELETE FROM feishu_session_threads WHERE session_id = ?1",
+            feishu_session_threads_diff,
+            force_all,
+            "INSERT OR REPLACE INTO feishu_session_threads (session_id, seq, root_message_id) VALUES (?1, ?2, ?3)",
+            |stmt, key, (seq, root_mid)| stmt.execute(params![key, seq, root_mid]),
+        )?;
+
+        apply_keyed_diff(
+            &tx,
+            "DELETE FROM notifier_threads WHERE map_key = ?1",
+            notifier_threads_diff,
+            force_all,
+            "INSERT OR REPLACE INTO notifier_threads (map_key, seq, notifier_id, thread_key, chat_id, root_message_id, active_session_id, pane_id, tmux_target, resume_id, updated_ms, data_json)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+            |stmt, key, row| {
+                stmt.execute(params![
+                    key,
+                    row.0,
+                    row.1,
+                    row.2,
+                    row.3,
+                    row.4,
+                    row.5,
+                    row.6.as_deref(),
+                    row.7.as_deref(),
+                    row.8.as_deref(),
+                    row.9,
+                    row.10,
+                ])
+            },
+        )?;
+
+        apply_keyed_diff(
+            &tx,
+            "DELETE FROM host_display_names WHERE host_id = ?1",
+            host_display_names_diff,
+            force_all,
+            "INSERT OR REPLACE INTO host_display_names (host_id, display_name) VALUES (?1, ?2)",
+            |stmt, key, name| stmt.execute(params![key, name]),
+        )?;
+
+        apply_json_blob_diff(
             &tx,
             "managed_syncs",
             "sync_name",
-            &prev.managed_syncs,
-            &mut next.managed_syncs,
-            snap.syncs.iter().map(|(k, v)| (k.clone(), v)),
+            managed_syncs_diff,
             force_all,
         )?;
 
-        // 3. List tables (`unconfirmed_attention`, `feishu_unread_inbox`).
-        let (unconf_json, unconf_hash) = hash_json_list(&snap.unconfirmed)?;
-        if force_all || prev.unconfirmed_hash != Some(unconf_hash) {
+        if unconf_changed {
             tx.execute("DELETE FROM unconfirmed_attention", [])
                 .map_err(map_sql_err("clear unconfirmed_attention"))?;
             if !unconf_json.is_empty() {
@@ -959,11 +1099,9 @@ impl SqliteDb {
                         .map_err(map_sql_err("insert unconfirmed_attention"))?;
                 }
             }
-            next.unconfirmed_hash = Some(unconf_hash);
         }
 
-        let unread_hash = hash_list(&snap.feishu_unread_inbox);
-        if force_all || prev.feishu_unread_inbox_hash != Some(unread_hash) {
+        if unread_changed {
             tx.execute("DELETE FROM feishu_unread_inbox", [])
                 .map_err(map_sql_err("clear feishu_unread_inbox"))?;
             if !snap.feishu_unread_inbox.is_empty() {
@@ -985,7 +1123,6 @@ impl SqliteDb {
                     .map_err(map_sql_err("insert feishu_unread_inbox"))?;
                 }
             }
-            next.feishu_unread_inbox_hash = Some(unread_hash);
         }
 
         tx.commit().map_err(map_sql_err("commit state snapshot"))?;
@@ -997,13 +1134,14 @@ impl SqliteDb {
     /// Returns `Ok(None)` if `state_initialized` has not been set yet.
     pub(crate) fn load_state(&self) -> io::Result<Option<State>> {
         let conn = self.conn.lock().unwrap_or_else(|p| p.into_inner());
-        if meta_get_conn(&conn, META_STATE_INIT)?.is_none() {
+        let Some(init_val) = meta_get_conn(&conn, META_STATE_INIT)? else {
             return Ok(None);
-        }
+        };
 
         let mut st = State::default();
         let mut cache = StateSyncCache {
             initialized: true,
+            init_marker: Some(init_val),
             ..Default::default()
         };
 
@@ -1139,7 +1277,7 @@ impl SqliteDb {
                 let mid: String = r.get(0).map_err(map_sql_err("col mid"))?;
                 let pid: String = r.get(1).map_err(map_sql_err("col pid"))?;
                 cache.feishu_msgs.insert(mid.clone(), hash_str(&pid));
-                st.feishu_msgs.insert(mid, PipelineId::new(pid));
+                st.insert_feishu_msg(mid, PipelineId::new(pid));
             }
         }
 
@@ -1281,8 +1419,37 @@ impl SqliteDb {
             cache.feishu_unread_inbox_hash = Some(hash_list(&st.feishu_unread_inbox));
         }
 
+        st.rebuild_notifier_thread_ext_index();
+        st.demote_cold_handoffs(starfane_proto::id::now_ms());
         *self.sync_cache.lock().unwrap_or_else(|p| p.into_inner()) = cache;
         Ok(Some(st))
+    }
+
+    pub(crate) fn load_session_state(&self, session_id: &str) -> io::Result<Option<String>> {
+        let conn = self.conn.lock().unwrap_or_else(|p| p.into_inner());
+        let mut stmt = conn
+            .prepare_cached("SELECT state FROM sessions WHERE session_id = ?1 LIMIT 1")
+            .map_err(map_sql_err("prepare load_session_state"))?;
+        match stmt.query_row([session_id], |r| r.get::<_, String>(0)) {
+            Ok(s) => Ok(Some(s)),
+            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+            Err(e) => Err(map_sql_err("query load_session_state")(e)),
+        }
+    }
+
+    pub(crate) fn load_handoff_packet(
+        &self,
+        handoff_id: &starfane_proto::HandoffId,
+    ) -> io::Result<Option<starfane_proto::HandoffPacket>> {
+        let conn = self.conn.lock().unwrap_or_else(|p| p.into_inner());
+        let mut stmt = conn
+            .prepare_cached("SELECT data_json FROM handoffs WHERE handoff_id = ?1 LIMIT 1")
+            .map_err(map_sql_err("prepare load_handoff_packet"))?;
+        match stmt.query_row([handoff_id.as_str()], |r| r.get::<_, String>(0)) {
+            Ok(json) => from_json(&json, "handoffs.data_json").map(Some),
+            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+            Err(e) => Err(map_sql_err("query load_handoff_packet")(e)),
+        }
     }
 
     // ------------------------------------------------------------------
@@ -1757,25 +1924,58 @@ impl SqliteDb {
     }
 
     pub fn append_event(&self, ev: &NormalizedEvent) -> io::Result<()> {
-        let ymd = crate::store::civil_date(ev.ts_ms);
-        let agent = ev.agent.as_str();
-        let kind = enum_tag(&ev.kind);
-        let json = to_json(ev)?;
-        let conn = self.conn.lock().unwrap_or_else(|p| p.into_inner());
-        conn.execute(
-            "INSERT INTO events (ts_ms, ymd, session_id, agent, kind, event_json)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            params![
+        self.append_events_batch(std::slice::from_ref(ev))
+    }
+
+    /// Persist a batch of normalized hook events inside a single SQLite transaction,
+    /// pre-serializing JSON payloads before acquiring `self.conn.lock()`.
+    pub fn append_events_batch(&self, events: &[NormalizedEvent]) -> io::Result<()> {
+        if events.is_empty() {
+            return Ok(());
+        }
+        let mut prepared = Vec::with_capacity(events.len());
+        for ev in events {
+            let ymd = crate::store::civil_date(ev.ts_ms);
+            let kind = enum_tag(&ev.kind);
+            let json = to_json(ev)?;
+            prepared.push((
                 u64_to_i64(ev.ts_ms),
                 ymd,
                 ev.session_id.as_str(),
-                agent,
+                ev.agent.as_str(),
                 kind,
                 json,
-            ],
-        )
-        .map_err(map_sql_err("insert event"))?;
+            ));
+        }
+        let mut conn = self.conn.lock().unwrap_or_else(|p| p.into_inner());
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(map_sql_err("begin event batch tx"))?;
+        {
+            let mut stmt = tx
+                .prepare_cached(
+                    "INSERT INTO events (ts_ms, ymd, session_id, agent, kind, event_json)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                )
+                .map_err(map_sql_err("prepare insert event"))?;
+            for (ts_ms, ymd, sid, agent, kind, json) in &prepared {
+                stmt.execute(params![ts_ms, ymd, sid, agent, kind, json])
+                    .map_err(map_sql_err("insert event"))?;
+            }
+        }
+        tx.commit().map_err(map_sql_err("commit event batch tx"))?;
         Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn count_events_for_session(&self, session_id: &str) -> io::Result<i64> {
+        let conn = self.conn.lock().unwrap_or_else(|p| p.into_inner());
+        conn.query_row(
+            "SELECT COUNT(*) FROM events WHERE session_id = ?1",
+            params![session_id],
+            |r| r.get(0),
+        )
+        .map_err(map_sql_err("count events for session"))
     }
 
     // ------------------------------------------------------------------
@@ -1892,13 +2092,73 @@ fn compute_order_map<'a>(
     out
 }
 
-#[allow(clippy::too_many_arguments)]
-fn sync_keyed_rows<P, F>(
-    tx: &Transaction<'_>,
-    delete_sql: &str,
+struct PreparedKeyedDiff<P> {
+    deletes: Vec<String>,
+    upserts: Vec<(String, P)>,
+}
+
+impl<P> PreparedKeyedDiff<P> {
+    fn is_empty(&self) -> bool {
+        self.deletes.is_empty() && self.upserts.is_empty()
+    }
+}
+
+fn prepare_keyed_diff<P>(
     prev_hashes: &HashMap<String, u64>,
     next_hashes: &mut HashMap<String, u64>,
     rows: Vec<(String, u64, P)>,
+    force_all: bool,
+) -> PreparedKeyedDiff<P> {
+    next_hashes.clear();
+    next_hashes.reserve(rows.len());
+
+    let mut present_keys = HashSet::with_capacity(rows.len());
+    let mut upserts = Vec::new();
+    for (k, h, payload) in rows {
+        present_keys.insert(k.clone());
+        next_hashes.insert(k.clone(), h);
+        if force_all || prev_hashes.get(&k) != Some(&h) {
+            upserts.push((k, payload));
+        }
+    }
+
+    let deletes = if force_all {
+        Vec::new()
+    } else {
+        prev_hashes
+            .keys()
+            .filter(|old_k| !present_keys.contains(*old_k))
+            .cloned()
+            .collect()
+    };
+
+    PreparedKeyedDiff { deletes, upserts }
+}
+
+fn prepare_json_blob_diff<'a, V: Serialize + 'a>(
+    prev_hashes: &HashMap<String, u64>,
+    next_hashes: &mut HashMap<String, u64>,
+    items: impl Iterator<Item = (String, &'a V)>,
+    force_all: bool,
+) -> io::Result<PreparedKeyedDiff<String>> {
+    let mut rows = Vec::new();
+    for (k, v) in items {
+        let json = to_json(v)?;
+        let h = hash_str(&json);
+        rows.push((k, h, json));
+    }
+    Ok(prepare_keyed_diff(
+        prev_hashes,
+        next_hashes,
+        rows,
+        force_all,
+    ))
+}
+
+fn apply_keyed_diff<P, F>(
+    tx: &Transaction<'_>,
+    delete_sql: &str,
+    diff: PreparedKeyedDiff<P>,
     force_all: bool,
     upsert_sql: &str,
     mut exec_upsert: F,
@@ -1906,19 +2166,6 @@ fn sync_keyed_rows<P, F>(
 where
     F: FnMut(&mut rusqlite::Statement<'_>, &str, P) -> rusqlite::Result<usize>,
 {
-    next_hashes.clear();
-    next_hashes.reserve(rows.len());
-
-    let mut present_keys = HashSet::with_capacity(rows.len());
-    let mut changed = Vec::new();
-    for (k, h, payload) in rows {
-        present_keys.insert(k.clone());
-        next_hashes.insert(k.clone(), h);
-        if force_all || prev_hashes.get(&k) != Some(&h) {
-            changed.push((k, payload));
-        }
-    }
-
     if force_all {
         let table = delete_sql
             .strip_prefix("DELETE FROM ")
@@ -1926,57 +2173,43 @@ where
             .ok_or_else(|| io::Error::other("invalid delete_sql"))?;
         tx.execute(&format!("DELETE FROM {table}"), [])
             .map_err(map_sql_err("clear table for full sync"))?;
-    } else {
+    } else if !diff.deletes.is_empty() {
         let mut del_stmt = tx
             .prepare_cached(delete_sql)
             .map_err(map_sql_err("prepare delete row"))?;
-        for old_k in prev_hashes.keys() {
-            if !present_keys.contains(old_k) {
-                del_stmt
-                    .execute(params![old_k])
-                    .map_err(map_sql_err("delete stale row"))?;
-            }
+        for old_k in diff.deletes {
+            del_stmt
+                .execute(params![old_k])
+                .map_err(map_sql_err("delete stale row"))?;
         }
     }
 
-    if !changed.is_empty() {
+    if !diff.upserts.is_empty() {
         let mut up_stmt = tx
             .prepare_cached(upsert_sql)
             .map_err(map_sql_err("prepare upsert row"))?;
-        for (k, payload) in changed {
+        for (k, payload) in diff.upserts {
             exec_upsert(&mut up_stmt, &k, payload).map_err(map_sql_err("upsert row"))?;
         }
     }
     Ok(())
 }
 
-fn sync_json_blob_table<'a, V: Serialize + 'a>(
+fn apply_json_blob_diff(
     tx: &Transaction<'_>,
     table: &str,
     pk_col: &str,
-    prev_hashes: &HashMap<String, u64>,
-    next_hashes: &mut HashMap<String, u64>,
-    items: impl Iterator<Item = (String, &'a V)>,
+    diff: PreparedKeyedDiff<String>,
     force_all: bool,
 ) -> io::Result<()> {
-    let mut rows = Vec::new();
-    for (k, v) in items {
-        let json = to_json(v)?;
-        let h = hash_str(&json);
-        rows.push((k, h, json));
+    if !force_all && diff.is_empty() {
+        return Ok(());
     }
     let del_sql = format!("DELETE FROM {table} WHERE {pk_col} = ?1");
     let up_sql = format!("INSERT OR REPLACE INTO {table} ({pk_col}, data_json) VALUES (?1, ?2)");
-    sync_keyed_rows(
-        tx,
-        &del_sql,
-        prev_hashes,
-        next_hashes,
-        rows,
-        force_all,
-        &up_sql,
-        |stmt, key, json| stmt.execute(params![key, json]),
-    )
+    apply_keyed_diff(tx, &del_sql, diff, force_all, &up_sql, |stmt, key, json| {
+        stmt.execute(params![key, json])
+    })
 }
 
 fn upsert_usage_entries_tx<'a>(
@@ -3365,6 +3598,91 @@ mod tests {
     }
 
     #[test]
+    fn wave3a_indexes_session_state_and_cold_handoff_roundtrip() {
+        use starfane_proto::{
+            AccessMode, AuthorRef, HandoffId, HandoffIntent, HandoffPacket, HandoffStatus,
+            HandoffTarget,
+        };
+        let dir = temp_dir("cold-handoff");
+        let db_path = dir.join(DB_FILE_NAME);
+        let db = SqliteDb::open(&db_path).unwrap();
+
+        {
+            let conn = db.conn.lock().unwrap();
+            let idx_feishu: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name='idx_feishu_msgs_pipeline'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            let idx_notifier: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name='idx_notifier_threads_root'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(idx_feishu, 1);
+            assert_eq!(idx_notifier, 1);
+        }
+
+        let mut st = State::default();
+        st.sessions.insert(
+            SessionId::new("s-query"),
+            mk_session("s-query", SessionState::Idle, "%9"),
+        );
+        let hid = HandoffId::new("H-COLD-1");
+        let original_body = "cold body line\n".repeat(300); // > 2048 bytes
+        assert!(original_body.len() > 2048);
+        let old_created_ms = 1_000_000;
+        let now_ms = old_created_ms + 25 * 3_600_000;
+        st.handoffs.insert(
+            hid.clone(),
+            HandoffPacket {
+                v: 1,
+                id: hid.clone(),
+                pipeline_id: None,
+                from: AuthorRef::default(),
+                to: HandoffTarget::default(),
+                intent: HandoffIntent::Fyi,
+                mode: AccessMode::ReadOnly,
+                repo: None,
+                summary: "old done handoff".into(),
+                body_md: original_body.clone(),
+                self_test: None,
+                todo: Vec::new(),
+                refs: Vec::new(),
+                diff: None,
+                status: HandoffStatus::Done,
+                created_ms: old_created_ms,
+                updated_ms: Some(old_created_ms),
+            },
+        );
+        db.save_state_snapshot(&st.persistent_snapshot()).unwrap();
+
+        assert_eq!(
+            db.load_session_state("s-query").unwrap().as_deref(),
+            Some("idle")
+        );
+        assert!(db.load_session_state("missing-session").unwrap().is_none());
+
+        assert_eq!(st.demote_cold_handoffs(now_ms), 1);
+        assert!(st.handoffs[&hid].body_md.is_empty());
+        assert!(st.cold_handoff_ids.contains(&hid));
+
+        // Saving snapshot again with cold metadata must preserve full body_md in SQLite.
+        db.save_state_snapshot(&st.persistent_snapshot()).unwrap();
+        let hydrated = db
+            .load_handoff_packet(&hid)
+            .unwrap()
+            .expect("handoff in sqlite");
+        assert_eq!(hydrated.body_md, original_body);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn tmux_snapshot_guards_empty_live_dedupes_unchanged_and_prunes_max() {
         let dir = temp_dir("tmux-snaps");
         let db = SqliteDb::open(dir.join(DB_FILE_NAME)).unwrap();
@@ -3719,6 +4037,66 @@ mod tests {
             })
             .unwrap()
             .is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unchanged_snapshot_skips_transaction_and_event_batch_persists_atomically() {
+        let dir = temp_dir("noop_snapshot_and_batch");
+        let db_path = dir.join("starfane.db");
+        let db = SqliteDb::open(&db_path).unwrap();
+
+        let mut st = State::default();
+        st.sessions.insert(
+            SessionId::new("s1"),
+            mk_session("s1", SessionState::Idle, "%1"),
+        );
+        let snap1 = st.persistent_snapshot();
+        db.save_state_snapshot(&snap1).unwrap();
+        let changes_after_first = db.conn.lock().unwrap().total_changes();
+
+        // Identical snapshot must not touch SQLite at all.
+        db.save_state_snapshot(&snap1).unwrap();
+        let changes_after_noop = db.conn.lock().unwrap().total_changes();
+        assert_eq!(changes_after_first, changes_after_noop);
+
+        // Mutating 1 session performs an incremental write.
+        st.sessions.get_mut(&SessionId::new("s1")).unwrap().state = SessionState::Working;
+        db.save_state_snapshot(&st.persistent_snapshot()).unwrap();
+        let changes_after_mut = db.conn.lock().unwrap().total_changes();
+        assert!(changes_after_mut > changes_after_noop);
+
+        let mk_ev = |ts: u64, sid: &str| NormalizedEvent {
+            v: 1,
+            id: starfane_proto::EventId::new(format!("ev-{ts}")),
+            ts_ms: ts,
+            agent: AgentKind::Codex,
+            custom_agent: None,
+            kind: EventKind::TurnComplete,
+            confidence: starfane_proto::Confidence::Exact,
+            session_id: SessionId::new(sid),
+            subagent_id: None,
+            pane: None,
+            cwd: Some("/tmp".into()),
+            model: None,
+            native_event: "Stop".into(),
+            transcript_path: None,
+            bind_token: None,
+            detail: EventDetail::default(),
+        };
+        let batch = vec![
+            mk_ev(1_700_000_001_000, "s1"),
+            mk_ev(1_700_000_002_000, "s2"),
+        ];
+        db.append_events_batch(&batch).unwrap();
+        let count: i64 = db
+            .conn
+            .lock()
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM events", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count, 2);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -399,7 +399,7 @@ async fn live_peer_federation_failover_transcript_proxy_and_degraded_resilience(
     hub_core.sync_remote_nodes().await;
     let mut saw_degraded_event = false;
     while let Ok(ev) = sse_rx.try_recv() {
-        if let starfane_proto::DaemonEvent::Host { host, .. } = ev {
+        if let starfane_proto::DaemonEvent::Host { host, .. } = &ev.event {
             if host.id.as_str() == "mac-xiling" && host.status == HostStatus::Degraded {
                 saw_degraded_event = true;
             }
@@ -630,7 +630,7 @@ async fn peer_session_count_excludes_subagents_and_ended_and_preserves_404_seman
     hub.sync_remote_nodes().await;
     let mut sse_host_count = None;
     while let Ok(ev) = sse_rx.try_recv() {
-        if let starfane_proto::DaemonEvent::Host { host, .. } = ev {
+        if let starfane_proto::DaemonEvent::Host { host, .. } = &ev.event {
             if host.id.as_str() == "peer404" {
                 sse_host_count = Some(host.session_count);
             }

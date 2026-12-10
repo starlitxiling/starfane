@@ -11,10 +11,11 @@
 use super::transcript::parse_iso8601_ms;
 #[cfg(test)]
 use super::transcript::{read_tail_utf8, MAX_TRANSCRIPT_READ_BYTES};
+use rusqlite::{Connection, OpenFlags};
 use serde::Deserialize;
 use serde_json::Value;
 use starfane_proto::{AgentKind, SessionMetrics, SessionRecord, TurnMetricSample};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs::File;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
@@ -120,42 +121,18 @@ fn db_signature(db_path: &Path) -> DbSig {
     }
 }
 
-fn normalize_sqlite_json_stdout(stdout: Vec<u8>) -> Option<String> {
-    let s = String::from_utf8(stdout).ok()?;
-    if s.trim().is_empty() {
-        // `sqlite3 -json` outputs an empty stdout (not `[]`) when a SELECT returns zero rows.
-        Some("[]".to_string())
-    } else {
-        Some(s)
-    }
-}
-
-fn run_sqlite_json(db_path: &Path, sql: &str) -> Option<String> {
+fn open_external_sqlite_ro(db_path: &Path) -> Option<Connection> {
     if !db_path.is_file() {
         return None;
     }
-    let out = Command::new("sqlite3")
-        .arg("-readonly")
-        .arg("-json")
-        .arg(db_path)
-        .arg(sql)
-        .output()
-        .ok()?;
-    if out.status.success() {
-        return normalize_sqlite_json_stdout(out.stdout);
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    if let Ok(conn) = Connection::open_with_flags(db_path, flags) {
+        let _ = conn.busy_timeout(Duration::from_millis(50));
+        return Some(conn);
     }
     // Retry via immutable URI in case the DB lives on a lock-restricted directory (e.g. AGY summaries DB).
     let uri = format!("file:{}?immutable=1", db_path.display());
-    let retry = Command::new("sqlite3")
-        .arg("-json")
-        .arg(&uri)
-        .arg(sql)
-        .output()
-        .ok()?;
-    if !retry.status.success() {
-        return None;
-    }
-    normalize_sqlite_json_stdout(retry.stdout)
+    Connection::open_with_flags(&uri, flags | OpenFlags::SQLITE_OPEN_URI).ok()
 }
 
 // ---------------------------------------------------------------------------
@@ -266,16 +243,45 @@ pub fn parse_codex_default_effort_toml(text: &str) -> Option<String> {
         .map(str::to_ascii_lowercase)
 }
 
-/// Read default `model_reasoning_effort` from `<home>/.codex/config.toml`.
+/// Read default `model_reasoning_effort` from `<home>/.codex/config.toml` (fingerprinted by mtime+len).
 pub(crate) fn read_codex_default_effort(home: &Path) -> Option<String> {
-    let text = std::fs::read_to_string(home.join(".codex/config.toml")).ok()?;
-    parse_codex_default_effort_toml(&text)
+    type CodexEffortCache = std::sync::Mutex<HashMap<PathBuf, (u128, u64, Option<String>)>>;
+    static CACHE: std::sync::OnceLock<CodexEffortCache> = std::sync::OnceLock::new();
+    let path = home.join(".codex/config.toml");
+    let Ok(meta) = std::fs::metadata(&path) else {
+        return None;
+    };
+    let mtime_ns = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let len = meta.len();
+    let map = CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+    if mtime_ns > 0 {
+        if let Ok(guard) = map.lock() {
+            if let Some((cm, cl, val)) = guard.get(&path) {
+                if *cm == mtime_ns && *cl == len {
+                    return val.clone();
+                }
+            }
+        }
+    }
+    let text = std::fs::read_to_string(&path).ok()?;
+    let val = parse_codex_default_effort_toml(&text);
+    if mtime_ns > 0 {
+        if let Ok(mut guard) = map.lock() {
+            if guard.len() >= 16 {
+                guard.clear();
+            }
+            guard.insert(path, (mtime_ns, len, val.clone()));
+        }
+    }
+    val
 }
 
-/// Parse default effort level from a Claude `settings.json` string (`modelSettings.<model>.effortLevel`
-/// with fallback to top-level `effortLevel`, zero local disk IO).
-pub fn parse_claude_default_effort_json(text: &str, model: Option<&str>) -> Option<String> {
-    let obj: Value = serde_json::from_str(text).ok()?;
+fn claude_effort_from_value(obj: &Value, model: Option<&str>) -> Option<String> {
     if let (Some(m), Some(ms)) = (
         model.map(str::trim).filter(|s| !s.is_empty()),
         obj.get("modelSettings").and_then(Value::as_object),
@@ -297,11 +303,55 @@ pub fn parse_claude_default_effort_json(text: &str, model: Option<&str>) -> Opti
         .map(str::to_ascii_lowercase)
 }
 
-/// Read default effort level from `<home>/.claude/settings.json` (`modelSettings.<model>.effortLevel`
-/// with fallback to top-level `effortLevel`).
+/// Parse default effort level from a Claude `settings.json` string (`modelSettings.<model>.effortLevel`
+/// with fallback to top-level `effortLevel`, zero local disk IO).
+pub fn parse_claude_default_effort_json(text: &str, model: Option<&str>) -> Option<String> {
+    let obj: Value = serde_json::from_str(text).ok()?;
+    claude_effort_from_value(&obj, model)
+}
+
+/// Read default effort level from `<home>/.claude/settings.json` (fingerprinted by mtime+len).
 pub(crate) fn read_claude_default_effort(home: &Path, model: Option<&str>) -> Option<String> {
-    let text = std::fs::read_to_string(home.join(".claude/settings.json")).ok()?;
-    parse_claude_default_effort_json(&text, model)
+    type ClaudeSettingsCache = std::sync::Mutex<HashMap<PathBuf, (u128, u64, Option<Value>)>>;
+    static CACHE: std::sync::OnceLock<ClaudeSettingsCache> = std::sync::OnceLock::new();
+    let path = home.join(".claude/settings.json");
+    let Ok(meta) = std::fs::metadata(&path) else {
+        return None;
+    };
+    let mtime_ns = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let len = meta.len();
+    let map = CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+    if mtime_ns > 0 {
+        if let Ok(guard) = map.lock() {
+            if let Some((cm, cl, val_opt)) = guard.get(&path) {
+                if *cm == mtime_ns && *cl == len {
+                    return val_opt
+                        .as_ref()
+                        .and_then(|v| claude_effort_from_value(v, model));
+                }
+            }
+        }
+    }
+    let val_opt = std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok());
+    let out = val_opt
+        .as_ref()
+        .and_then(|v| claude_effort_from_value(v, model));
+    if mtime_ns > 0 {
+        if let Ok(mut guard) = map.lock() {
+            if guard.len() >= 16 {
+                guard.clear();
+            }
+            guard.insert(path, (mtime_ns, len, val_opt));
+        }
+    }
+    out
 }
 
 /// Infer the best reasoning/thinking effort for a session from explicit flags, JSONL `turn_context`,
@@ -778,7 +828,7 @@ pub(crate) fn agy_step_timings_to_metrics(
         .or_else(|| base_transcript.as_ref().map(|b| b.updated_ms))
         .unwrap_or(now_ms);
 
-    Some(SessionMetrics {
+    let mut out = SessionMetrics {
         context_used_tokens: ctx_used,
         context_window_tokens: ctx_window,
         context_used_pct: ctx_pct,
@@ -793,16 +843,13 @@ pub(crate) fn agy_step_timings_to_metrics(
             .as_ref()
             .and_then(|b| b.total_cache_read_tokens),
         recent_turns,
+        recent_turn_count: 0,
+        valid_ttft_turn_count: 0,
         source: "agy_db".into(),
         updated_ms,
-    })
-}
-
-#[derive(Debug, Clone, Deserialize)]
-struct AgyStepMetaRow {
-    idx: i64,
-    #[serde(default)]
-    meta_hex: Option<String>,
+    };
+    out.populate_turn_counts();
+    Some(out)
 }
 
 #[derive(Debug, Clone)]
@@ -855,31 +902,37 @@ impl AgyStepTimingCache {
             }
         }
 
-        let sql = "SELECT idx, hex(metadata) AS meta_hex FROM steps WHERE step_type = 15 AND status = 3 AND metadata IS NOT NULL ORDER BY idx DESC LIMIT 32;";
-        let Some(json_out) = run_sqlite_json(db_path, sql) else {
+        let sql = "SELECT idx, metadata FROM steps WHERE step_type = 15 AND status = 3 AND metadata IS NOT NULL ORDER BY idx DESC LIMIT 32;";
+        let Some(conn) = open_external_sqlite_ro(db_path) else {
             return self
                 .entries
                 .get(conv_id)
                 .map(|e| e.timings.as_slice())
                 .unwrap_or(&[]);
         };
-        let Ok(rows) = serde_json::from_str::<Vec<AgyStepMetaRow>>(&json_out) else {
+        let Ok(mut stmt) = conn.prepare(sql) else {
             return self
                 .entries
                 .get(conv_id)
                 .map(|e| e.timings.as_slice())
                 .unwrap_or(&[]);
         };
-        let mut timings = Vec::with_capacity(rows.len());
-        for row in rows {
-            let Some(hex_str) = row.meta_hex.as_deref() else {
-                continue;
-            };
-            let Some(bytes) = decode_hex(hex_str) else {
+        let Ok(iter) = stmt.query_map([], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, Option<Vec<u8>>>(1)?))
+        }) else {
+            return self
+                .entries
+                .get(conv_id)
+                .map(|e| e.timings.as_slice())
+                .unwrap_or(&[]);
+        };
+        let mut timings = Vec::new();
+        for item in iter.flatten() {
+            let (idx, Some(bytes)) = item else {
                 continue;
             };
             if let Some(mut t) = parse_agy_step_metadata_proto(&bytes) {
-                t.idx = row.idx;
+                t.idx = idx;
                 timings.push(t);
             }
         }
@@ -1322,6 +1375,33 @@ pub struct CodexThreadRow {
     pub updated_at: i64,
     #[serde(default)]
     pub has_user_event: i64,
+    /// Precomputed `std::fs::canonicalize(&cwd)` populated once per unique `cwd` on DB refresh:
+    /// `None` = unpopulated (synthetic tests), `Some(None)` = negative lookup, `Some(Some(p))` = hit.
+    #[serde(default, skip)]
+    pub canon_cwd: Option<Option<PathBuf>>,
+}
+
+fn query_codex_threads(conn: &Connection, sql: &str) -> Option<Vec<CodexThreadRow>> {
+    let mut stmt = conn.prepare(sql).ok()?;
+    let rows = stmt
+        .query_map([], |r| {
+            Ok(CodexThreadRow {
+                id: r.get::<_, String>(0)?,
+                rollout_path: r.get::<_, Option<String>>(1)?,
+                cwd: r.get::<_, Option<String>>(2)?.unwrap_or_default(),
+                name: r.get::<_, Option<String>>(3)?,
+                created_at: r.get::<_, i64>(4).unwrap_or(0),
+                updated_at: r.get::<_, i64>(5).unwrap_or(0),
+                has_user_event: r.get::<_, i64>(6).unwrap_or(0),
+                canon_cwd: None,
+            })
+        })
+        .ok()?;
+    let mut out = Vec::new();
+    for row in rows.flatten() {
+        out.push(row);
+    }
+    Some(out)
 }
 
 #[derive(Debug, Default)]
@@ -1349,16 +1429,29 @@ impl CodexThreadCache {
         if self.db_path.as_deref() == Some(db_path.as_path()) && self.sig.as_ref() == Some(&sig) {
             return;
         }
-        let sql_with_user_event = "SELECT id, rollout_path, cwd, name, COALESCE(archived, 0) AS archived, COALESCE(created_at, 0) AS created_at, COALESCE(updated_at, 0) AS updated_at, COALESCE(has_user_event, 0) AS has_user_event FROM threads WHERE rollout_path IS NOT NULL AND rollout_path != '' ORDER BY archived ASC, updated_at DESC LIMIT 2000;";
-        let sql_legacy = "SELECT id, rollout_path, cwd, name, COALESCE(archived, 0) AS archived, COALESCE(created_at, 0) AS created_at, COALESCE(updated_at, 0) AS updated_at, 0 AS has_user_event FROM threads WHERE rollout_path IS NOT NULL AND rollout_path != '' ORDER BY archived ASC, updated_at DESC LIMIT 2000;";
-        let Some(json_out) = run_sqlite_json(&db_path, sql_with_user_event)
-            .or_else(|| run_sqlite_json(&db_path, sql_legacy))
+        let Some(conn) = open_external_sqlite_ro(&db_path) else {
+            return;
+        };
+        let sql_with_user_event = "SELECT id, rollout_path, cwd, name, COALESCE(created_at, 0) AS created_at, COALESCE(updated_at, 0) AS updated_at, COALESCE(has_user_event, 0) AS has_user_event FROM threads WHERE rollout_path IS NOT NULL AND rollout_path != '' ORDER BY archived ASC, updated_at DESC LIMIT 2000;";
+        let sql_legacy = "SELECT id, rollout_path, cwd, name, COALESCE(created_at, 0) AS created_at, COALESCE(updated_at, 0) AS updated_at, 0 AS has_user_event FROM threads WHERE rollout_path IS NOT NULL AND rollout_path != '' ORDER BY archived ASC, updated_at DESC LIMIT 2000;";
+        let Some(mut rows) = query_codex_threads(&conn, sql_with_user_event)
+            .or_else(|| query_codex_threads(&conn, sql_legacy))
         else {
             return;
         };
-        let Ok(rows) = serde_json::from_str::<Vec<CodexThreadRow>>(&json_out) else {
-            return;
-        };
+        let mut canon_by_cwd: HashMap<String, Option<PathBuf>> = HashMap::new();
+        for row in &mut rows {
+            let trimmed = row.cwd.trim().trim_end_matches('/');
+            if trimmed.is_empty() {
+                row.canon_cwd = Some(None);
+                continue;
+            }
+            let cached = canon_by_cwd
+                .entry(trimmed.to_string())
+                .or_insert_with(|| std::fs::canonicalize(trimmed).ok())
+                .clone();
+            row.canon_cwd = Some(cached);
+        }
         self.rows = rows;
         self.sig = Some(sig);
         self.db_path = Some(db_path);
@@ -1673,6 +1766,25 @@ pub(crate) fn match_codex_thread(
     match_codex_thread_with_birth(rows, cwd, tail, claimed_ids, None)
 }
 
+fn row_matches_target_dir(
+    r: &CodexThreadRow,
+    target_trimmed: &str,
+    target_canon: Option<&Path>,
+) -> bool {
+    let ra = r.cwd.trim().trim_end_matches('/');
+    if ra.is_empty() || target_trimmed.is_empty() {
+        return false;
+    }
+    if ra == target_trimmed {
+        return true;
+    }
+    match (&r.canon_cwd, target_canon) {
+        (Some(Some(rc)), Some(tc)) => rc.as_path() == tc,
+        (Some(_), _) => false,
+        (None, _) => same_canonical_or_norm_dir(&r.cwd, target_trimmed),
+    }
+}
+
 pub(crate) fn match_codex_thread_with_birth(
     rows: &[CodexThreadRow],
     cwd: &str,
@@ -1685,12 +1797,16 @@ pub(crate) fn match_codex_thread_with_birth(
     if hint_clean.is_empty() {
         return None;
     }
+    let target_trimmed = cwd.trim().trim_end_matches('/');
+    let target_canon = (!target_trimmed.is_empty())
+        .then(|| std::fs::canonicalize(target_trimmed).ok())
+        .flatten();
 
     let resolve_row = |r: &CodexThreadRow| -> Option<(String, PathBuf)> {
         if claimed_ids.contains(r.id.trim()) {
             return None;
         }
-        if !same_canonical_or_norm_dir(&r.cwd, cwd) {
+        if !row_matches_target_dir(r, target_trimmed, target_canon.as_deref()) {
             return None;
         }
         let p = PathBuf::from(r.rollout_path.as_deref()?);
@@ -1763,6 +1879,10 @@ pub(crate) fn match_codex_thread_by_birth(
     }
     let lo = proc_birth_ms.saturating_sub(PROCESS_BIRTH_SLACK_MS);
     let hi = proc_birth_ms.saturating_add(30_000);
+    let target_trimmed = cwd.trim().trim_end_matches('/');
+    let target_canon = (!target_trimmed.is_empty())
+        .then(|| std::fs::canonicalize(target_trimmed).ok())
+        .flatten();
     let mut hits = Vec::new();
     for r in rows {
         if claimed_ids.contains(r.id.trim()) {
@@ -1771,7 +1891,7 @@ pub(crate) fn match_codex_thread_by_birth(
         if require_user_event && r.has_user_event <= 0 {
             continue;
         }
-        if !same_canonical_or_norm_dir(&r.cwd, cwd) {
+        if !row_matches_target_dir(r, target_trimmed, target_canon.as_deref()) {
             continue;
         }
         let Some(rp) = r.rollout_path.as_deref() else {
@@ -1860,16 +1980,45 @@ impl AgyConvCache {
         if self.db_path.as_deref() == Some(db_path.as_path()) && self.sig.as_ref() == Some(&sig) {
             return;
         }
-        let sql = "SELECT conversation_id, COALESCE(workspace_uris, '') AS workspace_uris, COALESCE(status, '') AS status, COALESCE(last_modified_time, '') AS last_modified_time, COALESCE(last_user_input_time, '') AS last_user_input_time, COALESCE(step_count, 0) AS step_count FROM conversation_summaries WHERE nesting_depth = 0 AND COALESCE(killed, 0) = 0 ORDER BY last_modified_time DESC LIMIT 120;";
-        let Some(json_out) = run_sqlite_json(&db_path, sql) else {
+        let Some(conn) = open_external_sqlite_ro(&db_path) else {
             return;
         };
-        let Ok(rows) = serde_json::from_str::<Vec<AgyConvRow>>(&json_out) else {
-            return;
+        let sql = "SELECT conversation_id, COALESCE(workspace_uris, '') AS workspace_uris, COALESCE(status, '') AS status, COALESCE(last_modified_time, '') AS last_modified_time, COALESCE(last_user_input_time, '') AS last_user_input_time, COALESCE(step_count, 0) AS step_count FROM conversation_summaries WHERE nesting_depth = 0 AND COALESCE(killed, 0) = 0 ORDER BY last_modified_time DESC LIMIT 120;";
+        let rows: Vec<AgyConvRow> = {
+            let Ok(mut stmt) = conn.prepare(sql) else {
+                return;
+            };
+            let Ok(iter) = stmt.query_map([], |r| {
+                Ok(AgyConvRow {
+                    conversation_id: r.get::<_, String>(0)?,
+                    workspace_uris: r.get::<_, String>(1).unwrap_or_default(),
+                    status: r.get::<_, String>(2).unwrap_or_default(),
+                    last_modified_time: r.get::<_, String>(3).unwrap_or_default(),
+                    last_user_input_time: r.get::<_, String>(4).unwrap_or_default(),
+                    step_count: r.get::<_, i64>(5).unwrap_or(0),
+                })
+            }) else {
+                return;
+            };
+            iter.flatten().collect()
         };
         let child_sql = "SELECT conversation_id, COALESCE(parent_conversation_id, '') AS parent_conversation_id, COALESCE(agent_name, '') AS agent_name, COALESCE(status, '') AS status, COALESCE(killed, 0) AS killed FROM conversation_summaries WHERE nesting_depth >= 1 AND parent_conversation_id != '' ORDER BY last_modified_time DESC LIMIT 500;";
-        let children = run_sqlite_json(&db_path, child_sql)
-            .and_then(|s| serde_json::from_str::<Vec<AgyChildRow>>(&s).ok())
+        let children: Vec<AgyChildRow> = conn
+            .prepare(child_sql)
+            .ok()
+            .and_then(|mut stmt| {
+                stmt.query_map([], |r| {
+                    Ok(AgyChildRow {
+                        conversation_id: r.get::<_, String>(0)?,
+                        parent_conversation_id: r.get::<_, String>(1).unwrap_or_default(),
+                        agent_name: r.get::<_, String>(2).unwrap_or_default(),
+                        status: r.get::<_, String>(3).unwrap_or_default(),
+                        killed: r.get::<_, i64>(4).unwrap_or(0),
+                    })
+                })
+                .ok()
+                .map(|iter| iter.flatten().collect())
+            })
             .unwrap_or_default();
         self.rows = rows;
         self.children = children;
@@ -2483,10 +2632,114 @@ struct ClaudeMsgStats {
     model: Option<String>,
 }
 
+const CLAUDE_ACTIVE_WINDOW: usize = 8;
+const CLAUDE_BUCKET_MS: u64 = 60_000;
+
+#[derive(Debug, Clone, Default)]
+struct ClaudeAccum {
+    has_any: bool,
+    total_in: u64,
+    total_out: u64,
+    total_cache_read: u64,
+    latest_ctx: Option<u64>,
+    latest_model: Option<String>,
+    turn_idx: usize,
+    reliable_tps: Option<(usize, f32, u64, u64)>,
+    fallback_tps: Option<(usize, f32, u64, u64)>,
+    recent_turns: Vec<TurnMetricSample>,
+}
+
+fn fold_claude_msg_into_accum(m: &ClaudeMsgStats, acc: &mut ClaudeAccum) {
+    acc.has_any = true;
+    acc.total_in = acc.total_in.saturating_add(m.context_tokens);
+    acc.total_out = acc.total_out.saturating_add(m.output_tokens);
+    acc.total_cache_read = acc.total_cache_read.saturating_add(m.cache_read_tokens);
+    if m.context_tokens > 0 {
+        acc.latest_ctx = Some(m.context_tokens);
+        if m.model.is_some() {
+            acc.latest_model = m.model.clone();
+        }
+    }
+
+    let ttft_ms = if m.block_count >= 2 || !m.first_had_stop_reason || m.output_tokens < 50 {
+        match (m.req_start_ts, m.first_ts) {
+            (Some(r), Some(fi)) if fi > r => {
+                let d = fi - r;
+                (MIN_TTFT_MS..=MAX_TTFT_MS).contains(&d).then_some(d)
+            }
+            _ => None,
+        }
+    } else {
+        None
+    };
+
+    let chunk_span = match (m.first_ts, m.last_ts) {
+        (Some(a), Some(b)) if b > a => b - a,
+        _ => 0,
+    };
+    let call_span = match (m.req_start_ts, m.last_ts) {
+        (Some(a), Some(b)) if b > a => b - a,
+        _ => 0,
+    };
+    let dur = if (MIN_FALLBACK_TPS_DURATION_MS..=MAX_TPS_DURATION_MS).contains(&call_span) {
+        call_span
+    } else if !m.has_thinking {
+        chunk_span
+    } else {
+        0
+    };
+
+    let stream_tps = compute_tps_checked(
+        m.output_tokens,
+        dur,
+        MIN_STREAM_TPS_OUTPUT_TOKENS,
+        MIN_STREAM_TPS_DURATION_MS,
+    );
+    let fb_tps = if stream_tps.is_none() {
+        compute_tps_checked(
+            m.output_tokens,
+            dur,
+            MIN_FALLBACK_TPS_OUTPUT_TOKENS,
+            MIN_FALLBACK_TPS_DURATION_MS,
+        )
+    } else {
+        None
+    };
+
+    if ttft_ms.is_some() || stream_tps.is_some() || fb_tps.is_some() || m.output_tokens > 0 {
+        acc.turn_idx = acc.turn_idx.saturating_add(1);
+    }
+
+    if let Some(tps) = stream_tps {
+        acc.reliable_tps = Some((acc.turn_idx, tps, m.output_tokens, dur));
+    } else if let Some(tps) = fb_tps {
+        acc.fallback_tps = Some((acc.turn_idx, tps, m.output_tokens, dur));
+    }
+
+    let turn_tps = stream_tps.or(fb_tps);
+    if let Some(ts) = m.last_ts.or(m.first_ts) {
+        if ttft_ms.is_some() || turn_tps.is_some() || m.output_tokens > 0 {
+            push_turn_sample(
+                &mut acc.recent_turns,
+                TurnMetricSample {
+                    ts_ms: ts,
+                    ttft_ms,
+                    tps: turn_tps,
+                    output_tokens: (m.output_tokens > 0).then_some(m.output_tokens),
+                    duration_ms: (dur > 0).then_some(dur),
+                },
+            );
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 struct ClaudeFold {
-    order: Vec<String>,
+    order: VecDeque<String>,
     by_msg: HashMap<String, ClaudeMsgStats>,
+    archived: ClaudeAccum,
+    archived_buckets: BTreeMap<u64, DailyTokenCounts>,
+    archived_untimed: DailyTokenCounts,
     prev_user_ts: Option<u64>,
     latest_event_ts: Option<u64>,
     latest_model: Option<String>,
@@ -2817,7 +3070,7 @@ impl TelemetryFold {
                                     format!("anon-{}", f.seq)
                                 });
                             let entry = f.by_msg.entry(id.clone()).or_insert_with(|| {
-                                f.order.push(id);
+                                f.order.push_back(id);
                                 ClaudeMsgStats {
                                     req_start_ts: f.prev_user_ts,
                                     first_ts: ts_ms,
@@ -2842,6 +3095,34 @@ impl TelemetryFold {
                             entry.context_tokens = entry.context_tokens.max(ctx);
                             entry.cache_read_tokens = entry.cache_read_tokens.max(cache_r);
                             entry.output_tokens = entry.output_tokens.max(out);
+                            while f.order.len() > CLAUDE_ACTIVE_WINDOW {
+                                if let Some(old_id) = f.order.pop_front() {
+                                    if let Some(old_msg) = f.by_msg.remove(&old_id) {
+                                        fold_claude_msg_into_accum(&old_msg, &mut f.archived);
+                                        if old_msg.context_tokens > 0
+                                            || old_msg.output_tokens > 0
+                                            || old_msg.cache_read_tokens > 0
+                                        {
+                                            if let Some(ts) = old_msg.last_ts.or(old_msg.first_ts) {
+                                                f.archived_buckets
+                                                    .entry(ts / CLAUDE_BUCKET_MS)
+                                                    .or_default()
+                                                    .add_counts(
+                                                        old_msg.context_tokens,
+                                                        old_msg.output_tokens,
+                                                        old_msg.cache_read_tokens,
+                                                    );
+                                            } else {
+                                                f.archived_untimed.add_counts(
+                                                    old_msg.context_tokens,
+                                                    old_msg.output_tokens,
+                                                    old_msg.cache_read_tokens,
+                                                );
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -3214,6 +3495,8 @@ impl TelemetryFold {
                             total_cache_read_tokens: (f.total_cache_read > 0)
                                 .then_some(f.total_cache_read),
                             recent_turns: Vec::new(),
+                            recent_turn_count: 0,
+                            valid_ttft_turn_count: 0,
                             source: "transcript".into(),
                             updated_ms: f.latest_event_ts.unwrap_or(now_ms),
                         }
@@ -3226,117 +3509,31 @@ impl TelemetryFold {
 
     fn snapshot_claude_metrics(&self, now_ms: u64) -> Option<SessionMetrics> {
         let f = &self.claude;
-        if f.order.is_empty() {
+        if !f.archived.has_any && f.order.is_empty() {
             return None;
         }
-        let mut total_in: u64 = 0;
-        let mut total_out: u64 = 0;
-        let mut total_cache_read: u64 = 0;
-        let mut latest_ctx: Option<u64> = None;
-        let mut latest_model: Option<String> = None;
-        let mut turn_idx: usize = 0;
-        let mut reliable_tps: Option<(usize, f32, u64, u64)> = None;
-        let mut fallback_tps: Option<(usize, f32, u64, u64)> = None;
-        let mut recent_turns: Vec<TurnMetricSample> = Vec::new();
-
+        let mut acc = f.archived.clone();
         for id in &f.order {
             let Some(m) = f.by_msg.get(id) else { continue };
-            total_in = total_in.saturating_add(m.context_tokens);
-            total_out = total_out.saturating_add(m.output_tokens);
-            total_cache_read = total_cache_read.saturating_add(m.cache_read_tokens);
-            if m.context_tokens > 0 {
-                latest_ctx = Some(m.context_tokens);
-                if m.model.is_some() {
-                    latest_model = m.model.clone();
-                }
-            }
-
-            let ttft_ms = if m.block_count >= 2 || !m.first_had_stop_reason || m.output_tokens < 50
-            {
-                match (m.req_start_ts, m.first_ts) {
-                    (Some(r), Some(fi)) if fi > r => {
-                        let d = fi - r;
-                        (MIN_TTFT_MS..=MAX_TTFT_MS).contains(&d).then_some(d)
-                    }
-                    _ => None,
-                }
-            } else {
-                None
-            };
-
-            let chunk_span = match (m.first_ts, m.last_ts) {
-                (Some(a), Some(b)) if b > a => b - a,
-                _ => 0,
-            };
-            let call_span = match (m.req_start_ts, m.last_ts) {
-                (Some(a), Some(b)) if b > a => b - a,
-                _ => 0,
-            };
-            let dur = if (MIN_FALLBACK_TPS_DURATION_MS..=MAX_TPS_DURATION_MS).contains(&call_span) {
-                call_span
-            } else if !m.has_thinking {
-                chunk_span
-            } else {
-                0
-            };
-
-            let stream_tps = compute_tps_checked(
-                m.output_tokens,
-                dur,
-                MIN_STREAM_TPS_OUTPUT_TOKENS,
-                MIN_STREAM_TPS_DURATION_MS,
-            );
-            let fb_tps = if stream_tps.is_none() {
-                compute_tps_checked(
-                    m.output_tokens,
-                    dur,
-                    MIN_FALLBACK_TPS_OUTPUT_TOKENS,
-                    MIN_FALLBACK_TPS_DURATION_MS,
-                )
-            } else {
-                None
-            };
-
-            if ttft_ms.is_some() || stream_tps.is_some() || fb_tps.is_some() || m.output_tokens > 0
-            {
-                turn_idx = turn_idx.saturating_add(1);
-            }
-
-            if let Some(tps) = stream_tps {
-                reliable_tps = Some((turn_idx, tps, m.output_tokens, dur));
-            } else if let Some(tps) = fb_tps {
-                fallback_tps = Some((turn_idx, tps, m.output_tokens, dur));
-            }
-
-            let turn_tps = stream_tps.or(fb_tps);
-            if let Some(ts) = m.last_ts.or(m.first_ts) {
-                if ttft_ms.is_some() || turn_tps.is_some() || m.output_tokens > 0 {
-                    push_turn_sample(
-                        &mut recent_turns,
-                        TurnMetricSample {
-                            ts_ms: ts,
-                            ttft_ms,
-                            tps: turn_tps,
-                            output_tokens: (m.output_tokens > 0).then_some(m.output_tokens),
-                            duration_ms: (dur > 0).then_some(dur),
-                        },
-                    );
-                }
-            }
+            fold_claude_msg_into_accum(m, &mut acc);
         }
 
-        let ctx_window =
-            infer_context_window(AgentKind::Claude, latest_model.as_deref(), latest_ctx, None);
-        let ctx_pct = match (latest_ctx, ctx_window) {
+        let ctx_window = infer_context_window(
+            AgentKind::Claude,
+            acc.latest_model.as_deref(),
+            acc.latest_ctx,
+            None,
+        );
+        let ctx_pct = match (acc.latest_ctx, ctx_window) {
             (Some(u), Some(w)) => pct_1dp(u, w),
             _ => None,
         };
-        let chosen_tps = choose_non_stale_tps(reliable_tps, fallback_tps, turn_idx);
-        let ttft_ms = recent_turns.iter().rev().find_map(|t| t.ttft_ms);
-        let avg_ttft_ms = compute_avg_ttft_ms(&recent_turns);
+        let chosen_tps = choose_non_stale_tps(acc.reliable_tps, acc.fallback_tps, acc.turn_idx);
+        let ttft_ms = acc.recent_turns.iter().rev().find_map(|t| t.ttft_ms);
+        let avg_ttft_ms = compute_avg_ttft_ms(&acc.recent_turns);
 
-        Some(SessionMetrics {
-            context_used_tokens: latest_ctx,
+        let mut out = SessionMetrics {
+            context_used_tokens: acc.latest_ctx,
             context_window_tokens: ctx_window,
             context_used_pct: ctx_pct,
             tps: chosen_tps.map(|x| x.0),
@@ -3344,13 +3541,17 @@ impl TelemetryFold {
             avg_ttft_ms,
             last_output_tokens: chosen_tps.map(|x| x.1),
             last_duration_ms: chosen_tps.map(|x| x.2),
-            total_input_tokens: (total_in > 0).then_some(total_in),
-            total_output_tokens: (total_out > 0).then_some(total_out),
-            total_cache_read_tokens: (total_cache_read > 0).then_some(total_cache_read),
-            recent_turns,
+            total_input_tokens: (acc.total_in > 0).then_some(acc.total_in),
+            total_output_tokens: (acc.total_out > 0).then_some(acc.total_out),
+            total_cache_read_tokens: (acc.total_cache_read > 0).then_some(acc.total_cache_read),
+            recent_turns: acc.recent_turns,
+            recent_turn_count: 0,
+            valid_ttft_turn_count: 0,
             source: "transcript".into(),
             updated_ms: f.latest_event_ts.unwrap_or(now_ms),
-        })
+        };
+        out.populate_turn_counts();
+        Some(out)
     }
 
     fn snapshot_codex_metrics(&self, now_ms: u64) -> Option<SessionMetrics> {
@@ -3379,7 +3580,7 @@ impl TelemetryFold {
             .latest_ttft_ms
             .or_else(|| f.recent_turns.iter().rev().find_map(|t| t.ttft_ms));
         let avg_ttft_ms = compute_avg_ttft_ms(&f.recent_turns);
-        Some(SessionMetrics {
+        let mut out = SessionMetrics {
             context_used_tokens: f.ctx_used,
             context_window_tokens: f.ctx_window,
             context_used_pct: ctx_pct,
@@ -3392,9 +3593,13 @@ impl TelemetryFold {
             total_output_tokens: f.total_out,
             total_cache_read_tokens: f.total_cache_read,
             recent_turns: f.recent_turns.clone(),
+            recent_turn_count: 0,
+            valid_ttft_turn_count: 0,
             source: "transcript".into(),
             updated_ms: f.latest_event_ts.unwrap_or(now_ms),
-        })
+        };
+        out.populate_turn_counts();
+        Some(out)
     }
 
     fn snapshot_agy_metrics(&self, now_ms: u64) -> Option<SessionMetrics> {
@@ -3412,7 +3617,7 @@ impl TelemetryFold {
             (Some(u), Some(w)) => pct_1dp(u, w),
             _ => None,
         };
-        Some(SessionMetrics {
+        let mut out = SessionMetrics {
             context_used_tokens: f.latest_ctx,
             context_window_tokens: ctx_window,
             context_used_pct: ctx_pct,
@@ -3425,9 +3630,13 @@ impl TelemetryFold {
             total_output_tokens: (f.total_out > 0).then_some(f.total_out),
             total_cache_read_tokens: (f.total_cache_read > 0).then_some(f.total_cache_read),
             recent_turns: f.recent_turns.clone(),
+            recent_turn_count: 0,
+            valid_ttft_turn_count: 0,
             source: "transcript".into(),
             updated_ms: f.latest_event_ts.unwrap_or(now_ms),
-        })
+        };
+        out.populate_turn_counts();
+        Some(out)
     }
 
     pub(crate) fn latest_event_ts(&self) -> Option<u64> {
@@ -3460,6 +3669,28 @@ impl TelemetryFold {
         match self.agent {
             AgentKind::Claude => {
                 let f = &self.claude;
+                for (&bucket, &counts) in &f.archived_buckets {
+                    let mid_ms = bucket.saturating_mul(CLAUDE_BUCKET_MS);
+                    let ymd = epoch_ms_to_ymd(mid_ms, tz_offset_ms);
+                    by_day.entry(ymd).or_default().add_counts(
+                        counts.input_tokens,
+                        counts.output_tokens,
+                        counts.cache_read_tokens,
+                    );
+                }
+                if f.archived_untimed.input_tokens > 0
+                    || f.archived_untimed.output_tokens > 0
+                    || f.archived_untimed.cache_read_tokens > 0
+                {
+                    if let Some(ts) = f.latest_event_ts.or(fallback_ts_ms) {
+                        let ymd = epoch_ms_to_ymd(ts, tz_offset_ms);
+                        by_day.entry(ymd).or_default().add_counts(
+                            f.archived_untimed.input_tokens,
+                            f.archived_untimed.output_tokens,
+                            f.archived_untimed.cache_read_tokens,
+                        );
+                    }
+                }
                 for id in &f.order {
                     let Some(m) = f.by_msg.get(id) else {
                         continue;
@@ -3700,6 +3931,8 @@ pub fn parse_status_line_metrics(
         total_output_tokens: None,
         total_cache_read_tokens: None,
         recent_turns: Vec::new(),
+        recent_turn_count: 0,
+        valid_ttft_turn_count: 0,
         source: "status_line".into(),
         updated_ms: now_ms,
     })
@@ -3769,6 +4002,8 @@ pub(crate) fn metrics_meaningfully_equal(
                 && x.total_cache_read_tokens == y.total_cache_read_tokens
                 && x.recent_turns.len() == y.recent_turns.len()
                 && x.recent_turns.last() == y.recent_turns.last()
+                && x.recent_turn_count == y.recent_turn_count
+                && x.valid_ttft_turn_count == y.valid_ttft_turn_count
                 && x.source == y.source
         }
         _ => false,
@@ -4071,6 +4306,7 @@ pub fn parse_codex_thread_rows_delimited(text: &str, sep: char) -> Vec<CodexThre
             created_at,
             updated_at,
             has_user_event: 0,
+            canon_cwd: None,
         });
     }
     out
@@ -4607,6 +4843,8 @@ mod tests {
             total_output_tokens: Some(18_000),
             total_cache_read_tokens: Some(1_000_000),
             recent_turns: Vec::new(),
+            recent_turn_count: 0,
+            valid_ttft_turn_count: 0,
             source: "transcript".into(),
             updated_ms: 123,
         };
@@ -4828,6 +5066,7 @@ mod tests {
                 created_at: 0,
                 updated_at: 0,
                 has_user_event: 0,
+                canon_cwd: None,
             },
             CodexThreadRow {
                 id: "01a18191-2222-2222-2222-222222222222".into(),
@@ -4837,6 +5076,7 @@ mod tests {
                 created_at: 0,
                 updated_at: 0,
                 has_user_event: 0,
+                canon_cwd: None,
             },
         ];
 
@@ -4890,6 +5130,7 @@ mod tests {
                 created_at: 1_795_000_002,
                 updated_at: 1_795_000_100,
                 has_user_event: 1,
+                canon_cwd: None,
             },
             CodexThreadRow {
                 id: "01a19000-2222-2222-2222-222222222222".into(),
@@ -4899,6 +5140,7 @@ mod tests {
                 created_at: 1_795_000_003,
                 updated_at: 1_795_000_003,
                 has_user_event: 0,
+                canon_cwd: None,
             },
             CodexThreadRow {
                 id: "01a19000-3333-3333-3333-333333333333".into(),
@@ -4908,6 +5150,7 @@ mod tests {
                 created_at: 1_794_999_000,
                 updated_at: 1_795_000_010,
                 has_user_event: 1,
+                canon_cwd: None,
             },
         ];
 
@@ -6102,5 +6345,38 @@ n/Users/demo/.gemini/antigravity-cli/presence/11111111-2222-3333-4444-5555555555
         let ids: Vec<&str> = kids.iter().map(|k| k.conversation_id.as_str()).collect();
         assert_eq!(ids, vec!["worker-1", "helper-2"]);
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn incremental_claude_fold_matches_over_25_turns() {
+        let mut jsonl = String::new();
+        let mut exp_in = 0u64;
+        let mut exp_out = 0u64;
+        for k in 0..25u64 {
+            let h = 10 + (k / 6);
+            let min = (k % 6) * 10;
+            let in_tok = 1_000 + k * 50;
+            let out_tok = 200 + (k % 5) * 30;
+            exp_in += in_tok;
+            exp_out += out_tok;
+            jsonl.push_str(&format!(
+                "{{\"type\":\"user\",\"timestamp\":\"2026-11-25T{h:02}:{min:02}:00.000Z\",\"message\":{{\"role\":\"user\",\"content\":\"q{k}\"}}}}\n\
+                 {{\"type\":\"assistant\",\"timestamp\":\"2026-11-25T{h:02}:{min:02}:02.500Z\",\"message\":{{\"id\":\"msg-{k}\",\"model\":\"claude-opus-5-5\",\"stop_reason\":\"end_turn\",\"content\":[{{\"type\":\"text\",\"text\":\"a{k}\"}}],\"usage\":{{\"input_tokens\":{in_tok},\"cache_read_input_tokens\":0,\"cache_creation_input_tokens\":0,\"output_tokens\":{out_tok}}}}}}}\n"
+            ));
+        }
+        let mut fold = TelemetryFold::new(AgentKind::Claude);
+        fold.feed_text(&jsonl);
+        assert!(fold.claude.order.len() <= CLAUDE_ACTIVE_WINDOW);
+        let (metrics_opt, model, _) = fold.snapshot(999);
+        let metrics = metrics_opt.expect("claude metrics");
+        assert_eq!(model.as_deref(), Some("claude-opus-5-5"));
+        assert_eq!(metrics.total_input_tokens, Some(exp_in));
+        assert_eq!(metrics.total_output_tokens, Some(exp_out));
+        assert_eq!(metrics.context_used_tokens, Some(1_000 + 24 * 50));
+        assert_eq!(metrics.recent_turns.len(), MAX_TURN_HISTORY);
+        let daily = fold.daily_usage(0, None);
+        let day = &daily["2026-11-25"];
+        assert_eq!(day.input_tokens, exp_in);
+        assert_eq!(day.output_tokens, exp_out);
     }
 }

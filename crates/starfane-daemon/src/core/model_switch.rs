@@ -840,8 +840,9 @@ impl Core {
                     rec.agy_orchestrator = None;
                     rec.clone()
                 };
-                if host_id.as_str() == LOCAL_HOST_ID {
-                    if let Some(ref p) = updated_rec.pane {
+                if let Some(ref p) = updated_rec.pane {
+                    self.invalidate_pane_capture(p);
+                    if host_id.as_str() == LOCAL_HOST_ID {
                         let mut dc = lock(&self.inner.discovery_cache);
                         if let Some(meta) = dc.spawned_panes.get_mut(p) {
                             meta.model = next_model.clone();
@@ -976,6 +977,10 @@ impl Core {
                 .cloned()
                 .ok_or_else(|| ApiError::not_found(format!("session {session_id}")))?
         };
+
+        if let Some(ref p) = updated_rec.pane {
+            self.invalidate_pane_capture(p);
+        }
 
         let mut saved_global = false;
         if req.save_global_default {
