@@ -13,7 +13,7 @@
 use crate::error::TmuxError;
 use crate::exec::{ExecBytesOutput, ExecOutput, ExecTransport, SshExec};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -99,6 +99,28 @@ while IFS=' ' read -r _op _seq _sb64 _ib64 <&3; do
       [ "$_olen" -gt 0 ] && cat "$SF_RUN/out" >&4
       [ "$_elen" -gt 0 ] && cat "$SF_RUN/err" >&4
       ;;
+    EXECN)
+      : >"$SF_RUN/out"
+      : >"$SF_RUN/err"
+      _cmd=""
+      _i=0
+      while [ "$_i" -lt "$_sb64" ]; do
+        IFS= read -r _ln <&3 || exit 0
+        _cmd="${_cmd}${_ln}
+"
+        _i=$((_i + 1))
+      done
+      (exec 3<&- 4>&-; eval "$_cmd") </dev/null >"$SF_RUN/out" 2>"$SF_RUN/err"
+      _rc=$?
+      case "$SF_STAT_MODE" in
+        gnu) set -- $(stat -c '%s' "$SF_RUN/out" "$SF_RUN/err"); _olen=${1:-0}; _elen=${2:-0} ;;
+        bsd) set -- $(stat -f '%z' "$SF_RUN/out" "$SF_RUN/err"); _olen=${1:-0}; _elen=${2:-0} ;;
+        *) _olen=$(wc -c <"$SF_RUN/out" | tr -d ' '); _elen=$(wc -c <"$SF_RUN/err" | tr -d ' ') ;;
+      esac
+      printf '\036SF_RES %s %s %s %s\n' "$_seq" "$_rc" "$_olen" "$_elen" >&4
+      [ "$_olen" -gt 0 ] && cat "$SF_RUN/out" >&4
+      [ "$_elen" -gt 0 ] && cat "$SF_RUN/err" >&4
+      ;;
   esac
 done
 exit 0"#;
@@ -156,9 +178,11 @@ pub struct ConduitMeta {
 /// Dedicated persistent lane inside [`SshConduitPool`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ConduitLane {
-    /// Fast lane for `PING` RTT probes, interactive dispatch, and targeted captures.
+    /// Ultra-low-latency control lane (`PING`, keys, focus, resize, close, interactive dispatch).
+    ControlFast,
+    /// Two-slot interactive read pool (`capture_pane`, dirty-pane sync, remote file/diff/grep).
     Interactive,
-    /// Background lane for periodic discovery scripts and transcript mirroring.
+    /// Two-slot bulk background pool (full discovery scripts, transcript mirroring, app-server RPC).
     Background,
 }
 
@@ -287,6 +311,11 @@ impl PersistentSshConduit {
     /// True if a live child session is currently parked in this lane.
     pub async fn is_connected(&self) -> bool {
         self.session.lock().await.is_some()
+    }
+
+    /// True if this slot's async mutex is currently uncontended.
+    pub fn is_idle(&self) -> bool {
+        self.session.try_lock().is_ok()
     }
 
     /// Cleanly shut down the persistent child (`QUIT\n`, falling back to kill).
@@ -436,16 +465,36 @@ impl PersistentSshConduit {
             }));
         }
 
-        let script_b64 = if script.is_empty() {
-            "-".to_string()
+        let frame = if stdin.is_none_or(<[u8]>::is_empty)
+            && !script.is_empty()
+            && script.len() <= 32_768
+            && !script.contains('\0')
+            && !script.contains('\r')
+        {
+            let body = script.strip_suffix('\n').unwrap_or(script);
+            let line_count = if body.is_empty() {
+                usize::MAX
+            } else {
+                body.split('\n').count()
+            };
+            if line_count <= 256 {
+                format!("EXECN {seq} {line_count}\n{body}\n")
+            } else {
+                let script_b64 = base64_encode(script.as_bytes());
+                format!("EXEC {seq} {script_b64} -\n")
+            }
         } else {
-            base64_encode(script.as_bytes())
+            let script_b64 = if script.is_empty() {
+                "-".to_string()
+            } else {
+                base64_encode(script.as_bytes())
+            };
+            let stdin_b64 = match stdin {
+                Some(bytes) if !bytes.is_empty() => base64_encode(bytes),
+                _ => "-".to_string(),
+            };
+            format!("EXEC {seq} {script_b64} {stdin_b64}\n")
         };
-        let stdin_b64 = match stdin {
-            Some(bytes) if !bytes.is_empty() => base64_encode(bytes),
-            _ => "-".to_string(),
-        };
-        let frame = format!("EXEC {seq} {script_b64} {stdin_b64}\n");
 
         let exec_io = async {
             sess.stdin
@@ -701,17 +750,26 @@ struct FallbackState {
     fallback_until: Option<Instant>,
 }
 
-/// Dual-lane persistent SSH conduit pool with automatic restricted-shell fallback.
+/// 3-tier persistent SSH conduit pool with automatic `MaxSessions` and restricted-shell fallback.
 ///
-/// Maintains two independent persistent lanes ([`ConduitLane::Interactive`] and
-/// [`ConduitLane::Background`]) sharing one OpenSSH ControlMaster socket (`2` of `MaxSessions 10`).
-/// If the remote host fails the `SF_READY` handshake twice consecutively (e.g. restricted shell
-/// or missing `mktemp`/`base64`), transparently falls back to one-shot [`SshExec`] for 10 minutes.
+/// Maintains:
+/// - `lane_control` ([`ConduitLane::ControlFast`]): dedicated sub-RTT lane for PING, keys, focus,
+///   resize, close, and interactive dispatch (never queued behind screen captures or mirror sync).
+/// - `lanes_interactive` ([`ConduitLane::Interactive`], 2 slots): read-mostly UI capture & file RPC.
+/// - `lanes_background` ([`ConduitLane::Background`], 2 slots): discovery & transcript mirroring.
+///
+/// If secondary slots fail handshake while any primary slot is already healthy (restricted `sshd
+/// MaxSessions`), `secondary_disabled` degrades gracefully from 5 lanes -> 3 lanes without tripping
+/// global fallback.
 #[derive(Debug)]
 pub struct SshConduitPool {
     ssh: SshExec,
-    lane_interactive: PersistentSshConduit,
-    lane_background: PersistentSshConduit,
+    lane_control: PersistentSshConduit,
+    lanes_interactive: [PersistentSshConduit; 2],
+    lanes_background: [PersistentSshConduit; 2],
+    rr_interactive: AtomicUsize,
+    rr_background: AtomicUsize,
+    secondary_disabled: AtomicBool,
     fallback: std::sync::Mutex<FallbackState>,
     fallback_cooldown: Duration,
 }
@@ -722,12 +780,20 @@ impl SshConduitPool {
     }
 
     pub fn with_fallback_cooldown(ssh: SshExec, fallback_cooldown: Duration) -> Self {
-        let lane_interactive = PersistentSshConduit::new(ssh.clone());
-        let lane_background = PersistentSshConduit::new(ssh.clone());
         Self {
+            lane_control: PersistentSshConduit::new(ssh.clone()),
+            lanes_interactive: [
+                PersistentSshConduit::new(ssh.clone()),
+                PersistentSshConduit::new(ssh.clone()),
+            ],
+            lanes_background: [
+                PersistentSshConduit::new(ssh.clone()),
+                PersistentSshConduit::new(ssh.clone()),
+            ],
             ssh,
-            lane_interactive,
-            lane_background,
+            rr_interactive: AtomicUsize::new(0),
+            rr_background: AtomicUsize::new(0),
+            secondary_disabled: AtomicBool::new(false),
             fallback: std::sync::Mutex::new(FallbackState::default()),
             fallback_cooldown,
         }
@@ -766,21 +832,53 @@ impl SshConduitPool {
         }
     }
 
-    fn lane(&self, lane: ConduitLane) -> &PersistentSshConduit {
+    fn pick_pair<'a>(
+        &'a self,
+        pair: &'a [PersistentSshConduit; 2],
+        rr: &AtomicUsize,
+    ) -> (&'a PersistentSshConduit, bool) {
+        if self.secondary_disabled.load(Ordering::Relaxed) || pair[0].is_idle() {
+            return (&pair[0], false);
+        }
+        if pair[1].is_idle() {
+            return (&pair[1], true);
+        }
+        let idx = rr.fetch_add(1, Ordering::Relaxed) % 2;
+        (&pair[idx], idx == 1)
+    }
+
+    fn lane_slot(&self, lane: ConduitLane) -> (&PersistentSshConduit, bool) {
         match lane {
-            ConduitLane::Interactive => &self.lane_interactive,
-            ConduitLane::Background => &self.lane_background,
+            ConduitLane::ControlFast => (&self.lane_control, false),
+            ConduitLane::Interactive => {
+                self.pick_pair(&self.lanes_interactive, &self.rr_interactive)
+            }
+            ConduitLane::Background => self.pick_pair(&self.lanes_background, &self.rr_background),
         }
     }
 
-    /// Measure pure transport RTT (`PING -> SF_PONG` on [`ConduitLane::Interactive`], or
+    fn primary_slot(&self, lane: ConduitLane) -> &PersistentSshConduit {
+        match lane {
+            ConduitLane::ControlFast => &self.lane_control,
+            ConduitLane::Interactive => &self.lanes_interactive[0],
+            ConduitLane::Background => &self.lanes_background[0],
+        }
+    }
+
+    async fn has_any_primary_meta(&self) -> bool {
+        self.lane_control.meta().await.is_some()
+            || self.lanes_interactive[0].meta().await.is_some()
+            || self.lanes_background[0].meta().await.is_some()
+    }
+
+    /// Measure pure transport RTT (`PING -> SF_PONG` on [`ConduitLane::ControlFast`], or
     /// lightweight `SshExec::probe_rtt` when fallback mode is active) and update
     /// [`SshExec::rtt_ms`].
     pub async fn ping(&self, timeout: Duration) -> Result<u64, TmuxError> {
         if self.is_fallback_active() {
             return self.fallback_probe_rtt(timeout).await;
         }
-        match self.lane_interactive.ping_detailed(timeout).await {
+        match self.lane_control.ping_detailed(timeout).await {
             Ok(ms) => {
                 self.record_handshake_success();
                 Ok(ms)
@@ -809,16 +907,35 @@ impl SshConduitPool {
         if self.is_fallback_active() {
             return self.fallback_exec_bytes(script, stdin, timeout).await;
         }
-        match self
-            .lane(lane)
-            .exec_bytes_detailed(script, stdin, timeout)
-            .await
-        {
+        let (slot, is_secondary) = self.lane_slot(lane);
+        match slot.exec_bytes_detailed(script, stdin, timeout).await {
             Ok(out) => {
                 self.record_handshake_success();
                 Ok(out)
             }
             Err(ConduitCallError::HandshakeFailed { can_fallback, err }) => {
+                if is_secondary && self.has_any_primary_meta().await {
+                    self.secondary_disabled.store(true, Ordering::Relaxed);
+                    return match self
+                        .primary_slot(lane)
+                        .exec_bytes_detailed(script, stdin, timeout)
+                        .await
+                    {
+                        Ok(out) => {
+                            self.record_handshake_success();
+                            Ok(out)
+                        }
+                        Err(ConduitCallError::HandshakeFailed { can_fallback, err }) => {
+                            self.record_handshake_failure();
+                            if can_fallback {
+                                self.fallback_exec_bytes(script, stdin, timeout).await
+                            } else {
+                                Err(err)
+                            }
+                        }
+                        Err(ConduitCallError::Other(err)) => Err(err),
+                    };
+                }
                 self.record_handshake_failure();
                 if can_fallback {
                     self.fallback_exec_bytes(script, stdin, timeout).await
@@ -843,17 +960,33 @@ impl SshConduitPool {
             .map(ExecBytesOutput::into_utf8_lossy)
     }
 
-    /// Return cached [`ConduitMeta`] negotiated by either lane (`None` before first handshake).
+    /// Return cached [`ConduitMeta`] negotiated by any lane (`None` before first handshake).
     pub async fn meta(&self) -> Option<ConduitMeta> {
-        if let Some(m) = self.lane_interactive.meta().await {
+        if let Some(m) = self.lane_control.meta().await {
             return Some(m);
         }
-        self.lane_background.meta().await
+        for slot in self
+            .lanes_interactive
+            .iter()
+            .chain(self.lanes_background.iter())
+        {
+            if let Some(m) = slot.meta().await {
+                return Some(m);
+            }
+        }
+        None
     }
 
-    /// Close both persistent lanes cleanly and reset any active fallback cooldown.
+    /// Close all persistent lanes cleanly and reset any active fallback cooldown.
     pub async fn reset(&self) {
-        tokio::join!(self.lane_interactive.close(), self.lane_background.close());
+        tokio::join!(
+            self.lane_control.close(),
+            self.lanes_interactive[0].close(),
+            self.lanes_interactive[1].close(),
+            self.lanes_background[0].close(),
+            self.lanes_background[1].close(),
+        );
+        self.secondary_disabled.store(false, Ordering::Relaxed);
         let mut st = self.fallback.lock().unwrap_or_else(|p| p.into_inner());
         st.consecutive_handshake_failures = 0;
         st.fallback_until = None;
@@ -1256,7 +1389,7 @@ exec /bin/sh -c "$1"
             assert!(rtt < 5_000);
             let out = pool
                 .exec_text(
-                    ConduitLane::Interactive,
+                    ConduitLane::ControlFast,
                     &format!("printf 'iter=%d' {i}"),
                     None,
                     Duration::from_secs(5),
@@ -1268,7 +1401,7 @@ exec /bin/sh -c "$1"
             assert!(out.stderr.is_empty());
         }
 
-        // Exactly 1 `ssh` process spawned across all 50 sequential PING + EXEC calls!
+        // Exactly 1 `ssh` process spawned across all 50 sequential PING + ControlFast EXEC calls!
         assert_eq!(
             spawn_count(&log_file),
             1,
@@ -1280,7 +1413,19 @@ exec /bin/sh -c "$1"
         assert!(!meta.remote_home.is_empty());
         assert_ne!(meta.stat_mode, RemoteStatMode::Unknown);
 
-        // Background lane stays lazy and spawns its own 1 persistent child on first use.
+        // Interactive & Background lanes stay lazy and spawn 1 persistent child each on first use.
+        let ia = pool
+            .exec_text(
+                ConduitLane::Interactive,
+                "printf 'ia-ok'",
+                None,
+                Duration::from_secs(5),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ia.stdout, "ia-ok");
+        assert_eq!(spawn_count(&log_file), 2);
+
         let bg = pool
             .exec_text(
                 ConduitLane::Background,
@@ -1291,7 +1436,7 @@ exec /bin/sh -c "$1"
             .await
             .unwrap();
         assert_eq!(bg.stdout, "bg-ok");
-        assert_eq!(spawn_count(&log_file), 2);
+        assert_eq!(spawn_count(&log_file), 3);
 
         pool.reset().await;
         let _ = std::fs::remove_dir_all(&dir);
@@ -1353,7 +1498,7 @@ exit 7
             .unwrap();
         assert!(out2.success);
         assert_eq!(out2.stdout, "still-clean");
-        assert_eq!(spawn_count(&log_file), 1);
+        assert_eq!(spawn_count(&log_file), 2);
 
         pool.reset().await;
         let _ = std::fs::remove_dir_all(&dir);
@@ -1459,10 +1604,10 @@ exit 7
         assert!(matches!(err, TmuxError::Timeout { .. }), "{err:?}");
         assert!(started.elapsed() < Duration::from_secs(3));
 
-        // Interactive lane must still be alive (still 2 spawns total!).
+        // ControlFast lane must still be alive (still 2 spawns total!).
         let inter = pool
             .exec_text(
-                ConduitLane::Interactive,
+                ConduitLane::ControlFast,
                 "printf 'inter-alive'",
                 None,
                 Duration::from_secs(5),
@@ -1596,6 +1741,130 @@ done
             "exit 255 transport errors must not trigger restricted-shell fallback"
         );
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn execn_direct_eval_preserves_multiline_quotes_spaces_nul_and_exit_codes() {
+        let dir = temp_test_dir("execn");
+        let log_file = dir.join("calls.log");
+        let fake_ssh = create_fake_ssh(&dir, &log_file, "");
+        let ssh = SshExec::new("gpu-execn", dir.join("cm.sock"))
+            .with_ssh_bin(Some(fake_ssh.to_string_lossy().into_owned()));
+        let pool = Arc::new(SshConduitPool::new(ssh));
+
+        let script = "  _v='hello '\\''starfane'\\''   '\nprintf '  %s\\\\n' \"$_v\"\nprintf 'bin:\\000ok'\nexit 7\n";
+        let out = pool
+            .exec_bytes(
+                ConduitLane::ControlFast,
+                script,
+                None,
+                Duration::from_secs(5),
+            )
+            .await
+            .unwrap();
+        assert_eq!(out.exit_code, Some(7));
+        assert_eq!(
+            out.stdout,
+            b"  hello 'starfane'   \\nbin:\0ok".to_vec(),
+            "EXECN must preserve quotes, leading/trailing spaces, backslashes, NUL bytes, and rc"
+        );
+        // Same lane reuses single ssh spawn on next call too.
+        let out2 = pool
+            .exec_text(
+                ConduitLane::ControlFast,
+                "printf 'second'",
+                None,
+                Duration::from_secs(5),
+            )
+            .await
+            .unwrap();
+        assert!(out2.success);
+        assert_eq!(out2.stdout, "second");
+        assert_eq!(spawn_count(&log_file), 1);
+
+        pool.reset().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn control_fast_is_not_blocked_by_busy_interactive_and_background_lanes() {
+        let dir = temp_test_dir("control-fast");
+        let log_file = dir.join("calls.log");
+        let fake_ssh = create_fake_ssh(&dir, &log_file, "");
+        let ssh = SshExec::new("gpu-3tier", dir.join("cm.sock"))
+            .with_ssh_bin(Some(fake_ssh.to_string_lossy().into_owned()));
+        let pool = Arc::new(SshConduitPool::new(ssh));
+
+        let p_bg1 = Arc::clone(&pool);
+        let h_bg1 = tokio::spawn(async move {
+            p_bg1
+                .exec_text(
+                    ConduitLane::Background,
+                    "sleep 0.45 && printf bg1",
+                    None,
+                    Duration::from_secs(5),
+                )
+                .await
+        });
+        let p_bg2 = Arc::clone(&pool);
+        let h_bg2 = tokio::spawn(async move {
+            p_bg2
+                .exec_text(
+                    ConduitLane::Background,
+                    "sleep 0.45 && printf bg2",
+                    None,
+                    Duration::from_secs(5),
+                )
+                .await
+        });
+        let p_ia1 = Arc::clone(&pool);
+        let h_ia1 = tokio::spawn(async move {
+            p_ia1
+                .exec_text(
+                    ConduitLane::Interactive,
+                    "sleep 0.45 && printf ia1",
+                    None,
+                    Duration::from_secs(5),
+                )
+                .await
+        });
+        let p_ia2 = Arc::clone(&pool);
+        let h_ia2 = tokio::spawn(async move {
+            p_ia2
+                .exec_text(
+                    ConduitLane::Interactive,
+                    "sleep 0.45 && printf ia2",
+                    None,
+                    Duration::from_secs(5),
+                )
+                .await
+        });
+
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        let t0 = Instant::now();
+        let fast = pool
+            .exec_text(
+                ConduitLane::ControlFast,
+                "printf 'fast-ok'",
+                None,
+                Duration::from_secs(5),
+            )
+            .await
+            .unwrap();
+        let fast_elapsed = t0.elapsed();
+        assert_eq!(fast.stdout, "fast-ok");
+        assert!(
+            fast_elapsed < Duration::from_millis(320),
+            "ControlFast should complete promptly while Interactive+Background sleep ({fast_elapsed:?})"
+        );
+
+        assert_eq!(h_bg1.await.unwrap().unwrap().stdout, "bg1");
+        assert_eq!(h_bg2.await.unwrap().unwrap().stdout, "bg2");
+        assert_eq!(h_ia1.await.unwrap().unwrap().stdout, "ia1");
+        assert_eq!(h_ia2.await.unwrap().unwrap().stdout, "ia2");
+
+        pool.reset().await;
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

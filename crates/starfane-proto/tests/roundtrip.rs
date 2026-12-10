@@ -249,6 +249,8 @@ fn state_snapshot_and_sse_roundtrip() {
                 output_tokens: Some(645),
                 duration_ms: Some(10_000),
             }],
+            recent_turn_count: 1,
+            valid_ttft_turn_count: 1,
             source: "transcript".into(),
             updated_ms: 1234,
         }),
@@ -437,6 +439,16 @@ fn session_metrics_legacy_json_and_recent_turns_roundtrip() {
     assert!(ser["recent_turns"][1].get("duration_ms").is_none());
     let back: SessionMetrics = serde_json::from_value(ser).unwrap();
     assert_eq!(back, populated);
+
+    // Summary projection omits `recent_turns` while keeping `recent_turn_count` & `valid_ttft_turn_count`.
+    let proj = populated.summary_projection();
+    assert!(proj.recent_turns.is_empty());
+    assert_eq!(proj.recent_turn_count, 2);
+    assert_eq!(proj.valid_ttft_turn_count, 2);
+    let ser_proj = serde_json::to_value(&proj).unwrap();
+    assert!(ser_proj.get("recent_turns").is_none());
+    assert_eq!(ser_proj["recent_turn_count"], 2);
+    assert_eq!(ser_proj["valid_ttft_turn_count"], 2);
 }
 
 #[test]

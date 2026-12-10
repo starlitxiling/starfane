@@ -846,12 +846,47 @@ pub fn save_snapshot_to_dir(
     write_atomic_private(&latest_path, &bytes)?;
 
     let keep = max_snapshots.max(1);
-    let summaries = list_snapshots(dir)?;
-    for stale in summaries.into_iter().skip(keep) {
-        let _ = fs::remove_file(stale.path);
+    let paths = list_snapshot_paths_for_prune(dir)?;
+    for stale_path in paths.into_iter().skip(keep) {
+        let _ = fs::remove_file(stale_path);
     }
 
     Ok(make_outcome(true, None, Some(snap_path)))
+}
+
+fn list_snapshot_paths_for_prune(dir: &Path) -> io::Result<Vec<PathBuf>> {
+    let entries = match fs::read_dir(dir) {
+        Ok(e) => e,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e),
+    };
+    let mut items: Vec<(u64, String, PathBuf)> = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if !name.starts_with(SNAPSHOT_PREFIX) || !name.ends_with(SNAPSHOT_EXT) {
+            continue;
+        }
+        let stem = &name[SNAPSHOT_PREFIX.len()..name.len() - SNAPSHOT_EXT.len()];
+        let ts_ms = stem
+            .split('-')
+            .next()
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or_else(|| {
+                entry
+                    .metadata()
+                    .and_then(|m| m.modified())
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|d| d.as_millis() as u64)
+                    .unwrap_or(0)
+            });
+        items.push((ts_ms, name.to_string(), path));
+    }
+    items.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+    Ok(items.into_iter().map(|(_, _, p)| p).collect())
 }
 
 pub fn load_snapshot_file(path: &Path) -> io::Result<TmuxBackupSnapshot> {

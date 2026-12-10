@@ -155,6 +155,10 @@ pub struct TurnMetricSample {
     pub duration_ms: Option<u64>,
 }
 
+fn is_zero_u32(v: &u32) -> bool {
+    *v == 0
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SessionMetrics {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -184,9 +188,39 @@ pub struct SessionMetrics {
     /// Recent per-turn TTFT / TPS samples in chronological order (capped at 20).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub recent_turns: Vec<TurnMetricSample>,
+    /// Total count of recent per-turn samples available (preserved in summary projections).
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub recent_turn_count: u32,
+    /// Count of recent turns with a valid positive `ttft_ms` sample (preserved in summary projections).
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub valid_ttft_turn_count: u32,
     /// Data source: `"agy_db"`, `"transcript"`, `"status_line"`, or `"none"`.
     pub source: String,
     pub updated_ms: u64,
+}
+
+impl SessionMetrics {
+    /// Populate `recent_turn_count` and `valid_ttft_turn_count` from `recent_turns` when non-empty.
+    pub fn populate_turn_counts(&mut self) {
+        if !self.recent_turns.is_empty() {
+            self.recent_turn_count = self.recent_turns.len().min(u32::MAX as usize) as u32;
+            self.valid_ttft_turn_count = self
+                .recent_turns
+                .iter()
+                .filter(|t| t.ttft_ms.is_some_and(|v| v > 0))
+                .count()
+                .min(u32::MAX as usize) as u32;
+        }
+    }
+
+    /// Return a bandwidth-saving summary projection omitting the `recent_turns` array while
+    /// preserving `recent_turn_count` and `valid_ttft_turn_count` for UI telemetry tooltips.
+    pub fn summary_projection(&self) -> Self {
+        let mut out = self.clone();
+        out.populate_turn_counts();
+        out.recent_turns.clear();
+        out
+    }
 }
 
 /// Fault-tolerance auto-recovery telemetry attached to a session when a transient API /

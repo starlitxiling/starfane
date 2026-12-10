@@ -137,26 +137,60 @@ fn has_bottom_active_chat_chrome(non_empty: &[&str]) -> bool {
 ///
 /// Returns a clear human-readable reason (e.g. `"codex waiting for folder trust approval"` or
 /// `"claude waiting for mcp server approval"`) when a confirmation dialog is active, or `None`
+struct PreparedPromptInput<'a> {
+    non_empty: Vec<&'a str>,
+    lower: String,
+    has_bottom_chrome: bool,
+}
+
+impl<'a> PreparedPromptInput<'a> {
+    fn new(text: &'a str) -> Option<Self> {
+        if text.trim().is_empty() {
+            return None;
+        }
+        let non_empty: Vec<&'a str> = text
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .collect();
+        if non_empty.is_empty() {
+            return None;
+        }
+        let has_bottom_chrome = has_bottom_active_chat_chrome(&non_empty);
+        let lower = text.to_ascii_lowercase();
+        Some(Self {
+            non_empty,
+            lower,
+            has_bottom_chrome,
+        })
+    }
+}
+
+/// Detect whether visible terminal text is displaying a folder-trust confirmation modal or an
+/// interactive MCP server approval modal that blocks initial prompt delivery.
+///
+/// Handles both single-line captures (cursor line / last line of a TUI dialog) and multi-line
+/// captures; requires confirmation wording alongside an explicit action option or prompt context
 /// otherwise. In multi-line captures, active TUI chat chrome at the bottom of the screen
 /// suppresses false positives when a normal conversation merely mentions prompt text.
 pub fn detect_folder_trust_prompt(agent: AgentKind, text: &str) -> Option<&'static str> {
-    if agent == AgentKind::Shell || text.trim().is_empty() {
+    if agent == AgentKind::Shell || agent == AgentKind::Dsh {
         return None;
     }
-    let non_empty: Vec<&str> = text
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty())
-        .collect();
-    if non_empty.is_empty() {
-        return None;
-    }
-    let single_line = non_empty.len() == 1;
-    let lower = text.to_ascii_lowercase();
+    let prep = PreparedPromptInput::new(text)?;
+    detect_folder_trust_prepared(agent, &prep)
+}
 
-    if has_bottom_active_chat_chrome(&non_empty) {
+fn detect_folder_trust_prepared(
+    agent: AgentKind,
+    prep: &PreparedPromptInput<'_>,
+) -> Option<&'static str> {
+    if prep.has_bottom_chrome {
         return None;
     }
+    let non_empty = &prep.non_empty;
+    let single_line = non_empty.len() == 1;
+    let lower = prep.lower.as_str();
 
     match agent {
         AgentKind::Codex => {
@@ -272,23 +306,23 @@ pub fn detect_folder_trust_prompt(agent: AgentKind, text: &str) -> Option<&'stat
 /// menu marker as an empty idle prompt or injects keystrokes (which could trigger an unwanted
 /// npm update).
 pub fn detect_codex_update_prompt(agent: AgentKind, text: &str) -> Option<&'static str> {
-    if agent != AgentKind::Codex || text.trim().is_empty() {
+    if agent != AgentKind::Codex {
         return None;
     }
-    let non_empty: Vec<&str> = text
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty())
-        .collect();
-    if non_empty.is_empty() {
-        return None;
-    }
-    let single_line = non_empty.len() == 1;
-    let lower = text.to_ascii_lowercase();
+    let prep = PreparedPromptInput::new(text)?;
+    detect_codex_update_prepared(agent, &prep)
+}
 
-    if has_bottom_active_chat_chrome(&non_empty) {
+fn detect_codex_update_prepared(
+    agent: AgentKind,
+    prep: &PreparedPromptInput<'_>,
+) -> Option<&'static str> {
+    if agent != AgentKind::Codex || prep.has_bottom_chrome {
         return None;
     }
+    let non_empty = &prep.non_empty;
+    let single_line = non_empty.len() == 1;
+    let lower = prep.lower.as_str();
 
     let has_header = lower.contains("update available");
     let has_action = lower.contains("update now")
@@ -305,6 +339,14 @@ pub fn detect_codex_update_prompt(agent: AgentKind, text: &str) -> Option<&'stat
         has_header && (has_action || lower.contains("release notes:"))
     };
     hit.then_some("codex waiting on update prompt")
+}
+
+fn strip_ansi_escapes_cow<'a>(text: &'a str) -> std::borrow::Cow<'a, str> {
+    if !text.contains('\x1b') {
+        std::borrow::Cow::Borrowed(text)
+    } else {
+        std::borrow::Cow::Owned(strip_ansi_escapes(text))
+    }
 }
 
 /// Strip ANSI CSI and OSC escape sequences cleanly for plain-text TUI pattern matching.
@@ -933,15 +975,16 @@ fn dialog_has_active_question_writein(dialog: &ParsedInteractiveDialog<'_>) -> b
 /// prompt (e.g. AGY `Command / Reason: / Requesting permission for: / Run this command?`,
 /// Claude `Do you want to proceed?`, or Codex command approval).
 pub fn detect_interactive_permission_prompt(agent: AgentKind, text: &str) -> Option<&'static str> {
-    if agent == AgentKind::Shell || text.trim().is_empty() {
+    if agent == AgentKind::Shell {
         return None;
     }
-    if detect_folder_trust_prompt(agent, text).is_some()
-        || detect_codex_update_prompt(agent, text).is_some()
+    let prep = PreparedPromptInput::new(text)?;
+    if detect_folder_trust_prepared(agent, &prep).is_some()
+        || detect_codex_update_prepared(agent, &prep).is_some()
     {
         return None;
     }
-    let clean = strip_ansi_escapes(text);
+    let clean = strip_ansi_escapes_cow(text);
     let non_empty: Vec<&str> = clean
         .lines()
         .map(|l| unbox_line(l).trim())
@@ -951,13 +994,17 @@ pub fn detect_interactive_permission_prompt(agent: AgentKind, text: &str) -> Opt
     if !is_permission_dialog(&dialog) {
         return None;
     }
-    Some(match agent {
+    Some(permission_prompt_reason(agent))
+}
+
+fn permission_prompt_reason(agent: AgentKind) -> &'static str {
+    match agent {
         AgentKind::Agy => "command permission awaiting approval in AGY",
         AgentKind::Claude => "command permission awaiting approval in Claude",
         AgentKind::Codex => "command permission awaiting approval in Codex",
         AgentKind::Dsh => "command permission awaiting approval in DSH",
         AgentKind::Shell => unreachable!(),
-    })
+    }
 }
 
 /// Detect whether terminal screen text displays an interactive multi-choice / single-choice /
@@ -967,15 +1014,16 @@ pub fn detect_interactive_permission_prompt(agent: AgentKind, text: &str) -> Opt
 /// Walks bottom-up from an active selector footer near the bottom of the capture to isolate ONLY
 /// the bottom-most chooser dialog so numbered lists earlier in scrollback never bleed in.
 pub fn detect_interactive_question_prompt(agent: AgentKind, text: &str) -> Option<&'static str> {
-    if agent == AgentKind::Shell || text.trim().is_empty() {
+    if agent == AgentKind::Shell {
         return None;
     }
-    if detect_folder_trust_prompt(agent, text).is_some()
-        || detect_codex_update_prompt(agent, text).is_some()
+    let prep = PreparedPromptInput::new(text)?;
+    if detect_folder_trust_prepared(agent, &prep).is_some()
+        || detect_codex_update_prepared(agent, &prep).is_some()
     {
         return None;
     }
-    let clean = strip_ansi_escapes(text);
+    let clean = strip_ansi_escapes_cow(text);
     let non_empty: Vec<&str> = clean
         .lines()
         .map(|l| unbox_line(l).trim())
@@ -988,15 +1036,19 @@ pub fn detect_interactive_question_prompt(agent: AgentKind, text: &str) -> Optio
 
     let active_writein = dialog_has_active_question_writein(&dialog);
     if (dialog.option_count >= 2 && dialog.has_cursor_or_checkbox) || active_writein {
-        Some(match agent {
-            AgentKind::Agy => "interactive question awaiting selection in AGY",
-            AgentKind::Claude => "interactive question awaiting selection in Claude",
-            AgentKind::Codex => "interactive question awaiting selection in Codex",
-            AgentKind::Dsh => "interactive question awaiting selection in DSH",
-            AgentKind::Shell => unreachable!(),
-        })
+        Some(question_prompt_reason(agent))
     } else {
         None
+    }
+}
+
+fn question_prompt_reason(agent: AgentKind) -> &'static str {
+    match agent {
+        AgentKind::Agy => "interactive question awaiting selection in AGY",
+        AgentKind::Claude => "interactive question awaiting selection in Claude",
+        AgentKind::Codex => "interactive question awaiting selection in Codex",
+        AgentKind::Dsh => "interactive question awaiting selection in DSH",
+        AgentKind::Shell => unreachable!(),
     }
 }
 
@@ -1550,10 +1602,32 @@ pub fn is_heuristic_interactive_prompt_reason(reason: Option<&str>) -> bool {
 /// interactive command/tool permission approval, or active question chooser across
 /// Claude/Codex/AGY) where L2 text injection must be blocked.
 pub fn detect_blocking_startup_prompt(agent: AgentKind, text: &str) -> Option<&'static str> {
-    detect_folder_trust_prompt(agent, text)
-        .or_else(|| detect_codex_update_prompt(agent, text))
-        .or_else(|| detect_interactive_permission_prompt(agent, text))
-        .or_else(|| detect_interactive_question_prompt(agent, text))
+    if agent == AgentKind::Shell {
+        return None;
+    }
+    let prep = PreparedPromptInput::new(text)?;
+    if let Some(hit) = detect_folder_trust_prepared(agent, &prep) {
+        return Some(hit);
+    }
+    if let Some(hit) = detect_codex_update_prepared(agent, &prep) {
+        return Some(hit);
+    }
+    let clean = strip_ansi_escapes_cow(text);
+    let clean_non_empty: Vec<&str> = clean
+        .lines()
+        .map(|l| unbox_line(l).trim())
+        .filter(|l| !l.is_empty())
+        .collect();
+    let dialog = parse_interactive_dialog(&clean_non_empty)?;
+    if is_permission_dialog(&dialog) {
+        return Some(permission_prompt_reason(agent));
+    }
+    let active_writein = dialog_has_active_question_writein(&dialog);
+    if (dialog.option_count >= 2 && dialog.has_cursor_or_checkbox) || active_writein {
+        Some(question_prompt_reason(agent))
+    } else {
+        None
+    }
 }
 
 pub(crate) fn is_agy_empty_mode_placeholder(text: &str) -> bool {

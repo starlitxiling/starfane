@@ -30,7 +30,7 @@ pub struct DiscoverOptions {
 }
 
 /// Request parameters for pane scrollback capture (tail, full `-S -`, or cursor-paginated).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CaptureRequest {
     /// Number of lines to return.
     pub lines: usize,

@@ -188,6 +188,8 @@ mod tests {
                 total_output_tokens: None,
                 total_cache_read_tokens: None,
                 recent_turns: Vec::new(),
+                recent_turn_count: 0,
+                valid_ttft_turn_count: 0,
                 source: "transcript".into(),
                 updated_ms: 1_700_000_000_000,
             }),

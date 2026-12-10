@@ -39,8 +39,9 @@ pub use discover::{
 };
 pub use error::TmuxError;
 pub use exec::{
-    ssh_universal_quote, ExecBytesOutput, ExecOutput, ExecTransport, LocalExec, SshExec,
-    DEFAULT_SSH_CONNECT_TIMEOUT_SECS, DEFAULT_SSH_TIMEOUT, REMOTE_SHELL_ENV_BOOTSTRAP, SSH_BIN_ENV,
+    run_command_polled, ssh_universal_quote, ExecBytesOutput, ExecOutput, ExecTransport, LocalExec,
+    PolledCmdResult, PolledExecError, SshExec, DEFAULT_SSH_CONNECT_TIMEOUT_SECS,
+    DEFAULT_SSH_TIMEOUT, REMOTE_SHELL_ENV_BOOTSTRAP, SSH_BIN_ENV,
 };
 pub use gate::{
     adaptive_paste_settle_ms, check_injection_gate, check_injection_gate_with_screen,
@@ -679,29 +680,53 @@ impl Tmux {
     pub fn set_status(&self, pane: &PaneId, st: &PaneStatus) -> Result<(), TmuxError> {
         valid_pane(pane)?;
         let state = state_name(st.state);
-        self.set_opt(pane, OPT_STATE, Some(state))?;
-        self.set_opt(pane, OPT_AGENT_STATE, Some(state))?;
-        let role = st.role.map(|r| r.as_str().to_string());
-        self.set_opt(pane, OPT_ROLE, role.as_deref())?;
-        let pl = st.pipeline.as_ref().map(|p| p.as_str().to_string());
-        self.set_opt(pane, OPT_PIPELINE, pl.as_deref())
+        let role = st.role.map(|r| r.as_str());
+        let pl = st.pipeline.as_ref().map(|p| p.as_str());
+        self.set_opts_batch(
+            pane,
+            &[
+                (OPT_STATE, Some(state)),
+                (OPT_AGENT_STATE, Some(state)),
+                (OPT_ROLE, role),
+                (OPT_PIPELINE, pl),
+            ],
+        )
     }
 
     /// Remove every option written by [`Tmux::set_status`].
     pub fn clear_status(&self, pane: &PaneId) -> Result<(), TmuxError> {
         valid_pane(pane)?;
-        for opt in [OPT_STATE, OPT_AGENT_STATE, OPT_ROLE, OPT_PIPELINE] {
-            self.set_opt(pane, opt, None)?;
-        }
-        Ok(())
+        self.set_opts_batch(
+            pane,
+            &[
+                (OPT_STATE, None),
+                (OPT_AGENT_STATE, None),
+                (OPT_ROLE, None),
+                (OPT_PIPELINE, None),
+            ],
+        )
     }
 
-    fn set_opt(&self, pane: &PaneId, opt: &str, val: Option<&str>) -> Result<(), TmuxError> {
-        match val {
-            Some(v) => self.run(&["set-option", "-p", "-t", pane.as_str(), opt, v], None),
-            None => self.run(&["set-option", "-p", "-u", "-t", pane.as_str(), opt], None),
+    fn set_opts_batch(
+        &self,
+        pane: &PaneId,
+        pairs: &[(&str, Option<&str>)],
+    ) -> Result<(), TmuxError> {
+        let mut args: Vec<&str> = Vec::with_capacity(pairs.len() * 7);
+        for (idx, &(opt, val)) in pairs.iter().enumerate() {
+            if idx > 0 {
+                args.push(";");
+            }
+            match val {
+                Some(v) => {
+                    args.extend_from_slice(&["set-option", "-p", "-t", pane.as_str(), opt, v])
+                }
+                None => {
+                    args.extend_from_slice(&["set-option", "-p", "-u", "-t", pane.as_str(), opt])
+                }
+            }
         }
-        .map(|_| ())
+        self.run(&args, None).map(|_| ())
     }
 
     /// Ring the terminal bell for the pane (marks its window with the bell flag) by writing
@@ -822,23 +847,53 @@ impl Tmux {
         let matched = Self::pick_focus_client_for_pane(&clients, &info, false);
         let (switched_client, already_in_session) = match matched {
             Some(client) if client.session_name == info.session_name => {
-                self.run(&["select-window", "-t", pane.as_str()], None)?;
-                self.run(&["select-pane", "-t", pane.as_str()], None)?;
+                self.run(
+                    &[
+                        "select-window",
+                        "-t",
+                        pane.as_str(),
+                        ";",
+                        "select-pane",
+                        "-t",
+                        pane.as_str(),
+                    ],
+                    None,
+                )?;
                 (Some(client.tty.clone()), true)
             }
             Some(client) => {
                 // Grouped session sharing windows: select the window on the attached sibling
                 // session so the user's client displays this window without leaving its group.
                 let group_win = format!("={}:{}", client.session_name, info.window_index);
-                self.run(&["select-window", "-t", &group_win], None)?;
-                self.run(&["select-pane", "-t", pane.as_str()], None)?;
+                self.run(
+                    &[
+                        "select-window",
+                        "-t",
+                        &group_win,
+                        ";",
+                        "select-pane",
+                        "-t",
+                        pane.as_str(),
+                    ],
+                    None,
+                )?;
                 (Some(client.tty.clone()), true)
             }
             None => {
                 // Target session is detached: pre-select window & pane inside that session without
                 // hijacking clients attached to other unrelated sessions (e.g. `agent-session`).
-                self.run(&["select-window", "-t", pane.as_str()], None)?;
-                self.run(&["select-pane", "-t", pane.as_str()], None)?;
+                self.run(
+                    &[
+                        "select-window",
+                        "-t",
+                        pane.as_str(),
+                        ";",
+                        "select-pane",
+                        "-t",
+                        pane.as_str(),
+                    ],
+                    None,
+                )?;
                 (None, false)
             }
         };

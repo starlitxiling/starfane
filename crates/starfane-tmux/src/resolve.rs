@@ -14,26 +14,67 @@ pub struct PaneHint {
     pub cwd: Option<String>,
 }
 
-/// Walk up the process tree with `ps -o ppid= -p <pid>`. The result starts with `pid`
-/// itself and stops at pid 0/1, on a cycle, on `ps` failure, or after `max_depth` entries.
+/// Walk up the process tree from `pid`. The result starts with `pid` itself and stops at
+/// pid 0/1, on a cycle, on lookup failure, or after `max_depth` entries.
+#[cfg(target_os = "linux")]
 pub fn pid_ancestors(pid: u32, max_depth: usize) -> Vec<u32> {
     let mut chain = Vec::new();
     let mut cur = pid;
     while chain.len() < max_depth && cur > 1 && !chain.contains(&cur) {
         chain.push(cur);
-        let out = Command::new("ps")
-            .args(["-o", "ppid=", "-p", &cur.to_string()])
-            .stdin(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .output();
-        let parent = match out {
-            Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout)
-                .trim()
-                .parse::<u32>()
-                .ok(),
-            _ => None,
+        let Ok(stat) = std::fs::read_to_string(format!("/proc/{cur}/stat")) else {
+            break;
         };
+        let Some(rparen) = stat.rfind(')') else {
+            break;
+        };
+        let parent = stat[rparen + 1..]
+            .split_whitespace()
+            .nth(1)
+            .and_then(|s| s.parse::<u32>().ok());
         match parent {
+            Some(p) => cur = p,
+            None => break,
+        }
+    }
+    chain
+}
+
+/// Walk up the process tree with a single `ps -eo pid=,ppid=` snapshot. The result starts with
+/// `pid` itself and stops at pid 0/1, on a cycle, on `ps` failure, or after `max_depth` entries.
+#[cfg(not(target_os = "linux"))]
+pub fn pid_ancestors(pid: u32, max_depth: usize) -> Vec<u32> {
+    let mut chain = Vec::new();
+    if max_depth == 0 || pid <= 1 {
+        return chain;
+    }
+    let Ok(out) = Command::new("ps")
+        .args(["-eo", "pid=,ppid="])
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+    else {
+        chain.push(pid);
+        return chain;
+    };
+    if !out.status.success() {
+        chain.push(pid);
+        return chain;
+    }
+    let mut ppid_map = std::collections::HashMap::new();
+    let text = String::from_utf8_lossy(&out.stdout);
+    for line in text.lines() {
+        let mut parts = line.split_whitespace();
+        if let (Some(p_str), Some(pp_str)) = (parts.next(), parts.next()) {
+            if let (Ok(p), Ok(pp)) = (p_str.parse::<u32>(), pp_str.parse::<u32>()) {
+                ppid_map.insert(p, pp);
+            }
+        }
+    }
+    let mut cur = pid;
+    while chain.len() < max_depth && cur > 1 && !chain.contains(&cur) {
+        chain.push(cur);
+        match ppid_map.get(&cur).copied() {
             Some(p) => cur = p,
             None => break,
         }

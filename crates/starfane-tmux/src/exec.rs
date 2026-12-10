@@ -37,7 +37,6 @@ const DEFAULT_UTF8_LOCALE: &str = if cfg!(target_os = "macos") {
     "C.UTF-8"
 };
 
-const POLL_INTERVAL: Duration = Duration::from_millis(5);
 /// macOS `sockaddr_un.sun_path` is 104 bytes; keep ControlPath strictly shorter.
 const MAX_CONTROL_PATH_BYTES: usize = 92;
 /// Bounded timeout for best-effort `ssh -O exit` zombie ControlMaster cleanup.
@@ -584,6 +583,434 @@ fn needs_utf8_ctype_injection() -> bool {
     !lc_all_set && !is_utf8("LC_CTYPE") && !is_utf8("LANG")
 }
 
+/// Binary-safe captured command output from [`run_command_polled`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PolledCmdResult {
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+    pub exit_code: Option<i32>,
+    pub stdout_truncated: bool,
+}
+
+/// Errors returned by [`run_command_polled`].
+#[derive(Debug)]
+pub enum PolledExecError {
+    Io {
+        what: &'static str,
+        source: std::io::Error,
+    },
+    Timeout,
+}
+
+#[cfg(unix)]
+fn set_nonblocking_fd(fd: std::os::unix::io::RawFd) -> std::io::Result<()> {
+    // SAFETY: valid open pipe file descriptor owned by this process.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if flags < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let rc = unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) };
+    if rc < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Execute `cmd` with optional `stdin`, hard `timeout`, and capped `stdout`/`stderr` buffers.
+/// On Unix uses non-blocking pipes + `libc::poll` (0 helper threads, 0ms sleep polling overhead).
+pub fn run_command_polled(
+    cmd: &mut Command,
+    stdin: Option<&[u8]>,
+    timeout: Duration,
+    max_stdout: usize,
+    max_stderr: usize,
+) -> Result<PolledCmdResult, PolledExecError> {
+    cmd.stdin(if stdin.is_some() {
+        Stdio::piped()
+    } else {
+        Stdio::null()
+    })
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped());
+    let mut child = cmd.spawn().map_err(|source| PolledExecError::Io {
+        what: "spawn",
+        source,
+    })?;
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::AsRawFd;
+
+        let mut stdin_pipe = if stdin.is_some() {
+            child.stdin.take()
+        } else {
+            let _ = child.stdin.take();
+            None
+        };
+        let mut stdout_pipe = child.stdout.take();
+        let mut stderr_pipe = child.stderr.take();
+
+        if let Some(ref p) = stdin_pipe {
+            if let Err(source) = set_nonblocking_fd(p.as_raw_fd()) {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(PolledExecError::Io {
+                    what: "fcntl stdin",
+                    source,
+                });
+            }
+        }
+        if let Some(ref p) = stdout_pipe {
+            if let Err(source) = set_nonblocking_fd(p.as_raw_fd()) {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(PolledExecError::Io {
+                    what: "fcntl stdout",
+                    source,
+                });
+            }
+        }
+        if let Some(ref p) = stderr_pipe {
+            if let Err(source) = set_nonblocking_fd(p.as_raw_fd()) {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(PolledExecError::Io {
+                    what: "fcntl stderr",
+                    source,
+                });
+            }
+        }
+
+        let stdin_bytes = stdin.unwrap_or(&[]);
+        let mut stdin_off = 0usize;
+        if stdin_bytes.is_empty() {
+            drop(stdin_pipe.take());
+        }
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let mut stdout_truncated = false;
+        let deadline = Instant::now() + timeout;
+        let mut scratch = [0u8; 8192];
+
+        while stdout_pipe.is_some() || stderr_pipe.is_some() {
+            let now = Instant::now();
+            if now >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(PolledExecError::Timeout);
+            }
+            let rem = deadline.duration_since(now);
+            let timeout_ms = rem.as_millis().clamp(1, i32::MAX as u128) as libc::c_int;
+
+            let mut pfds = [libc::pollfd {
+                fd: -1,
+                events: 0,
+                revents: 0,
+            }; 3];
+            let mut roles = [0u8; 3]; // 1 = stdin, 2 = stdout, 3 = stderr
+            let mut nfds = 0usize;
+
+            if let Some(ref p) = stdin_pipe {
+                pfds[nfds] = libc::pollfd {
+                    fd: p.as_raw_fd(),
+                    events: libc::POLLOUT,
+                    revents: 0,
+                };
+                roles[nfds] = 1;
+                nfds += 1;
+            }
+            if let Some(ref p) = stdout_pipe {
+                pfds[nfds] = libc::pollfd {
+                    fd: p.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                roles[nfds] = 2;
+                nfds += 1;
+            }
+            if let Some(ref p) = stderr_pipe {
+                pfds[nfds] = libc::pollfd {
+                    fd: p.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                roles[nfds] = 3;
+                nfds += 1;
+            }
+
+            // SAFETY: `pfds[..nfds]` holds valid pipe FDs open during this iteration.
+            let rc = unsafe { libc::poll(pfds.as_mut_ptr(), nfds as libc::nfds_t, timeout_ms) };
+            if rc < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(PolledExecError::Io {
+                    what: "poll",
+                    source: err,
+                });
+            }
+            if rc == 0 {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(PolledExecError::Timeout);
+                }
+                continue;
+            }
+
+            for i in 0..nfds {
+                let rev = pfds[i].revents;
+                if rev == 0 {
+                    continue;
+                }
+                match roles[i] {
+                    1 => {
+                        let mut close_stdin = false;
+                        if let Some(ref mut p) = stdin_pipe {
+                            loop {
+                                if stdin_off >= stdin_bytes.len() {
+                                    close_stdin = true;
+                                    break;
+                                }
+                                match p.write(&stdin_bytes[stdin_off..]) {
+                                    Ok(0) => {
+                                        close_stdin = true;
+                                        break;
+                                    }
+                                    Ok(n) => {
+                                        stdin_off += n;
+                                    }
+                                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {
+                                        continue;
+                                    }
+                                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                                        break;
+                                    }
+                                    Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => {
+                                        close_stdin = true;
+                                        break;
+                                    }
+                                    Err(source) => {
+                                        let _ = child.kill();
+                                        let _ = child.wait();
+                                        return Err(PolledExecError::Io {
+                                            what: "write stdin",
+                                            source,
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                        if close_stdin {
+                            drop(stdin_pipe.take());
+                        }
+                    }
+                    2 => {
+                        let mut close_out = false;
+                        if let Some(ref mut p) = stdout_pipe {
+                            loop {
+                                match p.read(&mut scratch) {
+                                    Ok(0) => {
+                                        close_out = true;
+                                        break;
+                                    }
+                                    Ok(n) => {
+                                        let rem_cap = max_stdout.saturating_sub(stdout.len());
+                                        if n <= rem_cap {
+                                            stdout.extend_from_slice(&scratch[..n]);
+                                        } else {
+                                            if rem_cap > 0 {
+                                                stdout.extend_from_slice(&scratch[..rem_cap]);
+                                            }
+                                            stdout_truncated = true;
+                                            let _ = child.kill();
+                                            close_out = true;
+                                            break;
+                                        }
+                                    }
+                                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {
+                                        continue;
+                                    }
+                                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                                        break;
+                                    }
+                                    Err(_) => {
+                                        close_out = true;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        if close_out {
+                            drop(stdout_pipe.take());
+                            if stdout_truncated {
+                                drop(stderr_pipe.take());
+                                drop(stdin_pipe.take());
+                                break;
+                            }
+                        }
+                    }
+                    3 => {
+                        let mut close_err = false;
+                        if let Some(ref mut p) = stderr_pipe {
+                            loop {
+                                match p.read(&mut scratch) {
+                                    Ok(0) => {
+                                        close_err = true;
+                                        break;
+                                    }
+                                    Ok(n) => {
+                                        let rem_cap = max_stderr.saturating_sub(stderr.len());
+                                        if rem_cap > 0 {
+                                            stderr.extend_from_slice(&scratch[..n.min(rem_cap)]);
+                                        }
+                                    }
+                                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {
+                                        continue;
+                                    }
+                                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                                        break;
+                                    }
+                                    Err(_) => {
+                                        close_err = true;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        if close_err {
+                            drop(stderr_pipe.take());
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        if stdout_truncated {
+            let status = child.wait().map_err(|source| PolledExecError::Io {
+                what: "wait",
+                source,
+            })?;
+            return Ok(PolledCmdResult {
+                stdout,
+                stderr,
+                exit_code: status.code(),
+                stdout_truncated: true,
+            });
+        }
+
+        let status = loop {
+            match child.try_wait().map_err(|source| PolledExecError::Io {
+                what: "wait",
+                source,
+            })? {
+                Some(s) => break s,
+                None if Instant::now() >= deadline => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(PolledExecError::Timeout);
+                }
+                None => thread::sleep(Duration::from_millis(1)),
+            }
+        };
+        Ok(PolledCmdResult {
+            stdout,
+            stderr,
+            exit_code: status.code(),
+            stdout_truncated: false,
+        })
+    }
+
+    #[cfg(not(unix))]
+    {
+        let writer = match (stdin, child.stdin.take()) {
+            (Some(data), Some(mut pipe)) => {
+                let data = data.to_vec();
+                Some(thread::spawn(move || pipe.write_all(&data)))
+            }
+            _ => None,
+        };
+        let out_pipe = child.stdout.take();
+        let err_pipe = child.stderr.take();
+        let out_reader = thread::spawn(move || {
+            let mut buf = Vec::new();
+            let mut truncated = false;
+            if let Some(mut p) = out_pipe {
+                let mut chunk = [0u8; 8192];
+                loop {
+                    match p.read(&mut chunk) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            let rem = max_stdout.saturating_sub(buf.len());
+                            if n <= rem {
+                                buf.extend_from_slice(&chunk[..n]);
+                            } else {
+                                if rem > 0 {
+                                    buf.extend_from_slice(&chunk[..rem]);
+                                }
+                                truncated = true;
+                                break;
+                            }
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(_) => break,
+                    }
+                }
+            }
+            (buf, truncated)
+        });
+        let err_reader = thread::spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(mut p) = err_pipe {
+                let _ = p.take(max_stderr as u64).read_to_end(&mut buf);
+            }
+            buf
+        });
+
+        let started = Instant::now();
+        let status = loop {
+            match child.try_wait().map_err(|source| PolledExecError::Io {
+                what: "wait",
+                source,
+            })? {
+                Some(s) => break s,
+                None if started.elapsed() >= timeout => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(PolledExecError::Timeout);
+                }
+                None => thread::sleep(Duration::from_millis(4)),
+            }
+        };
+        if let Some(w) = writer {
+            if let Ok(Err(e)) = w.join() {
+                if e.kind() != std::io::ErrorKind::BrokenPipe {
+                    return Err(PolledExecError::Io {
+                        what: "write stdin",
+                        source: e,
+                    });
+                }
+            }
+        }
+        let (stdout, stdout_truncated) = out_reader.join().unwrap_or_default();
+        if stdout_truncated {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        let stderr = err_reader.join().unwrap_or_default();
+        Ok(PolledCmdResult {
+            stdout,
+            stderr,
+            exit_code: status.code(),
+            stdout_truncated,
+        })
+    }
+}
+
 pub(crate) fn run_bytes_with_timeout(
     bin: &Path,
     args: &[String],
@@ -591,63 +1018,26 @@ pub(crate) fn run_bytes_with_timeout(
     timeout: Duration,
 ) -> Result<ExecBytesOutput, TmuxError> {
     let shown = args.join(" ");
-    let io_err = |what: &str, source| TmuxError::Io {
-        what: format!("{what}: {} {shown}", bin.display()),
-        source,
-    };
     let mut cmd = Command::new(bin);
-    cmd.args(args)
-        .stdin(if stdin.is_some() {
-            Stdio::piped()
-        } else {
-            Stdio::null()
-        })
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+    cmd.args(args);
     if needs_utf8_ctype_injection() {
         cmd.env("LC_CTYPE", DEFAULT_UTF8_LOCALE);
     }
-    let mut child = cmd.spawn().map_err(|e| io_err("spawn", e))?;
-
-    let writer = match (stdin, child.stdin.take()) {
-        (Some(data), Some(mut pipe)) => {
-            let data = data.to_vec();
-            // A broken pipe here means the child exited early; its exit status tells the story.
-            Some(thread::spawn(move || pipe.write_all(&data)))
-        }
-        _ => None,
-    };
-    let out_reader = drain_bytes(child.stdout.take());
-    let err_reader = drain(child.stderr.take());
-
-    let started = Instant::now();
-    let status = loop {
-        match child.try_wait().map_err(|e| io_err("wait", e))? {
-            Some(s) => break s,
-            None if started.elapsed() >= timeout => {
-                // Best effort: the child may have exited between try_wait and kill.
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(TmuxError::Timeout {
-                    args: shown,
-                    secs: timeout.as_secs(),
-                });
-            }
-            None => thread::sleep(POLL_INTERVAL),
-        }
-    };
-    if let Some(w) = writer {
-        if let Ok(Err(e)) = w.join() {
-            if e.kind() != std::io::ErrorKind::BrokenPipe {
-                return Err(io_err("write stdin", e));
-            }
-        }
+    match run_command_polled(&mut cmd, stdin, timeout, usize::MAX, usize::MAX) {
+        Ok(res) => Ok(ExecBytesOutput {
+            stdout: res.stdout,
+            stderr: String::from_utf8_lossy(&res.stderr).into_owned(),
+            exit_code: res.exit_code,
+        }),
+        Err(PolledExecError::Timeout) => Err(TmuxError::Timeout {
+            args: shown,
+            secs: timeout.as_secs(),
+        }),
+        Err(PolledExecError::Io { what, source }) => Err(TmuxError::Io {
+            what: format!("{what}: {} {shown}", bin.display()),
+            source,
+        }),
     }
-    Ok(ExecBytesOutput {
-        stdout: out_reader.join().unwrap_or_default(),
-        stderr: err_reader.join().unwrap_or_default(),
-        exit_code: status.code(),
-    })
 }
 
 pub(crate) fn run_with_timeout(
@@ -657,28 +1047,6 @@ pub(crate) fn run_with_timeout(
     timeout: Duration,
 ) -> Result<Output, TmuxError> {
     run_bytes_with_timeout(bin, args, stdin, timeout).map(ExecBytesOutput::into_utf8_lossy)
-}
-
-fn drain_bytes<R: Read + Send + 'static>(pipe: Option<R>) -> thread::JoinHandle<Vec<u8>> {
-    thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(mut p) = pipe {
-            // A read error just truncates output; the exit status is authoritative.
-            let _ = p.read_to_end(&mut buf);
-        }
-        buf
-    })
-}
-
-fn drain<R: Read + Send + 'static>(pipe: Option<R>) -> thread::JoinHandle<String> {
-    thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(mut p) = pipe {
-            // A read error just truncates diagnostics output; the exit status is authoritative.
-            let _ = p.read_to_end(&mut buf);
-        }
-        String::from_utf8_lossy(&buf).into_owned()
-    })
 }
 
 #[cfg(test)]
