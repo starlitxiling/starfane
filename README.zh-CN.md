@@ -105,8 +105,8 @@ Agent 会先**只读体检本机环境**，再像安装向导一样逐项**给�
 把体检结果列给我之后，按下面 6 项逐一给出选项（推荐项标出），等我回复编号或补充「自定义」需求后再动手：
 
 1. **安装方式**
-   - [A] 下载 GitHub Releases 预编译包（`v0.3.2` 推荐：支持 macOS Apple Silicon/Intel 与 Linux x86_64/ARM64：https://github.com/starlitxiling/starfane/releases/latest）
-   - [B] 通过 Cargo 安装或从 `main` 源码编译（`cargo install starfane` 安装 `crates.io v0.3.2`，或克隆后 `cargo build --release --bin starfane`；若无 Rust 1.82+ 先请求授权再装）
+   - [A] 下载 GitHub Releases 预编译包（`v0.3.3` 推荐：支持 macOS Apple Silicon/Intel 与 Linux x86_64/ARM64：https://github.com/starlitxiling/starfane/releases/latest）
+   - [B] 通过 Cargo 安装或从 `main` 源码编译（`cargo install starfane` 安装 `crates.io v0.3.3`，或克隆后 `cargo build --release --bin starfane`；若无 Rust 1.82+ 先请求授权再装）
    - [C] Homebrew Tap 一键安装（`brew install starlitxiling/tap/starfane`，macOS / Linux 推荐）
    - [自定义] 例如自定义安装目录或使用 release-fast 本地构建
 
@@ -230,7 +230,7 @@ Agent 会先**只读体检本机环境**，再像安装向导一样逐项**给�
 
 #### 1. 安装
 
-**预编译二进制包（GitHub Releases — `v0.3.2`，推荐）**：
+**预编译二进制包（GitHub Releases — `v0.3.3`，推荐）**：
 
 从 [GitHub Releases](https://github.com/starlitxiling/starfane/releases/latest) 下载对应架构的 `starfane-<tag>-<target>.tar.gz`（含 `aarch64-apple-darwin`、`x86_64-apple-darwin`、`x86_64-unknown-linux-gnu`、`aarch64-unknown-linux-gnu`）：
 
@@ -240,7 +240,7 @@ mkdir -p ~/.local/bin
 install -m 755 starfane-*/starfane ~/.local/bin/starfane
 ```
 
-**从 `crates.io`（`v0.3.2`）安装或从源码编译（Rust `1.82+`）**：
+**从 `crates.io`（`v0.3.3`）安装或从源码编译（Rust `1.82+`）**：
 
 ```bash
 # 从 crates.io 直接安装：
@@ -576,11 +576,11 @@ cargo test -p starfane-tmux -- --include-ignored
 
 完整规划与优先级拆解见 [docs/roadmap.md](docs/roadmap.md)；当前阶段以**飞书话题群旗舰闭环与全平台统一话题模型演进**为开发主线。具体每项能力的实测分级详见顶部 [功能验证状态](#feature-verification-status)。
 
-### v0.1 – v0.3.2 已交付基线 — 控制面、四大原生 Agent、对称同步与飞书/Slack/Discord 双向闭环 *(核心能力已实机跑通)*
-- [x] BYO-`tmux` 与 `Zellij (0.44+)` 并存实时发现、7 重安全门禁、`claude` / `codex` / `agy` / `dsh` 官方 Hook 与 18 工具 stdio/HTTP MCP（`starfane emit` `<10ms`）、跨 Agent `/rewind` 及跨端全链路子会话静默 *（`Zellij` 仅自动化测试覆盖）*
+### v0.1 – v0.3.3 已交付基线 — 控制面、四大原生 Agent、对称同步与飞书/Slack/Discord 双向闭环 *(核心能力已实机跑通)*
+- [x] BYO-`tmux` 与 `Zellij (0.44+)` 并存实时发现、7 重安全门禁、`claude` / `codex` / `agy` / `dsh` 官方 Hook 与 18 工具 stdio/HTTP MCP（`starfane emit` `<10ms`）、跨 Agent 原位 `/rewind`、`Esc` 中断、运行中/休眠态模型与思考强度切换（含 AGY Orchestrator 双模型配置）及跨端全链路子会话静默 *（`Zellij` 仅自动化测试覆盖）*
 - [x] 单文件 SQLite WAL（`starfane.db`）存储与多机 `tmux` 重启保持（`starfane service install` `LaunchAgent` 与多机快照恢复已实机跑通；Linux `systemd --user` 未实机验证）
-- [x] 多机联邦（`[[nodes]]`）：免安装 SSH `ControlMaster` + 对称 Mutagen 工作区双向同步（`[sync]`）*（已实机跑通）*；对等 Peer `starfaned` 多端点切换*（仅集成测试覆盖）*
-- [x] Web 控制台：工作区优先归组、全量对话 + 逐轮模型/档位标注、终端滚动历史、提问目录、休眠/唤醒 + `starfane-sessions` LRU 休眠与 `codex archive`、多选/Write-in 交互直答、每日/会话 Token 与缓存命中率、按需 **AGY / Codex（含重置券兑换）/ DSH** 额度查询，以及三态主题切换
+- [x] 多机联邦（`[[nodes]]`）：免安装 SSH `ControlMaster` + 三通道隔离池（`ControlFast`/`Interactive`/`Background`）与对称 Mutagen 工作区双向同步（`[sync]`）*（已实机跑通）*；对等 Peer `starfaned` 多端点切换*（仅集成测试覆盖）*
+- [x] Web 控制台与全栈性能：工作区优先归组、标签页专注模式、自托管懒加载 KaTeX 公式与 Markdown 富文本预览、48 行窗口化虚拟滚动 Git Diff（`0` 高度跳变）、`gzip` + `ETag` + `SessionMetrics` 按需水合、共享 `tokio-rustls` Keep-Alive 客户端、4 Agent 一键并发按需 **AGY / Codex（含重置券兑换）/ DSH** 额度查询，以及三态主题切换
 - [x] **飞书话题控制台 & Slack / Discord 双向网关**：飞书 Card 2.0 审批、`/snap` / `/stop` / `/suspend` / `/wake` / `/quota` / `/spawn`、单聊兜底与 Web 已读回执*（已实机跑通）*；**Slack Socket Mode** 与 **Discord Gateway v10** Forum/频道双向线程、按钮审批、指令、`silent = true` 隔离*（已实机跑通）*、入站图片/文件暂存转发*（自动化测试覆盖）*，以及单渠道/全局无限期静音*（已实机跑通）*
 
 ### 剩余待办主线 — 其余 IM 双向补齐与 Claude 额度

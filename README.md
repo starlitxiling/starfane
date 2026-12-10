@@ -104,8 +104,8 @@ Inspect and summarize (without modifying any files):
 Present these 6 choice groups cleanly (marking recommended defaults) and wait for me to reply with my selections or custom requirements:
 
 1. **Install Method**
-   - [A] Prebuilt GitHub Release binary (`v0.3.2` Recommended — macOS Apple Silicon/Intel & Linux x86_64/ARM64: https://github.com/starlitxiling/starfane/releases/latest)
-   - [B] Install via Cargo (`cargo install starfane` from crates.io `v0.3.2`, or clone `main` & `cargo build --release --bin starfane`; ask permission before installing Rust 1.82+ if missing)
+   - [A] Prebuilt GitHub Release binary (`v0.3.3` Recommended — macOS Apple Silicon/Intel & Linux x86_64/ARM64: https://github.com/starlitxiling/starfane/releases/latest)
+   - [B] Install via Cargo (`cargo install starfane` from crates.io `v0.3.3`, or clone `main` & `cargo build --release --bin starfane`; ask permission before installing Rust 1.82+ if missing)
    - [C] Homebrew Tap (`brew install starlitxiling/tap/starfane` — macOS & Linux)
    - [Custom] Custom install prefix or `release-fast` local build
 
@@ -231,7 +231,7 @@ Most coding-agent orchestrators wrap providers in one-shot headless `exec` / `-p
 
 #### 1. Install
 
-**Prebuilt Binaries (GitHub Releases — `v0.3.2`, Recommended)**:
+**Prebuilt Binaries (GitHub Releases — `v0.3.3`, Recommended)**:
 
 Download `starfane-<tag>-<target>.tar.gz` from [GitHub Releases](https://github.com/starlitxiling/starfane/releases/latest) (`aarch64-apple-darwin`, `x86_64-apple-darwin`, `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`):
 
@@ -241,7 +241,7 @@ mkdir -p ~/.local/bin
 install -m 755 starfane-*/starfane ~/.local/bin/starfane
 ```
 
-**Install from `crates.io` (`v0.3.2`) or Build from Source (Rust `1.82+`)**:
+**Install from `crates.io` (`v0.3.3`) or Build from Source (Rust `1.82+`)**:
 
 ```bash
 # From crates.io:
@@ -618,11 +618,11 @@ cargo test -p starfane-tmux -- --include-ignored
 
 See [docs/roadmap.md](docs/roadmap.md) for the full milestone breakdown. The current primary track focuses on the **Feishu Topic-Per-Pane flagship experience and unified multi-platform threaded notifications**. For exact real-world validation vs test-only coverage per capability, see [Feature Verification Status](#feature-verification-status).
 
-### v0.1 – v0.3.2 Shipped — Control Plane, 4 Native Agents, Symmetrical Sync & Feishu/Slack/Discord Two-Way *(Core Live-Verified)*
-- [x] BYO-`tmux` & coexisting `Zellij (0.44+)` pane discovery, 7-point gate, official `claude` / `codex` / `agy` / `dsh` hooks & 18-tool stdio/HTTP MCP (`starfane emit` `<10ms`), `/rewind` across AGY/Claude/Codex, and full cross-agent subagent silence *(`Zellij` is test-covered only)*
+### v0.1 – v0.3.3 Shipped — Control Plane, 4 Native Agents, Symmetrical Sync & Feishu/Slack/Discord Two-Way *(Core Live-Verified)*
+- [x] BYO-`tmux` & coexisting `Zellij (0.44+)` pane discovery, 7-point gate, official `claude` / `codex` / `agy` / `dsh` hooks & 18-tool stdio/HTTP MCP (`starfane emit` `<10ms`), automated in-place `/rewind` across AGY/Claude/Codex, `Esc` interrupts, live/suspended model & effort switching (including AGY Orchestrator planner/worker config), and full cross-agent subagent silence *(`Zellij` is test-covered only)*
 - [x] Single-file SQLite WAL (`starfane.db`) storage & multi-host `tmux` reboot survival (`starfane service install` `LaunchAgent` and multi-host layout/agent backup/restore *live verified* on macOS; Linux `systemd --user` *unverified live*)
-- [x] Multi-host federation (`[[nodes]]`): zero-install SSH `ControlMaster` + symmetrical Mutagen sync (`[sync]`, *live verified*); Peer `starfaned` failover *(test-covered only)*
-- [x] Web console: workspace-first sidebar grouping, full transcript + per-turn model/effort attribution, scrollback chunking, Prompt TOC, suspend/wake + `starfane-sessions` LRU idle cap + `codex archive`, multi-choice/Write-in, token & cache analytics, on-demand **AGY / Codex (usage + reset credits) / DSH** quotas, and Light/Dark/System themes
+- [x] Multi-host federation (`[[nodes]]`): zero-install SSH `ControlMaster` + 3-tier conduit lanes (`ControlFast`/`Interactive`/`Background`) & symmetrical Mutagen sync (`[sync]`, *live verified*); Peer `starfaned` failover *(test-covered only)*
+- [x] Web console & performance: workspace-first sidebar grouping, Zen Focus Mode, self-hosted lazy KaTeX math & Markdown preview with TOC/safe images, windowed 48-row Git Diff viewer (`0` scroll-height jumps), `gzip` + `ETag` + `SessionMetrics` lazy hydration, shared Keep-Alive `tokio-rustls` HTTP client, concurrent 4-agent one-click **AGY / Codex (usage + reset credits) / DSH** quotas, and Light/Dark/System themes
 - [x] **Feishu Topic-Per-Pane Console & Two-Way Slack/Discord Gateways**: Feishu Card 2.0 approvals, topic controls (`/snap`, `/stop`, `/suspend`, `/wake`, `/quota`, `/spawn`), P2P fallback & Web read-receipts (*live verified*); **Slack Socket Mode** & **Discord Gateway v10** Forum/Channel threads with anchor edits, approval buttons, commands, `silent = true` isolation (*live verified*), inbound image/file staging (*test-covered*), and indefinite per-channel/global mutes (*live verified*)
 
 ### Remaining Track — Remaining IM Parity, Overflow & Claude Quota

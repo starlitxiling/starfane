@@ -4,13 +4,14 @@
 
 ---
 
-## 已交付基线（v0.1 – v0.3.2 · *Shipped*）
+## 已交付基线（v0.1 – v0.3.3 · *Shipped*）
 
-- **GitHub Releases、Homebrew Tap & `crates.io` `v0.3.2` 发布 + 4 大原生 Agent + 统一复用器并存**：workspace 全部 8 个 crate 已同步发布至 `v0.3.2`；支持 BYO-`tmux` 与 `Zellij (0.44+)` 经 `LocalMuxPool` 同时并存实时发现（`%N` vs `zj:` 命名空间）、7 重注入安全门禁、以及 `claude` / `codex` / `agy` / `dsh`（DeepSeek Harness ACP 桥接、权限预设与 `.zstd` 用量回填）官方 Hook + 18 工具 stdio/HTTP MCP（`starfane emit` 亚 10ms 热路径）；补齐跨 Agent `/rewind`（AGY/Claude 原生倒带 + Codex `thread/revert`）、Codex `/ultrafast`、自动派生会话隔离（`starfane-sessions` + LRU 休眠 + `codex archive`），以及跨 Agent 全链路子会话静默。
+- **GitHub Releases、Homebrew Tap & `crates.io` `v0.3.3` 发布 + 4 大原生 Agent + 统一复用器并存**：workspace 全部 8 个 crate 已同步发布至 `v0.3.3`；支持 BYO-`tmux` 与 `Zellij (0.44+)` 经 `LocalMuxPool` 同时并存实时发现（`%N` vs `zj:` 命名空间）、7 重注入安全门禁、以及 `claude` / `codex` / `agy` / `dsh`（DeepSeek Harness ACP 桥接、权限预设与 `.zstd` 用量回填）官方 Hook + 18 工具 stdio/HTTP MCP（`starfane emit` 亚 10ms 热路径）；补齐跨 Agent 原位 `/rewind`（AGY/Claude 原生倒带 + Codex `thread/revert` + 终端输入清空）、运行中/休眠态模型与思考强度切换（含 AGY Orchestrator 思考/干活双模型配置）、Codex `/ultrafast`、自动派生会话隔离（`starfane-sessions` + LRU 休眠 + `codex archive`），以及跨 Agent 全链路子会话静默。
+- **三阶段全栈零降级性能优化**：`/api/state` `SessionMetrics` 摘要投影 + `/metrics` 惰性水合（`gzip` 体积较基线降 `93.7%`）、`ETag` `304`、SQLite 索引与冷 handoff 降级、进程内 `flate2` 解压、SSH 三通道（`ControlFast`/`Interactive`/`Background`）+ 零 `/tmp` `EXECN` 直执、共享 `tokio-rustls` Keep-Alive HTTP 连接池（替代外呼 `curl`）、Lark/Discord/Slack 收发异步解耦、以及 48 行窗口化虚拟滚动 Git Diff（DOM 降 `98%`、`0` 高度跳变）。
 - **多机联邦与零安装 SSH**：支持免安装 SSH `ControlMaster` 节点（增量 byte-offset 远端日志镜像）与多候选 Peer `starfaned` 节点混搭、运行时主机重命名、熔断退避暂停与手动恢复，以及远端 HTTP `/mcp` 与跨机文件/Diff 工具（`session_files` / `read_session_file` / `session_git_diff`）。
 - **多机灵活算力路由与对称 Mutagen 同步**：支持 `[agents.<kind>]` 宿主机亲和与白名单限制（`default_host` / `allowed_hosts`）、护栏级空闲自动休眠（`[discovery].auto_suspend_idle_mins` / `auto_spawned_*` 与单节点配置），以及本地/远端实机跑通的对称 Mutagen 双向工作区同步（`[sync]`、`mutagen 0.18.1`，按工作区所在主机归组）。
 - **轻量控制面与低耗运行**：事件驱动同步将闲时守护进程 CPU 降载至接近 `0%`，支持无感快速升级与 SSE 断连自动恢复。
-- **Web 控制台效率增强**：工作区优先归组、游标分页对话记录 + 逐轮真实模型/推理档位标注、提问目录大纲、会话级通用「关联文档」固定面板（`[docs]`）、反引号网址新标签页直跳与 4 项自选 `file://` 弹窗（SSH 预览 / Remote-SSH IDE / 本地同步副本 / 复制路径与 `scp`）、贴图与粘贴锚定、休眠/唤醒、多选/Write-in 交互直答、云端与开发端口探测、端到端 RTT 延迟测量、每日/会话 Token 与缓存命中率、**AGY / Codex（含用量与重置券兑换）/ DSH（钱包/API 余额）**按需配额查询（`Claude` 接口预留）、单 Leader SSE 复用、平板适配与三态主题。
+- **Web 控制台效率增强**：工作区优先归组、标签页专注模式、游标分页对话记录 + 逐轮真实模型/推理档位标注 + 模型一键切换、提问目录大纲、`Esc` 中断快捷键、自托管懒加载 KaTeX 数学公式渲染、会话级通用「关联文档」固定面板（`[docs]`）与富文本 Markdown/公式/安全图片预览、反引号网址新标签页直跳与 4 项自选 `file://` 弹窗（SSH 预览 / Remote-SSH IDE / 本地同步副本 / 复制路径与 `scp`）、贴图与粘贴锚定、休眠/唤醒、多选/Write-in 交互直答、云端与开发端口探测、端到端 RTT 延迟测量、每日/会话 Token 与缓存命中率、**4 Agent 一键并发按需** **AGY / Codex（含用量与重置券兑换）/ DSH（钱包/API 余额）**配额查询（`Claude` 接口预留）、单 Leader SSE 复用、平板/移动端适配与三态主题。
 - **跨 Agent 统一记忆与瞬时中断容错**：
   - **统一记忆库（`starfane.db` v3 + CJK FTS5）**：在单文件 SQLite WAL 中内置 `memories` 表与中英文 FTS5 全文检索，随 `starfane mcp` 暴露 `memory_search` / `memory_save` / `memory_update` / `memory_forget` 原生工具，并提供 Web「记忆」管理视图与 `~/.claude` / `~/.codex` / `~/.gemini` 只读去重扫描导入。
   - **多 Agent 瞬时错误守卫式自愈（`[recovery]`）**：双源检测 `agy` / `claude` / `codex` / `dsh` 的瞬时 `401`、`404 (NOT_FOUND)`、`429`、`5xx` 与流断连，自动按 `0` 跳过行内满意度问卷，经 7 重终端安全门禁退避注入 `continue`，触及重试上限自动熔断转人工处理。

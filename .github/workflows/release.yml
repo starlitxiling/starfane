@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v0.3.2; defaults to git ref name)"
+        description: "Release tag (e.g. v0.3.3; defaults to git ref name)"
         required: false
         type: string
 
@@ -126,6 +126,10 @@ jobs:
           Lightweight, single-binary Rust control plane and embedded Web console for coordinating **Claude Code**, **Codex CLI**, **Antigravity (`agy`)**, **DeepSeek Harness (`dsh`)**, custom external CLIs, and optional shell panes across `tmux`, `zellij` (0.44+), and federated remote hosts.
 
           ## Highlights
+          - **3-Phase Full-Stack Performance Overhaul & Windowed Git Diff**: 93.7% smaller gzipped `/api/state` payloads via `SessionMetrics` summary projection + on-demand `/metrics` hydration, SQLite WAL indexes & cold-handoff demotion, in-process `flate2` decompression, 3-tier `ControlFast`/`Interactive`/`Background` SSH conduit lanes with zero-`/tmp` `EXECN` execution, shared `tokio-rustls` Keep-Alive HTTP client replacing external `curl` spawns, async Lark/Discord/Slack I/O decoupling, Timeline LRU caching, and a 48-row windowed Git Diff viewer cutting DOM nodes by 98% with 0 scroll-height jumps.
+          - **Live & Suspended Model/Effort Switcher + AGY Orchestrator Dual-Model UI**: Switch model & reasoning effort across AGY, Claude, Codex, and DSH directly from session headers, configure AGY Orchestrator planner/worker models, and reflect per-turn overrides immediately.
+          - **Automated In-Place `/rewind`, Esc Interrupts, Zen Focus Mode & 4-Agent Concurrent Quota**: Rewind conversations cleanly in-place with terminal input clear, trigger `Esc` interrupts & adaptive tmux pane resizing, toggle tab-scoped Zen Focus Mode, and query all 4 agent quotas (`AGY`, `Codex`, `DSH`, `Claude`) concurrently in one click with bucket-level topbar tooltips.
+          - **Self-Hosted Lazy KaTeX Math, Rich Markdown Previews & Inbound IM Attachments**: Offline-ready lazy KaTeX rendering in chat and `/api/files/view` Markdown previews (with TOC outline & safe relative image loading), plus inbound Slack/Discord image & file attachment staging.
           - **Bidirectional Slack Socket Mode & Discord Forum/Channel Gateway**: Full two-way Slack Socket Mode and Discord Gateway v10 threads (Forum auto-tags, interactive permission/question approvals, slash/thread commands, `silent = true` test isolation), plus indefinite per-channel/global notification disable ("Mute until manually re-enabled") in Web UI and IM.
           - **Cross-Agent Subagent Silence & AGY Orchestrator Accuracy**: End-to-end subagent notification suppression across Claude, Codex, AGY, DSH, custom adapters, and federated hosts (OS process-tree safe folding, `nesting_depth` root resolution, parallel subagent permission holds), plus AGY Orchestrator status-bar parsing and per-turn model/effort attribution.
           - **Native 4th Agent (`dsh` / DeepSeek Harness)**: Interactive tmux ACP bridge (`starfane dsh-session`), permission preset selector (`read-only`, `workspace-write` default, `danger-full-access`), DeepSeek Platform wallet / `DEEPSEEK_API_KEY` on-demand quota inspector, and `.zstd` 35-day historical usage backfill.
