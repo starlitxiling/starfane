@@ -3,6 +3,7 @@
 use crate::model::PaneInfo;
 use starfane_proto::{AgentKind, PaneId, PaneResolution};
 use std::path::Path;
+#[cfg(not(target_os = "linux"))]
 use std::process::Command;
 
 #[derive(Debug, Clone)]
