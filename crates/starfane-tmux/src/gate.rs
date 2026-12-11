@@ -1744,6 +1744,54 @@ fn line_starts_with_agent_prompt(agent: AgentKind, raw: &str) -> bool {
         .any(|p| line.starts_with(p) || (line.trim_end() == p.trim_end() && !p.trim().is_empty()))
 }
 
+fn is_tui_footer_hint(lower: &str, trimmed: &str) -> bool {
+    lower.starts_with("? for shortcuts")
+        || trimmed.starts_with("● Swarm(")
+        || lower.contains("context left")
+        || lower.contains("esc to interrupt")
+        || lower.contains("esc to cancel")
+        || lower.contains("ctrl+c to interrupt")
+        || lower.contains("shift+tab")
+        || lower.ends_with(" · /tasks")
+}
+
+/// Strip the leading TUI prompt marker from the first line of an extracted input box and
+/// collapse whitespace so pasted user text can be compared accurately against it.
+fn strip_prompt_prefix_body(agent: AgentKind, box_text: &str) -> String {
+    let prefixes: &[&str] = match agent {
+        AgentKind::Claude => &["❯\u{a0}", "❯ ", "❯", "> "],
+        AgentKind::Codex => &["› ", "›"],
+        AgentKind::Agy => &["> ", ">"],
+        AgentKind::Dsh => &["❯\u{a0}", "❯ ", "❯", "> "],
+        AgentKind::Shell => return String::new(),
+    };
+    let mut parts: Vec<String> = Vec::new();
+    for (idx, raw) in box_text.lines().enumerate() {
+        let stripped_frame = raw.trim_start_matches(['│', '┃', '║', ' ']);
+        let body = if idx == 0 {
+            let mut matched = stripped_frame;
+            for p in prefixes {
+                if let Some(rest) = stripped_frame.strip_prefix(p) {
+                    matched = rest;
+                    break;
+                }
+            }
+            matched
+        } else {
+            stripped_frame
+        };
+        let cleaned = body.trim_end_matches(['│', '┃', '║']).trim();
+        if !cleaned.is_empty() {
+            parts.push(cleaned.to_string());
+        }
+    }
+    parts
+        .join(" ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 /// Extract the active TUI input-box lines containing `cursor_y` from a visible screen capture.
 /// Returns `None` if `cursor_y` does not sit inside an active agent prompt box (e.g. during
 /// streaming/spinner output or in a non-TUI shell), preventing false-positive duplicate Enters.
@@ -1760,16 +1808,17 @@ fn extract_active_input_box_at_cursor(
         return None;
     }
     let cy = (cursor_y as usize).min(lines.len().saturating_sub(1));
-    // Walk up from cursor_y (at most 8 lines) without crossing a TUI horizontal divider rule.
-    let min_up = cy.saturating_sub(8);
+    // Walk up from cursor_y (up to 24 lines for multi-line pastes) without crossing a TUI rule.
+    let min_up = cy.saturating_sub(24);
     let mut prompt_idx: Option<usize> = None;
     for i in (min_up..=cy).rev() {
         let line = lines[i];
         if is_tui_divider_line(line) {
             break;
         }
-        let lower = line.to_ascii_lowercase();
-        if lower.contains("esc to interrupt") || lower.contains("ctrl+c to interrupt") {
+        let trimmed = line.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        if is_tui_footer_hint(&lower, trimmed) {
             return None;
         }
         if line_starts_with_agent_prompt(agent, line) {
@@ -1778,7 +1827,7 @@ fn extract_active_input_box_at_cursor(
         }
     }
     let start = prompt_idx?;
-    let max_down = (cy + 2).min(lines.len().saturating_sub(1));
+    let max_down = (cy + 3).min(lines.len().saturating_sub(1));
     let mut box_lines = Vec::new();
     for &raw in &lines[start..=max_down] {
         if is_tui_divider_line(raw) {
@@ -1786,12 +1835,7 @@ fn extract_active_input_box_at_cursor(
         }
         let trimmed = raw.trim();
         let lower = trimmed.to_ascii_lowercase();
-        if !box_lines.is_empty()
-            && (lower.starts_with("? for shortcuts")
-                || trimmed.starts_with("● Swarm(")
-                || lower.contains("context left")
-                || lower.contains("esc to interrupt"))
-        {
+        if !box_lines.is_empty() && is_tui_footer_hint(&lower, trimmed) {
             break;
         }
         box_lines.push(raw);
@@ -1799,13 +1843,114 @@ fn extract_active_input_box_at_cursor(
     Some(box_lines.join("\n"))
 }
 
-/// Extract distinctive fragments (>= 6 chars) from `pasted_text` for stuck-in-prompt checks.
+/// Locate the framed TUI input box near the bottom of `screen` independently of `cursor_y`.
+/// Requires at least one horizontal divider rule framing the prompt line so historical
+/// transcript lines starting with `>` are never mistaken for the live input box.
+fn extract_prompt_box_from_screen(agent: AgentKind, screen: &str) -> Option<String> {
+    if agent == AgentKind::Shell || screen.trim().is_empty() {
+        return None;
+    }
+    let lines: Vec<&str> = screen.lines().collect();
+    if lines.is_empty() {
+        return None;
+    }
+    let start_scan = lines.len().saturating_sub(28);
+    let mut found_idx: Option<usize> = None;
+    for i in (start_scan..lines.len()).rev() {
+        if !line_starts_with_agent_prompt(agent, lines[i]) {
+            continue;
+        }
+        let has_top_divider = (i.saturating_sub(2)..i).any(|k| is_tui_divider_line(lines[k]));
+        let end_probe = (i + 7).min(lines.len());
+        let has_bottom_divider = ((i + 1)..end_probe).any(|k| is_tui_divider_line(lines[k]));
+        if has_top_divider || has_bottom_divider {
+            found_idx = Some(i);
+            break;
+        }
+    }
+    let start = found_idx?;
+    let mut box_lines = Vec::new();
+    let max_end = (start + 24).min(lines.len());
+    for &raw in &lines[start..max_end] {
+        if is_tui_divider_line(raw) {
+            break;
+        }
+        let trimmed = raw.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        if !box_lines.is_empty() && is_tui_footer_hint(&lower, trimmed) {
+            break;
+        }
+        box_lines.push(raw);
+    }
+    (!box_lines.is_empty()).then(|| box_lines.join("\n"))
+}
+
+fn screen_shows_active_turn_busy(screen: &str) -> bool {
+    screen
+        .lines()
+        .rev()
+        .filter(|l| !l.trim().is_empty())
+        .take(12)
+        .any(|l| {
+            let lower = l.to_ascii_lowercase();
+            lower.contains("esc to cancel")
+                || lower.contains("esc to interrupt")
+                || lower.contains("ctrl+c to interrupt")
+                || lower.contains("running command...")
+                || lower.contains("thinking...")
+        })
+}
+
+/// Fallback when Ink/TUI temporarily parks `cursor_y` on a footer or divider line even though
+/// the agent is idle with an empty framed input box (`────\n>\n────`).
+fn visible_screen_has_clean_idle_prompt(
+    agent: AgentKind,
+    screen: &str,
+    prompts: &[String],
+) -> Option<bool> {
+    if screen_shows_active_turn_busy(screen) {
+        return None;
+    }
+    let box_text = extract_prompt_box_from_screen(agent, screen)?;
+    let first = box_text.lines().next()?;
+    let rest_blank = box_text.lines().skip(1).all(|l| l.trim().is_empty());
+    let synth_pane = PaneInfo {
+        pane_id: starfane_proto::PaneId::new("%0"),
+        session_name: String::new(),
+        window_id: String::new(),
+        window_index: 0,
+        pane_index: 0,
+        pane_pid: 0,
+        current_command: String::new(),
+        current_path: String::new(),
+        pane_active: true,
+        window_active: true,
+        session_attached: 0,
+        in_mode: false,
+        dead: false,
+        synchronized: false,
+        alternate_on: false,
+        cursor_x: 2,
+        cursor_y: 0,
+        window_name: String::new(),
+        session_group: String::new(),
+        history_size: 0,
+        pane_height: 24,
+    };
+    match input_area_is_empty(agent, &synth_pane, first, prompts) {
+        Some(true) if rest_blank => Some(true),
+        Some(_) => Some(false),
+        None => None,
+    }
+}
+
+/// Extract distinctive fragments (down to short CJK/ASCII commands >= 1 char) from `pasted_text`.
 fn paste_needles(pasted_text: &str) -> Vec<String> {
     let mut needles = Vec::new();
     let mut push_slice = |s: &str| {
         let collapsed: String = s.split_whitespace().collect::<Vec<_>>().join(" ");
         let chars: Vec<char> = collapsed.chars().collect();
-        if chars.len() >= 6 {
+        if !chars.is_empty() {
             let head: String = chars.iter().take(24).collect();
             if !needles.contains(&head) {
                 needles.push(head);
@@ -1833,14 +1978,14 @@ fn paste_needles(pasted_text: &str) -> Vec<String> {
 }
 
 /// Detect whether `pasted_text` is still sitting unsubmitted in the TUI prompt input box
-/// after `submit_enter` (e.g. because `C-m` was absorbed by a TUI paste-burst handler).
+/// after `submit_enter` (e.g. because `C-m` was absorbed by a TUI paste-burst handler or
+/// dropped during a Working UI redraw).
 ///
 /// Conservative by design to avoid false-positive duplicate Enters:
 /// - Always `false` for `Shell` or empty captures.
-/// - Always `false` if `cursor_y` is not inside an active prompt box or the box is empty.
-/// - Returns `true` ONLY when the active input box at `cursor_y` contains a distinctive
-///   fragment of `pasted_text` OR a newly-appeared TUI paste badge (`[Pasted text` /
-///   `[Pasted Content`) that was NOT already present in `pre_screen`.
+/// - Always `false` if no active prompt box exists or the box is empty.
+/// - Compares `post_box` ONLY against `pre_box` (not full `pre_screen` transcript history),
+///   preventing swallowed follow-ups that quote/reference prior assistant output from being missed.
 pub fn is_paste_stuck_in_prompt(
     agent: AgentKind,
     pre_screen: &str,
@@ -1852,6 +1997,7 @@ pub fn is_paste_stuck_in_prompt(
         return false;
     }
     let Some(post_box) = extract_active_input_box_at_cursor(agent, post_screen, post_cursor_y)
+        .or_else(|| extract_prompt_box_from_screen(agent, post_screen))
     else {
         return false;
     };
@@ -1888,18 +2034,37 @@ pub fn is_paste_stuck_in_prompt(
         }
     }
 
-    let post_norm: String = post_box.split_whitespace().collect::<Vec<_>>().join(" ");
-    let pre_norm: String = pre_screen.split_whitespace().collect::<Vec<_>>().join(" ");
+    let pre_box = extract_prompt_box_from_screen(agent, pre_screen).unwrap_or_default();
+    let post_box_lower = post_box
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_lowercase();
+    let pre_box_lower = pre_box
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_lowercase();
 
-    const PASTE_BADGES: &[&str] = &["[Pasted text", "[Pasted Content", "[pasted text"];
-    for badge in PASTE_BADGES {
-        if post_norm.contains(badge) && !pre_norm.contains(badge) {
+    const PASTE_BADGES_LOWER: &[&str] = &["[pasted text", "[pasted content"];
+    for badge in PASTE_BADGES_LOWER {
+        if post_box_lower.contains(badge) && !pre_box_lower.contains(badge) {
             return true;
         }
     }
 
+    let post_body = strip_prompt_prefix_body(agent, &post_box);
+    if post_body.is_empty() {
+        return false;
+    }
+    let pre_body = strip_prompt_prefix_body(agent, &pre_box);
+
     for needle in paste_needles(pasted_text) {
-        if post_norm.contains(&needle) && !pre_norm.contains(&needle) {
+        if needle.chars().count() < 3 {
+            if (post_body == needle || post_body.ends_with(&needle)) && pre_body != post_body {
+                return true;
+            }
+        } else if post_body.contains(&needle) && !pre_body.contains(&needle) {
             return true;
         }
     }
@@ -2039,10 +2204,19 @@ fn check_injection_gate_inner(
                     }
                     empty
                 }
-                None => {
-                    notes.push("cursor line is not a recognised idle prompt".to_string());
-                    false
-                }
+                None => match visible_screen
+                    .and_then(|screen| visible_screen_has_clean_idle_prompt(agent, screen, prompts))
+                {
+                    Some(true) => true,
+                    Some(false) => {
+                        notes.push("input box holds a draft".to_string());
+                        false
+                    }
+                    None => {
+                        notes.push("cursor line is not a recognised idle prompt".to_string());
+                        false
+                    }
+                },
             },
             None => {
                 notes.push(format!("no idle prompts configured for {agent}"));
@@ -2645,5 +2819,160 @@ Write-in:
             )
             .passed
         );
+    }
+
+    #[test]
+    fn agy_idle_gate_uses_visible_screen_fallback_when_cursor_y_drifts_to_footer_or_divider() {
+        let mut pane = sample_pane();
+        pane.pane_active = false;
+        let cfg = GateConfig::default();
+
+        // 1. Clean framed AGY idle prompt passes even when cursor_line returned footer/divider.
+        let clean_agy = "\
+已完成审查。\n\
+────────────────────────────────────────\n\
+>\n\
+────────────────────────────────────────\n\
+  ● Swarm(Test) Done · alt+s board\n\
+────────────────────────────────────────\n\
+? for shortcuts    auto · Gemini 4 Neon · high";
+        let ok_footer = check_injection_gate_with_screen(
+            &pane,
+            &[],
+            SessionState::Idle,
+            AgentKind::Agy,
+            "? for shortcuts    auto · Gemini 4 Neon · high",
+            Some(clean_agy),
+            &cfg,
+            200,
+        );
+        assert!(ok_footer.passed, "expected fallback pass: {ok_footer:?}");
+
+        let ok_divider = check_injection_gate_with_screen(
+            &pane,
+            &[],
+            SessionState::Idle,
+            AgentKind::Agy,
+            "────────────────────────────────────────",
+            Some(clean_agy),
+            &cfg,
+            200,
+        );
+        assert!(ok_divider.passed, "expected divider fallback pass");
+
+        // 2. If the framed input box holds a draft, fallback blocks with InputEmpty.
+        let draft_agy = "\
+────────────────────────────────────────\n\
+> unfinished draft here\n\
+────────────────────────────────────────\n\
+? for shortcuts";
+        let g_draft = check_injection_gate_with_screen(
+            &pane,
+            &[],
+            SessionState::Idle,
+            AgentKind::Agy,
+            "? for shortcuts",
+            Some(draft_agy),
+            &cfg,
+            200,
+        );
+        assert!(!g_draft.passed);
+        assert_eq!(g_draft.failed_checks(), vec![GateCheck::InputEmpty]);
+
+        // 3. If screen shows active working indicator (`esc to cancel`), fallback refuses.
+        let busy_agy = "\
+────────────────────────────────────────\n\
+>\n\
+────────────────────────────────────────\n\
+esc to cancel    auto · Gemini 4 Neon · high";
+        let g_busy = check_injection_gate_with_screen(
+            &pane,
+            &[],
+            SessionState::Idle,
+            AgentKind::Agy,
+            "esc to cancel",
+            Some(busy_agy),
+            &cfg,
+            200,
+        );
+        assert!(!g_busy.passed);
+        assert_eq!(g_busy.failed_checks(), vec![GateCheck::InputEmpty]);
+    }
+
+    #[test]
+    fn stuck_in_prompt_detects_short_cjk_and_quoted_output_and_working_footer_and_tall_paste() {
+        let pre_busy = "\
+之前说过：可以先别改。\n\
+Running command...\n\
+────────────────────────────────────────\n\
+>\n\
+────────────────────────────────────────\n\
+esc to cancel    auto · Gemini 4 Neon · high";
+
+        // 1. Short (<6 chars) CJK follow-up stuck while working + cursor parked on esc footer.
+        let post_short = "\
+之前说过：可以先别改。\n\
+Running command...\n\
+────────────────────────────────────────\n\
+> 继续\n\
+────────────────────────────────────────\n\
+esc to cancel    auto · Gemini 4 Neon · high";
+        assert!(is_paste_stuck_in_prompt(
+            AgentKind::Agy,
+            pre_busy,
+            post_short,
+            5,
+            "继续"
+        ));
+
+        // 2. Quoted text that already existed in pre_screen transcript output (not pre_box)
+        // must STILL be detected as stuck inside post_box.
+        let post_quoted = "\
+之前说过：可以先别改。\n\
+Running command...\n\
+────────────────────────────────────────\n\
+> 可以先别改。\n\
+────────────────────────────────────────\n\
+esc to cancel    auto · Gemini 4 Neon · high";
+        assert!(is_paste_stuck_in_prompt(
+            AgentKind::Agy,
+            pre_busy,
+            post_quoted,
+            3,
+            "可以先别改。"
+        ));
+
+        // 3. Multi-line >10 line paste with cursor on bottom line inside input box.
+        let mut tall_lines = vec![
+            "Running command...".to_string(),
+            "────────────────────────────────────────".to_string(),
+            "> 第1行".to_string(),
+        ];
+        for i in 2..=12 {
+            tall_lines.push(format!("第{i}行"));
+        }
+        tall_lines.push("────────────────────────────────────────".to_string());
+        tall_lines.push("esc to cancel".to_string());
+        let tall_screen = tall_lines.join("\n");
+        let tall_payload = (1..=12)
+            .map(|i| format!("第{i}行"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(is_paste_stuck_in_prompt(
+            AgentKind::Agy,
+            pre_busy,
+            &tall_screen,
+            13,
+            &tall_payload
+        ));
+
+        // 4. Submitted cleanly while still working (input box now empty) -> NOT stuck.
+        assert!(!is_paste_stuck_in_prompt(
+            AgentKind::Agy,
+            pre_busy,
+            pre_busy,
+            3,
+            "继续"
+        ));
     }
 }

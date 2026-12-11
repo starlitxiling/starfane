@@ -944,6 +944,7 @@ impl Core {
                         &pre_screen,
                         continue_text,
                         &mut ack_rx,
+                        false,
                     )
                     .await
                     .map_err(|e| e.message)?

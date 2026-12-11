@@ -40,9 +40,9 @@ pub(crate) fn acquire_pane_inject_lock(
 const LONG_TEXT_CHAR_THRESHOLD: usize = 2400;
 const LONG_TEXT_LINE_THRESHOLD: usize = 40;
 pub(crate) const IDLE_POKE_MIN_AGE_MS: u64 = 4_000;
-pub(crate) const MAX_IDLE_POKE_ATTEMPTS: u32 = 6;
+pub(crate) const MAX_IDLE_POKE_ATTEMPTS: u32 = 12;
 pub(crate) const MAX_HANDOFF_IDLE_POKE_AGE_MS: u64 = 15 * 60 * 1000;
-const IDLE_POKE_BACKOFF_MS: [u64; 6] = [4_000, 8_000, 16_000, 32_000, 32_000, 32_000];
+const IDLE_POKE_BACKOFF_MS: [u64; 6] = [4_000, 8_000, 16_000, 32_000, 60_000, 120_000];
 
 #[derive(Debug, Clone)]
 pub(crate) struct IdlePokeBackoff {
@@ -110,7 +110,7 @@ impl IdlePokeTracker {
         state_since_ms: u64,
         pending_count: usize,
         now_ms: u64,
-    ) {
+    ) -> u32 {
         let prev_attempts = self
             .backoff
             .get(sid)
@@ -129,6 +129,7 @@ impl IdlePokeTracker {
                 next_try_ms,
             },
         );
+        attempts
     }
 }
 
@@ -809,6 +810,10 @@ impl Core {
         paste_path: Option<&Path>,
     ) -> Result<DeliveryReport, ApiError> {
         let (session_id, pane, discovered_only, agent) = self.resolve_interactive_target(target)?;
+        let pre_state = session_id
+            .as_ref()
+            .and_then(|sid| lock(&self.inner.state).sessions.get(sid).map(|s| s.state));
+        let was_working = pre_state == Some(SessionState::Working);
 
         // Serialize concurrent injections into the same (Core, Host, Pane) — local or remote —
         // so paste + settle + Enter never interleave.
@@ -986,7 +991,7 @@ impl Core {
 
         let clean_text = text.replace('\r', "");
         let base_settle_ms = self.gate_config().paste_settle_ms;
-        let settle_ms = starfane_tmux::adaptive_paste_settle_ms(base_settle_ms, &clean_text);
+        let settle_ms = interactive_paste_settle_ms(base_settle_ms, &clean_text, was_working);
 
         // Capture lightweight pre-paste screen for TUI agents so we can detect if Enter was
         // absorbed by paste-burst handling and safely retry submit before declaring delivery.
@@ -1030,8 +1035,11 @@ impl Core {
             }
         }
 
-        let mut ack_rx = match (&session_id, tui_agent) {
-            (Some(sid), Some(_)) if !discovered_only => Some(self.register_ack(sid)),
+        let mut ack_rx = match (
+            &session_id,
+            should_register_working_ack(discovered_only, tui_agent, pre_state),
+        ) {
+            (Some(sid), true) => Some(self.register_ack(sid)),
             _ => None,
         };
 
@@ -1078,6 +1086,7 @@ impl Core {
                                 &pre_screen,
                                 &clean_text,
                                 &mut ack_rx,
+                                was_working,
                             )
                             .await?;
                         match verify_outcome {
@@ -1159,13 +1168,26 @@ impl Core {
         pre_screen: &str,
         clean_text: &str,
         ack_rx: &mut Option<tokio::sync::oneshot::Receiver<()>>,
+        was_working: bool,
     ) -> Result<InteractiveVerify, ApiError> {
-        // Retry schedule: initial observe (220ms), retry #1 (250ms settle + 260ms observe),
-        // retry #2 (350ms settle + 280ms observe). Any Working hook ACK returns immediately.
-        const OBSERVE_WINDOWS_MS: [u64; 3] = [220, 260, 280];
-        const RETRY_SETTLE_MS: [u64; 2] = [250, 350];
+        // Retry schedule: idle sessions use [220, 260, 280]ms / [250, 350]ms; already-Working
+        // sessions absorb slow Ink/TUI paste redraws, so allow 3 retries with wider settle windows.
+        const IDLE_OBSERVE_WINDOWS_MS: [u64; 3] = [220, 260, 280];
+        const IDLE_RETRY_SETTLE_MS: [u64; 2] = [250, 350];
+        const WORKING_OBSERVE_WINDOWS_MS: [u64; 4] = [260, 320, 380, 420];
+        const WORKING_RETRY_SETTLE_MS: [u64; 3] = [320, 420, 520];
+        let observe_windows: &[u64] = if was_working {
+            &WORKING_OBSERVE_WINDOWS_MS
+        } else {
+            &IDLE_OBSERVE_WINDOWS_MS
+        };
+        let retry_settles: &[u64] = if was_working {
+            &WORKING_RETRY_SETTLE_MS
+        } else {
+            &IDLE_RETRY_SETTLE_MS
+        };
 
-        for (attempt, &observe_ms) in OBSERVE_WINDOWS_MS.iter().enumerate() {
+        for (attempt, &observe_ms) in observe_windows.iter().enumerate() {
             if wait_or_ack(ack_rx, Duration::from_millis(observe_ms)).await {
                 return Ok(InteractiveVerify::Confirmed);
             }
@@ -1201,6 +1223,15 @@ impl Core {
                     reason: "pane entered copy-mode during injection".to_string(),
                 });
             }
+            if let Some(reason) = starfane_tmux::detect_blocking_startup_prompt(agent, &post_screen)
+            {
+                if starfane_tmux::detect_blocking_startup_prompt(agent, pre_screen).is_none() {
+                    return Ok(InteractiveVerify::Unconfirmed {
+                        ack: "blocking_prompt_race".to_string(),
+                        reason: reason.to_string(),
+                    });
+                }
+            }
 
             let stuck = starfane_tmux::is_paste_stuck_in_prompt(
                 agent,
@@ -1213,7 +1244,7 @@ impl Core {
                 return Ok(InteractiveVerify::Proceed);
             }
 
-            if let Some(&retry_settle) = RETRY_SETTLE_MS.get(attempt) {
+            if let Some(&retry_settle) = retry_settles.get(attempt) {
                 log::info!(
                     "interactive dispatch to {pane}: text still in input box, retrying Enter (attempt {})",
                     attempt + 1
@@ -1476,10 +1507,30 @@ impl Core {
                 let _pane_guard = pane_lock.lock().await;
                 let gate = self.check_gate(&session, &pane).await;
                 if gate.passed {
-                    let ack = self.register_ack(session_id);
+                    let is_tui = matches!(
+                        session.agent,
+                        AgentKind::Claude | AgentKind::Codex | AgentKind::Agy | AgentKind::Dsh
+                    );
+                    let pre_screen = if is_tui && !session.discovered_only {
+                        let core_cap = self.clone();
+                        let p_cap = pane.clone();
+                        tokio::task::spawn_blocking(move || {
+                            core_cap
+                                .inner
+                                .mux
+                                .capture_visible_screen(&p_cap)
+                                .unwrap_or_default()
+                        })
+                        .await
+                        .unwrap_or_default()
+                    } else {
+                        String::new()
+                    };
+                    let mut ack_opt = Some(self.register_ack(session_id));
                     let core_paste = self.clone();
                     let (p_paste, text, cfg) = (pane.clone(), line.to_string(), self.gate_config());
-                    let settle_ms = cfg.paste_settle_ms;
+                    let settle_ms =
+                        starfane_tmux::adaptive_paste_settle_ms(cfg.paste_settle_ms, &text);
                     let pasted = tokio::task::spawn_blocking(move || {
                         core_paste
                             .inner
@@ -1489,7 +1540,9 @@ impl Core {
                     .await;
                     let injected = match pasted {
                         Ok(Ok(())) => {
-                            tokio::time::sleep(Duration::from_millis(settle_ms)).await;
+                            if settle_ms > 0 {
+                                tokio::time::sleep(Duration::from_millis(settle_ms)).await;
+                            }
                             let core_enter = self.clone();
                             let p_enter = pane.clone();
                             tokio::task::spawn_blocking(move || {
@@ -1511,7 +1564,70 @@ impl Core {
                                     ack: Some("unverified_legacy".into()),
                                 };
                             }
-                            let acked = tokio::time::timeout(ack_timeout, ack).await.is_ok();
+                            if is_tui && !pre_screen.trim().is_empty() {
+                                if let Ok(verify) = self
+                                    .verify_and_retry_interactive_submit(
+                                        &pane,
+                                        session.agent,
+                                        &pre_screen,
+                                        line,
+                                        &mut ack_opt,
+                                        false,
+                                    )
+                                    .await
+                                {
+                                    match verify {
+                                        InteractiveVerify::Confirmed => {
+                                            self.mark_inbox_poked(session_id);
+                                            return DeliveryReport {
+                                                level: DeliveryLevel::L2Inject,
+                                                status: DeliveryStatus::Delivered,
+                                                gate: Some(gate),
+                                                pane: Some(pane),
+                                                ack: Some("confirmed".into()),
+                                            };
+                                        }
+                                        InteractiveVerify::Proceed => {}
+                                        InteractiveVerify::Failed(reason) => {
+                                            log::warn!(
+                                                "deliver_line inject to {pane} failed post-check: {reason}"
+                                            );
+                                            return DeliveryReport {
+                                                level: DeliveryLevel::L2Inject,
+                                                status: DeliveryStatus::Failed,
+                                                gate: Some(GateReport::from_checks(
+                                                    gate.checks,
+                                                    Some(reason),
+                                                )),
+                                                pane: Some(pane),
+                                                ack: None,
+                                            };
+                                        }
+                                        InteractiveVerify::Unconfirmed { ack, reason } => {
+                                            log::warn!(
+                                                "deliver_line inject to {pane} unconfirmed: {reason}"
+                                            );
+                                            self.mark_inbox_poked(session_id);
+                                            self.add_unconfirmed(&session, line);
+                                            return DeliveryReport {
+                                                level: DeliveryLevel::L2Inject,
+                                                status: DeliveryStatus::Unconfirmed,
+                                                gate: Some(GateReport::from_checks(
+                                                    gate.checks,
+                                                    Some(reason),
+                                                )),
+                                                pane: Some(pane),
+                                                ack: Some(ack),
+                                            };
+                                        }
+                                    }
+                                }
+                            }
+                            let acked = if let Some(ack) = ack_opt {
+                                tokio::time::timeout(ack_timeout, ack).await.is_ok()
+                            } else {
+                                true
+                            };
                             if acked {
                                 self.mark_inbox_poked(session_id);
                             } else {
@@ -1541,6 +1657,10 @@ impl Core {
                         ack: None,
                     };
                 }
+                log::info!(
+                    "wake pointer to {session_id} ({pane}) queued by gate: {:?}",
+                    gate.detail
+                );
                 return DeliveryReport {
                     level: DeliveryLevel::L0Inbox,
                     status: DeliveryStatus::Queued,
@@ -2008,12 +2128,18 @@ impl Core {
             }
             DeliveryStatus::Queued => {
                 if from_sweep {
-                    lock(&self.inner.idle_poke).record_queued_attempt(
+                    let attempts = lock(&self.inner.idle_poke).record_queued_attempt(
                         session_id,
                         session.state_since_ms,
                         pending_count,
                         id::now_ms(),
                     );
+                    if attempts >= MAX_IDLE_POKE_ATTEMPTS {
+                        log::warn!(
+                            "idle poke {session_id}: exhausted {MAX_IDLE_POKE_ATTEMPTS} retries (gate={:?})",
+                            report.gate.as_ref().and_then(|g| g.detail.as_deref())
+                        );
+                    }
                 }
             }
             DeliveryStatus::Unconfirmed => {
@@ -2213,6 +2339,31 @@ pub(crate) enum InteractiveVerify {
     Proceed,
     Failed(String),
     Unconfirmed { ack: String, reason: String },
+}
+
+fn should_register_working_ack(
+    discovered_only: bool,
+    tui_agent: Option<AgentKind>,
+    pre_state: Option<SessionState>,
+) -> bool {
+    !discovered_only && tui_agent.is_some() && pre_state != Some(SessionState::Working)
+}
+
+fn interactive_paste_settle_ms(base_ms: u64, text: &str, was_working: bool) -> u64 {
+    if base_ms == 0 {
+        return 0;
+    }
+    let eff_base = if was_working {
+        base_ms.max(380)
+    } else {
+        base_ms
+    };
+    let settle = starfane_tmux::adaptive_paste_settle_ms(eff_base, text);
+    if was_working {
+        settle.min(1000)
+    } else {
+        settle
+    }
 }
 
 /// Wait up to `dur`, returning `true` immediately if the session's Working ACK arrives.
@@ -2564,7 +2715,7 @@ mod tests {
         tracker.release_in_flight(&sid);
         assert!(tracker.is_due(&sid, 100, 1, 10_000));
 
-        // Exponential backoff progression across 4s, 8s, 16s, 32s and cap at MAX_IDLE_POKE_ATTEMPTS=6.
+        // Exponential backoff progression across 4s, 8s, 16s, 32s, 60s, 120s and cap at MAX_IDLE_POKE_ATTEMPTS=12.
         tracker.record_queued_attempt(&sid, 100, 1, 10_000);
         assert!(!tracker.is_due(&sid, 100, 1, 13_999));
         assert!(tracker.is_due(&sid, 100, 1, 14_000));
@@ -2583,6 +2734,38 @@ mod tests {
         tracker.record_queued_attempt(&sid, 101, 1, 30_000);
         assert!(!tracker.is_due(&sid, 101, 1, 31_000));
         assert!(tracker.is_due(&sid, 101, 2, 31_000));
+    }
+
+    #[test]
+    fn working_interactive_send_skips_false_working_ack_and_scales_settle() {
+        // Sending while already Working must NOT register a Working hook ACK waiter,
+        // because ongoing tool calls fire Working events that do not confirm prompt submit.
+        assert!(!should_register_working_ack(
+            false,
+            Some(AgentKind::Agy),
+            Some(SessionState::Working)
+        ));
+        assert!(should_register_working_ack(
+            false,
+            Some(AgentKind::Agy),
+            Some(SessionState::Idle)
+        ));
+        assert!(!should_register_working_ack(
+            true,
+            Some(AgentKind::Agy),
+            Some(SessionState::Idle)
+        ));
+        assert!(!should_register_working_ack(
+            false,
+            None,
+            Some(SessionState::Idle)
+        ));
+
+        // Settle pause enforces >= 380ms floor when Working (capped at 1000ms), while keeping 0 in tests.
+        assert_eq!(interactive_paste_settle_ms(0, "继续", true), 0);
+        assert_eq!(interactive_paste_settle_ms(250, "继续", false), 250);
+        assert_eq!(interactive_paste_settle_ms(250, "继续", true), 380);
+        assert!(interactive_paste_settle_ms(250, &"长文本\n".repeat(15), true) <= 1000);
     }
 
     #[tokio::test]

@@ -9617,7 +9617,13 @@ printf 'OK:%s:%s\n' "{cols}" "{out_h}"
                     let tui_agent = known_agent
                         .or_else(|| infer_agent_from_cmd(&pane_cmd))
                         .filter(|a| {
-                            matches!(a, AgentKind::Claude | AgentKind::Codex | AgentKind::Agy)
+                            matches!(
+                                a,
+                                AgentKind::Claude
+                                    | AgentKind::Codex
+                                    | AgentKind::Agy
+                                    | AgentKind::Dsh
+                            )
                         });
 
                     if let (Some(a), false) = (tui_agent, pre_screen.trim().is_empty()) {
