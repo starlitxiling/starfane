@@ -129,6 +129,7 @@ export const NON_TMUX_GROUP = '非 tmux / 后台';
 export const DEFAULT_TMUX_SESSION = 'agent-session';
 export const AGENT_AUTO_TMUX_SESSION = 'starfane-sessions';
 export const NON_TMUX_OPEN_KEY = 'starfane_nontmux_open';
+export const SHOW_ALL_SUSPENDED_KEY = 'starfane_show_all_suspended';
 export const PASTE_CHAR_LIMIT = 1500;
 export const PASTE_LINE_LIMIT = 24;
 export const IMG_MAX_BYTES = 10 * 1024 * 1024;

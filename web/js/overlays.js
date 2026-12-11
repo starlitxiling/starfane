@@ -438,6 +438,7 @@ export function openCleanupModal(scope = null) {
     : null;
   UI.cleanupConfirmClose = false;
   UI.cleanupPolicyIdleMins = null;
+  UI.cleanupPolicyArchiveHours = null;
   UI.cleanupPolicyCap = null;
   UI.modal = 'cleanup';
   APP.schedule();
@@ -570,6 +571,7 @@ export function closeModal() {
   UI.cleanupScope = null;
   UI.cleanupConfirmClose = false;
   UI.cleanupPolicyIdleMins = null;
+  UI.cleanupPolicyArchiveHours = null;
   UI.cleanupPolicyCap = null;
   UI.rewindSessionId = null;
   UI.rewindTurnIndex = null;
@@ -4074,6 +4076,7 @@ function computeCleanupModalSig() {
     scopeKey,
     UI.cleanupConfirmClose ? 1 : 0,
     UI.cleanupPolicyIdleMins ?? '',
+    UI.cleanupPolicyArchiveHours ?? '',
     UI.cleanupPolicyCap ?? '',
     discoveryPolicySig(S.discoveryPolicy),
     UI.busy.has('batch:suspend_idle') ? 1 : 0,
@@ -4090,6 +4093,7 @@ function cleanupPolicyChipValues(presets, current) {
 function cleanupModalBody() {
   const pol = normalizeDiscoveryPolicy(S.discoveryPolicy);
   const selIdle = UI.cleanupPolicyIdleMins != null ? UI.cleanupPolicyIdleMins : pol.auto_spawned_idle_suspend_mins;
+  const selArchHours = UI.cleanupPolicyArchiveHours != null ? UI.cleanupPolicyArchiveHours : pol.auto_spawned_suspended_archive_hours;
   const selCap = UI.cleanupPolicyCap != null ? UI.cleanupPolicyCap : pol.auto_spawned_max_awake_idle_per_host;
   const scope = UI.cleanupScope;
   const scoped = cleanupScopedSessions();
@@ -4216,8 +4220,10 @@ function cleanupModalBody() {
       : null);
 
   const idleOpts = cleanupPolicyChipValues([0, 10, 20, 30, 60], selIdle);
+  const archOpts = cleanupPolicyChipValues([0, 6, 12, 24, 48], selArchHours);
   const capOpts = cleanupPolicyChipValues([0, 4, 6, 8, 12], selCap);
   const policyDirty = selIdle !== pol.auto_spawned_idle_suspend_mins
+    || selArchHours !== pol.auto_spawned_suspended_archive_hours
     || selCap !== pol.auto_spawned_max_awake_idle_per_host;
 
   const policySection = h('div', { class: 'cleanup-section' },
@@ -4225,8 +4231,8 @@ function cleanupModalBody() {
       h('span', { class: 'cleanup-sec-title' }, L('自动开启会话防爆策略', 'Auto-Spawned Protection Policy')),
       span('tag', policyDirty ? L('未保存', 'Unsaved') : L('当前生效', 'Active'))),
     h('p', { class: 'cleanup-policy-note' },
-      L('仅作用于 Agent / 流水线自动开启的会话（卡片标记「自动」）；用户手动开启的交互会话与原生终端窗格永不受自动休眠或数量上限影响。',
-        'Applies ONLY to agent/pipeline auto-spawned sessions (marked "Auto"). User-opened interactive sessions are never auto-suspended.')),
+      L('仅作用于 Agent / 流水线自动开启的会话（卡片标记「自动」或位于 starfane-sessions）；休眠超时后自动归档隐藏（可在「含已结束」中回看历史），用户手动会话永不受影响。',
+        'Applies ONLY to agent/pipeline auto-spawned sessions (marked "Auto"). Suspended ones past TTL archive automatically (history preserved under Show ended). Manual sessions are never affected.')),
     h('div', { class: 'cleanup-policy-row' },
       span('cleanup-policy-lbl', L('闲置自动休眠阈值', 'Idle auto-suspend')),
       h('div', { class: 'chips' }, ...idleOpts.map((mins) => h('button', {
@@ -4235,6 +4241,14 @@ function cleanupModalBody() {
         disabled: anyBusy,
         onclick: () => { UI.cleanupPolicyIdleMins = mins; APP.schedule(); },
       }, mins === 0 ? L('关闭', 'Off') : L(`${mins} 分钟`, `${mins}m`))))),
+    h('div', { class: 'cleanup-policy-row' },
+      span('cleanup-policy-lbl', L('休眠自动归档阈值', 'Auto-archive suspended')),
+      h('div', { class: 'chips' }, ...archOpts.map((hrs) => h('button', {
+        type: 'button',
+        class: `chip${selArchHours === hrs ? ' on' : ''}`,
+        disabled: anyBusy,
+        onclick: () => { UI.cleanupPolicyArchiveHours = hrs; APP.schedule(); },
+      }, hrs === 0 ? L('关闭', 'Off') : L(`${hrs} 小时`, `${hrs}h`))))),
     h('div', { class: 'cleanup-policy-row' },
       span('cleanup-policy-lbl', L('单机清醒空闲上限（LRU 休眠）', 'Max awake idle / host (LRU)')),
       h('div', { class: 'chips' }, ...capOpts.map((cap) => h('button', {
@@ -4256,6 +4270,7 @@ function cleanupModalBody() {
           disabled: anyBusy,
           onclick: () => updateDiscoveryPolicyApi({
             auto_spawned_idle_suspend_mins: selIdle,
+            auto_spawned_suspended_archive_hours: selArchHours,
             auto_spawned_max_awake_idle_per_host: selCap,
           }),
         },

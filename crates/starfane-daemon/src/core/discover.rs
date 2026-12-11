@@ -4959,7 +4959,7 @@ impl Core {
                 ));
             };
             let leg_id = (s.effective_host_id() == LOCAL_HOST_ID).then(|| legacy_session_id(&pane));
-            let is_auto = st.is_auto_spawned(Some(session_id), Some(&pane))
+            let is_auto = st.is_session_auto_spawned(s)
                 || leg_id
                     .as_ref()
                     .is_some_and(|leg| st.is_auto_spawned(Some(leg), Some(&pane)));
@@ -5729,6 +5729,10 @@ impl Core {
                 .auto_spawn_policy_override
                 .as_ref()
                 .and_then(|o| o.max_awake_idle_per_host);
+            let ov_archive_hours = st
+                .auto_spawn_policy_override
+                .as_ref()
+                .and_then(|o| o.suspended_archive_hours);
             self.inner.cfg.discovery.auto_suspend_idle_mins > 0
                 || self
                     .inner
@@ -5743,10 +5747,18 @@ impl Core {
                         .discovery
                         .auto_spawned_max_awake_idle_per_host,
                 ) > 0
+                || ov_archive_hours.unwrap_or(
+                    self.inner
+                        .cfg
+                        .discovery
+                        .auto_spawned_suspended_archive_hours,
+                ) > 0
                 || self.inner.cfg.nodes.iter().any(|n| {
                     n.auto_spawned_idle_suspend_mins.is_some_and(|m| m > 0)
                         || n.auto_spawned_max_awake_idle_per_host
                             .is_some_and(|c| c > 0)
+                        || n.auto_spawned_suspended_archive_hours
+                            .is_some_and(|h| h > 0)
                 })
         };
         if !has_any_auto_suspend_policy {
@@ -5895,6 +5907,199 @@ impl Core {
                 }
             }
         }
+
+        let archive_candidates: Vec<(SessionId, HostId)> = {
+            let st = lock(&self.inner.state);
+            let retry_now = lock(&self.inner.discovery_cache)
+                .auto_suspend_cooldown
+                .clone();
+            pick_suspended_auto_archive_candidates(
+                &st,
+                &self.inner.cfg,
+                &remote_kinds,
+                &retry_now,
+                id::now_ms(),
+            )
+            .into_iter()
+            .filter_map(|sid| {
+                let s = st.sessions.get(&sid)?;
+                Some((sid, HostId::new(s.effective_host_id())))
+            })
+            .collect()
+        };
+
+        for (sid, host_id) in archive_candidates {
+            if self.is_shutting_down() {
+                break;
+            }
+            let still_eligible = {
+                let retry_now = lock(&self.inner.discovery_cache)
+                    .auto_suspend_cooldown
+                    .clone();
+                let st = lock(&self.inner.state);
+                pick_suspended_auto_archive_candidates(
+                    &st,
+                    &self.inner.cfg,
+                    &remote_kinds,
+                    &retry_now,
+                    id::now_ms(),
+                )
+                .contains(&sid)
+            };
+            if !still_eligible {
+                continue;
+            }
+            match self.archive_suspended_auto_session(&sid).await {
+                Ok(()) => {
+                    log::info!(
+                        "auto-archive: archived suspended auto-spawned session {} on host {}",
+                        sid,
+                        host_id
+                    );
+                }
+                Err(e) => {
+                    let until = id::now_ms().saturating_add(AUTO_SUSPEND_ERROR_COOLDOWN_MS);
+                    lock(&self.inner.discovery_cache)
+                        .auto_suspend_cooldown
+                        .insert(sid.clone(), until);
+                    log::warn!(
+                        "auto-archive: failed to archive suspended session {} on host {} (5m cooldown): {}",
+                        sid,
+                        host_id,
+                        e.message
+                    );
+                }
+            }
+        }
+    }
+
+    async fn archive_suspended_auto_session(&self, session_id: &SessionId) -> Result<(), ApiError> {
+        let (has_pane, host_id, pane_opt, codex_archive_tid) = {
+            let st = lock(&self.inner.state);
+            let s = st
+                .sessions
+                .get(session_id)
+                .ok_or_else(|| ApiError::not_found(format!("session {session_id}")))?;
+            let host_id = HostId::new(s.effective_host_id());
+            let pane_opt = s.pane.clone();
+            let codex_archive_tid = if s.agent == AgentKind::Codex {
+                self.resolve_session_resume_id(s)
+                    .filter(|tid| Core::is_valid_codex_archive_id(tid))
+            } else {
+                None
+            };
+            (pane_opt.is_some(), host_id, pane_opt, codex_archive_tid)
+        };
+
+        if has_pane {
+            match self.close_session_window(session_id).await {
+                Ok(_) => return Ok(()),
+                Err(err) => {
+                    let msg_lower = err.message.to_ascii_lowercase();
+                    let pane_already_gone = err.code == ErrorCode::NotFound
+                        || msg_lower.contains("can't find pane")
+                        || msg_lower.contains("can't find window")
+                        || msg_lower.contains("no server running")
+                        || msg_lower.contains("session not found")
+                        || msg_lower.contains("pane not found")
+                        || msg_lower.contains("no such session")
+                        || msg_lower.contains("already exited");
+                    if !pane_already_gone {
+                        return Err(err);
+                    }
+                }
+            }
+        }
+
+        // Pane-less suspended record or placeholder pane already exited: transition directly to `Ended`
+        // so historical transcripts remain preserved under `含已结束` without cluttering the active list.
+        let now_ms = id::now_ms();
+        let leg_id = pane_opt
+            .as_ref()
+            .filter(|_| host_id.as_str() == LOCAL_HOST_ID)
+            .map(legacy_session_id);
+        let updated_sessions = {
+            let mut st = lock(&self.inner.state);
+            st.clear_auto_spawned(session_id, pane_opt.as_ref());
+            if let Some(ref leg) = leg_id {
+                st.clear_auto_spawned(leg, pane_opt.as_ref());
+            }
+            let mut updated = Vec::new();
+            if let Some(rec) = st.sessions.get_mut(session_id) {
+                rec.state = SessionState::Ended;
+                rec.state_since_ms = now_ms;
+                rec.last_event_ms = now_ms;
+                rec.last_error = None;
+                rec.active_subagents = 0;
+                updated.push(rec.clone());
+            }
+            for child in st.sessions.values_mut() {
+                if child.is_subagent
+                    && child.parent_session_id.as_ref() == Some(session_id)
+                    && child.state != SessionState::Ended
+                {
+                    child.state = SessionState::Ended;
+                    child.state_since_ms = now_ms;
+                    child.last_event_ms = now_ms;
+                    child.last_error = None;
+                    updated.push(child.clone());
+                }
+            }
+            if let Some(ref pane) = pane_opt {
+                st.pane_watch.remove(pane);
+                st.last_mirrored_tmux.remove(pane);
+            }
+            st.pending_away_notices.remove(session_id);
+            if let Some(ref leg) = leg_id {
+                st.pending_away_notices.remove(leg);
+            }
+            st.unconfirmed.retain(|a| {
+                a.session_id.as_ref() != Some(session_id)
+                    && leg_id
+                        .as_ref()
+                        .is_none_or(|leg| a.session_id.as_ref() != Some(leg))
+            });
+            st.feishu_unread_inbox.retain(|item| {
+                item.session_id != *session_id
+                    && leg_id.as_ref().is_none_or(|leg| item.session_id != *leg)
+            });
+            updated
+        };
+        if host_id.as_str() == LOCAL_HOST_ID {
+            let mut dc = lock(&self.inner.discovery_cache);
+            if let Some(ref pane) = pane_opt {
+                dc.evict_pane(pane);
+            }
+            dc.last_output_watermarks.remove(session_id);
+            for s in &updated_sessions {
+                dc.last_output_watermarks.remove(&s.session_id);
+            }
+            dc.last_output_tail_hash.remove(session_id);
+        }
+        lock(&self.inner.acks).remove(session_id);
+        self.mark_dirty();
+        for s in updated_sessions {
+            self.publish_session(s);
+        }
+        self.refresh_attention();
+        self.flush_snapshot_async().await;
+
+        if host_id.as_str() == LOCAL_HOST_ID {
+            if let Some(ref tid) = codex_archive_tid {
+                let bin = self.inner.cfg.agent_bin(AgentKind::Codex);
+                let _ = Core::archive_local_codex_thread(&bin, tid).await;
+            }
+        }
+        self.audit(
+            "system",
+            serde_json::json!({
+                "action": "auto_archive_suspended",
+                "session_id": session_id,
+                "pane": pane_opt,
+                "host_id": host_id,
+            }),
+        );
+        Ok(())
     }
 
     /// Wake a previously suspended session back into its live CLI conversation.
@@ -6540,7 +6745,7 @@ pub(crate) fn pick_idle_auto_suspend_candidates(
 
     for s in st.sessions.values() {
         let host_id = s.effective_host_id();
-        let is_auto = st.is_auto_spawned(Some(&s.session_id), s.pane.as_ref());
+        let is_auto = st.is_session_auto_spawned(s);
 
         // Guard 1: effective threshold > 0 (global opt-in OR auto-spawned idle/LRU policy).
         let global_mins = cfg.effective_auto_suspend_idle_mins(host_id);
@@ -6655,6 +6860,99 @@ pub(crate) fn pick_idle_auto_suspend_candidates(
             }
         }
     }
+    out
+}
+
+/// Pure eligibility filter selecting suspended auto-spawned sessions whose suspended duration
+/// exceeded the configured archive threshold (`12h` by default). Never touches user sessions.
+pub(crate) fn pick_suspended_auto_archive_candidates(
+    st: &State,
+    cfg: &crate::config::StarfaneConfig,
+    remote_kinds: &HashMap<HostId, crate::config::NodeKindConfig>,
+    retry_after: &HashMap<SessionId, u64>,
+    now_ms: u64,
+) -> Vec<SessionId> {
+    let mut active_pipeline_sessions: HashSet<&SessionId> = HashSet::new();
+    let mut active_pipeline_panes: HashSet<&PaneId> = HashSet::new();
+    for pipeline in st.pipelines.values() {
+        if !is_pipeline_active(pipeline.status) {
+            continue;
+        }
+        for stage in &pipeline.stages {
+            if let Some(ref sid) = stage.session_id {
+                active_pipeline_sessions.insert(sid);
+            }
+            if let Some(ref pane) = stage.pane {
+                active_pipeline_panes.insert(pane);
+            }
+        }
+    }
+
+    let ov_archive_hours = st
+        .auto_spawn_policy_override
+        .as_ref()
+        .and_then(|o| o.suspended_archive_hours);
+
+    let mut out = Vec::new();
+    for s in st.sessions.values() {
+        if !st.is_session_auto_spawned(s) {
+            continue;
+        }
+        let host_id = s.effective_host_id();
+        let archive_hours =
+            cfg.effective_auto_spawned_suspended_archive_hours(host_id, ov_archive_hours);
+        if archive_hours == 0 {
+            continue;
+        }
+        if host_id != LOCAL_HOST_ID {
+            let Some(&crate::config::NodeKindConfig::Ssh) = remote_kinds.get(&HostId::new(host_id))
+            else {
+                continue;
+            };
+        }
+        if s.is_subagent || s.agent.is_shell() || s.state != SessionState::Suspended {
+            continue;
+        }
+        if retry_after
+            .get(&s.session_id)
+            .is_some_and(|&until| now_ms < until)
+        {
+            continue;
+        }
+        let attached_to_active_pipeline = active_pipeline_sessions.contains(&s.session_id)
+            || s.pane
+                .as_ref()
+                .is_some_and(|p| active_pipeline_panes.contains(p))
+            || s.stage.as_ref().is_some_and(|sr| {
+                st.pipelines
+                    .get(&sr.pipeline_id)
+                    .map(|p| is_pipeline_active(p.status))
+                    .unwrap_or(true)
+            });
+        if attached_to_active_pipeline {
+            continue;
+        }
+        let has_undelivered_inbox = st
+            .inbox
+            .get(&s.session_id)
+            .is_some_and(|entries| entries.iter().any(|e| !e.delivered));
+        let has_unconfirmed = st
+            .unconfirmed
+            .iter()
+            .any(|a| a.session_id.as_ref() == Some(&s.session_id));
+        if has_undelivered_inbox || has_unconfirmed {
+            continue;
+        }
+        let suspended_since = s
+            .suspended_at_ms
+            .unwrap_or_else(|| s.state_since_ms.max(s.last_event_ms));
+        if suspended_since > 0
+            && now_ms.saturating_sub(suspended_since) >= archive_hours.saturating_mul(3_600_000)
+        {
+            out.push(s.session_id.clone());
+        }
+    }
+    out.sort_by(|a, b| a.as_str().cmp(b.as_str()));
     out
 }
 
@@ -9786,6 +10084,121 @@ esc to cancel                         auto · Gemini 4 Neon · high
         for age in 1..=4 {
             assert!(!got.contains(&SessionId::new(format!("mac-xiling:auto-{age}"))));
         }
+    }
+
+    #[test]
+    fn pick_suspended_auto_archive_candidates_enforces_12h_ttl_and_protects_manual_sessions() {
+        use crate::config::{NodeConfig, NodeKindConfig, StarfaneConfig};
+
+        let now_ms = 200_000_000_000u64;
+        let over_12h = now_ms - 13 * 3_600_000;
+        let under_12h = now_ms - 6 * 3_600_000;
+        let cfg = StarfaneConfig {
+            nodes: vec![NodeConfig {
+                id: "mac-xiling".into(),
+                kind: NodeKindConfig::Ssh,
+                ssh_target: "mac-xiling".into(),
+                ..NodeConfig::default()
+            }],
+            ..StarfaneConfig::default()
+        };
+        assert_eq!(cfg.discovery.auto_spawned_suspended_archive_hours, 12);
+
+        let mut remote_kinds = HashMap::new();
+        remote_kinds.insert(HostId::new("mac-xiling"), NodeKindConfig::Ssh);
+        let mut st = State::default();
+
+        // Manual suspended session (30h old): NEVER auto-archived.
+        let mut manual_old = mk_auto_suspend_session(
+            "manual-susp-old",
+            AgentKind::Agy,
+            None,
+            Some("%10"),
+            SessionState::Suspended,
+            now_ms - 30 * 3_600_000,
+            now_ms - 30 * 3_600_000,
+            Some("r-manual"),
+        );
+        manual_old.suspended_at_ms = Some(now_ms - 30 * 3_600_000);
+        st.sessions
+            .insert(manual_old.session_id.clone(), manual_old);
+
+        // Explicitly marked auto_spawned session suspended >= 12h: eligible.
+        let mut auto_over = mk_auto_suspend_session(
+            "auto-susp-over12",
+            AgentKind::Agy,
+            None,
+            Some("%11"),
+            SessionState::Suspended,
+            over_12h,
+            over_12h,
+            Some("r-auto-over"),
+        );
+        auto_over.suspended_at_ms = Some(over_12h);
+        st.mark_auto_spawned(&auto_over.session_id, auto_over.pane.as_ref());
+        st.sessions.insert(auto_over.session_id.clone(), auto_over);
+
+        // Auto session recognized via `starfane-sessions` tmux_label (even without auto_spawned_sessions entry): eligible.
+        let mut group_over = mk_auto_suspend_session(
+            "auto-group-over12",
+            AgentKind::Codex,
+            Some("mac-xiling"),
+            Some("mac-xiling:%12"),
+            SessionState::Suspended,
+            over_12h,
+            over_12h,
+            Some("r-group-over"),
+        );
+        group_over.tmux_label = Some("mac-xiling:starfane-sessions-review".into());
+        group_over.suspended_at_ms = Some(over_12h);
+        st.sessions
+            .insert(group_over.session_id.clone(), group_over);
+
+        // Auto session suspended < 12h: kept warm for follow-ups.
+        let mut auto_fresh = mk_auto_suspend_session(
+            "auto-susp-fresh6",
+            AgentKind::Agy,
+            None,
+            Some("%13"),
+            SessionState::Suspended,
+            under_12h,
+            under_12h,
+            Some("r-fresh"),
+        );
+        auto_fresh.suspended_at_ms = Some(under_12h);
+        st.mark_auto_spawned(&auto_fresh.session_id, auto_fresh.pane.as_ref());
+        st.sessions
+            .insert(auto_fresh.session_id.clone(), auto_fresh);
+
+        let got = pick_suspended_auto_archive_candidates(
+            &st,
+            &cfg,
+            &remote_kinds,
+            &HashMap::new(),
+            now_ms,
+        );
+        assert_eq!(
+            got,
+            vec![
+                SessionId::new("auto-group-over12"),
+                SessionId::new("auto-susp-over12"),
+            ]
+        );
+
+        // Runtime policy `0` disables suspended archive completely.
+        st.auto_spawn_policy_override = Some(crate::core::state::AutoSpawnPolicyOverride {
+            idle_suspend_mins: None,
+            max_awake_idle_per_host: None,
+            suspended_archive_hours: Some(0),
+        });
+        assert!(pick_suspended_auto_archive_candidates(
+            &st,
+            &cfg,
+            &remote_kinds,
+            &HashMap::new(),
+            now_ms
+        )
+        .is_empty());
     }
 
     #[test]

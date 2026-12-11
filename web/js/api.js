@@ -2050,12 +2050,13 @@ export async function updateDiscoveryPolicyApi(patch = {}) {
     if (res && typeof res === 'object') {
       S.discoveryPolicy = normalizeDiscoveryPolicy(res);
       UI.cleanupPolicyIdleMins = null;
+      UI.cleanupPolicyArchiveHours = null;
       UI.cleanupPolicyCap = null;
     }
     await syncStateSilent();
     APP.schedule();
     return res;
-  }, () => L('已更新自动休眠与并发上限策略', 'Updated auto-suspend & idle cap policy'));
+  }, () => L('已更新自动休眠与归档策略', 'Updated auto-suspend & archive policy'));
 }
 
 function keySentToastLabel(key, keys = [], text = null) {

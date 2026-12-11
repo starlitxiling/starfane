@@ -1444,6 +1444,8 @@ struct DiscoveryPolicyBody {
     auto_spawned_idle_suspend_mins: Option<u64>,
     #[serde(default)]
     auto_spawned_max_awake_idle_per_host: Option<usize>,
+    #[serde(default)]
+    auto_spawned_suspended_archive_hours: Option<u64>,
 }
 
 async fn update_discovery_policy(State(core): State<Core>, body: Bytes) -> Response {
@@ -1452,6 +1454,7 @@ async fn update_discovery_policy(State(core): State<Core>, body: Bytes) -> Respo
         core.update_discovery_policy(
             b.auto_spawned_idle_suspend_mins,
             b.auto_spawned_max_awake_idle_per_host,
+            b.auto_spawned_suspended_archive_hours,
         )
         .await
     };
@@ -7234,6 +7237,17 @@ exit 1
             .unwrap();
             st.sessions.insert(SessionId::new("s-work"), working);
             st.mark_auto_spawned(&SessionId::new("s-work"), Some(&PaneId::new("%10")));
+
+            let group_susp: SessionRecord = serde_json::from_value(serde_json::json!({
+                "session_id": "s-group-susp",
+                "agent": "agy",
+                "state": "suspended",
+                "pane": "%19",
+                "tmux_label": "starfane-sessions-review",
+            }))
+            .unwrap();
+            st.sessions
+                .insert(SessionId::new("s-group-susp"), group_susp);
         }
 
         let token = core.web_token().to_string();
@@ -7272,19 +7286,27 @@ exit 1
 
         let (st_pol, body_pol) = send_post(
             "/api/discovery/policy",
-            r#"{"auto_spawned_idle_suspend_mins":15,"auto_spawned_max_awake_idle_per_host":4}"#,
+            r#"{"auto_spawned_idle_suspend_mins":15,"auto_spawned_max_awake_idle_per_host":4,"auto_spawned_suspended_archive_hours":12}"#,
         )
         .await;
         assert_eq!(st_pol, 200, "{body_pol}");
         let v_pol: serde_json::Value = serde_json::from_str(&body_pol).unwrap();
         assert_eq!(v_pol["data"]["auto_spawned_idle_suspend_mins"], 15);
         assert_eq!(v_pol["data"]["auto_spawned_max_awake_idle_per_host"], 4);
+        assert_eq!(v_pol["data"]["auto_spawned_suspended_archive_hours"], 12);
 
         let st_json = core.state_json().await;
-        assert_eq!(st_json["auto_spawned_ids"], serde_json::json!(["s-work"]));
+        assert_eq!(
+            st_json["auto_spawned_ids"],
+            serde_json::json!(["s-group-susp", "s-work"])
+        );
         assert_eq!(
             st_json["discovery_policy"]["auto_spawned_idle_suspend_mins"],
             15
+        );
+        assert_eq!(
+            st_json["discovery_policy"]["auto_spawned_suspended_archive_hours"],
+            12
         );
 
         // `close_suspended` must skip awake `working` sessions safely!

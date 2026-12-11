@@ -1551,6 +1551,10 @@ pub struct NodeConfig {
     /// `None` inherits `discovery.auto_spawned_max_awake_idle_per_host`, `Some(0)` disables cap.
     #[serde(default)]
     pub auto_spawned_max_awake_idle_per_host: Option<usize>,
+    /// Per-node auto-archive timeout (hours) for suspended agent/system auto-spawned sessions.
+    /// `None` inherits `discovery.auto_spawned_suspended_archive_hours`, `Some(0)` disables archive.
+    #[serde(default)]
+    pub auto_spawned_suspended_archive_hours: Option<u64>,
     /// Automatically restore this remote node's latest snapshot when it reconnects with 0 live
     /// sessions after a reboot (`false` by default).
     #[serde(default)]
@@ -1602,6 +1606,7 @@ impl Default for NodeConfig {
             auto_suspend_idle_mins: None,
             auto_spawned_idle_suspend_mins: None,
             auto_spawned_max_awake_idle_per_host: None,
+            auto_spawned_suspended_archive_hours: None,
             auto_restore_on_reboot: false,
             bridge_provider: String::new(),
             exec_cmd: Vec::new(),
@@ -1928,6 +1933,7 @@ impl AgentsConfig {
 
 const DEFAULT_AUTO_SPAWNED_IDLE_SUSPEND_MINS: u64 = 20;
 const DEFAULT_AUTO_SPAWNED_MAX_AWAKE_IDLE_PER_HOST: usize = 6;
+const DEFAULT_AUTO_SPAWNED_SUSPENDED_ARCHIVE_HOURS: u64 = 12;
 
 fn default_auto_spawned_idle_suspend_mins() -> u64 {
     DEFAULT_AUTO_SPAWNED_IDLE_SUSPEND_MINS
@@ -1935,6 +1941,10 @@ fn default_auto_spawned_idle_suspend_mins() -> u64 {
 
 fn default_auto_spawned_max_awake_idle_per_host() -> usize {
     DEFAULT_AUTO_SPAWNED_MAX_AWAKE_IDLE_PER_HOST
+}
+
+fn default_auto_spawned_suspended_archive_hours() -> u64 {
+    DEFAULT_AUTO_SPAWNED_SUSPENDED_ARCHIVE_HOURS
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1952,6 +1962,11 @@ pub struct DiscoveryConfig {
     /// the oldest ones (`0` = unlimited; defaults to `6`). Never touches manually opened sessions.
     #[serde(default = "default_auto_spawned_max_awake_idle_per_host")]
     pub auto_spawned_max_awake_idle_per_host: usize,
+    /// Automatically archive suspended agent/system auto-spawned sessions to `Ended` after
+    /// remaining suspended for this many hours (`0` = disabled; defaults to `12`).
+    /// Preserves transcript history (`含已结束`) and never touches manually opened user sessions.
+    #[serde(default = "default_auto_spawned_suspended_archive_hours")]
+    pub auto_spawned_suspended_archive_hours: u64,
 }
 
 impl Default for DiscoveryConfig {
@@ -1961,6 +1976,7 @@ impl Default for DiscoveryConfig {
             auto_suspend_idle_mins: 0,
             auto_spawned_idle_suspend_mins: default_auto_spawned_idle_suspend_mins(),
             auto_spawned_max_awake_idle_per_host: default_auto_spawned_max_awake_idle_per_host(),
+            auto_spawned_suspended_archive_hours: default_auto_spawned_suspended_archive_hours(),
         }
     }
 }
@@ -2223,6 +2239,25 @@ impl StarfaneConfig {
         if let Some(node) = self.nodes.iter().find(|n| n.id.trim() == trimmed) {
             if let Some(c) = node.auto_spawned_max_awake_idle_per_host {
                 return c;
+            }
+        }
+        base
+    }
+
+    /// Effective hours before a suspended auto-spawned session is automatically archived to `Ended` (`0` = disabled).
+    pub fn effective_auto_spawned_suspended_archive_hours(
+        &self,
+        host_id: &str,
+        override_hours: Option<u64>,
+    ) -> u64 {
+        let base = override_hours.unwrap_or(self.discovery.auto_spawned_suspended_archive_hours);
+        let trimmed = host_id.trim();
+        if trimmed.is_empty() || trimmed == starfane_proto::LOCAL_HOST_ID {
+            return base;
+        }
+        if let Some(node) = self.nodes.iter().find(|n| n.id.trim() == trimmed) {
+            if let Some(h) = node.auto_spawned_suspended_archive_hours {
+                return h;
             }
         }
         base

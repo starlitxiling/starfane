@@ -264,6 +264,7 @@ struct DiscoveryPolicyView {
     global_auto_suspend_idle_mins: u64,
     auto_spawned_idle_suspend_mins: u64,
     auto_spawned_max_awake_idle_per_host: usize,
+    auto_spawned_suspended_archive_hours: u64,
 }
 
 #[derive(serde::Serialize)]
@@ -3877,7 +3878,7 @@ impl Core {
                 .filter(|s| {
                     !s.is_subagent
                         && s.state != SessionState::Ended
-                        && st.is_auto_spawned(Some(&s.session_id), s.pane.as_ref())
+                        && st.is_session_auto_spawned(s)
                 })
                 .map(|s| s.session_id.as_str().to_string())
                 .collect();
@@ -3890,6 +3891,10 @@ impl Core {
                 .auto_spawn_policy_override
                 .as_ref()
                 .and_then(|o| o.max_awake_idle_per_host);
+            let ov_archive_hours = st
+                .auto_spawn_policy_override
+                .as_ref()
+                .and_then(|o| o.suspended_archive_hours);
             let policy = DiscoveryPolicyView {
                 global_auto_suspend_idle_mins: self.inner.cfg.discovery.auto_suspend_idle_mins,
                 auto_spawned_idle_suspend_mins: ov_mins
@@ -3899,6 +3904,12 @@ impl Core {
                         .cfg
                         .discovery
                         .auto_spawned_max_awake_idle_per_host,
+                ),
+                auto_spawned_suspended_archive_hours: ov_archive_hours.unwrap_or(
+                    self.inner
+                        .cfg
+                        .discovery
+                        .auto_spawned_suspended_archive_hours,
                 ),
             };
             (
@@ -4025,10 +4036,15 @@ impl Core {
             .auto_spawn_policy_override
             .as_ref()
             .and_then(|o| o.max_awake_idle_per_host);
+        let ov_archive_hours = st
+            .auto_spawn_policy_override
+            .as_ref()
+            .and_then(|o| o.suspended_archive_hours);
         serde_json::json!({
             "global_auto_suspend_idle_mins": self.inner.cfg.discovery.auto_suspend_idle_mins,
             "auto_spawned_idle_suspend_mins": ov_mins.unwrap_or(self.inner.cfg.discovery.auto_spawned_idle_suspend_mins),
             "auto_spawned_max_awake_idle_per_host": ov_cap.unwrap_or(self.inner.cfg.discovery.auto_spawned_max_awake_idle_per_host),
+            "auto_spawned_suspended_archive_hours": ov_archive_hours.unwrap_or(self.inner.cfg.discovery.auto_spawned_suspended_archive_hours),
         })
     }
 
@@ -4036,6 +4052,7 @@ impl Core {
         &self,
         idle_suspend_mins: Option<u64>,
         max_awake_idle_per_host: Option<usize>,
+        suspended_archive_hours: Option<u64>,
     ) -> Result<serde_json::Value, ApiError> {
         let out = {
             let mut st = lock(&self.inner.state);
@@ -4045,6 +4062,9 @@ impl Core {
             }
             if let Some(c) = max_awake_idle_per_host {
                 ov.max_awake_idle_per_host = Some(c.min(100));
+            }
+            if let Some(h) = suspended_archive_hours {
+                ov.suspended_archive_hours = Some(h.min(30 * 24));
             }
             st.auto_spawn_policy_override = Some(ov);
             self.discovery_policy_json_locked(&st)

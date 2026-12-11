@@ -149,6 +149,7 @@ import {
   rttTone,
   saveCollapsedGroups,
   saveCollapsedHosts,
+  setShowAllSuspended,
   sessionDisplayGrouping,
   sessionLabel,
   sessionModelDisplay,
@@ -1832,14 +1833,47 @@ function optimisticTurnsFor(sid) {
 function optimisticSigOf(sid, lang) {
   const list = optimisticTurnsFor(sid);
   if (!list.length) return '';
-  return `${lang}:${list.map((o) => `${o.nonce}:${o.status}`).join(',')}`;
+  const isWorking = S.sessions.get(sid)?.state === 'working';
+  const now = Date.now();
+  return `${lang}:${isWorking ? 1 : 0}:${list.map((o) => {
+    const showResend = o.status === 'sent' && !isWorking && Boolean(o.idle_since_ms) && (now - o.idle_since_ms) >= 15000;
+    return `${o.nonce}:${o.status}:${o.sent_while_working ? 1 : 0}:${showResend ? 1 : 0}`;
+  }).join(',')}`;
 }
 
-function renderOptimisticCard(entry) {
+function restoreOptimisticToComposer(sid, removed) {
+  if (!sid || !removed) return;
+  const dk = `ws:msg:${sid}`;
+  const raw = removed.rawBefore ?? removed.text ?? '';
+  const C = UI.wsShell?.comp;
+  if (C && C.sid === sid && !C.ta.value.trim()) {
+    UI.drafts.set(dk, raw);
+    C.ta.value = raw;
+    C.ta.style.height = 'auto';
+    autoGrow(C.ta);
+    C.syncTaMetrics?.();
+    C.lastSel = { sid, start: raw.length, end: raw.length };
+    C.ta.focus({ preventScroll: true });
+  } else if (!draft(dk).trim()) {
+    UI.drafts.set(dk, raw);
+  }
+  const atts = Array.isArray(removed.attachments) ? removed.attachments : [];
+  if (atts.length) {
+    const curAtts = UI.attachments.get(sid) || [];
+    const seen = new Set(curAtts.map((a) => a.id));
+    UI.attachments.set(sid, [...atts.filter((a) => !seen.has(a.id)), ...curAtts]);
+  }
+}
+
+function renderOptimisticCard(sid, entry) {
+  const isWorking = S.sessions.get(sid)?.state === 'working';
   const isSending = entry.status === 'sending';
   const statusLabel = isSending
     ? L('发送中…', 'Sending…')
-    : L('已送达 · 思考中…', 'Delivered · Thinking…');
+    : (isWorking && entry.sent_while_working
+      ? L('已发往终端 · 等待当前轮处理', 'Sent to terminal · Waiting for turn')
+      : L('已送达 · 思考中…', 'Delivered · Thinking…'));
+  const showResend = !isSending && !isWorking && Boolean(entry.idle_since_ms) && (Date.now() - entry.idle_since_ms) >= 15000;
   const atts = Array.isArray(entry.attachments) ? entry.attachments : [];
   return h('article', {
     class: `msg-card user is-optimistic is-opt-${entry.status}`,
@@ -1850,7 +1884,19 @@ function renderOptimisticCard(entry) {
       span('msg-user-tag', L('你', 'You')),
       h('span', { class: `msg-opt-chip${isSending ? ' is-sending' : ' is-sent'}` },
         h('i', { class: `msg-opt-dot${isSending ? ' is-sending' : ' is-sent'}`, 'aria-hidden': 'true' }),
-        statusLabel)),
+        statusLabel),
+      showResend ? h('button', {
+        type: 'button',
+        class: 'msg-opt-resend',
+        title: L('将此消息恢复到输入框并重新发送', 'Restore to composer to resend'),
+        onclick: () => {
+          const removed = removeOptimisticTurn(sid, entry.nonce);
+          if (!removed) return;
+          restoreOptimisticToComposer(sid, removed);
+          notifyOutputUpdated(sid);
+          APP.schedule();
+        },
+      }, L('未入记录？重发', 'Not seen · Resend')) : null),
     entry.created_ms ? span('tabular dim', clock(entry.created_ms)) : null),
   entry.text ? renderMarkdown(entry.text, { slashCommand: true }) : null,
   atts.length ? h('div', { class: 'msg-opt-atts' }, atts.map((a) => span(
@@ -1861,7 +1907,7 @@ function renderOptimisticCard(entry) {
 
 function renderOptimisticCards(sid) {
   const list = optimisticTurnsFor(sid);
-  return list.length ? list.map(renderOptimisticCard) : [];
+  return list.length ? list.map((entry) => renderOptimisticCard(sid, entry)) : [];
 }
 
 function resolveLiveTailSource(s, tr, pv) {
@@ -3559,6 +3605,7 @@ function reconcileSidebarGroup(W, hbId, g, list, isCollapsed, activeRootId, curI
   }
 
   if (!isCollapsed) {
+    entry.bodyEl.classList.remove('ws-hidden');
     if (list.length) {
       const itemEls = list.map((s) => reconcileSidebarItem(W, s, g, splitWindowKeys, curId, lang, seenItemIds, seenSubIds));
       reconcileKeyed(entry.bodyEl, itemEls);
@@ -3637,6 +3684,17 @@ function reconcileSidebarHost(W, hb, q, activeRootId, curId, splitWindowKeys, la
       rebootRestoreBtn);
 
     const emptyHostEl = h('div', { class: 'dim ws-empty-host', style: 'font-size:12px;padding:2px 8px' }, L('暂无活跃会话', 'No active sessions'));
+    const suspGroupsBtn = h('button', {
+      type: 'button',
+      class: 'ws-sub-toggle ws-host-susp-toggle',
+      onclick: (e) => {
+        e.stopPropagation();
+        const key = `host-susp:${entry.hid}`;
+        if (UI.open.has(key)) UI.open.delete(key);
+        else UI.open.add(key);
+        APP.rerender();
+      },
+    });
     const hostEl = h('div', { class: 'ws-host-block', 'data-host-id': hb.id });
     entry = {
       hostEl,
@@ -3661,6 +3719,7 @@ function reconcileSidebarHost(W, hb, q, activeRootId, curId, splitWindowKeys, la
       rebootTitleEl,
       rebootMetaEl,
       rebootRestoreBtn,
+      suspGroupsBtn,
       emptyHostEl,
       hid: hb.id,
       headSig: '',
@@ -3850,11 +3909,40 @@ function reconcileSidebarHost(W, hb, q, activeRootId, curId, splitWindowKeys, la
       return pa - pb || a[0].localeCompare(b[0]);
     });
     if (sortedGroups.length) {
-      bodyNodes = sortedGroups.map(([g, list]) => {
+      const canFoldSuspGroups = !q && !UI.showAllSuspended;
+      const primaryGroups = [];
+      const foldedSuspGroups = [];
+      let foldedSuspSessions = 0;
+      for (const [g, list] of sortedGroups) {
+        const hasSel = list.some((s) => s.session_id === activeRootId);
+        const allSusp = list.length > 0 && list.every((s) => s.state === 'suspended');
+        if (canFoldSuspGroups && allSusp && !hasSel) {
+          foldedSuspGroups.push([g, list]);
+          foldedSuspSessions += list.length;
+        } else {
+          primaryGroups.push([g, list]);
+        }
+      }
+      const renderGroup = ([g, list]) => {
         const cKey = hb.id === 'local' ? g : `${hb.id}:${g}`;
         const isCollapsed = !q && UI.collapsedGroups.has(cKey);
         return reconcileSidebarGroup(W, hb.id, g, list, isCollapsed, activeRootId, curId, splitWindowKeys, lang, seenGroupKeys, seenItemIds, seenSubIds);
-      });
+      };
+      bodyNodes = primaryGroups.map(renderGroup);
+      if (foldedSuspGroups.length) {
+        const hostSuspKey = `host-susp:${hb.id}`;
+        const hostSuspOpen = UI.open.has(hostSuspKey);
+        const toggleTxt = L(
+          `↳ 已休眠分组 (${foldedSuspGroups.length} 组 · ${foldedSuspSessions} 会话) ${hostSuspOpen ? '▾' : '▸'}`,
+          `↳ Suspended groups (${foldedSuspGroups.length} · ${foldedSuspSessions}) ${hostSuspOpen ? '▾' : '▸'}`,
+        );
+        if (entry.suspGroupsBtn.textContent !== toggleTxt) entry.suspGroupsBtn.textContent = toggleTxt;
+        entry.suspGroupsBtn.setAttribute('aria-expanded', String(hostSuspOpen));
+        bodyNodes.push(entry.suspGroupsBtn);
+        if (hostSuspOpen) {
+          bodyNodes.push(...foldedSuspGroups.map(renderGroup));
+        }
+      }
     } else {
       const empTxt = L('暂无活跃会话', 'No active sessions');
       if (entry.emptyHostEl.textContent !== empTxt) entry.emptyHostEl.textContent = empTxt;
@@ -3907,6 +3995,14 @@ export function createWorkspaceShell() {
       APP.schedule();
     },
   });
+  const sideSuspBtn = h('button', {
+    type: 'button',
+    class: 'chip ws-susp-mode-btn ws-hidden',
+    onclick: () => {
+      setShowAllSuspended(!UI.showAllSuspended);
+      APP.rerender();
+    },
+  });
   const sideList = h('div', { class: 'ws-side-list' });
   sideList.addEventListener('pointerleave', () => cancelHoverPrefetch());
   const sideCloseBtn = h('button', {
@@ -3933,7 +4029,9 @@ export function createWorkspaceShell() {
       sideFtCtaSlot,
       h('div', { class: 'row ws-side-filter-row' },
         sideChips,
-        h('label', { class: 'row muted ws-side-ended-lbl', style: 'font-size:12px;margin-left:auto;cursor:pointer' }, sideShowEnded, L('含已结束', 'Show ended')))),
+        h('div', { class: 'row-nowrap ws-side-filter-toggles' },
+          sideSuspBtn,
+          h('label', { class: 'row muted ws-side-ended-lbl', style: 'font-size:12px;cursor:pointer' }, sideShowEnded, L('含已结束', 'Show ended'))))),
     sideList);
 
   const headEl = h('header', { class: 'ws-chat-head' });
@@ -4087,6 +4185,8 @@ export function createWorkspaceShell() {
         nonce: optNonce,
         text,
         created_ms: Date.now(),
+        sent_while_working: s.state === 'working',
+        idle_since_ms: s.state === 'working' ? 0 : Date.now(),
         anchor_total: anchorTotal,
         status: 'sending',
         rawBefore,
@@ -4185,9 +4285,30 @@ export function createWorkspaceShell() {
       if (useOptimistic && optNonce) {
         updateOptimisticTurnStatus(sid, optNonce, 'sent');
         if (optEntry && hasOptimisticTurn(sid, optNonce)) {
-          optEntry._expireTimer = setTimeout(() => {
-            if (removeOptimisticTurn(sid, optNonce)) notifyOutputUpdated(sid);
-          }, OPTIMISTIC_EXPIRE_MS);
+          optEntry.idle_since_ms = S.sessions.get(sid)?.state === 'working' ? 0 : Date.now();
+          const armOptCheck = (delayMs) => {
+            if (!hasOptimisticTurn(sid, optNonce)) return;
+            optEntry._expireTimer = setTimeout(() => {
+              if (!hasOptimisticTurn(sid, optNonce)) return;
+              if (S.sessions.get(sid)?.state === 'working') {
+                optEntry.idle_since_ms = 0;
+                armOptCheck(15000);
+                return;
+              }
+              if (!optEntry.idle_since_ms) optEntry.idle_since_ms = Date.now();
+              const idleElapsed = Date.now() - optEntry.idle_since_ms;
+              if (idleElapsed >= OPTIMISTIC_EXPIRE_MS) {
+                if (removeOptimisticTurn(sid, optNonce)) notifyOutputUpdated(sid);
+                return;
+              }
+              notifyOutputUpdated(sid);
+              const nextWait = idleElapsed < 15000
+                ? Math.max(1000, 15000 - idleElapsed)
+                : Math.max(1000, OPTIMISTIC_EXPIRE_MS - idleElapsed);
+              armOptCheck(nextWait);
+            }, delayMs);
+          };
+          armOptCheck(15000);
         }
         reconcileOptimisticTurns(sid, S.transcripts.get(sid));
         notifyOutputUpdated(sid);
@@ -4750,6 +4871,7 @@ export function createWorkspaceShell() {
     sideToggleSlot,
     sideFtCtaSlot,
     sideChips,
+    sideSuspBtn,
     sideShowEnded,
     sideList,
     headEl,
@@ -4937,6 +5059,39 @@ export function patchWorkspace(W) {
       W.sideToggleSlot.replaceChildren(showToggleAll ? btn(allCollapsed ? L('全部展开', 'Expand all') : L('全部收起', 'Collapse all'), { cls: 'ghost xs', onclick: toggleAllGroups }) : '');
     }
 
+    const visibleHostBlocks = hostOrder
+      .map((hid) => hostMap.get(hid))
+      .filter((hb) => hb.total > 0 || (S.hosts.size > 1 && S.hosts.has(hb.id)) || Boolean(S.hostBackups.get(hb.id)?.reboot_restore_recommended));
+
+    let suspGroupCount = 0;
+    let suspGroupSessions = 0;
+    for (const hb of visibleHostBlocks) {
+      for (const list of hb.groups.values()) {
+        if (list.length > 0 && list.every((s) => s.state === 'suspended')) {
+          suspGroupCount++;
+          suspGroupSessions += list.length;
+        }
+      }
+    }
+    const suspBtnHidden = isFullTextMode || Boolean(q) || suspGroupCount === 0;
+    const suspBtnSig = `${suspBtnHidden ? 0 : 1}:${UI.showAllSuspended ? 1 : 0}:${suspGroupCount}:${suspGroupSessions}:${lang}`;
+    if (W.suspBtnSig !== suspBtnSig) {
+      W.suspBtnSig = suspBtnSig;
+      W.sideSuspBtn.classList.toggle('ws-hidden', suspBtnHidden);
+      if (!suspBtnHidden) {
+        const wantCls = `chip ws-susp-mode-btn${UI.showAllSuspended ? ' on' : ''}`;
+        if (W.sideSuspBtn.className !== wantCls) W.sideSuspBtn.className = wantCls;
+        const lbl = UI.showAllSuspended
+          ? L(`折叠休眠组 (${suspGroupCount})`, `Fold susp (${suspGroupCount})`)
+          : L(`已休眠组 ${suspGroupCount}`, `Susp groups ${suspGroupCount}`);
+        if (W.sideSuspBtn.textContent !== lbl) W.sideSuspBtn.textContent = lbl;
+        const tip = UI.showAllSuspended
+          ? L(`正在展开全部 ${suspGroupCount} 个全休眠分组，点击恢复默认折叠`, `Showing all ${suspGroupCount} all-suspended groups; click to fold`)
+          : L(`已折叠 ${suspGroupCount} 个全休眠分组（共 ${suspGroupSessions} 会话），点击展开`, `${suspGroupCount} all-suspended groups (${suspGroupSessions} sessions) folded; click to expand`);
+        if (W.sideSuspBtn.title !== tip) W.sideSuspBtn.title = tip;
+      }
+    }
+
     const activeCustomIds = [...new Set([
       ...roots.filter((s) => s.custom_agent).map((s) => s.custom_agent),
       ...(UI.agentFilter && !AGENTS.includes(UI.agentFilter) && UI.agentFilter !== 'shell' ? [UI.agentFilter] : []),
@@ -4952,10 +5107,6 @@ export function patchWorkspace(W) {
         onclick: () => { UI.agentFilter = a; APP.schedule(); },
       }, a ? (customAgentSpec(a)?.display_name || a) : L('全部', 'All'))));
     }
-
-    const visibleHostBlocks = hostOrder
-      .map((hid) => hostMap.get(hid))
-      .filter((hb) => hb.total > 0 || (S.hosts.size > 1 && S.hosts.has(hb.id)) || Boolean(S.hostBackups.get(hb.id)?.reboot_restore_recommended));
 
     // Precompute active multi-pane tmux windows in O(N) for split-pane tooltips & signature tracking.
     const windowPaneSets = new Map();

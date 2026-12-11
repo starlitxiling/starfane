@@ -1,6 +1,7 @@
 // starfane web console — reactive state store, host helpers, and module callback registry
 import {
   AGENTS,
+  AGENT_AUTO_TMUX_SESSION,
   AGENT_DISPLAY,
   COLLAPSED_KEY,
   FALLBACK_MODELS,
@@ -11,6 +12,7 @@ import {
   NON_TMUX_OPEN_KEY,
   OUTLINE_COLLAPSED_KEY,
   PREVIEW_LINES,
+  SHOW_ALL_SUSPENDED_KEY,
   SPAWN_PREFS_KEY,
   STATE_PRIO,
   TERM_WRAP_KEY,
@@ -106,6 +108,21 @@ export function saveCollapsedGroups() {
   try {
     localStorage.setItem(COLLAPSED_KEY, JSON.stringify([...UI.collapsedGroups]));
     localStorage.setItem(GROUPS_INIT_KEY, '1');
+  } catch { /* ignore */ }
+}
+
+function loadShowAllSuspended() {
+  try {
+    return localStorage.getItem(SHOW_ALL_SUSPENDED_KEY) === '1';
+  } catch {
+    return false;
+  }
+}
+
+export function setShowAllSuspended(val) {
+  UI.showAllSuspended = Boolean(val);
+  try {
+    localStorage.setItem(SHOW_ALL_SUSPENDED_KEY, UI.showAllSuspended ? '1' : '0');
   } catch { /* ignore */ }
 }
 
@@ -210,6 +227,7 @@ export const S = {
   discoveryPolicy: {
     global_auto_suspend_idle_mins: 0,
     auto_spawned_idle_suspend_mins: 20,
+    auto_spawned_suspended_archive_hours: 12,
     auto_spawned_max_awake_idle_per_host: 6,
   },
   sync: { available: false, version: null, syncs: [] },
@@ -274,6 +292,7 @@ export const UI = {
   cleanupScope: null,
   cleanupConfirmClose: false,
   cleanupPolicyIdleMins: null,
+  cleanupPolicyArchiveHours: null,
   cleanupPolicyCap: null,
   rewindSessionId: null,
   rewindTurnIndex: null,
@@ -299,6 +318,7 @@ export const UI = {
   autoConfirm: true,
   showSystemWakes: false,
   showEnded: false,
+  showAllSuspended: loadShowAllSuspended(),
   agentFilter: '',
   pipeFilter: 'all',
   revTab: 'reports',
@@ -569,6 +589,7 @@ export function reconcileOptimisticTurns(sid, tr = S.transcripts.get(sid)) {
   const list = UI.optimisticTurns.get(sid);
   if (!list || !list.length) return false;
   const now = Date.now();
+  const isWorking = S.sessions.get(sid)?.state === 'working';
   const hasMsgs = tr?.state === 'ok' && tr.source === 'transcript' && Array.isArray(tr.messages) && tr.messages.length > 0;
   const startSeq = hasMsgs && Number.isFinite(tr.startSeq) ? tr.startSeq : 0;
   const consumedSeqs = new Set();
@@ -576,10 +597,23 @@ export function reconcileOptimisticTurns(sid, tr = S.transcripts.get(sid)) {
   let changed = false;
   for (let i = 0; i < list.length; i++) {
     const item = list[i];
-    if (item.status === 'sent' && (now - (item.created_ms || 0)) >= OPTIMISTIC_EXPIRE_MS) {
-      if (item._expireTimer) { clearTimeout(item._expireTimer); item._expireTimer = 0; }
-      changed = true;
-      continue;
+    if (item.status === 'sent') {
+      if (isWorking) {
+        if (item.idle_since_ms) {
+          item.idle_since_ms = 0;
+          changed = true;
+        }
+      } else {
+        if (!item.idle_since_ms) {
+          item.idle_since_ms = now;
+          changed = true;
+        }
+        if ((now - item.idle_since_ms) >= OPTIMISTIC_EXPIRE_MS) {
+          if (item._expireTimer) { clearTimeout(item._expireTimer); item._expireTimer = 0; }
+          changed = true;
+          continue;
+        }
+      }
     }
     let matched = false;
     if (hasMsgs) {
@@ -1965,7 +1999,11 @@ export function sessionDisplayGrouping(s) {
 }
 
 export function isAutoSpawnedSession(s) {
-  return Boolean(s?.session_id && S.autoSpawnedIds instanceof Set && S.autoSpawnedIds.has(s.session_id));
+  if (!s?.session_id) return false;
+  if (S.autoSpawnedIds instanceof Set && S.autoSpawnedIds.has(s.session_id)) return true;
+  // Fallback for suspended / restarted sessions before auto_spawned_ids catches up:
+  // starfane-sessions is reserved strictly for agent/pipeline auto-spawned panes.
+  return tmuxGroupOf(s) === AGENT_AUTO_TMUX_SESSION;
 }
 
 export function autoSpawnedSig(ids = S.autoSpawnedIds) {
@@ -1983,13 +2021,14 @@ export function normalizeDiscoveryPolicy(raw) {
   return {
     global_auto_suspend_idle_mins: toNonNegInt(src.global_auto_suspend_idle_mins, 0),
     auto_spawned_idle_suspend_mins: toNonNegInt(src.auto_spawned_idle_suspend_mins, 20),
+    auto_spawned_suspended_archive_hours: toNonNegInt(src.auto_spawned_suspended_archive_hours, 12),
     auto_spawned_max_awake_idle_per_host: toNonNegInt(src.auto_spawned_max_awake_idle_per_host, 6),
   };
 }
 
 export function discoveryPolicySig(pol = S.discoveryPolicy) {
   const p = normalizeDiscoveryPolicy(pol);
-  return `${p.global_auto_suspend_idle_mins}:${p.auto_spawned_idle_suspend_mins}:${p.auto_spawned_max_awake_idle_per_host}`;
+  return `${p.global_auto_suspend_idle_mins}:${p.auto_spawned_idle_suspend_mins}:${p.auto_spawned_suspended_archive_hours}:${p.auto_spawned_max_awake_idle_per_host}`;
 }
 
 export function applyDiscoveryState(st) {

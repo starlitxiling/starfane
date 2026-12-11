@@ -10,6 +10,8 @@ pub(crate) struct AutoSpawnPolicyOverride {
     pub idle_suspend_mins: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_awake_idle_per_host: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suspended_archive_hours: Option<u64>,
 }
 
 pub const MAX_CHECKPOINTS_PER_SESSION: usize = 40;
