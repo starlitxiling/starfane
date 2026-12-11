@@ -6,6 +6,7 @@ mod delivery;
 pub(crate) mod discover;
 mod engine;
 pub mod git_diff;
+pub mod hosts_admin;
 mod ingest;
 pub(crate) mod linked_docs;
 pub(crate) mod local_files;
@@ -23,6 +24,7 @@ mod review;
 pub mod rewind;
 pub(crate) mod router;
 pub(crate) mod session_search;
+pub mod skills;
 pub(crate) mod slash;
 pub(crate) mod state;
 mod tasks;
@@ -36,7 +38,7 @@ pub(crate) mod workspace_files;
 use crate::access::AccessGate;
 use crate::config::{StarfaneConfig, TeamConfig};
 use crate::nodes::{
-    build_remote_providers_with_caches, HostProbeOutcome, HostPushSignal, LocalMuxPool,
+    build_remote_providers_with_shared_mirror, HostProbeOutcome, HostPushSignal, LocalMuxPool,
     NodeProvider, NodeSnapshot,
 };
 use crate::notice::{FeishuSender, Notice, NoticeKind};
@@ -188,6 +190,7 @@ pub(crate) struct CaptureCache {
 
 pub(crate) struct Inner {
     pub cfg: StarfaneConfig,
+    pub config_path: PathBuf,
     pub state_dir: PathBuf,
     pub web_dir: Option<PathBuf>,
     pub started_ms: u64,
@@ -207,8 +210,12 @@ pub(crate) struct Inner {
     pub mux: LocalMuxPool,
     pub access_gate: AccessGate,
     pub notify_router: NotifyRouter,
-    pub remote_nodes: HashMap<HostId, Arc<dyn NodeProvider>>,
-    pub remote_wake: HashMap<HostId, Arc<Notify>>,
+    pub shared_remote_mirror: Arc<crate::remote_mirror::RemoteTranscriptMirror>,
+    pub node_configs: RwLock<Vec<crate::config::NodeConfig>>,
+    pub remote_nodes: RwLock<HashMap<HostId, Arc<dyn NodeProvider>>>,
+    pub remote_wake: RwLock<HashMap<HostId, Arc<Notify>>>,
+    pub remote_cancel: RwLock<HashMap<HostId, watch::Sender<bool>>>,
+    pub supervisors_started: AtomicBool,
     pub store: Store,
     pub acks: Mutex<HashMap<SessionId, Vec<oneshot::Sender<()>>>>,
     pub dirty: AtomicBool,
@@ -235,6 +242,7 @@ pub(crate) struct Inner {
     pub(crate) migrations: Mutex<HashMap<String, crate::migrate::MigrateJobRecord>>,
     pub(crate) remote_auto_restored: Mutex<HashSet<(HostId, u64)>>,
     pub(crate) memory_sync: Mutex<memory::MemorySyncRuntime>,
+    pub(crate) skills_cache: Mutex<skills::SkillsCache>,
     pub(crate) pairing: pairing::PairingService,
     pub(crate) ports_cache: Mutex<ports::PortsCache>,
     pub(crate) capture_cache: Mutex<CaptureCache>,
@@ -475,6 +483,15 @@ pub(crate) fn detect_local_available_agents(cfg: &crate::config::StarfaneConfig)
 impl Core {
     /// Build a core (loads the snapshot if present).
     pub fn new(cfg: &DaemonConfig) -> Result<Core, DaemonError> {
+        Self::new_with_config_path(cfg, None)
+    }
+
+    /// Build a core with an explicit `starfane.toml` path for runtime host config persistence.
+    pub fn new_with_config_path(
+        cfg: &DaemonConfig,
+        config_path: Option<PathBuf>,
+    ) -> Result<Core, DaemonError> {
+        let config_path = config_path.unwrap_or_else(|| cfg.state_dir.join("starfane.toml"));
         let store = Store::new(cfg.state_dir.clone());
         store.ensure_dirs()?;
         let mut state: State = match store.load_state() {
@@ -583,9 +600,13 @@ impl Core {
         let usage_ledger = Mutex::new(usage::UsageLedger::load_from_store(&store));
         let sse_subscribers = Arc::new(AtomicUsize::new(0));
         let sse_wake = Arc::new(Notify::new());
-        let remote_nodes = build_remote_providers_with_caches(
+        let shared_remote_mirror = Arc::new(crate::remote_mirror::RemoteTranscriptMirror::new(
+            cfg.state_dir.clone(),
+        ));
+        let remote_nodes = build_remote_providers_with_shared_mirror(
             &cfg.config.nodes,
             &cfg.state_dir,
+            Arc::clone(&shared_remote_mirror),
             transcript_index.clone(),
             Some((Arc::clone(&sse_subscribers), Arc::clone(&sse_wake))),
         );
@@ -702,6 +723,7 @@ impl Core {
         Ok(Core {
             inner: Arc::new(Inner {
                 cfg: cfg.config.clone(),
+                config_path,
                 state_dir: cfg.state_dir.clone(),
                 web_dir: cfg.web_dir.clone(),
                 started_ms: id::now_ms(),
@@ -721,8 +743,12 @@ impl Core {
                 mux,
                 access_gate,
                 notify_router,
-                remote_nodes,
-                remote_wake,
+                shared_remote_mirror,
+                node_configs: RwLock::new(cfg.config.nodes.clone()),
+                remote_nodes: RwLock::new(remote_nodes),
+                remote_wake: RwLock::new(remote_wake),
+                remote_cancel: RwLock::new(HashMap::new()),
+                supervisors_started: AtomicBool::new(false),
                 store,
                 acks: Mutex::new(HashMap::new()),
                 dirty: AtomicBool::new(purged_any),
@@ -749,6 +775,7 @@ impl Core {
                 migrations: Mutex::new(HashMap::new()),
                 remote_auto_restored: Mutex::new(HashSet::new()),
                 memory_sync,
+                skills_cache: Mutex::new(skills::SkillsCache::default()),
                 pairing: pairing::PairingService::new(),
                 ports_cache: Mutex::new(ports::PortsCache::default()),
                 capture_cache: Mutex::new(CaptureCache::default()),
@@ -763,6 +790,75 @@ impl Core {
 
     pub fn config(&self) -> &StarfaneConfig {
         &self.inner.cfg
+    }
+    pub fn config_path(&self) -> &Path {
+        &self.inner.config_path
+    }
+    pub(crate) fn read_rw<T>(lock: &RwLock<T>) -> std::sync::RwLockReadGuard<'_, T> {
+        lock.read().unwrap_or_else(|p| p.into_inner())
+    }
+    pub(crate) fn write_rw<T>(lock: &RwLock<T>) -> std::sync::RwLockWriteGuard<'_, T> {
+        lock.write().unwrap_or_else(|p| p.into_inner())
+    }
+    pub(crate) fn remote_node(&self, hid: &HostId) -> Option<Arc<dyn NodeProvider>> {
+        Self::read_rw(&self.inner.remote_nodes).get(hid).cloned()
+    }
+    pub(crate) fn has_remote_provider(&self, hid: &HostId) -> bool {
+        Self::read_rw(&self.inner.remote_nodes).contains_key(hid)
+    }
+    pub(crate) fn remote_nodes_empty(&self) -> bool {
+        Self::read_rw(&self.inner.remote_nodes).is_empty()
+    }
+    pub(crate) fn remote_host_ids(&self) -> Vec<HostId> {
+        Self::read_rw(&self.inner.remote_nodes)
+            .keys()
+            .cloned()
+            .collect()
+    }
+    pub(crate) fn remote_nodes_snapshot(&self) -> Vec<(HostId, Arc<dyn NodeProvider>)> {
+        Self::read_rw(&self.inner.remote_nodes)
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect()
+    }
+    pub(crate) fn remote_wake_for(&self, hid: &HostId) -> Option<Arc<Notify>> {
+        Self::read_rw(&self.inner.remote_wake).get(hid).cloned()
+    }
+    pub(crate) fn node_configs_snapshot(&self) -> Vec<crate::config::NodeConfig> {
+        Self::read_rw(&self.inner.node_configs).clone()
+    }
+    pub(crate) fn node_config_for(&self, host_id: &str) -> Option<crate::config::NodeConfig> {
+        let trimmed = host_id.trim();
+        Self::read_rw(&self.inner.node_configs)
+            .iter()
+            .find(|n| n.id.trim() == trimmed)
+            .cloned()
+    }
+    pub(crate) fn cfg_with_current_nodes(&self) -> StarfaneConfig {
+        let mut cfg = self.inner.cfg.clone();
+        cfg.nodes = self.node_configs_snapshot();
+        cfg
+    }
+    pub(crate) fn effective_auto_suspend_idle_mins(&self, host_id: &str) -> u64 {
+        let trimmed = host_id.trim();
+        if trimmed.is_empty() || trimmed == LOCAL_HOST_ID {
+            return self.inner.cfg.discovery.auto_suspend_idle_mins;
+        }
+        if let Some(node) = self.node_config_for(trimmed) {
+            return node
+                .auto_suspend_idle_mins
+                .unwrap_or(self.inner.cfg.discovery.auto_suspend_idle_mins);
+        }
+        self.inner.cfg.discovery.auto_suspend_idle_mins
+    }
+    pub(crate) fn host_has_ssh_target(&self, host_id: &str) -> bool {
+        let trimmed = host_id.trim();
+        if trimmed.is_empty() || trimmed == LOCAL_HOST_ID {
+            return false;
+        }
+        self.node_config_for(trimmed).is_some_and(|n| {
+            n.kind == crate::config::NodeKindConfig::Ssh || !n.ssh_target.trim().is_empty()
+        })
     }
     pub fn access_gate(&self) -> &AccessGate {
         &self.inner.access_gate
@@ -830,10 +926,7 @@ impl Core {
         }
         let hid = HostId::new(host_id);
         let provider = self
-            .inner
-            .remote_nodes
-            .get(&hid)
-            .cloned()
+            .remote_node(&hid)
             .ok_or_else(|| ApiError::not_found(format!("unknown remote host {hid}")))?;
         provider.stage_input_files(files).await
     }
@@ -1510,7 +1603,7 @@ impl Core {
             }
         }
         let hid = HostId::new(&resolved_host);
-        if let Some(provider) = self.inner.remote_nodes.get(&hid).cloned() {
+        if let Some(provider) = self.remote_node(&hid) {
             if provider.kind() == HostKind::Peer && provider.circuit_status() != HostStatus::Offline
             {
                 match provider.fetch_slash_commands(agent).await {
@@ -1562,7 +1655,7 @@ impl Core {
             }
         }
         let hid = HostId::new(&resolved_host);
-        if let Some(provider) = self.inner.remote_nodes.get(&hid).cloned() {
+        if let Some(provider) = self.remote_node(&hid) {
             if provider.kind() == HostKind::Peer && provider.circuit_status() != HostStatus::Offline
             {
                 match provider.fetch_model_catalog().await {
@@ -1594,7 +1687,7 @@ impl Core {
             return Ok(host.to_string());
         }
         let hid = HostId::new(host);
-        if self.inner.remote_nodes.contains_key(&hid) {
+        if self.has_remote_provider(&hid) {
             return Ok(host.to_string());
         }
         let known_in_state = lock(&self.inner.state).hosts.contains_key(&hid);
@@ -1615,9 +1708,10 @@ impl Core {
     }
 
     pub(crate) fn quota_snapshots_map(&self) -> HashMap<String, quota::QuotaSnapshotResponse> {
-        let mut host_ids = Vec::with_capacity(1 + self.inner.remote_nodes.len());
+        let remote_ids = self.remote_host_ids();
+        let mut host_ids = Vec::with_capacity(1 + remote_ids.len());
         host_ids.push(LOCAL_HOST_ID.to_string());
-        for hid in self.inner.remote_nodes.keys() {
+        for hid in remote_ids {
             host_ids.push(hid.as_str().to_string());
         }
         for hid in lock(&self.inner.state).hosts.keys() {
@@ -1642,7 +1736,7 @@ impl Core {
             None
         } else {
             let hid = HostId::new(&host);
-            let p = self.inner.remote_nodes.get(&hid).cloned().ok_or_else(|| {
+            let p = self.remote_node(&hid).ok_or_else(|| {
                 ApiError::new(
                     ErrorCode::Unavailable,
                     format!("host {host} has no active remote provider"),
@@ -1820,7 +1914,7 @@ impl Core {
                 .await?
         } else {
             let hid = HostId::new(&host);
-            let node = self.inner.remote_nodes.get(&hid).cloned().ok_or_else(|| {
+            let node = self.remote_node(&hid).ok_or_else(|| {
                 ApiError::new(
                     ErrorCode::Unavailable,
                     format!("host {host} has no active remote provider"),
@@ -2054,7 +2148,7 @@ impl Core {
             (pane, HostId::new(s.effective_host_id()))
         };
         if host_id.as_str() != LOCAL_HOST_ID {
-            if let Some(provider) = self.inner.remote_nodes.get(&host_id).cloned() {
+            if let Some(provider) = self.remote_node(&host_id) {
                 let (_, local_pane) = starfane_tmux::split_host_prefix(pane.as_str());
                 let remote_sid = id
                     .as_str()
@@ -2173,10 +2267,7 @@ impl Core {
 
         let refresh_local_pane = if host_id.as_str() != LOCAL_HOST_ID {
             let provider = self
-                .inner
-                .remote_nodes
-                .get(&host_id)
-                .cloned()
+                .remote_node(&host_id)
                 .ok_or_else(|| ApiError::not_found(format!("unknown remote host {host_id}")))?;
             let (_, local_pane_str) = starfane_tmux::split_host_prefix(pane.as_str());
             let local_pane = PaneId::new(local_pane_str);
@@ -2265,7 +2356,7 @@ impl Core {
                                 .sync_remote_host_dirty_panes(&refresh_host, &[lp])
                                 .await;
                         }
-                        if let Some(wake) = core_refresh.inner.remote_wake.get(&refresh_host) {
+                        if let Some(wake) = core_refresh.remote_wake_for(&refresh_host) {
                             wake.notify_one();
                         }
                     }
@@ -2307,7 +2398,7 @@ impl Core {
     ) -> Option<u64> {
         match kind {
             HostKind::Local | HostKind::Ssh => {
-                let m = self.inner.cfg.effective_auto_suspend_idle_mins(host_id);
+                let m = self.effective_auto_suspend_idle_mins(host_id);
                 (m > 0).then_some(m)
             }
             HostKind::Peer => reported.filter(|&m| m > 0),
@@ -2345,7 +2436,7 @@ impl Core {
                     .get(&HostId::new(&hid))
                     .cloned()
                     .unwrap_or_else(|| hid.clone());
-                let has_ssh_target = self.inner.cfg.host_has_ssh_target(&hid);
+                let has_ssh_target = self.host_has_ssh_target(&hid);
                 let auto_suspend_idle_mins =
                     self.host_auto_suspend_mins(&hid, HostKind::Peer, None);
                 out.push(HostRecord {
@@ -2435,6 +2526,7 @@ impl Core {
             (projects, syncs)
         };
 
+        let skills_by_host = self.cached_host_skills_summaries();
         let host_items = hosts
             .into_iter()
             .map(|host| {
@@ -2442,9 +2534,11 @@ impl Core {
                     .get(host.id.as_str())
                     .cloned()
                     .unwrap_or_default();
+                let skills_summary = skills_by_host.get(host.id.as_str()).cloned();
                 HostListItem {
                     host,
                     known_projects,
+                    skills_summary,
                 }
             })
             .collect();
@@ -2541,7 +2635,7 @@ impl Core {
                     sync_ms: None,
                     next_retry_ms: None,
                     retry_paused: false,
-                    has_ssh_target: self.inner.cfg.host_has_ssh_target(host_id.as_str()),
+                    has_ssh_target: self.host_has_ssh_target(host_id.as_str()),
                     auto_suspend_idle_mins: self.host_auto_suspend_mins(
                         host_id.as_str(),
                         kind,
@@ -2566,36 +2660,62 @@ impl Core {
         let trimmed = host_id.trim();
         !trimmed.is_empty()
             && trimmed != LOCAL_HOST_ID
-            && self.inner.remote_nodes.contains_key(&HostId::new(trimmed))
+            && self.has_remote_provider(&HostId::new(trimmed))
     }
 
     /// Spawn one independent supervisor task per configured remote host so a hung or lossy WAN
     /// host has zero impact on local discovery or sibling remote hosts.
     pub fn spawn_remote_host_supervisors(&self) {
-        for (hid, wake) in &self.inner.remote_wake {
-            let core = self.clone();
-            let hid = hid.clone();
-            let wake = wake.clone();
-            tokio::spawn(async move {
-                core.run_remote_host_supervisor(hid, wake).await;
-            });
+        self.inner
+            .supervisors_started
+            .store(true, Ordering::Release);
+        let items: Vec<(HostId, Arc<Notify>)> = Self::read_rw(&self.inner.remote_wake)
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        for (hid, wake) in items {
+            self.spawn_single_remote_supervisor(hid, wake);
         }
     }
 
-    async fn run_remote_host_supervisor(self, host_id: HostId, wake: Arc<Notify>) {
+    pub(crate) fn spawn_single_remote_supervisor(&self, hid: HostId, wake: Arc<Notify>) {
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        {
+            let mut cancels = Self::write_rw(&self.inner.remote_cancel);
+            if let Some(prev) = cancels.insert(hid.clone(), cancel_tx) {
+                let _ = prev.send(true);
+            }
+        }
+        let core = self.clone();
+        tokio::spawn(async move {
+            core.run_remote_host_supervisor(hid, wake, cancel_rx).await;
+        });
+    }
+
+    pub(crate) fn cancel_remote_supervisor(&self, hid: &HostId) {
+        let prev = Self::write_rw(&self.inner.remote_cancel).remove(hid);
+        if let Some(tx) = prev {
+            let _ = tx.send(true);
+        }
+    }
+
+    async fn run_remote_host_supervisor(
+        self,
+        host_id: HostId,
+        wake: Arc<Notify>,
+        mut cancel: watch::Receiver<bool>,
+    ) {
         let mut shut = self.subscribe_shutdown();
-        if self.is_shutting_down() {
+        if self.is_shutting_down() || *cancel.borrow() {
             return;
         }
         // Initial full sync unless auto-retry is already paused.
         if !self
-            .inner
-            .remote_nodes
-            .get(&host_id)
+            .remote_node(&host_id)
             .is_some_and(|p| p.is_retry_paused())
         {
             self.sync_remote_host(&host_id).await;
-            if self.is_shutting_down() {
+            if self.is_shutting_down() || *cancel.borrow() {
                 return;
             }
         }
@@ -2604,16 +2724,14 @@ impl Core {
         let mut watcher_handle: Option<tokio::task::JoinHandle<()>> = None;
 
         loop {
-            if self.is_shutting_down() {
+            if self.is_shutting_down() || *cancel.borrow() {
                 if let Some(h) = watcher_handle.take() {
                     h.abort();
                 }
                 return;
             }
             let paused = self
-                .inner
-                .remote_nodes
-                .get(&host_id)
+                .remote_node(&host_id)
                 .is_some_and(|p| p.is_retry_paused());
             if paused {
                 if let Some(h) = watcher_handle.take() {
@@ -2622,14 +2740,13 @@ impl Core {
                 while push_rx.try_recv().is_ok() {}
                 tokio::select! {
                     _ = wait_shutdown(&mut shut) => return,
+                    _ = wait_shutdown(&mut cancel) => return,
                     _ = wake.notified() => continue,
                 }
             }
             if watcher_handle.is_none() {
                 watcher_handle = self
-                    .inner
-                    .remote_nodes
-                    .get(&host_id)
+                    .remote_node(&host_id)
                     .and_then(|p| p.spawn_push_watcher(push_tx.clone()));
             }
             let has_push_watcher = watcher_handle.is_some();
@@ -2646,11 +2763,15 @@ impl Core {
                         }
                         return;
                     }
+                    _ = wait_shutdown(&mut cancel) => {
+                        if let Some(h) = watcher_handle.take() {
+                            h.abort();
+                        }
+                        return;
+                    }
                     Some(sig) = push_rx.recv() => {
                         if self
-                            .inner
-                            .remote_nodes
-                            .get(&host_id)
+                            .remote_node(&host_id)
                             .is_some_and(|p| p.is_retry_paused())
                         {
                             break;
@@ -2661,9 +2782,7 @@ impl Core {
                     }
                     _ = wake.notified() => {
                         if self
-                            .inner
-                            .remote_nodes
-                            .get(&host_id)
+                            .remote_node(&host_id)
                             .is_some_and(|p| p.is_retry_paused())
                         {
                             break;
@@ -2676,9 +2795,7 @@ impl Core {
                                 .and_then(|h| h.last_seen_ms)
                                 .is_some_and(|t| now.saturating_sub(t) < 500);
                             let in_backoff = self
-                                .inner
-                                .remote_nodes
-                                .get(&host_id)
+                                .remote_node(&host_id)
                                 .and_then(|p| p.next_retry_ms())
                                 .is_some_and(|u| now < u);
                             !recently_synced && !in_backoff
@@ -2690,9 +2807,7 @@ impl Core {
                     }
                     _ = &mut sleep_fut => {
                         if self
-                            .inner
-                            .remote_nodes
-                            .get(&host_id)
+                            .remote_node(&host_id)
                             .is_some_and(|p| p.is_retry_paused())
                         {
                             break;
@@ -2726,7 +2841,7 @@ impl Core {
                             need_full = true;
                         }
                         HostPushSignal::PeerSnapshot(snap) => {
-                            if let Some(provider) = self.inner.remote_nodes.get(host_id).cloned() {
+                            if let Some(provider) = self.remote_node(host_id) {
                                 let _ = self
                                     .apply_remote_snapshot(
                                         host_id,
@@ -2774,7 +2889,7 @@ impl Core {
                 false
             }
             HostPushSignal::PeerSnapshot(snap) => {
-                if let Some(provider) = self.inner.remote_nodes.get(host_id).cloned() {
+                if let Some(provider) = self.remote_node(host_id) {
                     let _ = self
                         .apply_remote_snapshot(host_id, provider.as_ref(), *snap, false, false)
                         .await;
@@ -2794,7 +2909,7 @@ impl Core {
         has_push_watcher: bool,
     ) -> Duration {
         if has_push_watcher {
-            if let Some(provider) = self.inner.remote_nodes.get(host_id) {
+            if let Some(provider) = self.remote_node(host_id) {
                 if provider.kind() == HostKind::Peer
                     && provider.circuit_status() == HostStatus::Online
                 {
@@ -2811,7 +2926,7 @@ impl Core {
     /// - `Online` with all sessions `Idle` >60s (or none): `8s`
     /// - `Online` with recently idle sessions: `5s`
     pub(crate) fn compute_remote_host_sleep(&self, host_id: &HostId) -> Duration {
-        let Some(provider) = self.inner.remote_nodes.get(host_id) else {
+        let Some(provider) = self.remote_node(host_id) else {
             return REMOTE_SYNC_IDLE_INTERVAL;
         };
         let status = provider.circuit_status();
@@ -2871,7 +2986,7 @@ impl Core {
     /// passing per-host `claimed_external_ids` (all active AND `Ended` sessions on that host)
     /// and routing any resulting heuristic events through `Core`'s event & notification pipeline.
     pub async fn sync_remote_host(&self, host_id: &HostId) {
-        let Some(provider) = self.inner.remote_nodes.get(host_id).cloned() else {
+        let Some(provider) = self.remote_node(host_id) else {
             return;
         };
         if provider.is_retry_paused() {
@@ -2916,7 +3031,7 @@ impl Core {
         if dirty_panes.is_empty() {
             return Vec::new();
         }
-        let Some(provider) = self.inner.remote_nodes.get(host_id).cloned() else {
+        let Some(provider) = self.remote_node(host_id) else {
             return Vec::new();
         };
         let (display, claimed) = {
@@ -2947,10 +3062,10 @@ impl Core {
     /// Sync all configured remote hosts concurrently (one-shot barrier used by tests/CLI).
     /// Offline or timed-out hosts degrade gracefully (`Degraded` -> `Offline`) without marking sessions `Ended`.
     pub async fn sync_remote_nodes(&self) {
-        if self.inner.remote_nodes.is_empty() {
+        if self.remote_nodes_empty() {
             return;
         }
-        let host_ids: Vec<HostId> = self.inner.remote_nodes.keys().cloned().collect();
+        let host_ids = self.remote_host_ids();
         let mut handles = Vec::with_capacity(host_ids.len());
         for hid in host_ids {
             let core = self.clone();
@@ -2978,9 +3093,7 @@ impl Core {
                         .get(hid)
                         .cloned()
                         .or_else(|| {
-                            self.inner
-                                .remote_nodes
-                                .get(hid)
+                            self.remote_node(hid)
                                 .map(|p| p.default_display_name().to_string())
                         })
                         .unwrap_or_else(|| hid.0.clone());
@@ -3015,7 +3128,7 @@ impl Core {
                                 && s.effective_host_id() == hid.as_str()
                         })
                         .count();
-                    let provider_opt = self.inner.remote_nodes.get(hid);
+                    let provider_opt = self.remote_node(hid);
                     let updated_host = if let Some(host) = st.hosts.get_mut(hid) {
                         let prev = host.clone();
                         host.status = HostStatus::Online;
@@ -3024,10 +3137,10 @@ impl Core {
                         host.retry_paused = false;
                         host.last_seen_ms = Some(now_ms);
                         host.session_count = count;
-                        if let Some(rtt) = provider_opt.and_then(|p| p.rtt_ms()) {
+                        if let Some(rtt) = provider_opt.as_ref().and_then(|p| p.rtt_ms()) {
                             host.rtt_ms = Some(rtt);
                         }
-                        if let Some(sm) = provider_opt.and_then(|p| p.sync_ms()) {
+                        if let Some(sm) = provider_opt.as_ref().and_then(|p| p.sync_ms()) {
                             host.sync_ms = Some(sm);
                         }
                         let diff = prev.status != host.status
@@ -3503,7 +3616,7 @@ impl Core {
             }
             snap.host.retry_paused = provider.is_retry_paused();
             snap.host.has_ssh_target =
-                self.inner.cfg.host_has_ssh_target(hid.as_str()) || snap.host.has_ssh_target;
+                self.host_has_ssh_target(hid.as_str()) || snap.host.has_ssh_target;
             snap.host.auto_suspend_idle_mins =
                 self.host_auto_suspend_mins(hid.as_str(), kind, snap.host.auto_suspend_idle_mins);
             let host_diff = force_publish_host
@@ -3653,7 +3766,7 @@ impl Core {
                 has_ssh_target: prev
                     .as_ref()
                     .map(|p| p.has_ssh_target)
-                    .unwrap_or_else(|| self.inner.cfg.host_has_ssh_target(hid.as_str())),
+                    .unwrap_or_else(|| self.host_has_ssh_target(hid.as_str())),
                 auto_suspend_idle_mins: self.host_auto_suspend_mins(
                     hid.as_str(),
                     kind,
@@ -3693,10 +3806,7 @@ impl Core {
         }
         let hid = HostId::new(trimmed);
         let provider = self
-            .inner
-            .remote_nodes
-            .get(&hid)
-            .cloned()
+            .remote_node(&hid)
             .ok_or_else(|| ApiError::not_found(format!("unknown remote host {trimmed}")))?;
 
         let mut outcome = provider.probe_now().await?;
@@ -3718,7 +3828,7 @@ impl Core {
             self.apply_remote_sync_error(&hid, display, provider.as_ref(), err, true);
         }
 
-        if let Some(wake) = self.inner.remote_wake.get(&hid) {
+        if let Some(wake) = self.remote_wake_for(&hid) {
             wake.notify_one();
         }
         Ok(outcome)
@@ -3734,10 +3844,7 @@ impl Core {
         }
         let hid = HostId::new(trimmed);
         let provider = self
-            .inner
-            .remote_nodes
-            .get(&hid)
-            .cloned()
+            .remote_node(&hid)
             .ok_or_else(|| ApiError::not_found(format!("unknown remote host {trimmed}")))?;
 
         provider.set_retry_paused(true);
@@ -3784,7 +3891,7 @@ impl Core {
                 has_ssh_target: prev
                     .as_ref()
                     .map(|p| p.has_ssh_target)
-                    .unwrap_or_else(|| self.inner.cfg.host_has_ssh_target(hid.as_str())),
+                    .unwrap_or_else(|| self.host_has_ssh_target(hid.as_str())),
                 auto_suspend_idle_mins: self.host_auto_suspend_mins(
                     hid.as_str(),
                     provider.kind(),
@@ -3799,7 +3906,7 @@ impl Core {
             rec
         };
         self.publish_host(rec.clone());
-        if let Some(wake) = self.inner.remote_wake.get(&hid) {
+        if let Some(wake) = self.remote_wake_for(&hid) {
             wake.notify_one();
         }
         Ok(rec)
@@ -3813,7 +3920,7 @@ impl Core {
             return;
         }
         let hid = HostId::new(trimmed);
-        let Some(provider) = self.inner.remote_nodes.get(&hid).cloned() else {
+        let Some(provider) = self.remote_node(&hid) else {
             log::warn!("stage_upload_for_host: unknown remote host {trimmed:?}");
             return;
         };
@@ -3999,7 +4106,7 @@ impl Core {
 
         if !session.is_local_host() {
             let hid = HostId::new(session.effective_host_id());
-            if let Some(provider) = self.inner.remote_nodes.get(&hid).cloned() {
+            if let Some(provider) = self.remote_node(&hid) {
                 if provider.kind() == HostKind::Peer {
                     let raw_sid = state::unqualified_session_id(hid.as_str(), sid);
                     match provider.session_metrics(&raw_sid).await {
@@ -4234,11 +4341,7 @@ impl Core {
         };
 
         let ssh_target = self
-            .inner
-            .cfg
-            .nodes
-            .iter()
-            .find(|n| n.id.trim() == host_id.as_str())
+            .node_config_for(host_id.as_str())
             .map(|n| n.ssh_target.trim().to_string())
             .filter(|s| !s.is_empty())
             .ok_or_else(|| {
@@ -4458,11 +4561,7 @@ impl Core {
         let canon_local = canon_local_pb.to_string_lossy().into_owned();
 
         let ssh_target = self
-            .inner
-            .cfg
-            .nodes
-            .iter()
-            .find(|n| n.id.trim() == hid.as_str())
+            .node_config_for(hid.as_str())
             .map(|n| n.ssh_target.trim().to_string())
             .filter(|s| !s.is_empty())
             .ok_or_else(|| {
@@ -4615,11 +4714,7 @@ printf '__SF_DIR_OK__:%s\n' "$CANON"
         }
 
         let ssh_target = self
-            .inner
-            .cfg
-            .nodes
-            .iter()
-            .find(|n| n.id.trim() == hid.as_str())
+            .node_config_for(hid.as_str())
             .map(|n| n.ssh_target.trim().to_string())
             .filter(|s| !s.is_empty())
             .ok_or_else(|| {
@@ -4749,10 +4844,7 @@ printf '__SF_DIR_OK__:%s\n' "$CANON"
         script: &str,
     ) -> Result<String, ApiError> {
         let provider = self
-            .inner
-            .remote_nodes
-            .get(host_id)
-            .cloned()
+            .remote_node(host_id)
             .ok_or_else(|| ApiError::not_found(format!("unknown remote host {host_id}")))?;
         let out_opt = provider
             .run_shell_cmd(script, Duration::from_secs(15), false)
@@ -5009,9 +5101,7 @@ printf '__SF_DIR_OK__:%s\n' "$CANON"
         }
         if target_host.as_str() != LOCAL_HOST_ID {
             let circuit_offline = self
-                .inner
-                .remote_nodes
-                .get(&target_host)
+                .remote_node(&target_host)
                 .is_some_and(|p| p.circuit_status() == HostStatus::Offline);
             let record_offline = {
                 let st = lock(&self.inner.state);
@@ -5186,9 +5276,7 @@ printf '__SF_DIR_OK__:%s\n' "$CANON"
         let node_ownership = if is_local_host {
             crate::config::NotifyOwnership::NodeLocal
         } else {
-            self.inner
-                .remote_nodes
-                .get(&HostId::new(&node))
+            self.remote_node(&HostId::new(&node))
                 .map(|p| p.notify_ownership())
                 .unwrap_or(crate::config::NotifyOwnership::NodeLocal)
         };
@@ -6304,7 +6392,10 @@ pub(crate) fn remove_feishu_unread_for_session(st: &mut State, session_id: &Sess
 // Daemon lifecycle
 // ----------------------------------------------------------------------
 
-pub(crate) async fn run(cfg: DaemonConfig) -> Result<(), DaemonError> {
+pub(crate) async fn run_with_config_path(
+    cfg: DaemonConfig,
+    config_path: Option<PathBuf>,
+) -> Result<(), DaemonError> {
     std::fs::create_dir_all(&cfg.state_dir)?;
     if std::os::unix::net::UnixStream::connect(&cfg.socket).is_ok() {
         return Err(DaemonError::AlreadyRunning(
@@ -6314,7 +6405,7 @@ pub(crate) async fn run(cfg: DaemonConfig) -> Result<(), DaemonError> {
     if cfg.socket.exists() {
         std::fs::remove_file(&cfg.socket)?;
     }
-    let core = Core::new(&cfg)?;
+    let core = Core::new_with_config_path(&cfg, config_path)?;
     let listener = tokio::net::UnixListener::bind(&cfg.socket)?;
     {
         use std::os::unix::fs::PermissionsExt;
@@ -6433,8 +6524,22 @@ pub(crate) async fn run(cfg: DaemonConfig) -> Result<(), DaemonError> {
             }
         });
     }
-    if !core.inner.remote_nodes.is_empty() {
-        core.spawn_remote_host_supervisors();
+    core.spawn_remote_host_supervisors();
+    {
+        let sc = core.clone();
+        tokio::spawn(async move {
+            let mut shut = sc.subscribe_shutdown();
+            let mut tick = tokio::time::interval(Duration::from_secs(60));
+            tick.tick().await;
+            loop {
+                tokio::select! {
+                    _ = wait_shutdown(&mut shut) => return,
+                    _ = tick.tick() => {
+                        sc.run_skills_auto_sync_tick().await;
+                    }
+                }
+            }
+        });
     }
     if core.config().memory.auto_sync {
         let c = core.clone();
@@ -6661,6 +6766,7 @@ pub(crate) fn build_core_with_mock_provider<P: NodeProvider + 'static>(
     Core {
         inner: Arc::new(Inner {
             cfg: base.inner.cfg.clone(),
+            config_path: base.inner.config_path.clone(),
             state_dir: base.inner.state_dir.clone(),
             web_dir: None,
             started_ms: base.inner.started_ms,
@@ -6680,8 +6786,12 @@ pub(crate) fn build_core_with_mock_provider<P: NodeProvider + 'static>(
             mux: base.inner.mux.clone(),
             access_gate: base.inner.access_gate.clone(),
             notify_router: NotifyRouter::from_config(&cfg),
-            remote_nodes,
-            remote_wake,
+            shared_remote_mirror: Arc::clone(&base.inner.shared_remote_mirror),
+            node_configs: RwLock::new(cfg.nodes.clone()),
+            remote_nodes: RwLock::new(remote_nodes),
+            remote_wake: RwLock::new(remote_wake),
+            remote_cancel: RwLock::new(HashMap::new()),
+            supervisors_started: AtomicBool::new(false),
             store: Store::new(root.join("state")),
             acks: Mutex::new(HashMap::new()),
             dirty: AtomicBool::new(false),
@@ -6708,6 +6818,7 @@ pub(crate) fn build_core_with_mock_provider<P: NodeProvider + 'static>(
             migrations: Mutex::new(HashMap::new()),
             remote_auto_restored: Mutex::new(HashSet::new()),
             memory_sync: Mutex::new(memory::MemorySyncRuntime::new(&base.inner.cfg.memory, 0)),
+            skills_cache: Mutex::new(skills::SkillsCache::default()),
             pairing: pairing::PairingService::new(),
             ports_cache: Mutex::new(ports::PortsCache::default()),
             capture_cache: Mutex::new(CaptureCache::default()),
@@ -7091,6 +7202,7 @@ mod push_tests {
         let core = Core {
             inner: Arc::new(Inner {
                 cfg: base.inner.cfg.clone(),
+                config_path: base.inner.config_path.clone(),
                 state_dir: base.inner.state_dir.clone(),
                 web_dir: None,
                 started_ms: base.inner.started_ms,
@@ -7110,8 +7222,12 @@ mod push_tests {
                 mux: base.inner.mux.clone(),
                 access_gate: base.inner.access_gate.clone(),
                 notify_router: NotifyRouter::from_config(&cfg),
-                remote_nodes,
-                remote_wake,
+                shared_remote_mirror: Arc::clone(&base.inner.shared_remote_mirror),
+                node_configs: RwLock::new(cfg.nodes.clone()),
+                remote_nodes: RwLock::new(remote_nodes),
+                remote_wake: RwLock::new(remote_wake),
+                remote_cancel: RwLock::new(HashMap::new()),
+                supervisors_started: AtomicBool::new(false),
                 store: Store::new(root.join("state")),
                 acks: Mutex::new(HashMap::new()),
                 dirty: AtomicBool::new(false),
@@ -7140,6 +7256,7 @@ mod push_tests {
                 migrations: Mutex::new(HashMap::new()),
                 remote_auto_restored: Mutex::new(HashSet::new()),
                 memory_sync: Mutex::new(memory::MemorySyncRuntime::new(&base.inner.cfg.memory, 0)),
+                skills_cache: Mutex::new(skills::SkillsCache::default()),
                 pairing: pairing::PairingService::new(),
                 ports_cache: Mutex::new(ports::PortsCache::default()),
                 capture_cache: Mutex::new(CaptureCache::default()),
@@ -7206,7 +7323,10 @@ mod push_tests {
         let sup_core = core.clone();
         let sup_hid = hid.clone();
         let sup = tokio::spawn(async move {
-            sup_core.run_remote_host_supervisor(sup_hid, wake).await;
+            let (_cancel_tx, cancel_rx) = watch::channel(false);
+            sup_core
+                .run_remote_host_supervisor(sup_hid, wake, cancel_rx)
+                .await;
         });
 
         // Wait until initial sync finishes and push watcher registers its tx.
@@ -7598,6 +7718,7 @@ mod push_tests {
         let core = Core {
             inner: Arc::new(Inner {
                 cfg: base.inner.cfg.clone(),
+                config_path: base.inner.config_path.clone(),
                 state_dir: base.inner.state_dir.clone(),
                 web_dir: None,
                 started_ms: base.inner.started_ms,
@@ -7617,8 +7738,12 @@ mod push_tests {
                 mux: base.inner.mux.clone(),
                 access_gate: base.inner.access_gate.clone(),
                 notify_router: NotifyRouter::from_config(&cfg),
-                remote_nodes,
-                remote_wake,
+                shared_remote_mirror: Arc::clone(&base.inner.shared_remote_mirror),
+                node_configs: RwLock::new(cfg.nodes.clone()),
+                remote_nodes: RwLock::new(remote_nodes),
+                remote_wake: RwLock::new(remote_wake),
+                remote_cancel: RwLock::new(HashMap::new()),
+                supervisors_started: AtomicBool::new(false),
                 store: Store::new(root.join("state")),
                 acks: Mutex::new(HashMap::new()),
                 dirty: AtomicBool::new(false),
@@ -7647,6 +7772,7 @@ mod push_tests {
                 migrations: Mutex::new(HashMap::new()),
                 remote_auto_restored: Mutex::new(HashSet::new()),
                 memory_sync: Mutex::new(memory::MemorySyncRuntime::new(&base.inner.cfg.memory, 0)),
+                skills_cache: Mutex::new(skills::SkillsCache::default()),
                 pairing: pairing::PairingService::new(),
                 ports_cache: Mutex::new(ports::PortsCache::default()),
                 capture_cache: Mutex::new(CaptureCache::default()),
@@ -7658,7 +7784,10 @@ mod push_tests {
         let sup_core = core.clone();
         let sup_hid = hid.clone();
         let sup = tokio::spawn(async move {
-            sup_core.run_remote_host_supervisor(sup_hid, wake).await;
+            let (_cancel_tx, cancel_rx) = watch::channel(false);
+            sup_core
+                .run_remote_host_supervisor(sup_hid, wake, cancel_rx)
+                .await;
         });
 
         let push_tx = loop {
@@ -7946,6 +8075,7 @@ mod push_tests {
         let core = Core {
             inner: Arc::new(Inner {
                 cfg: base.inner.cfg.clone(),
+                config_path: base.inner.config_path.clone(),
                 state_dir: base.inner.state_dir.clone(),
                 web_dir: None,
                 started_ms: base.inner.started_ms,
@@ -7965,8 +8095,12 @@ mod push_tests {
                 mux: base.inner.mux.clone(),
                 access_gate: base.inner.access_gate.clone(),
                 notify_router: NotifyRouter::from_config(&cfg),
-                remote_nodes,
-                remote_wake,
+                shared_remote_mirror: Arc::clone(&base.inner.shared_remote_mirror),
+                node_configs: RwLock::new(cfg.nodes.clone()),
+                remote_nodes: RwLock::new(remote_nodes),
+                remote_wake: RwLock::new(remote_wake),
+                remote_cancel: RwLock::new(HashMap::new()),
+                supervisors_started: AtomicBool::new(false),
                 store: Store::new(root.join("state")),
                 acks: Mutex::new(HashMap::new()),
                 dirty: AtomicBool::new(false),
@@ -7995,6 +8129,7 @@ mod push_tests {
                 migrations: Mutex::new(HashMap::new()),
                 remote_auto_restored: Mutex::new(HashSet::new()),
                 memory_sync: Mutex::new(memory::MemorySyncRuntime::new(&base.inner.cfg.memory, 0)),
+                skills_cache: Mutex::new(skills::SkillsCache::default()),
                 pairing: pairing::PairingService::new(),
                 ports_cache: Mutex::new(ports::PortsCache::default()),
                 capture_cache: Mutex::new(CaptureCache::default()),
@@ -8006,7 +8141,10 @@ mod push_tests {
         let sup_core = core.clone();
         let sup_hid = hid.clone();
         let sup = tokio::spawn(async move {
-            sup_core.run_remote_host_supervisor(sup_hid, wake).await;
+            let (_cancel_tx, cancel_rx) = watch::channel(false);
+            sup_core
+                .run_remote_host_supervisor(sup_hid, wake, cancel_rx)
+                .await;
         });
 
         let deadline = tokio::time::sleep(Duration::from_secs(2));

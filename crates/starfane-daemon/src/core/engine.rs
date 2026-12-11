@@ -1438,10 +1438,7 @@ impl Core {
 
         let target_host = HostId::new(target_session.effective_host_id());
         let provider = self
-            .inner
-            .remote_nodes
-            .get(&target_host)
-            .cloned()
+            .remote_node(&target_host)
             .ok_or_else(|| ApiError::not_found(format!("unknown remote host {target_host}")))?;
 
         if provider.kind() == HostKind::Peer {

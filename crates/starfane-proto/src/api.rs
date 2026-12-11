@@ -777,6 +777,16 @@ pub struct HostSyncSummary {
     pub status: Option<String>,
 }
 
+/// Cached summary of installed skills on a host (included in `ListHostsResponse` when scanned).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostSkillsSummary {
+    pub count: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub names: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scanned_ms: Option<u64>,
+}
+
 /// Host entry in `ListHostsResponse`, flattening [`HostRecord`] with known project roots.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HostListItem {
@@ -784,6 +794,8 @@ pub struct HostListItem {
     pub host: HostRecord,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub known_projects: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skills_summary: Option<HostSkillsSummary>,
 }
 
 /// Return data of `DaemonCommand::ListHosts`.

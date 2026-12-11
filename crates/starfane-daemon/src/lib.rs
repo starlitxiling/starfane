@@ -70,5 +70,13 @@ impl From<std::io::Error> for DaemonError {
 
 /// Run the daemon until `Shutdown` or SIGINT/SIGTERM.
 pub async fn run(cfg: DaemonConfig) -> Result<(), DaemonError> {
-    crate::core::run(cfg).await
+    crate::core::run_with_config_path(cfg, None).await
+}
+
+/// Run the daemon with an explicit `starfane.toml` path for runtime host config persistence.
+pub async fn run_with_config_path(
+    cfg: DaemonConfig,
+    config_path: PathBuf,
+) -> Result<(), DaemonError> {
+    crate::core::run_with_config_path(cfg, Some(config_path)).await
 }

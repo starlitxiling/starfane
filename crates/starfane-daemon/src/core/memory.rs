@@ -1687,9 +1687,656 @@ fn format_memories_markdown(items: &[MemoryRecord]) -> String {
     out
 }
 
+// ---------------------------------------------------------------------------
+// Opt-in Remote Memory Pull & Managed-Block Rules Export (Phase 2)
+// ---------------------------------------------------------------------------
+
+pub const MANAGED_MEMORY_BEGIN: &str = "<!-- starfane:memory:begin -->";
+pub const MANAGED_MEMORY_END: &str = "<!-- starfane:memory:end -->";
+
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct PullRemoteMemoryRequest {
+    pub host_id: String,
+    #[serde(default = "default_true_mem")]
+    pub dry_run: bool,
+    #[serde(default)]
+    pub overwrite_updated: bool,
+}
+
+fn default_true_mem() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct RemoteMemoryPreviewItem {
+    pub title: String,
+    pub scope: MemoryScope,
+    pub source: MemorySource,
+    pub source_path: String,
+    pub preview: String,
+    pub status: MemoryImportStatus,
+    pub mtime_ms: u64,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct PullRemoteMemoryResponse {
+    pub host_id: String,
+    pub dry_run: bool,
+    pub scanned: usize,
+    pub new_count: usize,
+    pub updated_count: usize,
+    pub duplicate_count: usize,
+    pub imported_count: usize,
+    pub items: Vec<RemoteMemoryPreviewItem>,
+}
+
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct ExportManagedBlockRequest {
+    #[serde(default = "default_local_host")]
+    pub host_id: String,
+    /// `"claude"` | `"codex"` | `"agy"` | `"agents"`
+    #[serde(default = "default_agents_target")]
+    pub target_file: String,
+    /// `"shared"` (default: shared + pinned) | `"all"` (all active global/pinned memories)
+    #[serde(default = "default_shared_scope")]
+    pub scope: String,
+    #[serde(default = "default_true_mem")]
+    pub dry_run: bool,
+}
+
+fn default_local_host() -> String {
+    starfane_proto::LOCAL_HOST_ID.to_string()
+}
+
+fn default_agents_target() -> String {
+    "agents".to_string()
+}
+
+fn default_shared_scope() -> String {
+    "shared".to_string()
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct ExportManagedBlockResponse {
+    pub host_id: String,
+    pub target_file: String,
+    pub target_path: String,
+    pub dry_run: bool,
+    pub entries_included: usize,
+    pub action: String,
+    pub block_markdown: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub backup_path: Option<String>,
+}
+
+pub fn resolve_managed_block_rel_path(
+    target_file: &str,
+) -> Result<(&'static str, &'static str), ApiError> {
+    match target_file.trim().to_ascii_lowercase().as_str() {
+        "claude" => Ok(("claude", ".claude/CLAUDE.md")),
+        "codex" => Ok(("codex", ".codex/AGENTS.md")),
+        "agy" | "gemini" => Ok(("agy", ".gemini/config/AGENTS.md")),
+        "" | "agents" => Ok(("agents", ".agents/AGENTS.md")),
+        other => Err(ApiError::bad_request(format!(
+            "unsupported target_file {other:?}; expected claude, codex, agy, or agents"
+        ))),
+    }
+}
+
+pub fn render_managed_memory_block(items: &[MemoryRecord]) -> String {
+    let mut out = String::new();
+    out.push_str(MANAGED_MEMORY_BEGIN);
+    out.push_str("\n## Starfane Shared Memory\n\n");
+    out.push_str(
+        "> Managed by Starfane. Manual edits outside these markers are always preserved.\n\n",
+    );
+    if items.is_empty() {
+        out.push_str("_No matching shared/pinned memories._\n");
+    } else {
+        for m in items {
+            let host_badge = match m
+                .source_host
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(h) => format!(" [{h}]"),
+                None => " [shared]".to_string(),
+            };
+            let proj_badge = m
+                .project
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|p| format!(" ({p})"))
+                .unwrap_or_default();
+            out.push_str(&format!(
+                "### {}{}{}\n\n{}\n\n",
+                m.title.trim(),
+                proj_badge,
+                host_badge,
+                m.content.trim()
+            ));
+        }
+    }
+    out.push_str(MANAGED_MEMORY_END);
+    out.push('\n');
+    out
+}
+
+pub fn merge_managed_memory_block(existing: &str, block: &str) -> (String, &'static str) {
+    if let Some(start) = existing.find(MANAGED_MEMORY_BEGIN) {
+        if let Some(end_rel) = existing[start..].find(MANAGED_MEMORY_END) {
+            let end = start + end_rel + MANAGED_MEMORY_END.len();
+            let after = existing[end..]
+                .strip_prefix('\n')
+                .unwrap_or(&existing[end..]);
+            let mut merged = String::with_capacity(existing.len() + block.len());
+            merged.push_str(&existing[..start]);
+            merged.push_str(block);
+            merged.push_str(after);
+            return (merged, "replace");
+        }
+    }
+    let mut merged = existing.to_string();
+    if !merged.is_empty() && !merged.ends_with('\n') {
+        merged.push('\n');
+    }
+    if !merged.is_empty() {
+        merged.push('\n');
+    }
+    merged.push_str(block);
+    (merged, "append")
+}
+
+const REMOTE_SCAN_MEMORIES_PY: &str = r#"
+import os, glob, json
+
+home = os.path.expanduser("~")
+MAX_BYTES = 512 * 1024
+SPECS = [
+    ("import_claude", "global", [os.path.join(home, ".claude/CLAUDE.md")]),
+    ("import_claude", "project", glob.glob(os.path.join(home, ".claude/projects/*/memory/*.md"))),
+    ("import_codex", "global", [os.path.join(home, ".codex/AGENTS.md")]),
+    ("import_codex", "note", glob.glob(os.path.join(home, ".codex/memories*/memory_summary.md"))),
+    ("import_agy", "global", [
+        os.path.join(home, ".gemini/AGENTS.md"),
+        os.path.join(home, ".gemini/GEMINI.md"),
+        os.path.join(home, ".gemini/config/AGENTS.md"),
+        os.path.join(home, ".gemini/config/GEMINI.md"),
+    ] + glob.glob(os.path.join(home, ".gemini/config/rules/*.md"))),
+]
+seen = set()
+items = []
+for src, scope, paths in SPECS:
+    for p in sorted(paths):
+        if p in seen or not os.path.isfile(p):
+            continue
+        seen.add(p)
+        try:
+            st = os.stat(p)
+            if st.st_size == 0 or st.st_size > MAX_BYTES:
+                continue
+            with open(p, "r", encoding="utf-8", errors="replace") as f:
+                text = f.read()
+        except OSError:
+            continue
+        if not text.strip():
+            continue
+        rel = os.path.relpath(p, home).replace("\\", "/")
+        items.append({
+            "source": src,
+            "scope": scope,
+            "path": "~/" + rel,
+            "mtime_ms": int(st.st_mtime * 1000),
+            "content": text,
+        })
+print(json.dumps(items, ensure_ascii=False))
+"#;
+
+const REMOTE_WRITE_MANAGED_BLOCK_PY: &str = r#"
+import os, sys, json, shutil, time
+
+req = json.loads(sys.stdin.read())
+rel_path = req["rel_path"]
+block = req["block"]
+dry_run = bool(req.get("dry_run", True))
+BEGIN = "<!-- starfane:memory:begin -->"
+END = "<!-- starfane:memory:end -->"
+home = os.path.expanduser("~")
+target = os.path.join(home, rel_path)
+existing = ""
+if os.path.isfile(target):
+    with open(target, "r", encoding="utf-8", errors="replace") as f:
+        existing = f.read()
+
+start = existing.find(BEGIN)
+end = existing.find(END, start) if start != -1 else -1
+if start != -1 and end != -1:
+    after = existing[end + len(END):]
+    if after.startswith("\n"):
+        after = after[1:]
+    merged = existing[:start] + block + after
+    action = "replace"
+else:
+    merged = existing
+    if merged and not merged.endswith("\n"):
+        merged += "\n"
+    if merged:
+        merged += "\n"
+    merged += block
+    action = "append"
+
+backup_path = None
+if not dry_run:
+    os.makedirs(os.path.dirname(target), exist_ok=True)
+    if os.path.isfile(target):
+        backup_path = f"{target}.starfane.{int(time.time() * 1000)}.bak"
+        shutil.copy2(target, backup_path)
+    tmp = f"{target}.starfane.tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(merged)
+    os.replace(tmp, target)
+
+print(json.dumps({"target_path": target, "action": action, "backup_path": backup_path}, ensure_ascii=False))
+"#;
+
+impl Core {
+    /// Explicit opt-in read-only scan & optional import of native Claude/Codex/AGY memories from a
+    /// configured remote SSH/Bridge host (never invoked automatically in background loops).
+    pub async fn pull_remote_memories(
+        &self,
+        req: PullRemoteMemoryRequest,
+    ) -> Result<PullRemoteMemoryResponse, ApiError> {
+        let host_id = req.host_id.trim().to_string();
+        if host_id.is_empty() || host_id == starfane_proto::LOCAL_HOST_ID {
+            return Err(ApiError::bad_request(
+                "pull_remote_memories requires a remote host_id (use /api/memories/sync for local)",
+            ));
+        }
+
+        let py_q = starfane_tmux::ssh_universal_quote(REMOTE_SCAN_MEMORIES_PY);
+        let script = format!(
+            "{}\nif command -v python3 >/dev/null 2>&1; then\n  python3 -c {py_q}\nelse\n  python -c {py_q}\nfi\n",
+            starfane_tmux::REMOTE_SHELL_ENV_BOOTSTRAP
+        );
+        let (remote_exec, _) = super::git_diff::build_remote_exec_for_host(
+            self,
+            &host_id,
+            std::time::Duration::from_secs(20),
+        )?;
+        let out = tokio::task::spawn_blocking(move || {
+            remote_exec.run_shell_bytes(&script, None, std::time::Duration::from_secs(20))
+        })
+        .await
+        .map_err(|e| ApiError::internal(format!("remote memory scan join: {e}")))?
+        .map_err(|e| {
+            ApiError::new(
+                ErrorCode::Unavailable,
+                format!("remote memory scan on {host_id}: {e}"),
+            )
+        })?;
+
+        if !out.success() {
+            return Err(ApiError::new(
+                ErrorCode::Unavailable,
+                format!(
+                    "remote memory scan failed on {host_id}: {}",
+                    out.stderr.trim()
+                ),
+            ));
+        }
+
+        let raw_items: Vec<serde_json::Value> = serde_json::from_slice(&out.stdout)
+            .map_err(|e| ApiError::internal(format!("parse remote memory scan JSON: {e}")))?;
+
+        let db = self
+            .inner
+            .store
+            .db()
+            .map_err(|e| ApiError::internal(e.to_string()))?;
+        let idx = db
+            .memory_source_index()
+            .map_err(|e| ApiError::internal(e.to_string()))?;
+
+        let mut previews = Vec::new();
+        let mut new_count = 0usize;
+        let mut updated_count = 0usize;
+        let mut duplicate_count = 0usize;
+        let mut imported_count = 0usize;
+        let now = now_ms();
+
+        for item in raw_items {
+            let Some(path) = item.get("path").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            let Some(raw_text) = item.get("content").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            let source = item
+                .get("source")
+                .and_then(|v| v.as_str())
+                .and_then(MemorySource::parse)
+                .unwrap_or(MemorySource::Manual);
+            let scope = item
+                .get("scope")
+                .and_then(|v| v.as_str())
+                .and_then(MemoryScope::parse)
+                .unwrap_or(MemoryScope::Global);
+            let mtime_ms = item.get("mtime_ms").and_then(|v| v.as_u64()).unwrap_or(0);
+
+            let fm = parse_frontmatter_and_body(raw_text);
+            let clean_body = fm.body.trim();
+            if clean_body.is_empty() {
+                continue;
+            }
+            if source == MemorySource::ImportClaude
+                && Path::new(path)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.eq_ignore_ascii_case("MEMORY.md"))
+                && is_pure_claude_index_memory_md(clean_body)
+            {
+                continue;
+            }
+            let title = fm
+                .name
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| extract_heading_or_fallback(clean_body, Path::new(path)));
+            let content_hash = compute_memory_content_hash(clean_body);
+            let scoped_path = format!("{host_id}:{path}");
+
+            let status = if let Some(existing) = idx.by_path.get(&scoped_path) {
+                if existing.source_hash.as_deref() == Some(content_hash.as_str()) {
+                    duplicate_count += 1;
+                    MemoryImportStatus::Duplicate
+                } else {
+                    updated_count += 1;
+                    MemoryImportStatus::Updated
+                }
+            } else if idx.by_hash.contains_key(&content_hash) {
+                duplicate_count += 1;
+                MemoryImportStatus::Duplicate
+            } else {
+                new_count += 1;
+                MemoryImportStatus::New
+            };
+
+            if !req.dry_run
+                && (status == MemoryImportStatus::New
+                    || (status == MemoryImportStatus::Updated && req.overwrite_updated))
+            {
+                let agent = match source {
+                    MemorySource::ImportClaude => Some(AgentKind::Claude),
+                    MemorySource::ImportCodex => Some(AgentKind::Codex),
+                    MemorySource::ImportAgy => Some(AgentKind::Agy),
+                    _ => None,
+                };
+                let mut tags = vec![format!("host:{host_id}")];
+                if let Some(t) = fm.kind {
+                    if !t.trim().is_empty() {
+                        tags.push(t);
+                    }
+                }
+                let _ = db.memory_save_or_upsert(&MemorySaveParams {
+                    scope,
+                    project: None,
+                    title: title.clone(),
+                    content: clean_body.to_string(),
+                    tags: normalize_memory_tags(&tags),
+                    source,
+                    source_agent: agent,
+                    source_host: Some(host_id.clone()),
+                    source_path: Some(scoped_path.clone()),
+                    source_mtime_ms: mtime_ms,
+                    created_ms: None,
+                    pinned: false,
+                    now_ms: now,
+                    upsert_by_title: false,
+                    overwrite_same_path: req.overwrite_updated,
+                    respect_lock_and_archive: true,
+                    clear_tombstone: false,
+                });
+                imported_count += 1;
+            }
+
+            previews.push(RemoteMemoryPreviewItem {
+                title,
+                scope,
+                source,
+                source_path: path.to_string(),
+                preview: make_preview(clean_body),
+                status,
+                mtime_ms,
+            });
+        }
+
+        if !req.dry_run && imported_count > 0 {
+            self.refresh_memory_runtime_stats(true);
+            self.audit(
+                "web",
+                serde_json::json!({
+                    "action": "pull_remote_memories",
+                    "host_id": host_id,
+                    "imported": imported_count,
+                }),
+            );
+        }
+
+        Ok(PullRemoteMemoryResponse {
+            host_id,
+            dry_run: req.dry_run,
+            scanned: previews.len(),
+            new_count,
+            updated_count,
+            duplicate_count,
+            imported_count,
+            items: previews,
+        })
+    }
+
+    /// Export active shared/pinned memories into a delimited Managed Block
+    /// (`<!-- starfane:memory:begin --> ... <!-- starfane:memory:end -->`) in a target rules file
+    /// on `local` or a remote SSH/Bridge host, preserving all hand-written content outside markers.
+    pub async fn export_memory_managed_block(
+        &self,
+        req: ExportManagedBlockRequest,
+    ) -> Result<ExportManagedBlockResponse, ApiError> {
+        let host_id = {
+            let t = req.host_id.trim();
+            if t.is_empty() {
+                starfane_proto::LOCAL_HOST_ID.to_string()
+            } else {
+                t.to_string()
+            }
+        };
+        let (target_label, rel_path) = resolve_managed_block_rel_path(&req.target_file)?;
+        let only_shared = !req.scope.trim().eq_ignore_ascii_case("all");
+
+        let db = self
+            .inner
+            .store
+            .db()
+            .map_err(|e| ApiError::internal(e.to_string()))?;
+        let hits = db
+            .memory_search(&MemoryQuery {
+                include_archived: false,
+                limit: 200,
+                ..Default::default()
+            })
+            .map_err(|e| ApiError::internal(format!("memory_search: {e}")))?;
+
+        let selected: Vec<MemoryRecord> = hits
+            .into_iter()
+            .map(|h| h.memory)
+            .filter(|m| {
+                if only_shared {
+                    let is_shared = m
+                        .source_host
+                        .as_deref()
+                        .map(str::trim)
+                        .unwrap_or("")
+                        .is_empty();
+                    is_shared || m.pinned
+                } else {
+                    m.scope == MemoryScope::Global || m.pinned
+                }
+            })
+            .collect();
+
+        let block_markdown = render_managed_memory_block(&selected);
+        let entries_included = selected.len();
+
+        if host_id == starfane_proto::LOCAL_HOST_ID {
+            let home = current_home_dir()
+                .ok_or_else(|| ApiError::internal("HOME environment variable is not set"))?;
+            let target_path = home.join(rel_path);
+            let existing = fs::read_to_string(&target_path).unwrap_or_default();
+            let (merged, action) = merge_managed_memory_block(&existing, &block_markdown);
+            let mut backup_path = None;
+            if !req.dry_run {
+                if let Some(parent) = target_path.parent() {
+                    fs::create_dir_all(parent).map_err(|e| {
+                        ApiError::internal(format!("create target dir {}: {e}", parent.display()))
+                    })?;
+                }
+                if target_path.is_file() {
+                    let bak = PathBuf::from(format!(
+                        "{}.starfane.{}.bak",
+                        target_path.display(),
+                        now_ms()
+                    ));
+                    fs::copy(&target_path, &bak).map_err(|e| {
+                        ApiError::internal(format!("backup {}: {e}", target_path.display()))
+                    })?;
+                    backup_path = Some(bak.display().to_string());
+                }
+                crate::store::atomic_write(&target_path, merged.as_bytes()).map_err(|e| {
+                    ApiError::internal(format!("write {}: {e}", target_path.display()))
+                })?;
+                self.audit(
+                    "web",
+                    serde_json::json!({
+                        "action": "export_memory_managed_block",
+                        "host_id": host_id,
+                        "target_file": target_label,
+                        "entries": entries_included,
+                    }),
+                );
+            }
+            return Ok(ExportManagedBlockResponse {
+                host_id,
+                target_file: target_label.to_string(),
+                target_path: target_path.display().to_string(),
+                dry_run: req.dry_run,
+                entries_included,
+                action: action.to_string(),
+                block_markdown,
+                backup_path,
+            });
+        }
+
+        let payload = serde_json::to_vec(&serde_json::json!({
+            "rel_path": rel_path,
+            "block": block_markdown,
+            "dry_run": req.dry_run,
+        }))
+        .map_err(|e| ApiError::internal(e.to_string()))?;
+        let py_q = starfane_tmux::ssh_universal_quote(REMOTE_WRITE_MANAGED_BLOCK_PY);
+        let script = format!(
+            "{}\nif command -v python3 >/dev/null 2>&1; then\n  python3 -c {py_q}\nelse\n  python -c {py_q}\nfi\n",
+            starfane_tmux::REMOTE_SHELL_ENV_BOOTSTRAP
+        );
+        let (remote_exec, _) = super::git_diff::build_remote_exec_for_host(
+            self,
+            &host_id,
+            std::time::Duration::from_secs(20),
+        )?;
+        let out = tokio::task::spawn_blocking(move || {
+            remote_exec.run_shell_bytes(&script, Some(&payload), std::time::Duration::from_secs(20))
+        })
+        .await
+        .map_err(|e| ApiError::internal(format!("remote export block join: {e}")))?
+        .map_err(|e| {
+            ApiError::new(
+                ErrorCode::Unavailable,
+                format!("remote export on {host_id}: {e}"),
+            )
+        })?;
+
+        if !out.success() {
+            return Err(ApiError::new(
+                ErrorCode::Unavailable,
+                format!(
+                    "remote managed-block export failed on {host_id}: {}",
+                    out.stderr.trim()
+                ),
+            ));
+        }
+        let val: serde_json::Value = serde_json::from_slice(&out.stdout)
+            .map_err(|e| ApiError::internal(format!("parse remote export JSON: {e}")))?;
+        if !req.dry_run {
+            self.audit(
+                "web",
+                serde_json::json!({
+                    "action": "export_memory_managed_block",
+                    "host_id": host_id,
+                    "target_file": target_label,
+                    "entries": entries_included,
+                }),
+            );
+        }
+        Ok(ExportManagedBlockResponse {
+            host_id,
+            target_file: target_label.to_string(),
+            target_path: val
+                .get("target_path")
+                .and_then(|v| v.as_str())
+                .unwrap_or(rel_path)
+                .to_string(),
+            dry_run: req.dry_run,
+            entries_included,
+            action: val
+                .get("action")
+                .and_then(|v| v.as_str())
+                .unwrap_or("append")
+                .to_string(),
+            block_markdown,
+            backup_path: val
+                .get("backup_path")
+                .and_then(|v| v.as_str())
+                .map(str::to_string),
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn managed_memory_block_merge_preserves_handwritten_rules_and_is_idempotent() {
+        let initial = "# My Custom Rules\n\nNever drop tables.\n";
+        let block1 = format!(
+            "{MANAGED_MEMORY_BEGIN}\n## Starfane Shared Memory\n\nv1\n{MANAGED_MEMORY_END}\n"
+        );
+        let (after_append, act1) = merge_managed_memory_block(initial, &block1);
+        assert_eq!(act1, "append");
+        assert!(after_append.starts_with("# My Custom Rules\n\nNever drop tables.\n\n"));
+        assert!(after_append.contains("v1"));
+
+        let with_tail = format!("{after_append}\n# Trailing User Section\nKeep me.\n");
+        let block2 = format!(
+            "{MANAGED_MEMORY_BEGIN}\n## Starfane Shared Memory\n\nv2\n{MANAGED_MEMORY_END}\n"
+        );
+        let (after_replace, act2) = merge_managed_memory_block(&with_tail, &block2);
+        assert_eq!(act2, "replace");
+        assert!(after_replace.contains("# My Custom Rules"));
+        assert!(after_replace.contains("# Trailing User Section\nKeep me.\n"));
+        assert!(after_replace.contains("v2"));
+        assert!(!after_replace.contains("v1"));
+    }
 
     fn mk_temp_home(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(

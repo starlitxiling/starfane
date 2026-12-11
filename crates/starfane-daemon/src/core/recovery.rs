@@ -800,7 +800,7 @@ impl Core {
     ) -> GateOutcome {
         let hid_str = session.effective_host_id().to_string();
         let hid = HostId::new(&hid_str);
-        let Some(provider) = self.inner.remote_nodes.get(&hid).cloned() else {
+        let Some(provider) = self.remote_node(&hid) else {
             return GateOutcome::Blocked {
                 deferrable: false,
                 reason: format!("unknown remote host {hid_str}"),
@@ -971,10 +971,7 @@ impl Core {
         let hid_str = session.effective_host_id().to_string();
         let hid = HostId::new(&hid_str);
         let provider = self
-            .inner
-            .remote_nodes
-            .get(&hid)
-            .cloned()
+            .remote_node(&hid)
             .ok_or_else(|| format!("unknown remote host {hid_str}"))?;
         let (_, raw_pane) = starfane_tmux::split_host_prefix(pane.as_str());
         let local_pane = PaneId::new(raw_pane);

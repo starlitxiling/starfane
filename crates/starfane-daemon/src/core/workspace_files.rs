@@ -1513,10 +1513,9 @@ impl Core {
         if let Some(ref pattern) = clean_grep {
             if is_remote {
                 let hid = HostId::new(&host_id);
-                let provider =
-                    self.inner.remote_nodes.get(&hid).cloned().ok_or_else(|| {
-                        ApiError::not_found(format!("unknown remote host {host_id}"))
-                    })?;
+                let provider = self
+                    .remote_node(&hid)
+                    .ok_or_else(|| ApiError::not_found(format!("unknown remote host {host_id}")))?;
                 return provider
                     .session_files(
                         &session,
@@ -1569,7 +1568,7 @@ impl Core {
         //   (or `NodeProvider::session_files` when a custom/mock provider doesn't expose shell).
         if is_remote {
             let hid = HostId::new(&host_id);
-            let Some(provider) = self.inner.remote_nodes.get(&hid).cloned() else {
+            let Some(provider) = self.remote_node(&hid) else {
                 return Ok(empty_files_response(sid, host_id, true, clean_query, None));
             };
 

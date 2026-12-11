@@ -2018,6 +2018,200 @@ export async function renameHostApi(hostId, displayName) {
   }, (r) => L(`主机名称已更新为「${r?.display_name || displayName}」`, `Host renamed to "${r?.display_name || displayName}"`));
 }
 
+export async function loadHostConfigsApi({ silent = false } = {}) {
+  S.hostConfigsState = 'loading';
+  try {
+    const list = await api('GET', '/api/hosts/configs');
+    S.hostConfigs = Array.isArray(list) ? list : [];
+    S.hostConfigsState = 'ok';
+    APP.schedule();
+    return S.hostConfigs;
+  } catch (e) {
+    S.hostConfigsState = 'err';
+    if (!silent) toast(L(`加载主机配置失败：${errText(e)}`, `Failed to load host configs: ${errText(e)}`), 'err');
+    APP.schedule();
+    return [];
+  }
+}
+
+export async function loadSshCandidatesApi({ silent = false } = {}) {
+  S.sshCandidatesState = 'loading';
+  S.sshCandidatesErr = '';
+  APP.schedule();
+  try {
+    const list = await api('GET', '/api/hosts/ssh-candidates');
+    S.sshCandidates = Array.isArray(list) ? list : [];
+    S.sshCandidatesState = 'ok';
+    APP.schedule();
+    return S.sshCandidates;
+  } catch (e) {
+    S.sshCandidatesState = 'err';
+    S.sshCandidatesErr = errText(e);
+    if (!silent) toast(L(`读取 ~/.ssh/config 失败：${errText(e)}`, `Failed to read ~/.ssh/config: ${errText(e)}`), 'err');
+    APP.schedule();
+    return [];
+  }
+}
+
+export async function preflightHostApi(payload) {
+  const mm = UI.machineModal;
+  mm.preflightBusy = true;
+  mm.err = '';
+  mm.preflight = null;
+  APP.schedule();
+  try {
+    const rep = await api('POST', '/api/hosts/preflight', payload);
+    mm.preflight = rep || null;
+    APP.schedule();
+    return rep;
+  } catch (e) {
+    mm.err = errText(e);
+    APP.schedule();
+    return null;
+  } finally {
+    mm.preflightBusy = false;
+    APP.schedule();
+  }
+}
+
+export async function addHostApi(payload, { closeOnSuccess = true } = {}) {
+  const mm = UI.machineModal;
+  mm.err = '';
+  const busyKey = 'machine:save';
+  UI.busy.add(busyKey);
+  APP.schedule();
+  try {
+    const res = await api('POST', '/api/hosts', payload);
+    if (res?.host?.id) S.hosts.set(res.host.id, res.host);
+    await Promise.all([
+      syncStateSilent({ refreshActive: false }),
+      loadHostConfigsApi({ silent: true }),
+      loadSshCandidatesApi({ silent: true }),
+    ]);
+    toast(L(`已添加机器「${res?.host?.display_name || payload.display_name || payload.id}」并开始连接`, `Added machine "${res?.host?.display_name || payload.display_name || payload.id}"`), 'ok');
+    if (closeOnSuccess) APP.closeModal();
+    APP.schedule();
+    return res;
+  } catch (e) {
+    mm.err = errText(e);
+    toast(L(`添加机器失败：${errText(e)}`, `Failed to add machine: ${errText(e)}`), 'err');
+    APP.schedule();
+    return null;
+  } finally {
+    UI.busy.delete(busyKey);
+    APP.schedule();
+  }
+}
+
+export async function batchAddSshCandidatesApi(candidates) {
+  const list = Array.isArray(candidates) ? candidates : [];
+  if (!list.length) return { ok: 0, failed: [] };
+  const mm = UI.machineModal;
+  mm.batchBusy = true;
+  mm.batchMsg = '';
+  mm.err = '';
+  APP.schedule();
+  let ok = 0;
+  const failed = [];
+  try {
+    for (const c of list) {
+      try {
+        const res = await api('POST', '/api/hosts', {
+          id: c.suggested_id,
+          display_name: c.suggested_display_name || c.alias,
+          kind: 'ssh',
+          enabled: true,
+          ssh_target: c.alias,
+        });
+        if (res?.host?.id) S.hosts.set(res.host.id, res.host);
+        mm.sshSelected.delete(c.alias);
+        ok += 1;
+      } catch (e) {
+        failed.push(`${c.alias}: ${errText(e)}`);
+      }
+    }
+    await Promise.all([
+      syncStateSilent({ refreshActive: false }),
+      loadHostConfigsApi({ silent: true }),
+      loadSshCandidatesApi({ silent: true }),
+    ]);
+    if (ok > 0 && failed.length === 0) {
+      toast(L(`已批量导入 ${ok} 台 SSH 机器`, `Imported ${ok} SSH machine(s)`), 'ok');
+      APP.closeModal();
+    } else if (ok > 0) {
+      mm.batchMsg = L(`已导入 ${ok} 台，${failed.length} 台失败：${failed.join('；')}`, `Imported ${ok}, ${failed.length} failed: ${failed.join('; ')}`);
+      toast(mm.batchMsg, 'warn');
+    } else {
+      mm.err = failed.join('；') || L('批量导入失败', 'Batch import failed');
+      toast(mm.err, 'err');
+    }
+    APP.schedule();
+    return { ok, failed };
+  } finally {
+    mm.batchBusy = false;
+    APP.schedule();
+  }
+}
+
+export async function updateHostApi(hostId, payload) {
+  const mm = UI.machineModal;
+  mm.err = '';
+  const busyKey = 'machine:save';
+  UI.busy.add(busyKey);
+  APP.schedule();
+  try {
+    const res = await api('PATCH', `/api/hosts/${enc(hostId)}`, payload);
+    if (res?.host?.id) S.hosts.set(res.host.id, res.host);
+    else if (payload.enabled === false) S.hosts.delete(hostId);
+    await Promise.all([
+      syncStateSilent({ refreshActive: false }),
+      loadHostConfigsApi({ silent: true }),
+    ]);
+    toast(L(`机器「${res?.host?.display_name || hostId}」配置已热生效`, `Machine "${res?.host?.display_name || hostId}" updated`), 'ok');
+    APP.closeModal();
+    APP.schedule();
+    return res;
+  } catch (e) {
+    mm.err = errText(e);
+    toast(L(`保存机器配置失败：${errText(e)}`, `Failed to update machine: ${errText(e)}`), 'err');
+    APP.schedule();
+    return null;
+  } finally {
+    UI.busy.delete(busyKey);
+    APP.schedule();
+  }
+}
+
+export async function deleteHostApi(hostId) {
+  const mm = UI.machineModal;
+  mm.err = '';
+  const busyKey = `machine:del:${hostId}`;
+  UI.busy.add(busyKey);
+  APP.schedule();
+  try {
+    const res = await api('DELETE', `/api/hosts/${enc(hostId)}`);
+    S.hosts.delete(hostId);
+    await Promise.all([
+      syncStateSilent({ refreshActive: true }),
+      loadHostConfigsApi({ silent: true }),
+      loadSshCandidatesApi({ silent: true }),
+    ]);
+    pickDefaultSession();
+    toast(L(`已移除机器「${hostId}」配置`, `Removed machine "${hostId}"`), 'ok');
+    APP.closeModal();
+    APP.schedule();
+    return res;
+  } catch (e) {
+    mm.err = errText(e);
+    toast(L(`移除机器失败：${errText(e)}`, `Failed to remove machine: ${errText(e)}`), 'err');
+    APP.schedule();
+    return null;
+  } finally {
+    UI.busy.delete(busyKey);
+    APP.schedule();
+  }
+}
+
 export async function batchSessionsApi(action, sessionIds) {
   const ids = [...new Set((Array.isArray(sessionIds) ? sessionIds : []).map((x) => String(x || '').trim()).filter(Boolean))];
   if (!ids.length) return { action, ok_ids: [], skipped_ids: [], failed: [] };
@@ -3445,6 +3639,206 @@ export function applyMemoryImportApi(candidateIds, overwriteUpdated = true) {
     `导入完成：新增 ${res?.inserted || 0} 条，更新 ${res?.updated || 0} 条，跳过重复 ${res?.skipped_duplicate || 0} 条`,
     `Imported ${res?.inserted || 0} new, ${res?.updated || 0} updated, ${res?.skipped_duplicate || 0} duplicate skipped`,
   ));
+}
+
+export async function pullRemoteMemoriesApi({ host_id, dry_run = true, overwrite_updated = false }) {
+  const mp = UI.memPullModal;
+  if (mp) {
+    mp.busy = true;
+    mp.err = '';
+  }
+  const busyKey = dry_run ? 'mem-pull-scan' : 'mem-pull-apply';
+  UI.busy.add(busyKey);
+  APP.schedule();
+  try {
+    const res = await api('POST', '/api/memories/pull-remote', {
+      host_id,
+      dry_run: Boolean(dry_run),
+      overwrite_updated: Boolean(overwrite_updated),
+    });
+    if (mp) mp.report = res || null;
+    if (!dry_run) {
+      await loadMemories({ silent: true });
+      toast(L(
+        `已从 ${hostDisplayName(host_id)} 导入 ${res?.imported_count || 0} 条记忆`,
+        `Imported ${res?.imported_count || 0} memories from ${hostDisplayName(host_id)}`,
+      ), 'ok');
+    }
+    APP.schedule();
+    return res;
+  } catch (e) {
+    if (mp) mp.err = errText(e);
+    toast(L(`远端记忆操作失败：${errText(e)}`, `Remote memory pull failed: ${errText(e)}`), 'err');
+    APP.schedule();
+    return null;
+  } finally {
+    if (mp) mp.busy = false;
+    UI.busy.delete(busyKey);
+    APP.schedule();
+  }
+}
+
+export async function exportMemoryManagedBlockApi({ host_id = 'local', target_file = 'agents', scope = 'shared', dry_run = true }) {
+  const me = UI.memExportModal;
+  if (me) {
+    me.busy = true;
+    me.err = '';
+  }
+  const busyKey = dry_run ? 'mem-exp-preview' : 'mem-exp-write';
+  UI.busy.add(busyKey);
+  APP.schedule();
+  try {
+    const res = await api('POST', '/api/memories/export-block', {
+      host_id,
+      target_file,
+      scope,
+      dry_run: Boolean(dry_run),
+    });
+    if (me) me.report = res || null;
+    if (!dry_run) {
+      toast(L(
+        `已安全写入受控规则块至 ${res?.target_path || target_file}（共 ${res?.entries_included || 0} 条）`,
+        `Wrote managed memory block to ${res?.target_path || target_file} (${res?.entries_included || 0} entries)`,
+      ), 'ok');
+    }
+    APP.schedule();
+    return res;
+  } catch (e) {
+    if (me) me.err = errText(e);
+    toast(L(`导出规则块失败：${errText(e)}`, `Managed-block export failed: ${errText(e)}`), 'err');
+    APP.schedule();
+    return null;
+  } finally {
+    if (me) me.busy = false;
+    UI.busy.delete(busyKey);
+    APP.schedule();
+  }
+}
+
+export async function loadSkillsInventoryApi({ refresh = false, silent = false } = {}) {
+  S.skillsState = 'loading';
+  S.skillsErr = '';
+  APP.schedule();
+  try {
+    const inv = await api('GET', `/api/skills/inventory${refresh ? '?refresh=1' : ''}`);
+    S.skillsInventory = inv || null;
+    S.skillsState = 'ok';
+    APP.schedule();
+    return inv;
+  } catch (e) {
+    S.skillsState = 'err';
+    S.skillsErr = errText(e);
+    if (!silent) toast(L(`扫描跨机 Skills 失败：${errText(e)}`, `Failed to scan skills: ${errText(e)}`), 'err');
+    APP.schedule();
+    return null;
+  }
+}
+
+export async function diffSkillApi(payload) {
+  const sm = UI.skillModal;
+  if (!sm) return null;
+  sm.diffLoading = true;
+  sm.diffErr = '';
+  sm.diff = null;
+  APP.schedule();
+  try {
+    const rep = await api('POST', '/api/skills/diff', payload);
+    if (UI.skillModal && UI.skillModal.skillName === payload.skill_name) {
+      UI.skillModal.diff = rep || null;
+    }
+    APP.schedule();
+    return rep;
+  } catch (e) {
+    if (UI.skillModal) UI.skillModal.diffErr = errText(e);
+    APP.schedule();
+    return null;
+  } finally {
+    if (UI.skillModal) UI.skillModal.diffLoading = false;
+    APP.schedule();
+  }
+}
+
+export async function syncSkillApi(payload) {
+  const sm = UI.skillModal;
+  if (sm) {
+    sm.syncErr = '';
+    sm.syncResult = null;
+  }
+  UI.busy.add('skill-sync');
+  APP.schedule();
+  try {
+    const res = await api('POST', '/api/skills/sync', payload);
+    if (UI.skillModal) UI.skillModal.syncResult = res || null;
+    const okCnt = (res?.results || []).filter((r) => r.ok).length;
+    const failCnt = (res?.results || []).length - okCnt;
+    toast(
+      failCnt === 0
+        ? L(`已成功同步 Skill「${payload.skill_name}」到 ${okCnt} 台机器`, `Synced skill "${payload.skill_name}" to ${okCnt} host(s)`)
+        : L(`同步完成：${okCnt} 成功，${failCnt} 失败`, `Sync finished: ${okCnt} ok, ${failCnt} failed`),
+      failCnt === 0 ? 'ok' : 'warn',
+    );
+    await loadSkillsInventoryApi({ refresh: true, silent: true });
+    if (UI.skillModal?.previewTarget) {
+      diffSkillApi({
+        skill_name: payload.skill_name,
+        source_host: payload.source_host,
+        target_host: UI.skillModal.previewTarget,
+        target_root: payload.target_root,
+      });
+    }
+    APP.schedule();
+    return res;
+  } catch (e) {
+    if (UI.skillModal) UI.skillModal.syncErr = errText(e);
+    toast(L(`同步 Skill 失败：${errText(e)}`, `Failed to sync skill: ${errText(e)}`), 'err');
+    APP.schedule();
+    return null;
+  } finally {
+    UI.busy.delete('skill-sync');
+    APP.schedule();
+  }
+}
+
+function applySkillsPolicyLocally(policy) {
+  if (!S.skillsInventory || !policy) return;
+  const rules = Array.isArray(policy.rules) ? policy.rules : [];
+  const nextSkills = (S.skillsInventory.skills || []).map((row) => ({
+    ...row,
+    auto_sync_enabled: rules.some((r) => r.enabled && (r.skill_name === '*' || r.skill_name === row.name)),
+  }));
+  S.skillsInventory = {
+    ...S.skillsInventory,
+    policy,
+    skills: nextSkills,
+  };
+}
+
+export async function saveSkillsPolicyApi(policy) {
+  const prevInv = S.skillsInventory;
+  // Optimistic instant update so toggling manual/auto or per-skill rules reacts in <1ms
+  applySkillsPolicyLocally(policy);
+  UI.busy.add('skills-policy');
+  APP.rerender();
+  try {
+    const saved = await api('PUT', '/api/skills/policy', policy);
+    applySkillsPolicyLocally(saved || policy);
+    toast(
+      saved?.mode === 'auto'
+        ? L('已切换为自动同步模式（仅同步勾选的 Skill）', 'Switched to Auto-Sync mode (opted-in skills only)')
+        : L('已切换为手动按需同步模式（带 Diff 确认）', 'Switched to Manual on-demand mode (with Diff)'),
+      'ok',
+    );
+    APP.rerender();
+    return saved;
+  } catch (e) {
+    if (prevInv) S.skillsInventory = prevInv;
+    toast(L(`保存 Skills 同步策略失败：${errText(e)}`, `Failed to save skills policy: ${errText(e)}`), 'err');
+    APP.rerender();
+    return null;
+  } finally {
+    UI.busy.delete('skills-policy');
+    APP.rerender();
+  }
 }
 
 export async function probeNetworkApi(opts = {}) {

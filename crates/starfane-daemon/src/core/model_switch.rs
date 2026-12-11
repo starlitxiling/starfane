@@ -357,10 +357,7 @@ impl Core {
 
         if host_id.as_str() != LOCAL_HOST_ID {
             let provider = self
-                .inner
-                .remote_nodes
-                .get(&host_id)
-                .cloned()
+                .remote_node(&host_id)
                 .ok_or_else(|| ApiError::not_found(format!("unknown remote host {host_id}")))?;
             let (_, local_pane) = starfane_tmux::split_host_prefix(pane.as_str());
             if starfane_tmux::is_zellij_pane_id(local_pane) {
@@ -496,10 +493,7 @@ impl Core {
         // Forward Peer-host requests to the Peer daemon owning this session.
         if host_id.as_str() != LOCAL_HOST_ID {
             let provider = self
-                .inner
-                .remote_nodes
-                .get(&host_id)
-                .cloned()
+                .remote_node(&host_id)
                 .ok_or_else(|| ApiError::not_found(format!("unknown remote host {host_id}")))?;
             if provider.kind() == HostKind::Peer {
                 let remote_sid = session_id

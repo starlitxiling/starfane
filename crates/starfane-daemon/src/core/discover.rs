@@ -3905,7 +3905,7 @@ impl Core {
         let (host_opt, local_pane) = starfane_tmux::split_host_prefix(pane.as_str());
         if let Some(host) = host_opt {
             let hid = HostId::new(host);
-            if let Some(provider) = self.inner.remote_nodes.get(&hid).cloned() {
+            if let Some(provider) = self.remote_node(&hid) {
                 return provider.capture_pane(&PaneId::new(local_pane), &req).await;
             }
             return Err(ApiError::not_found(format!("unknown remote host {host}")));
@@ -4047,7 +4047,7 @@ impl Core {
         let (host_opt, local_pane) = starfane_tmux::split_host_prefix(pane.as_str());
         if let Some(host) = host_opt {
             let hid = HostId::new(host);
-            if let Some(provider) = self.inner.remote_nodes.get(&hid).cloned() {
+            if let Some(provider) = self.remote_node(&hid) {
                 let res = provider
                     .resize_pane(&PaneId::new(local_pane), cols, rows)
                     .await;
@@ -4122,10 +4122,7 @@ impl Core {
         {
             let hid = HostId::new(raw);
             let provider = self
-                .inner
-                .remote_nodes
-                .get(&hid)
-                .cloned()
+                .remote_node(&hid)
                 .ok_or_else(|| ApiError::not_found(format!("unknown remote host {raw}")))?;
             return provider.list_tmux_sessions().await;
         }
@@ -4347,10 +4344,7 @@ impl Core {
         }
         if let Some(hid) = remote_host_id {
             let provider = self
-                .inner
-                .remote_nodes
-                .get(&hid)
-                .cloned()
+                .remote_node(&hid)
                 .ok_or_else(|| ApiError::not_found(format!("unknown remote host {hid}")))?;
             let (display_name, known_host_projects) = {
                 let st = lock(&self.inner.state);
@@ -4982,10 +4976,7 @@ impl Core {
         let mut remote_codex_archived = None;
         if host_id.as_str() != LOCAL_HOST_ID {
             let provider = self
-                .inner
-                .remote_nodes
-                .get(&host_id)
-                .cloned()
+                .remote_node(&host_id)
                 .ok_or_else(|| ApiError::not_found(format!("unknown remote host {host_id}")))?;
             let (_, local_pane) = starfane_tmux::split_host_prefix(pane.as_str());
             let remote_sid = session_id
@@ -5571,10 +5562,7 @@ impl Core {
 
         let new_pane = if host_id.as_str() != LOCAL_HOST_ID {
             let provider = self
-                .inner
-                .remote_nodes
-                .get(&host_id)
-                .cloned()
+                .remote_node(&host_id)
                 .ok_or_else(|| ApiError::not_found(format!("unknown remote host {host_id}")))?;
             let (_, local_pane) = starfane_tmux::split_host_prefix(pane.as_str());
             let remote_sid = session_id
@@ -5719,6 +5707,7 @@ impl Core {
         if self.is_shutting_down() {
             return;
         }
+        let current_nodes = self.node_configs_snapshot();
         let has_any_auto_suspend_policy = {
             let st = lock(&self.inner.state);
             let ov_mins = st
@@ -5734,10 +5723,7 @@ impl Core {
                 .as_ref()
                 .and_then(|o| o.suspended_archive_hours);
             self.inner.cfg.discovery.auto_suspend_idle_mins > 0
-                || self
-                    .inner
-                    .cfg
-                    .nodes
+                || current_nodes
                     .iter()
                     .any(|n| n.auto_suspend_idle_mins.is_some_and(|m| m > 0))
                 || ov_mins.unwrap_or(self.inner.cfg.discovery.auto_spawned_idle_suspend_mins) > 0
@@ -5753,7 +5739,7 @@ impl Core {
                         .discovery
                         .auto_spawned_suspended_archive_hours,
                 ) > 0
-                || self.inner.cfg.nodes.iter().any(|n| {
+                || current_nodes.iter().any(|n| {
                     n.auto_spawned_idle_suspend_mins.is_some_and(|m| m > 0)
                         || n.auto_spawned_max_awake_idle_per_host
                             .is_some_and(|c| c > 0)
@@ -5779,13 +5765,13 @@ impl Core {
             dc.auto_suspend_cooldown.clone()
         };
 
+        let cfg_snapshot = self.cfg_with_current_nodes();
         let remote_kinds: HashMap<HostId, crate::config::NodeKindConfig> = self
-            .inner
-            .remote_nodes
-            .iter()
+            .remote_nodes_snapshot()
+            .into_iter()
             .filter_map(|(hid, provider)| match provider.kind() {
-                HostKind::Ssh => Some((hid.clone(), crate::config::NodeKindConfig::Ssh)),
-                HostKind::Peer => Some((hid.clone(), crate::config::NodeKindConfig::Peer)),
+                HostKind::Ssh => Some((hid, crate::config::NodeKindConfig::Ssh)),
+                HostKind::Peer => Some((hid, crate::config::NodeKindConfig::Peer)),
                 HostKind::Local => None,
             })
             .collect();
@@ -5794,7 +5780,7 @@ impl Core {
             let st = lock(&self.inner.state);
             pick_idle_auto_suspend_candidates(
                 &st,
-                &self.inner.cfg,
+                &cfg_snapshot,
                 &remote_kinds,
                 &cooldown_snapshot,
                 now_ms,
@@ -5846,7 +5832,7 @@ impl Core {
                     None => true,
                 }
             } else {
-                match self.inner.remote_nodes.get(&host_id).cloned() {
+                match self.remote_node(&host_id) {
                     Some(provider) => {
                         let (_, raw_pane) = starfane_tmux::split_host_prefix(pane.as_str());
                         provider
@@ -5874,7 +5860,7 @@ impl Core {
                 let st = lock(&self.inner.state);
                 let recheck = pick_idle_auto_suspend_candidates(
                     &st,
-                    &self.inner.cfg,
+                    &cfg_snapshot,
                     &remote_kinds,
                     &retry_now,
                     id::now_ms(),
@@ -5915,7 +5901,7 @@ impl Core {
                 .clone();
             pick_suspended_auto_archive_candidates(
                 &st,
-                &self.inner.cfg,
+                &cfg_snapshot,
                 &remote_kinds,
                 &retry_now,
                 id::now_ms(),
@@ -6204,10 +6190,7 @@ impl Core {
         let new_pane = if let Some(ref pane) = pane_opt {
             if host_id.as_str() != LOCAL_HOST_ID {
                 let provider = self
-                    .inner
-                    .remote_nodes
-                    .get(&host_id)
-                    .cloned()
+                    .remote_node(&host_id)
                     .ok_or_else(|| ApiError::not_found(format!("unknown remote host {host_id}")))?;
                 let (_, local_pane) = starfane_tmux::split_host_prefix(pane.as_str());
                 let remote_sid = session_id

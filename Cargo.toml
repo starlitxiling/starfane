@@ -37,6 +37,7 @@ starfane-daemon = { version = "0.3.3", path = "crates/starfane-daemon" }
 serde = { version = "1", default-features = false, features = ["std", "derive"] }
 serde_json = { version = "1", default-features = false, features = ["std"] }
 toml = { version = "0.8", default-features = false, features = ["parse", "display"] }
+toml_edit = { version = "0.22", default-features = false, features = ["parse", "display", "serde"] }
 clap = { version = "4", default-features = false, features = ["std", "derive", "help", "usage"] }
 tokio = { version = "1", default-features = false, features = ["rt-multi-thread", "fs", "net", "io-util", "process", "sync", "time", "macros", "signal"] }
 tokio-tungstenite = { version = "0.26", default-features = false, features = ["connect", "rustls-tls-webpki-roots"] }

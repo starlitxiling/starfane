@@ -655,11 +655,8 @@ impl Core {
                 if let Some(host) = host_opt {
                     let hid = HostId::new(host);
                     let peer_provider = self
-                        .inner
-                        .remote_nodes
-                        .get(&hid)
-                        .filter(|p| p.kind() == HostKind::Peer)
-                        .cloned();
+                        .remote_node(&hid)
+                        .filter(|p| p.kind() == HostKind::Peer);
                     if let Some(provider) = peer_provider {
                         if let Some(sid) = sid_opt.as_ref() {
                             self.on_user_input_recovery(sid);
@@ -826,10 +823,7 @@ impl Core {
         if let Some(host) = host_opt {
             let hid = HostId::new(host);
             let provider = self
-                .inner
-                .remote_nodes
-                .get(&hid)
-                .cloned()
+                .remote_node(&hid)
                 .ok_or_else(|| ApiError::not_found(format!("unknown remote host {host}")))?;
             let remote_sid = session_id
                 .as_ref()
@@ -1446,8 +1440,7 @@ impl Core {
                     let core_key = Arc::as_ptr(&self.inner) as usize;
                     let pane_lock = acquire_pane_inject_lock(core_key, &pane);
                     let _pane_guard = pane_lock.lock().await;
-                    let Some(provider) = self.inner.remote_nodes.get(&HostId::new(&host)).cloned()
-                    else {
+                    let Some(provider) = self.remote_node(&HostId::new(&host)) else {
                         return DeliveryReport {
                             level: DeliveryLevel::L0Inbox,
                             status: DeliveryStatus::Queued,
@@ -2051,7 +2044,7 @@ impl Core {
         let mut tier2_inline_handoff_id: Option<HandoffId> = None;
         let report = if !session.is_local_host() {
             let host_id = HostId::new(session.effective_host_id());
-            let provider = self.inner.remote_nodes.get(&host_id).cloned()?;
+            let provider = self.remote_node(&host_id)?;
             if provider.kind() == HostKind::Peer {
                 // Peer hosts manage their own local session delivery and inbox sweeps.
                 return None;

@@ -260,6 +260,11 @@ const EMBEDDED_ASSETS: &[(&str, &[u8], &str)] = &[
         "text/javascript; charset=utf-8",
     ),
     (
+        "js/skills.js",
+        include_bytes!("../embedded/web/js/skills.js"),
+        "text/javascript; charset=utf-8",
+    ),
+    (
         "js/net_overlay.js",
         include_bytes!("../embedded/web/js/net_overlay.js"),
         "text/javascript; charset=utf-8",
@@ -416,13 +421,26 @@ pub fn router(core: Core) -> Router {
         .route("/api/memories/export", get(export_memories))
         .route("/api/memories/import/scan", post(scan_memory_import))
         .route("/api/memories/import/apply", post(apply_memory_import))
+        .route("/api/memories/pull-remote", post(pull_remote_memories))
+        .route("/api/memories/export-block", post(export_memory_block))
         .route(
             "/api/memories/{id}",
             patch(update_memory).delete(delete_memory),
         )
+        .route("/api/skills/inventory", get(skills_inventory))
+        .route("/api/skills/diff", post(diff_skill))
+        .route("/api/skills/sync", post(sync_skill))
+        .route(
+            "/api/skills/policy",
+            get(get_skills_policy).put(put_skills_policy),
+        )
         .route("/api/feishu/test", post(feishu_test))
         .route("/api/feishu/mute", post(feishu_mute))
-        .route("/api/hosts", get(list_hosts))
+        .route("/api/hosts", get(list_hosts).post(add_host))
+        .route("/api/hosts/configs", get(list_host_configs))
+        .route("/api/hosts/ssh-candidates", get(list_ssh_candidates))
+        .route("/api/hosts/preflight", post(preflight_host))
+        .route("/api/hosts/{id}", patch(update_host).delete(delete_host))
         .route("/api/network/probe", get(network_probe))
         .route("/api/hosts/{id}/rename", post(rename_host))
         .route("/api/hosts/{id}/probe", post(probe_host))
@@ -3224,6 +3242,74 @@ async fn apply_memory_import(State(core): State<Core>, body: Bytes) -> Response 
     respond(r.await)
 }
 
+async fn pull_remote_memories(State(core): State<Core>, body: Bytes) -> Response {
+    let r = async {
+        let req: crate::core::memory::PullRemoteMemoryRequest = parse_body(&body)?;
+        let res = core.pull_remote_memories(req).await?;
+        serde_json::to_value(res).map_err(|e| ApiError::internal(e.to_string()))
+    };
+    respond(r.await)
+}
+
+async fn export_memory_block(State(core): State<Core>, body: Bytes) -> Response {
+    let r = async {
+        let req: crate::core::memory::ExportManagedBlockRequest = parse_body(&body)?;
+        let res = core.export_memory_managed_block(req).await?;
+        serde_json::to_value(res).map_err(|e| ApiError::internal(e.to_string()))
+    };
+    respond(r.await)
+}
+
+#[derive(Deserialize, Default)]
+struct SkillsInventoryQuery {
+    #[serde(default)]
+    refresh: Option<String>,
+}
+
+async fn skills_inventory(
+    State(core): State<Core>,
+    Query(q): Query<SkillsInventoryQuery>,
+) -> Response {
+    let force = q
+        .refresh
+        .as_deref()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"));
+    let inv = core.skills_inventory(force).await;
+    respond(serde_json::to_value(inv).map_err(|e| ApiError::internal(e.to_string())))
+}
+
+async fn diff_skill(State(core): State<Core>, body: Bytes) -> Response {
+    let r = async {
+        let req: crate::core::skills::SkillDiffRequest = parse_body(&body)?;
+        let res = core.diff_skill(req).await?;
+        serde_json::to_value(res).map_err(|e| ApiError::internal(e.to_string()))
+    };
+    respond(r.await)
+}
+
+async fn sync_skill(State(core): State<Core>, body: Bytes) -> Response {
+    let r = async {
+        let req: crate::core::skills::SkillSyncRequest = parse_body(&body)?;
+        let res = core.sync_skill(req).await?;
+        serde_json::to_value(res).map_err(|e| ApiError::internal(e.to_string()))
+    };
+    respond(r.await)
+}
+
+async fn get_skills_policy(State(core): State<Core>) -> Response {
+    let policy = core.load_skills_policy();
+    respond(serde_json::to_value(policy).map_err(|e| ApiError::internal(e.to_string())))
+}
+
+async fn put_skills_policy(State(core): State<Core>, body: Bytes) -> Response {
+    let r = async {
+        let req: crate::core::skills::SkillSyncPolicy = parse_body(&body)?;
+        let saved = core.save_skills_policy(req)?;
+        serde_json::to_value(saved).map_err(|e| ApiError::internal(e.to_string()))
+    };
+    respond(r.await)
+}
+
 #[derive(Deserialize)]
 struct TextBody {
     text: String,
@@ -3293,6 +3379,67 @@ async fn probe_host(State(core): State<Core>, Path(id): Path<String>) -> Respons
         serde_json::to_value(outcome).map_err(|e| ApiError::internal(e.to_string()))
     };
     respond(r.await)
+}
+
+fn is_readonly_request(core: &Core, headers: &HeaderMap) -> bool {
+    core.config().web.auth_enabled && {
+        let primary = core.web_token().as_bytes();
+        let hdr_acc = header_token(headers)
+            .as_deref()
+            .and_then(|t| core.access_gate().authorize_token(t.as_bytes(), primary));
+        hdr_acc.or_else(|| cookie_access(headers, core)) == Some(TokenAccess::ReadOnly)
+    }
+}
+
+async fn list_host_configs(State(core): State<Core>, headers: HeaderMap) -> Response {
+    if is_readonly_request(&core, &headers) {
+        return forbidden("read-only token cannot inspect host configuration");
+    }
+    let views = core.list_node_config_views();
+    respond(serde_json::to_value(views).map_err(|e| ApiError::internal(e.to_string())))
+}
+
+async fn list_ssh_candidates(State(core): State<Core>, headers: HeaderMap) -> Response {
+    if is_readonly_request(&core, &headers) {
+        return forbidden("read-only token cannot inspect local ssh config candidates");
+    }
+    let core_bg = core.clone();
+    let r = tokio::task::spawn_blocking(move || core_bg.list_ssh_config_candidates())
+        .await
+        .map_err(|e| ApiError::internal(e.to_string()))
+        .and_then(|list| serde_json::to_value(list).map_err(|e| ApiError::internal(e.to_string())));
+    respond(r)
+}
+
+async fn preflight_host(State(core): State<Core>, body: Bytes) -> Response {
+    let r = async {
+        let input: crate::core::hosts_admin::HostMutationInput = parse_body(&body)?;
+        let report = core.preflight_host_config(input).await?;
+        serde_json::to_value(report).map_err(|e| ApiError::internal(e.to_string()))
+    };
+    respond(r.await)
+}
+
+async fn add_host(State(core): State<Core>, body: Bytes) -> Response {
+    let r = async {
+        let input: crate::core::hosts_admin::HostMutationInput = parse_body(&body)?;
+        let res = core.add_host_config(input).await?;
+        serde_json::to_value(res).map_err(|e| ApiError::internal(e.to_string()))
+    };
+    respond(r.await)
+}
+
+async fn update_host(State(core): State<Core>, Path(id): Path<String>, body: Bytes) -> Response {
+    let r = async {
+        let input: crate::core::hosts_admin::HostMutationInput = parse_body(&body)?;
+        let res = core.update_host_config(&id, input).await?;
+        serde_json::to_value(res).map_err(|e| ApiError::internal(e.to_string()))
+    };
+    respond(r.await)
+}
+
+async fn delete_host(State(core): State<Core>, Path(id): Path<String>) -> Response {
+    respond(core.delete_host_config(&id).await)
 }
 
 async fn pause_host_retry(State(core): State<Core>, Path(id): Path<String>) -> Response {
@@ -7851,6 +7998,179 @@ exit 1
         s4.read_to_end(&mut raw4).await.unwrap();
         let hdr4 = String::from_utf8_lossy(&raw4);
         assert!(hdr4.starts_with("HTTP/1.1 304 Not Modified"), "{hdr4}");
+
+        server.abort();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn hosts_admin_crud_redacts_token_and_blocks_readonly() {
+        let root = std::env::temp_dir().join(format!(
+            "starfane_web_hosts_admin_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let mut cfg = crate::StarfaneConfig::default();
+        cfg.paths.tmux = "/usr/bin/false".into();
+        cfg.zellij.enabled = false;
+        cfg.web.port = addr.port();
+        cfg.web.auth_enabled = true;
+        cfg.web
+            .scoped_tokens
+            .push(crate::config::ScopedTokenConfig {
+                label: "viewer".into(),
+                token: "ro-viewer-secret".into(),
+                token_env: String::new(),
+                read_only: true,
+            });
+        cfg.validate().unwrap();
+        let cfg_path = root.join("starfane.toml");
+        let core = Core::new_with_config_path(
+            &crate::DaemonConfig {
+                state_dir: root.join("state"),
+                socket: root.join("state/starfaned.sock"),
+                config: cfg,
+                web_dir: None,
+                foreground: true,
+            },
+            Some(cfg_path.clone()),
+        )
+        .unwrap();
+        let admin_tok = core.web_token().to_string();
+        let app = router(core);
+        let server = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+            )
+            .await
+            .unwrap();
+        });
+        let base = format!("http://{addr}");
+        let http = crate::http_client::shared_http_client();
+        let timeout = Duration::from_secs(5);
+
+        // 1. Read-only viewer blocked from GET /api/hosts/configs, /ssh-candidates, and POST /api/hosts
+        let ro_hdrs = vec![
+            ("Authorization".into(), "Bearer ro-viewer-secret".into()),
+            ("Content-Type".into(), "application/json".into()),
+        ];
+        for (method, path, body_opt) in [
+            ("GET", "/api/hosts/configs", None),
+            ("GET", "/api/hosts/ssh-candidates", None),
+            (
+                "POST",
+                "/api/hosts",
+                Some(r#"{"id":"ro-test","kind":"ssh","ssh_target":"ro-test"}"#.as_bytes()),
+            ),
+        ] {
+            let resp = http
+                .request_bytes(
+                    method,
+                    &format!("{base}{path}"),
+                    &ro_hdrs,
+                    body_opt,
+                    timeout,
+                    1024 * 1024,
+                    false,
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status, 403, "{method} {path}: {}", resp.body_lossy());
+        }
+
+        let admin_hdrs = vec![
+            ("Authorization".into(), format!("Bearer {admin_tok}")),
+            ("Content-Type".into(), "application/json".into()),
+        ];
+
+        // 2. Admin adds Peer node with inline token -> response redacts secret into has_token: true
+        let add_body = serde_json::json!({
+            "id": "peer-qa",
+            "display_name": "Peer QA",
+            "kind": "peer",
+            "endpoints": ["http://10.0.0.33:7878"],
+            "token": "top-secret-peer-tok"
+        })
+        .to_string();
+        let resp = http
+            .request_bytes(
+                "POST",
+                &format!("{base}/api/hosts"),
+                &admin_hdrs,
+                Some(add_body.as_bytes()),
+                timeout,
+                1024 * 1024,
+                false,
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status, 200, "{}", resp.body_lossy());
+        let txt = resp.body_lossy();
+        assert!(txt.contains("\"has_token\":true"), "{txt}");
+        assert!(!txt.contains("top-secret-peer-tok"), "{txt}");
+
+        // 3. GET /api/hosts/configs also redacts secret
+        let resp_get = http
+            .request_bytes(
+                "GET",
+                &format!("{base}/api/hosts/configs"),
+                &admin_hdrs,
+                None,
+                timeout,
+                1024 * 1024,
+                false,
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_get.status, 200);
+        let txt_get = resp_get.body_lossy();
+        assert!(txt_get.contains("\"id\":\"peer-qa\""), "{txt_get}");
+        assert!(!txt_get.contains("top-secret-peer-tok"), "{txt_get}");
+
+        // 4. PATCH preserves token and updates display_name
+        let resp_patch = http
+            .request_bytes(
+                "PATCH",
+                &format!("{base}/api/hosts/peer-qa"),
+                &admin_hdrs,
+                Some(br#"{"display_name":"Peer QA 2"}"#),
+                timeout,
+                1024 * 1024,
+                false,
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_patch.status, 200, "{}", resp_patch.body_lossy());
+        let txt_patch = resp_patch.body_lossy();
+        assert!(
+            txt_patch.contains("\"display_name\":\"Peer QA 2\""),
+            "{txt_patch}"
+        );
+        assert!(txt_patch.contains("\"has_token\":true"), "{txt_patch}");
+
+        // 5. DELETE removes node
+        let resp_del = http
+            .request_bytes(
+                "DELETE",
+                &format!("{base}/api/hosts/peer-qa"),
+                &admin_hdrs,
+                None,
+                timeout,
+                1024 * 1024,
+                false,
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_del.status, 200, "{}", resp_del.body_lossy());
+        let toml_after = std::fs::read_to_string(&cfg_path).unwrap();
+        assert!(!toml_after.contains("peer-qa"), "{toml_after}");
 
         server.abort();
         let _ = std::fs::remove_dir_all(&root);

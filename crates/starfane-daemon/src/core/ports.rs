@@ -1341,14 +1341,18 @@ impl Core {
             let (remote_exec, target) =
                 build_remote_exec_for_host(self, &host_id, PORTS_PROBE_TIMEOUT)?;
             remote_exec_opt = Some(remote_exec.clone());
-            let node_cfg = self.inner.cfg.nodes.iter().find(|n| n.id.trim() == host_id);
+            let node_cfg = self.node_config_for(&host_id);
             let tmux_bin = node_cfg
+                .as_ref()
                 .map(|n| n.tmux_bin.clone())
                 .unwrap_or_else(|| "tmux".to_string());
             let tmux_sock = node_cfg
+                .as_ref()
                 .map(|n| n.tmux_socket.trim().to_string())
                 .filter(|s| !s.is_empty());
-            let ssh_port = node_cfg.and_then(|n| extract_ssh_port_flag(&n.ssh_args));
+            let ssh_port = node_cfg
+                .as_ref()
+                .and_then(|n| extract_ssh_port_flag(&n.ssh_args));
             let local_pane = raw_pane_opt.clone();
             let script = build_probe_shell_script(
                 &tmux_bin,

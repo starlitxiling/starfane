@@ -36,9 +36,11 @@ import { initFileLinkHandler } from './js/file_links.js';
 import {
   closeDrawer,
   closeModal,
+  openAddMachineModal,
   openBackupModal,
   openCleanupModal,
   openDrawer,
+  openEditMachineModal,
   openMigrateSessionModal,
   openRenameHostModal,
   openRewindModal,
@@ -292,9 +294,14 @@ function computeNonWsViewSig() {
   if (UI.view === 'memory') {
     const mSig = S.memories.map((hit) => {
       const m = hit?.memory || hit;
-      return `${m?.id || ''}:${m?.updated_ms || 0}:${m?.pinned ? 1 : 0}:${m?.archived ? 1 : 0}`;
+      return `${m?.id || ''}:${m?.updated_ms || 0}:${m?.pinned ? 1 : 0}:${m?.archived ? 1 : 0}:${m?.source_host || ''}`;
     }).join('|');
-    return hashStr(`${head}|${S.memoriesState}|${S.memoriesErr || ''}|${S.memoriesStats?.total || 0}|${UI.memQuery}|${UI.memScope}|${UI.memProject}|${UI.memSource}|${UI.memTag}|${UI.memShowArchived ? 1 : 0}|${UI.memConfirmDeleteId || ''}|${[...UI.memExpanded].sort().join(',')}|${mSig}`);
+    const pol = S.skillsInventory?.policy;
+    const polSig = pol
+      ? `${pol.mode || 'manual'}:${pol.interval_secs || 300}:${pol.last_auto_sync_ms || 0}:${(pol.rules || []).map((r) => `${r.skill_name}:${r.enabled ? 1 : 0}`).join(',')}`
+      : '';
+    const skSig = `${UI.memTab || 'memories'}|${S.skillsState || 'idle'}|${S.skillsErr || ''}|${S.skillsInventory?.generated_ms || 0}|${S.skillsInventory?.skills?.length || 0}|${UI.skillsQuery || ''}|${UI.skillsFilter || 'all'}|${polSig}`;
+    return hashStr(`${head}|${skSig}|${S.memoriesState}|${S.memoriesErr || ''}|${S.memoriesStats?.total || 0}|${UI.memQuery}|${UI.memScope}|${UI.memHost || ''}|${UI.memProject}|${UI.memSource}|${UI.memTag}|${UI.memShowArchived ? 1 : 0}|${UI.memConfirmDeleteId || ''}|${[...UI.memExpanded].sort().join(',')}|${mSig}`);
   }
   const sessSig = rootSessions().map((s) => {
     const tr = S.transcripts.get(s.session_id);
@@ -576,6 +583,8 @@ Object.assign(APP, {
   openDrawer,
   closeDrawer,
   openSpawnModal,
+  openAddMachineModal,
+  openEditMachineModal,
   openRenameHostModal,
   openBackupModal,
   openCleanupModal,

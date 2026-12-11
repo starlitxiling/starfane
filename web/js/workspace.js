@@ -3645,6 +3645,14 @@ function reconcileSidebarHost(W, hb, q, activeRootId, curId, splitWindowKeys, la
       'data-host-backup': hb.id,
       onclick: () => APP.openBackupModal(entry.hid),
     }, hostBackupIcon());
+    const editBtn = h('button', {
+      type: 'button',
+      class: 'ws-host-edit ws-hidden',
+      'data-host-edit': hb.id,
+      title: L('配置 / 移除远程机器', 'Configure or remove remote machine'),
+      'aria-label': L('配置远程机器', 'Configure remote machine'),
+      onclick: () => APP.openEditMachineModal(entry.hid),
+    }, '⚙');
     const renameBtn = h('button', {
       type: 'button',
       class: 'ws-host-rename',
@@ -3652,7 +3660,7 @@ function reconcileSidebarHost(W, hb, q, activeRootId, curId, splitWindowKeys, la
       onclick: () => APP.openRenameHostModal(entry.hid),
     }, '✎');
     const totalEl = span('tag tabular', '0');
-    const actsEl = h('div', { class: 'row-nowrap ws-host-acts', style: 'gap:4px;flex-shrink:0' }, backupBtn, renameBtn, totalEl);
+    const actsEl = h('div', { class: 'row-nowrap ws-host-acts', style: 'gap:4px;flex-shrink:0' }, backupBtn, editBtn, renameBtn, totalEl);
     const headEl = h('div', { class: 'ws-host-head' }, toggleBtn, actsEl);
 
     const bannerTagEl = span('tag', '');
@@ -3707,6 +3715,7 @@ function reconcileSidebarHost(W, hb, q, activeRootId, curId, splitWindowKeys, la
       rttEl,
       toggleBtn,
       backupBtn,
+      editBtn,
       renameBtn,
       totalEl,
       bannerEl,
@@ -3775,6 +3784,12 @@ function reconcileSidebarHost(W, hb, q, activeRootId, curId, splitWindowKeys, la
 
     entry.idEl.classList.toggle('ws-hidden', !(isRemote && hb.id !== hName));
     if (isRemote && hb.id !== hName && entry.idEl.textContent !== hb.id) entry.idEl.textContent = hb.id;
+
+    entry.editBtn.classList.toggle('ws-hidden', !isRemote);
+    if (isRemote) {
+      const editTip = L(`配置远程机器 ${hName} (${hb.id})`, `Configure remote machine ${hName} (${hb.id})`);
+      if (entry.editBtn.title !== editTip) entry.editBtn.title = editTip;
+    }
 
     if (hKind !== 'local') {
       entry.kindTagEl.classList.remove('ws-hidden');
@@ -4017,6 +4032,14 @@ export function createWorkspaceShell() {
     'aria-hidden': 'true',
     onclick: () => { UI.mobileSessionsOpen = false; APP.rerender(); },
   });
+  const sideAddMachineBtn = h('button', {
+    type: 'button',
+    class: 'ws-add-machine-btn',
+    'data-testid': 'add-machine-btn',
+    title: L('添加 SSH / Peer / Bridge 远程机器，支持从 ~/.ssh/config 选择导入', 'Add an SSH, Peer, or Bridge remote machine (with selectable ~/.ssh/config import)'),
+    onclick: () => APP.openAddMachineModal(),
+  }, h('span', { class: 'ws-add-machine-plus', 'aria-hidden': 'true' }, '+'), h('span', null, L('添加机器', 'Add Machine')));
+  const sideFoot = h('div', { class: 'ws-side-foot' }, sideAddMachineBtn);
   const sidebar = h('aside', { class: 'ws-sidebar', 'aria-label': L('会话列表', 'Sessions') },
     h('div', { class: 'ws-side-head' },
       h('div', { class: 'ws-side-top' },
@@ -4032,7 +4055,8 @@ export function createWorkspaceShell() {
         h('div', { class: 'row-nowrap ws-side-filter-toggles' },
           sideSuspBtn,
           h('label', { class: 'row muted ws-side-ended-lbl', style: 'font-size:12px;cursor:pointer' }, sideShowEnded, L('含已结束', 'Show ended'))))),
-    sideList);
+    sideList,
+    sideFoot);
 
   const headEl = h('header', { class: 'ws-chat-head' });
   const crumbEl = h('div', { class: 'sub-crumb ws-hidden' });

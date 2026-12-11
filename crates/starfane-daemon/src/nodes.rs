@@ -1174,6 +1174,38 @@ pub fn build_remote_providers_with_transcript_cache(
     build_remote_providers_with_caches(nodes, state_dir, transcript_index, None)
 }
 
+pub fn build_single_remote_provider(
+    cfg: &NodeConfig,
+    state_dir: &Path,
+    shared_mirror: Arc<RemoteTranscriptMirror>,
+    transcript_index: Arc<TranscriptIndexCache>,
+    sse_activity: Option<SseActivityHandle>,
+) -> Option<(HostId, Arc<dyn NodeProvider>)> {
+    if !cfg.enabled {
+        return None;
+    }
+    let host_id = HostId::new(cfg.id.trim());
+    if host_id.is_empty() || host_id.as_str() == LOCAL_HOST_ID {
+        return None;
+    }
+    let provider: Arc<dyn NodeProvider> = match cfg.kind {
+        NodeKindConfig::Ssh => Arc::new(
+            SshMuxNodeProvider::with_shared_caches(cfg, state_dir, shared_mirror, transcript_index)
+                .with_sse_activity(sse_activity),
+        ),
+        NodeKindConfig::Peer => Arc::new(PeerDaemonNodeProvider::with_state_dir(cfg, state_dir)),
+        NodeKindConfig::Bridge => {
+            Arc::new(crate::bridge_node::BridgeNodeProvider::with_shared_caches(
+                cfg,
+                state_dir,
+                shared_mirror,
+                transcript_index,
+            ))
+        }
+    };
+    Some((host_id, provider))
+}
+
 pub fn build_remote_providers_with_caches(
     nodes: &[NodeConfig],
     state_dir: &Path,
@@ -1181,38 +1213,33 @@ pub fn build_remote_providers_with_caches(
     sse_activity: Option<SseActivityHandle>,
 ) -> HashMap<HostId, Arc<dyn NodeProvider>> {
     let shared_mirror = Arc::new(RemoteTranscriptMirror::new(state_dir.to_path_buf()));
+    build_remote_providers_with_shared_mirror(
+        nodes,
+        state_dir,
+        shared_mirror,
+        transcript_index,
+        sse_activity,
+    )
+}
+
+pub fn build_remote_providers_with_shared_mirror(
+    nodes: &[NodeConfig],
+    state_dir: &Path,
+    shared_mirror: Arc<RemoteTranscriptMirror>,
+    transcript_index: Arc<TranscriptIndexCache>,
+    sse_activity: Option<SseActivityHandle>,
+) -> HashMap<HostId, Arc<dyn NodeProvider>> {
     let mut map: HashMap<HostId, Arc<dyn NodeProvider>> = HashMap::new();
     for cfg in nodes {
-        if !cfg.enabled {
-            continue;
+        if let Some((host_id, provider)) = build_single_remote_provider(
+            cfg,
+            state_dir,
+            shared_mirror.clone(),
+            transcript_index.clone(),
+            sse_activity.clone(),
+        ) {
+            map.insert(host_id, provider);
         }
-        let host_id = HostId::new(cfg.id.trim());
-        if host_id.is_empty() || host_id.as_str() == LOCAL_HOST_ID {
-            continue;
-        }
-        let provider: Arc<dyn NodeProvider> = match cfg.kind {
-            NodeKindConfig::Ssh => Arc::new(
-                SshMuxNodeProvider::with_shared_caches(
-                    cfg,
-                    state_dir,
-                    shared_mirror.clone(),
-                    transcript_index.clone(),
-                )
-                .with_sse_activity(sse_activity.clone()),
-            ),
-            NodeKindConfig::Peer => {
-                Arc::new(PeerDaemonNodeProvider::with_state_dir(cfg, state_dir))
-            }
-            NodeKindConfig::Bridge => {
-                Arc::new(crate::bridge_node::BridgeNodeProvider::with_shared_caches(
-                    cfg,
-                    state_dir,
-                    shared_mirror.clone(),
-                    transcript_index.clone(),
-                ))
-            }
-        };
-        map.insert(host_id, provider);
     }
     map
 }

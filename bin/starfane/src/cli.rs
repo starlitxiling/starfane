@@ -601,13 +601,18 @@ fn daemon(ctx: &Ctx, a: DaemonArgs) -> R<()> {
         .enable_all()
         .build()
         .map_err(|e| err(format!("tokio runtime: {e}")))?;
-    let res = rt.block_on(starfane_daemon::run(cfg)).map_err(|e| match e {
-        starfane_daemon::DaemonError::AlreadyRunning(m) => CliError {
-            code: EXIT_ERR,
-            msg: format!("daemon already running at {m}"),
-        },
-        other => err(other.to_string()),
-    });
+    let res = rt
+        .block_on(starfane_daemon::run_with_config_path(
+            cfg,
+            paths::config_path(),
+        ))
+        .map_err(|e| match e {
+            starfane_daemon::DaemonError::AlreadyRunning(m) => CliError {
+                code: EXIT_ERR,
+                msg: format!("daemon already running at {m}"),
+            },
+            other => err(other.to_string()),
+        });
     // Bound Tokio shutdown instead of `Runtime::drop`'s unbounded wait so an in-flight
     // offline SSH `spawn_blocking` probe (`ConnectTimeout=5`) never stalls daemon restarts
     // after durable state, backup, and socket cleanup have already completed.

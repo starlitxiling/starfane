@@ -2686,7 +2686,7 @@ impl Core {
         let is_local_host = session.is_local_host();
         let mut clear_pending_cut = false;
         let mut resp = if !is_local_host {
-            if let Some(provider) = self.inner.remote_nodes.get(&hid).cloned() {
+            if let Some(provider) = self.remote_node(&hid) {
                 let remote_sid = sid
                     .as_str()
                     .strip_prefix(&format!("{}:", hid.as_str()))

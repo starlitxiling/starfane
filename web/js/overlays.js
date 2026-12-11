@@ -3,6 +3,7 @@ import { AGENTS, AGENT_DISPLAY, DEFAULT_TMUX_SESSION, NON_TMUX_GROUP, PLAYBOOK_S
 import { L, getLang, localeTag } from './i18n.js';
 import { linkedDocsSig, renderLinkedDocRow } from './linked_docs.js';
 import { computeMemoryModalSig, memoryModalBody } from './memory.js';
+import { computeSkillModalSig, skillModalBody } from './skills.js';
 import {
   authPairModalBody,
   computeAuthModalSig,
@@ -55,14 +56,17 @@ import {
 import {
   ApiError,
   act,
+  addHostApi,
   api,
   artifact,
   backupHostTmuxApi,
+  batchAddSshCandidatesApi,
   batchSessionsApi,
   closeSessionApi,
   connectSSE,
   consumeCodexResetCredit,
   createSyncApi,
+  deleteHostApi,
   deleteSyncApi,
   flushSyncApi,
   getMigrationJobApi,
@@ -72,17 +76,20 @@ import {
   loadCheckpoints,
   loadHandoffs,
   loadHostBackupsStatus,
+  loadHostConfigsApi,
   loadModels,
   loadPreview,
   loadQuotaCache,
   loadSessionMetricsApi,
   loadSessionOutput,
+  loadSshCandidatesApi,
   loadSyncOverview,
   loadTmuxSessions,
   loadUsage,
   migratePreflightApi,
   pauseHostRetryApi,
   pauseSyncApi,
+  preflightHostApi,
   probeHostApi,
   refreshAllQuota,
   refreshQuota,
@@ -97,6 +104,7 @@ import {
   suspendSessionApi,
   switchSessionModelApi,
   updateDiscoveryPolicyApi,
+  updateHostApi,
 } from './api.js';
 import { expandAttachmentToInput, queueParse, removeAttachment } from './composer.js';
 import { openGitDiffModal } from './git_diff.js';
@@ -329,6 +337,89 @@ export function openRenameHostModal(hostId) {
   UI.drafts.set('host:rename', hostDisplayName(hostId));
   UI.modal = 'rename-host';
   APP.schedule();
+}
+
+function resetMachineDraftsFromConfig(cfg = null) {
+  const set = (k, v) => UI.drafts.set(`mach:${k}`, v == null ? '' : String(v));
+  set('id', cfg?.id || '');
+  set('display_name', cfg?.display_name || '');
+  set('ssh_target', cfg?.ssh_target || '');
+  set('ssh_args', Array.isArray(cfg?.ssh_args) ? cfg.ssh_args.join(' ') : '');
+  set('connect_timeout_secs', cfg?.connect_timeout_secs ?? 5);
+  set('compression', cfg ? (cfg.compression ? '1' : '0') : '1');
+  set('push_watch', cfg ? (cfg.push_watch ? '1' : '0') : '1');
+  set('tmux_bin', cfg?.tmux_bin || 'tmux');
+  set('tmux_socket', cfg?.tmux_socket || '');
+  set('zellij_enabled', cfg ? (cfg.zellij_enabled ? '1' : '0') : '1');
+  set('zellij_bin', cfg?.zellij_bin || 'zellij');
+  set('include_shell_panes', cfg?.include_shell_panes ? '1' : '0');
+  set('auto_restore_on_reboot', cfg?.auto_restore_on_reboot ? '1' : '0');
+  set('endpoints', Array.isArray(cfg?.endpoints) ? cfg.endpoints.join('\n') : '');
+  set('token', '');
+  set('clear_token', '0');
+  set('token_env', cfg?.token_env || '');
+  set('notify_ownership', cfg?.notify_ownership || '');
+  set('auto_suspend_idle_mins', cfg?.auto_suspend_idle_mins ?? '');
+  set('bridge_provider', cfg?.bridge_provider || 'custom');
+  set('exec_cmd', Array.isArray(cfg?.exec_cmd) ? cfg.exec_cmd.join('\n') : '');
+  set('enabled', cfg ? (cfg.enabled ? '1' : '0') : '1');
+  set('has_token', cfg?.has_token ? '1' : '0');
+}
+
+export function openAddMachineModal(defaultKind = 'ssh') {
+  UI.mobileSessionsOpen = false;
+  const mm = UI.machineModal;
+  mm.mode = 'add';
+  mm.editHostId = '';
+  mm.kind = ['ssh', 'peer', 'bridge'].includes(defaultKind) ? defaultKind : 'ssh';
+  mm.advancedOpen = false;
+  mm.confirmDelete = false;
+  mm.preflight = null;
+  mm.preflightBusy = false;
+  mm.err = '';
+  mm.sshSearch = '';
+  mm.sshSelected = new Set();
+  mm.batchBusy = false;
+  mm.batchMsg = '';
+  resetMachineDraftsFromConfig(null);
+  UI.modal = 'machine';
+  APP.schedule();
+  loadHostConfigsApi({ silent: true });
+  loadSshCandidatesApi({ silent: true });
+}
+
+export async function openEditMachineModal(hostId) {
+  const hid = String(hostId || '').trim();
+  if (!hid || hid === 'local') return;
+  UI.mobileSessionsOpen = false;
+  const mm = UI.machineModal;
+  mm.mode = 'edit';
+  mm.editHostId = hid;
+  mm.advancedOpen = false;
+  mm.confirmDelete = false;
+  mm.preflight = null;
+  mm.preflightBusy = false;
+  mm.err = '';
+  mm.batchBusy = false;
+  mm.batchMsg = '';
+  let cfg = (S.hostConfigs || []).find((c) => c.id === hid);
+  if (cfg) {
+    mm.kind = cfg.kind || 'ssh';
+    resetMachineDraftsFromConfig(cfg);
+  } else {
+    const hRec = S.hosts.get(hid);
+    mm.kind = hRec?.kind === 'peer' ? 'peer' : 'ssh';
+    resetMachineDraftsFromConfig({ id: hid, display_name: hRec?.display_name || hid, kind: mm.kind, enabled: true });
+  }
+  UI.modal = 'machine';
+  APP.schedule();
+  const list = await loadHostConfigsApi({ silent: true });
+  const fresh = (list || []).find((c) => c.id === hid);
+  if (fresh && UI.modal === 'machine' && UI.machineModal.mode === 'edit' && UI.machineModal.editHostId === hid) {
+    mm.kind = fresh.kind || 'ssh';
+    resetMachineDraftsFromConfig(fresh);
+    APP.schedule();
+  }
 }
 
 export function openBackupModal(hostId = 'local') {
@@ -1409,6 +1500,13 @@ export function renderModal() {
     lastModalCoreSig = sig;
     lastModalListSig = '';
     d.replaceChildren(renameHostModalBody());
+  } else if (want === 'machine') {
+    const sig = computeMachineModalSig();
+    if (wasOpen && lastModalKey === 'machine' && lastModalCoreSig === sig) return;
+    lastModalKey = 'machine';
+    lastModalCoreSig = sig;
+    lastModalListSig = '';
+    d.replaceChildren(machineModalBody());
   } else if (want === 'backup') {
     const hid = UI.backupHostId || 'local';
     const sig = computeBackupModalSig(hid);
@@ -1470,13 +1568,26 @@ export function renderModal() {
     lastModalCoreSig = sig;
     lastModalListSig = '';
     d.replaceChildren(migrateModalBody());
-  } else if (want === 'memory-edit' || want === 'memory-import' || want === 'memory-guide') {
+  } else if (
+    want === 'memory-edit'
+    || want === 'memory-import'
+    || want === 'memory-guide'
+    || want === 'memory-pull-remote'
+    || want === 'memory-export-block'
+  ) {
     const sig = computeMemoryModalSig(want);
     if (wasOpen && lastModalKey === want && lastModalCoreSig === sig) return;
     lastModalKey = want;
     lastModalCoreSig = sig;
     lastModalListSig = '';
     d.replaceChildren(memoryModalBody(want));
+  } else if (want === 'skill-sync') {
+    const sig = computeSkillModalSig();
+    if (wasOpen && lastModalKey === 'skill-sync' && lastModalCoreSig === sig) return;
+    lastModalKey = 'skill-sync';
+    lastModalCoreSig = sig;
+    lastModalListSig = '';
+    d.replaceChildren(skillModalBody());
   } else if (want === 'cleanup') {
     const sig = computeCleanupModalSig();
     if (wasOpen && lastModalKey === 'cleanup' && lastModalCoreSig === sig) return;
@@ -5501,4 +5612,577 @@ function modelSwitchModalBody() {
     h('div', { class: 'modal-foot' },
       btn(L('取消', 'Cancel'), { cls: 'ghost', onclick: closeModal }),
       applyBtnEl));
+}
+
+const BRIDGE_PRESETS = [
+  { id: 'todesk', label: 'ToDesk', exec: ['ssh', '-o', 'ProxyCommand=nc 127.0.0.1 2222', 'user@localhost', 'sh', '-s'] },
+  { id: 'sunlogin', label: '向日葵', exec: ['ssh', '-o', 'ProxyCommand=nc 127.0.0.1 2223', 'user@localhost', 'sh', '-s'] },
+  { id: 'uuremote', label: 'UU远程', exec: ['ssh', '-o', 'ProxyCommand=nc 127.0.0.1 2224', 'user@localhost', 'sh', '-s'] },
+  { id: 'cloudflared', label: 'Cloudflared', exec: ['ssh', '-o', 'ProxyCommand=cloudflared access ssh --hostname %h', 'user@ssh.example.com', 'sh', '-s'] },
+  { id: 'frp', label: 'FRP', exec: ['ssh', '-p', '6000', 'user@frp.example.com', 'sh', '-s'] },
+  { id: 'custom', label: '自定义', exec: ['ssh', 'user@host', 'sh', '-s'] },
+];
+
+function computeMachineModalSig() {
+  const mm = UI.machineModal;
+  const pf = mm.preflight;
+  const pfSig = pf
+    ? `${pf.reachable ? 1 : 0}:${pf.rtt_ms ?? ''}:${pf.hostname || ''}:${pf.tmux_version || ''}:${pf.zellij_version || ''}:${(pf.detected_agents || []).join(',')}:${pf.skills_count ?? ''}:${pf.auth_ok ?? ''}:${pf.error || ''}:${(pf.warnings || []).length}`
+    : '';
+  const candSig = (S.sshCandidates || []).map((c) => `${c.alias}:${c.already_added ? 1 : 0}`).join(',');
+  const selSig = [...(mm.sshSelected || [])].sort().join(',');
+  const cfgSig = mm.mode === 'edit'
+    ? (S.hostConfigs || []).find((c) => c.id === mm.editHostId)?.display_name ?? ''
+    : '';
+  return [
+    'machine',
+    getLang(),
+    mm.mode,
+    mm.editHostId,
+    mm.kind,
+    mm.advancedOpen ? 1 : 0,
+    mm.confirmDelete ? 1 : 0,
+    mm.preflightBusy ? 1 : 0,
+    mm.batchBusy ? 1 : 0,
+    mm.err,
+    mm.batchMsg,
+    pfSig,
+    S.hostConfigsState,
+    S.sshCandidatesState,
+    S.sshCandidatesErr,
+    candSig,
+    selSig,
+    cfgSig,
+    draft('mach:bridge_provider', ''),
+    draft('mach:enabled', '1'),
+    draft('mach:clear_token', '0'),
+    draft('mach:has_token', '0'),
+    UI.busy.has('machine:save') ? 1 : 0,
+    UI.busy.has(`machine:del:${mm.editHostId}`) ? 1 : 0,
+    mm._fillRev || 0,
+  ].join('|');
+}
+
+function parseLinesOrSpaceArgs(raw) {
+  const t = String(raw || '').trim();
+  if (!t) return [];
+  if (t.includes('\n')) {
+    return t.split('\n').map((s) => s.trim()).filter(Boolean);
+  }
+  return t.split(/\s+/).filter(Boolean);
+}
+
+function collectMachinePayload(isEdit) {
+  const mm = UI.machineModal;
+  const kind = mm.kind || 'ssh';
+  const idVal = isEdit ? mm.editHostId : draft('mach:id', '').trim();
+  const displayName = draft('mach:display_name', '').trim();
+  const payload = {
+    kind,
+    display_name: displayName || null,
+    enabled: draft('mach:enabled', '1') !== '0',
+    ssh_target: draft('mach:ssh_target', '').trim(),
+    ssh_args: parseLinesOrSpaceArgs(draft('mach:ssh_args', '')),
+    connect_timeout_secs: Math.max(1, Number.parseInt(draft('mach:connect_timeout_secs', '5'), 10) || 5),
+    compression: draft('mach:compression', '1') !== '0',
+    push_watch: draft('mach:push_watch', '1') !== '0',
+    tmux_bin: draft('mach:tmux_bin', 'tmux').trim() || 'tmux',
+    tmux_socket: draft('mach:tmux_socket', '').trim(),
+    zellij_enabled: draft('mach:zellij_enabled', '1') !== '0',
+    zellij_bin: draft('mach:zellij_bin', 'zellij').trim() || 'zellij',
+    include_shell_panes: draft('mach:include_shell_panes', '0') === '1',
+    auto_restore_on_reboot: draft('mach:auto_restore_on_reboot', '0') === '1',
+    endpoints: String(draft('mach:endpoints', '') || '').split('\n').map((s) => s.trim()).filter(Boolean),
+    token_env: draft('mach:token_env', '').trim(),
+    bridge_provider: draft('mach:bridge_provider', 'custom').trim() || 'custom',
+    exec_cmd: parseLinesOrSpaceArgs(draft('mach:exec_cmd', '')),
+  };
+  if (!isEdit) payload.id = idVal;
+  const tokVal = draft('mach:token', '').trim();
+  if (draft('mach:clear_token', '0') === '1') {
+    payload.clear_token = true;
+  } else if (tokVal) {
+    payload.token = tokVal;
+  }
+  const own = draft('mach:notify_ownership', '').trim();
+  payload.notify_ownership = own === 'hub' || own === 'node_local' ? own : null;
+  const suspRaw = draft('mach:auto_suspend_idle_mins', '').trim();
+  if (suspRaw === '') {
+    payload.auto_suspend_idle_mins = null;
+  } else {
+    const n = Number.parseInt(suspRaw, 10);
+    payload.auto_suspend_idle_mins = Number.isFinite(n) && n >= 0 ? n : null;
+  }
+  return payload;
+}
+
+function renderPreflightReportCard(pf) {
+  if (!pf) return null;
+  const badges = [];
+  if (pf.hostname) badges.push(span('tag mono', `${L('主机', 'Host')}: ${pf.hostname}`));
+  if (pf.os) badges.push(span('tag mono', pf.os));
+  if (pf.tmux_version) badges.push(span('tag ok mono', pf.tmux_version));
+  if (pf.zellij_version) badges.push(span('tag ok mono', pf.zellij_version));
+  if (pf.peer_version) badges.push(span('tag ok mono', `starfaned ${pf.peer_version}`));
+  if (pf.auth_ok === true) badges.push(span('tag ok', L('鉴权通过', 'Auth OK')));
+  if (pf.auth_ok === false) badges.push(span('tag err', L('鉴权失败', 'Auth Failed')));
+  if (Array.isArray(pf.detected_agents) && pf.detected_agents.length) {
+    badges.push(span('tag info mono', `Agents: ${pf.detected_agents.join(', ')}`));
+  }
+  if (typeof pf.skills_count === 'number') {
+    badges.push(span('tag', L(`Skills: ${pf.skills_count} 个`, `Skills: ${pf.skills_count}`)));
+  }
+  return h('div', { class: `machine-pf-card ${pf.reachable ? 'is-ok' : 'is-err'}` },
+    h('div', { class: 'machine-pf-head' },
+      h('span', { class: 'machine-pf-status' },
+        pf.reachable
+          ? L('连接与环境探测通过', 'Connection & Environment OK')
+          : L('连接探测失败', 'Connection Failed')),
+      typeof pf.rtt_ms === 'number' ? span('tag mono tabular', `${pf.rtt_ms} ms`) : null,
+      pf.active_endpoint ? span('tag mono', pf.active_endpoint) : null),
+    pf.error ? h('div', { class: 'machine-pf-err mono' }, pf.error) : null,
+    badges.length ? h('div', { class: 'machine-pf-tags' }, ...badges) : null,
+    Array.isArray(pf.warnings) && pf.warnings.length
+      ? h('div', { class: 'machine-pf-warns' }, ...pf.warnings.map((w) => h('div', { class: 'machine-pf-warn-item' }, `⚠ ${w}`)))
+      : null);
+}
+
+function machineModalBody() {
+  const mm = UI.machineModal;
+  const isEdit = mm.mode === 'edit';
+  const kind = mm.kind || 'ssh';
+  const saveBusy = UI.busy.has('machine:save');
+  const delBusy = isEdit && UI.busy.has(`machine:del:${mm.editHostId}`);
+  const anyBusy = saveBusy || delBusy || mm.batchBusy;
+
+  const setDraft = (k, val) => UI.drafts.set(`mach:${k}`, val);
+
+  const modeTabs = [
+    { id: 'ssh', label: L('SSH 直连', 'SSH Direct'), sub: L('零安装 · 推荐', 'Zero-install') },
+    { id: 'peer', label: L('Peer 节点', 'Peer Daemon'), sub: L('完整双端 SSE', 'Full SSE') },
+    { id: 'bridge', label: L('Bridge 通道', 'Bridge Exec'), sub: L('ToDesk / FRP / CF', 'Tunnel Exec') },
+  ];
+
+  // Selectable ~/.ssh/config candidate panel (Add + SSH mode)
+  let sshCandidatesSection = null;
+  if (!isEdit && kind === 'ssh') {
+    const allCands = Array.isArray(S.sshCandidates) ? S.sshCandidates : [];
+    const availCands = allCands.filter((c) => !c.already_added);
+    const selectedCands = availCands.filter((c) => mm.sshSelected.has(c.alias));
+    const listWrap = h('div', { class: 'ssh-cand-list' });
+    const applyFilter = (qText) => {
+      const q = String(qText || '').trim().toLowerCase();
+      for (const row of listWrap.querySelectorAll('[data-ssh-cand-row]')) {
+        const hay = row.dataset.hay || '';
+        row.classList.toggle('ws-hidden', Boolean(q) && !hay.includes(q));
+      }
+    };
+
+    if (S.sshCandidatesState === 'loading' && !allCands.length) {
+      listWrap.append(h('div', { class: 'dim', style: 'font-size:12px;padding:10px' }, L('正在扫描本机 ~/.ssh/config ...', 'Scanning ~/.ssh/config...')));
+    } else if (S.sshCandidatesState === 'err') {
+      listWrap.append(h('div', { class: 'callout err', style: 'font-size:12px' }, S.sshCandidatesErr || L('读取 ~/.ssh/config 失败', 'Failed to read ~/.ssh/config')));
+    } else if (!allCands.length) {
+      listWrap.append(h('div', { class: 'dim', style: 'font-size:12px;padding:10px' }, L('未在 ~/.ssh/config 中发现可导入的 Host 别名，可直接填写下方表单。', 'No importable aliases found in ~/.ssh/config; fill the form below.')));
+    } else {
+      const curQ = String(mm.sshSearch || '').trim().toLowerCase();
+      for (const c of allCands) {
+        const meta = [
+          c.user && c.hostname ? `${c.user}@${c.hostname}` : (c.hostname || c.user || ''),
+          c.port && c.port !== 22 ? `:${c.port}` : '',
+        ].join('');
+        const hay = `${c.alias} ${c.hostname || ''} ${c.user || ''} ${c.proxy_jump || ''}`.toLowerCase();
+        const checked = !c.already_added && mm.sshSelected.has(c.alias);
+        const row = h('div', {
+          class: `ssh-cand-row${c.already_added ? ' is-added' : ''}${checked ? ' is-picked' : ''}${curQ && !hay.includes(curQ) ? ' ws-hidden' : ''}`,
+          'data-ssh-cand-row': c.alias,
+          'data-hay': hay,
+        },
+          h('input', {
+            type: 'checkbox',
+            checked: c.already_added || checked,
+            disabled: c.already_added || anyBusy,
+            'aria-label': L(`选择 ${c.alias}`, `Select ${c.alias}`),
+            onchange: (e) => {
+              if (c.already_added) return;
+              if (e.target.checked) mm.sshSelected.add(c.alias);
+              else mm.sshSelected.delete(c.alias);
+              APP.schedule();
+            },
+          }),
+          h('div', { class: 'ssh-cand-info' },
+            h('div', { class: 'ssh-cand-alias mono' }, c.alias),
+            meta || c.proxy_jump ? h('div', { class: 'ssh-cand-meta mono' },
+              meta,
+              c.proxy_jump ? ` · via ${c.proxy_jump}` : '') : null),
+          c.already_added
+            ? span('tag ok', L('已添加', 'Added'))
+            : btn(L('填入表单', 'Fill Form'), {
+              cls: 'xs ghost',
+              disabled: anyBusy,
+              onclick: () => {
+                setDraft('id', c.suggested_id);
+                setDraft('display_name', c.suggested_display_name || c.alias);
+                setDraft('ssh_target', c.alias);
+                mm.preflight = null;
+                mm.err = '';
+                mm._fillRev = (mm._fillRev || 0) + 1;
+                APP.schedule();
+              },
+            }));
+        listWrap.append(row);
+      }
+    }
+
+    const searchInp = h('input', {
+      type: 'search',
+      class: 'inp sm ssh-cand-search',
+      placeholder: L('筛选 Host 别名 / IP / 跳板机...', 'Filter alias / IP / ProxyJump...'),
+      value: mm.sshSearch || '',
+      oninput: (e) => {
+        mm.sshSearch = e.target.value;
+        applyFilter(mm.sshSearch);
+      },
+    });
+
+    sshCandidatesSection = h('div', { class: 'ssh-cand-panel' },
+      h('div', { class: 'ssh-cand-head' },
+        h('div', { class: 'stack-xs', style: 'gap:2px' },
+          h('div', { class: 'ssh-cand-title' },
+            L('从 ~/.ssh/config 选择导入', 'Import from ~/.ssh/config'),
+            allCands.length ? span('tag tabular', `${availCands.length}/${allCands.length}`) : null),
+          h('div', { class: 'dim', style: 'font-size:11.5px' },
+            L('只读解析别名（不碰私钥/密码）。勾选要加入的机器批量导入，或点「填入表单」自定义并测试。',
+              'Read-only alias scan (never touches keys). Check hosts to import, or click Fill Form to test first.'))),
+        h('div', { class: 'row-nowrap', style: 'gap:6px;flex-shrink:0' },
+          searchInp,
+          btn(L('刷新', 'Refresh'), {
+            cls: 'xs ghost',
+            disabled: S.sshCandidatesState === 'loading',
+            onclick: () => loadSshCandidatesApi({ silent: false }),
+          }))),
+      listWrap,
+      selectedCands.length ? h('div', { class: 'ssh-cand-batch-bar' },
+        h('span', { class: 'ssh-cand-batch-cnt' },
+          L(`已勾选 ${selectedCands.length} 台机器`, `${selectedCands.length} host(s) selected`)),
+        h('div', { class: 'row-nowrap', style: 'gap:6px' },
+          btn(L('清空勾选', 'Clear'), {
+            cls: 'xs ghost',
+            disabled: mm.batchBusy,
+            onclick: () => { mm.sshSelected.clear(); APP.schedule(); },
+          }),
+          btn(L(`导入所选 (${selectedCands.length})`, `Import Selected (${selectedCands.length})`), {
+            cls: 'xs primary',
+            disabled: anyBusy,
+            onclick: () => batchAddSshCandidatesApi(selectedCands),
+          }))) : null);
+  }
+
+  // Primary inputs by mode
+  const idInp = h('input', {
+    type: 'text',
+    class: 'inp mono',
+    name: 'machine-id',
+    value: draft('mach:id', ''),
+    disabled: isEdit || anyBusy,
+    placeholder: L('例如 gpu-box（仅字母数字 . _ -）', 'e.g. gpu-box (ASCII a-z0-9._-)'),
+    oninput: (e) => setDraft('id', e.target.value),
+  });
+  const nameInp = h('input', {
+    type: 'text',
+    class: 'inp',
+    name: 'machine-display-name',
+    value: draft('mach:display_name', ''),
+    disabled: anyBusy,
+    placeholder: L('可选，例如 实验室 A100', 'Optional friendly name'),
+    oninput: (e) => setDraft('display_name', e.target.value),
+  });
+
+  let modeSpecificFields = null;
+  if (kind === 'ssh') {
+    modeSpecificFields = h('div', { class: 'stack-xs' },
+      h('label', { class: 'lbl', style: 'margin:0' }, L('SSH 目标 (ssh_target)', 'SSH Target (ssh_target)')),
+      h('input', {
+        type: 'text',
+        class: 'inp mono',
+        name: 'machine-ssh-target',
+        value: draft('mach:ssh_target', ''),
+        disabled: anyBusy,
+        placeholder: L('~/.ssh/config 别名 或 user@host', '~/.ssh/config alias or user@host'),
+        oninput: (e) => setDraft('ssh_target', e.target.value),
+      }),
+      h('div', { class: 'dim', style: 'font-size:11.5px' },
+        L('零安装直连：仅需远端有 tmux 或 zellij，且本机可免密 SSH 登录。',
+          'Zero-install direct SSH: requires tmux or zellij on remote and passwordless SSH.')));
+  } else if (kind === 'peer') {
+    const hasTok = draft('mach:has_token', '0') === '1';
+    const clearTok = draft('mach:clear_token', '0') === '1';
+    modeSpecificFields = h('div', { class: 'stack-sm' },
+      h('div', { class: 'stack-xs' },
+        h('label', { class: 'lbl', style: 'margin:0' }, L('Peer 地址列表 (endpoints，每行一个)', 'Peer Endpoints (one URL per line)')),
+        h('textarea', {
+          class: 'inp mono',
+          rows: 2,
+          name: 'machine-endpoints',
+          value: draft('mach:endpoints', ''),
+          disabled: anyBusy,
+          placeholder: 'http://100.64.0.12:7878\nhttps://node.example.com',
+          oninput: (e) => setDraft('endpoints', e.target.value),
+        })),
+      h('div', { class: 'opt-grid' },
+        h('div', { class: 'stack-xs' },
+          h('label', { class: 'lbl', style: 'margin:0' }, L('鉴权 Token（可选，推荐用环境变量）', 'Auth Token (optional)')),
+          h('input', {
+            type: 'password',
+            class: 'inp mono',
+            name: 'machine-token',
+            value: draft('mach:token', ''),
+            disabled: anyBusy || clearTok,
+            placeholder: hasTok
+              ? L('已保存 Token（留空保持不变）', 'Token saved (leave blank to keep)')
+              : L('输入 Peer web.token', 'Peer web.token'),
+            oninput: (e) => setDraft('token', e.target.value),
+          }),
+          hasTok ? h('label', { class: 'row', style: 'font-size:11.5px;gap:6px;cursor:pointer' },
+            h('input', {
+              type: 'checkbox',
+              checked: clearTok,
+              onchange: (e) => {
+                setDraft('clear_token', e.target.checked ? '1' : '0');
+                APP.schedule();
+              },
+            }),
+            span('muted', L('清除已保存的内联 Token', 'Clear stored inline token'))) : null),
+        h('div', { class: 'stack-xs' },
+          h('label', { class: 'lbl', style: 'margin:0' }, L('Token 环境变量 (token_env)', 'Token Env Var (token_env)')),
+          h('input', {
+            type: 'text',
+            class: 'inp mono',
+            name: 'machine-token-env',
+            value: draft('mach:token_env', ''),
+            disabled: anyBusy,
+            placeholder: 'STARFANE_PEER_TOKEN',
+            oninput: (e) => setDraft('token_env', e.target.value),
+          }))),
+      h('div', { class: 'stack-xs' },
+        h('label', { class: 'lbl', style: 'margin:0' }, L('SSH 隧道回退目标（可选 ssh_target）', 'Optional SSH Tunnel Target (ssh_target)')),
+        h('input', {
+          type: 'text',
+          class: 'inp mono',
+          value: draft('mach:ssh_target', ''),
+          disabled: anyBusy,
+          placeholder: L('可选：用于直连失败时自动建 SSH 隧道或跨机文件/迁移', 'Optional: SSH loopback tunnel & migration target'),
+          oninput: (e) => setDraft('ssh_target', e.target.value),
+        })));
+  } else {
+    const curProv = draft('mach:bridge_provider', 'custom') || 'custom';
+    modeSpecificFields = h('div', { class: 'stack-sm' },
+      h('div', { class: 'stack-xs' },
+        h('label', { class: 'lbl', style: 'margin:0' }, L('桥接预设 (bridge_provider)', 'Bridge Provider Preset')),
+        h('div', { class: 'chips' }, ...BRIDGE_PRESETS.map((p) => h('button', {
+          type: 'button',
+          class: `chip${curProv === p.id ? ' on' : ''}`,
+          disabled: anyBusy,
+          onclick: () => {
+            setDraft('bridge_provider', p.id);
+            if (!draft('mach:exec_cmd', '').trim() || BRIDGE_PRESETS.some((bp) => bp.exec.join('\n') === draft('mach:exec_cmd', '').trim())) {
+              setDraft('exec_cmd', p.exec.join('\n'));
+            }
+            mm._fillRev = (mm._fillRev || 0) + 1;
+            APP.schedule();
+          },
+        }, p.label)))),
+      h('div', { class: 'stack-xs' },
+        h('label', { class: 'lbl', style: 'margin:0' }, L('远端命令执行模板 (exec_cmd，每行一个参数)', 'Exec Command Template (exec_cmd, 1 arg per line)')),
+        h('textarea', {
+          class: 'inp mono',
+          rows: 4,
+          name: 'machine-exec-cmd',
+          value: draft('mach:exec_cmd', ''),
+          disabled: anyBusy,
+          placeholder: 'ssh\n-o\nProxyCommand=cloudflared access ssh --hostname %h\nuser@host\nsh\n-s',
+          oninput: (e) => setDraft('exec_cmd', e.target.value),
+        })));
+  }
+
+  // Collapsible Advanced Options
+  const advPanel = mm.advancedOpen ? h('div', { class: 'machine-adv-panel stack-sm' },
+    h('div', { class: 'opt-grid' },
+      h('div', { class: 'stack-xs' },
+        h('label', { class: 'lbl', style: 'margin:0' }, L('连接超时 (秒)', 'Connect Timeout (secs)')),
+        h('input', {
+          type: 'number',
+          min: 1,
+          max: 60,
+          class: 'inp mono',
+          value: draft('mach:connect_timeout_secs', '5'),
+          oninput: (e) => setDraft('connect_timeout_secs', e.target.value),
+        })),
+      h('div', { class: 'stack-xs' },
+        h('label', { class: 'lbl', style: 'margin:0' }, L('空闲自动休眠 (分钟，留空继承全局)', 'Auto-Suspend Idle Mins (blank = inherit)')),
+        h('input', {
+          type: 'number',
+          min: 0,
+          max: 1440,
+          class: 'inp mono',
+          value: draft('mach:auto_suspend_idle_mins', ''),
+          placeholder: L('留空继承 / 0 禁用', 'blank inherit / 0 off'),
+          oninput: (e) => setDraft('auto_suspend_idle_mins', e.target.value),
+        }))),
+    kind !== 'peer' ? h('div', { class: 'opt-grid' },
+      h('div', { class: 'stack-xs' },
+        h('label', { class: 'lbl', style: 'margin:0' }, L('远端 tmux 路径', 'Remote tmux binary')),
+        h('input', {
+          type: 'text',
+          class: 'inp mono',
+          value: draft('mach:tmux_bin', 'tmux'),
+          oninput: (e) => setDraft('tmux_bin', e.target.value),
+        })),
+      h('div', { class: 'stack-xs' },
+        h('label', { class: 'lbl', style: 'margin:0' }, L('SSH 额外参数 (空格分隔)', 'Extra SSH args (space-separated)')),
+        h('input', {
+          type: 'text',
+          class: 'inp mono',
+          value: draft('mach:ssh_args', ''),
+          placeholder: '-p 2222 -J bastion',
+          oninput: (e) => setDraft('ssh_args', e.target.value),
+        }))) : null,
+    h('div', { class: 'opt-grid' },
+      h('div', { class: 'stack-xs' },
+        h('label', { class: 'lbl', style: 'margin:0' }, L('通知归属策略', 'Notification Ownership')),
+        h('select', {
+          class: 'inp',
+          onchange: (e) => setDraft('notify_ownership', e.target.value),
+        },
+          h('option', { value: '', selected: !draft('mach:notify_ownership', '') }, L('自动（SSH/Bridge 由 Hub 接管，Peer 各自负责）', 'Auto (Hub for SSH/Bridge, NodeLocal for Peer)')),
+          h('option', { value: 'hub', selected: draft('mach:notify_ownership', '') === 'hub' }, L('Hub 统一接管通知 (hub)', 'Hub Owned (hub)')),
+          h('option', { value: 'node_local', selected: draft('mach:notify_ownership', '') === 'node_local' }, L('节点各自通知 (node_local)', 'Node Local (node_local)')))),
+      h('div', { class: 'machine-adv-checks' },
+        h('label', { class: 'row', style: 'font-size:12px;gap:6px;cursor:pointer' },
+          h('input', { type: 'checkbox', checked: draft('mach:push_watch', '1') !== '0', onchange: (e) => setDraft('push_watch', e.target.checked ? '1' : '0') }),
+          h('span', null, L('启用实时推送监听 (push_watch)', 'Real-time push watch'))),
+        kind !== 'peer' ? h('label', { class: 'row', style: 'font-size:12px;gap:6px;cursor:pointer' },
+          h('input', { type: 'checkbox', checked: draft('mach:zellij_enabled', '1') !== '0', onchange: (e) => setDraft('zellij_enabled', e.target.checked ? '1' : '0') }),
+          h('span', null, L('同时探测远端 Zellij', 'Detect remote Zellij'))) : null,
+        kind !== 'peer' ? h('label', { class: 'row', style: 'font-size:12px;gap:6px;cursor:pointer' },
+          h('input', { type: 'checkbox', checked: draft('mach:auto_restore_on_reboot', '0') === '1', onchange: (e) => setDraft('auto_restore_on_reboot', e.target.checked ? '1' : '0') }),
+          h('span', null, L('远端重启后自动恢复最新快照', 'Auto-restore latest snapshot on reboot'))) : null,
+        kind !== 'peer' ? h('label', { class: 'row', style: 'font-size:12px;gap:6px;cursor:pointer' },
+          h('input', { type: 'checkbox', checked: draft('mach:include_shell_panes', '0') === '1', onchange: (e) => setDraft('include_shell_panes', e.target.checked ? '1' : '0') }),
+          h('span', null, L('包含普通 Shell 窗格', 'Include plain shell panes'))) : null))) : null;
+
+  const handlePreflight = () => {
+    const payload = collectMachinePayload(isEdit);
+    if (isEdit) payload.id = mm.editHostId;
+    preflightHostApi(payload);
+  };
+
+  const handleSubmit = () => {
+    const payload = collectMachinePayload(isEdit);
+    if (!isEdit && !payload.id) {
+      mm.err = L('请填写机器 ID（如 gpu-box）。', 'Please enter a machine ID (e.g. gpu-box).');
+      APP.schedule();
+      return;
+    }
+    if (isEdit) updateHostApi(mm.editHostId, payload);
+    else addHostApi(payload);
+  };
+
+  return h('div', { class: 'modal-shell machine-modal' },
+    h('div', { class: 'sheet-handle', 'aria-hidden': 'true' }),
+    h('div', { class: 'modal-head' },
+      h('div', { class: 'row', style: 'gap:8px;min-width:0' },
+        h('h3', { class: 'trunc' }, isEdit
+          ? L(`配置远程机器 · ${hostDisplayName(mm.editHostId)}`, `Configure Machine · ${hostDisplayName(mm.editHostId)}`)
+          : L('添加远程机器', 'Add Remote Machine')),
+        isEdit ? span('tag mono', mm.editHostId) : null),
+      btn(L('关闭', 'Close'), { cls: 'ghost sm', onclick: closeModal })),
+    h('div', { class: 'modal-body stack' },
+      // Mode tabs
+      h('div', { class: 'machine-mode-tabs', role: 'tablist' }, ...modeTabs.map((t) => h('button', {
+        type: 'button',
+        role: 'tab',
+        'aria-selected': String(kind === t.id),
+        class: `machine-mode-tab${kind === t.id ? ' on' : ''}`,
+        disabled: anyBusy,
+        onclick: () => {
+          mm.kind = t.id;
+          mm.preflight = null;
+          mm.err = '';
+          APP.schedule();
+        },
+      }, h('span', { class: 'machine-mode-lbl' }, t.label), h('span', { class: 'machine-mode-sub' }, t.sub)))),
+
+      sshCandidatesSection,
+
+      // Core identity fields
+      h('div', { class: 'opt-grid' },
+        h('div', { class: 'stack-xs' },
+          h('label', { class: 'lbl', style: 'margin:0' }, L('机器 ID (不可修改)', 'Machine ID (immutable)')),
+          idInp),
+        h('div', { class: 'stack-xs' },
+          h('label', { class: 'lbl', style: 'margin:0' }, L('显示名称', 'Display Name')),
+          nameInp)),
+
+      modeSpecificFields,
+
+      isEdit ? h('label', { class: 'machine-enable-row' },
+        h('input', {
+          type: 'checkbox',
+          checked: draft('mach:enabled', '1') !== '0',
+          disabled: anyBusy,
+          onchange: (e) => {
+            setDraft('enabled', e.target.checked ? '1' : '0');
+            APP.schedule();
+          },
+        }),
+        h('span', null, L('启用该远程机器（取消勾选将暂停同步并从侧栏隐藏）', 'Enable this remote machine (uncheck to pause sync & hide from sidebar)'))) : null,
+
+      // Preflight & Advanced toggle strip
+      h('div', { class: 'machine-tools-row' },
+        btn(mm.preflightBusy ? L('正在探测环境...', 'Probing...') : L('测试连接与环境探测', 'Test Connection & Probe'), {
+          cls: 'sm',
+          disabled: anyBusy || mm.preflightBusy,
+          onclick: handlePreflight,
+        }),
+        h('button', {
+          type: 'button',
+          class: 'btn sm ghost',
+          onclick: () => { mm.advancedOpen = !mm.advancedOpen; APP.schedule(); },
+        }, mm.advancedOpen ? L('高级选项 ▾', 'Advanced ▾') : L('高级选项 ▸', 'Advanced ▸'))),
+
+      renderPreflightReportCard(mm.preflight),
+      advPanel,
+      mm.batchMsg ? h('div', { class: 'callout warn', style: 'font-size:12px' }, mm.batchMsg) : null,
+      mm.err ? h('div', { class: 'callout err', style: 'font-size:12px' }, mm.err) : null),
+
+    h('div', { class: 'modal-foot machine-modal-foot' },
+      isEdit ? h('div', { class: 'row-nowrap', style: 'gap:6px;margin-right:auto' },
+        mm.confirmDelete
+          ? [
+            btn(L('确认移除', 'Confirm Remove'), {
+              cls: 'danger sm',
+              disabled: anyBusy,
+              busyKey: `machine:del:${mm.editHostId}`,
+              onclick: () => deleteHostApi(mm.editHostId),
+            }),
+            btn(L('取消移除', 'Keep'), {
+              cls: 'ghost sm',
+              disabled: anyBusy,
+              onclick: () => { mm.confirmDelete = false; APP.schedule(); },
+            }),
+          ]
+          : btn(L('移除机器', 'Remove'), {
+            cls: 'ghost sm machine-del-trigger',
+            disabled: anyBusy,
+            title: L('仅从本机 starfane.toml 移除配置，不影响远端运行中的会话', 'Removes from local starfane.toml only; remote sessions keep running'),
+            onclick: () => { mm.confirmDelete = true; APP.schedule(); },
+          })) : null,
+      btn(L('取消', 'Cancel'), { cls: 'ghost', disabled: anyBusy, onclick: closeModal }),
+      btn(isEdit ? L('保存并热生效', 'Save & Hot-Reload') : L('添加并连接', 'Add & Connect'), {
+        cls: 'primary',
+        disabled: anyBusy,
+        busyKey: 'machine:save',
+        onclick: handleSubmit,
+      })));
 }

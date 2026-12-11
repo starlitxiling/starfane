@@ -1139,7 +1139,7 @@ async fn run_remote_checkpoint_py(
     );
     let host_owned = host_id.to_string();
     let hid = HostId::new(host_id);
-    let conduit_out = if let Some(provider) = core.inner.remote_nodes.get(&hid).cloned() {
+    let conduit_out = if let Some(provider) = core.remote_node(&hid) {
         provider
             .run_shell_cmd(&script, REMOTE_CKPT_TIMEOUT, background)
             .await?
@@ -2378,10 +2378,7 @@ impl Core {
             .await
         } else {
             let provider = self
-                .inner
-                .remote_nodes
-                .get(&HostId::new(host_id))
-                .cloned()
+                .remote_node(&HostId::new(host_id))
                 .ok_or_else(|| ApiError::not_found(format!("unknown remote host {host_id}")))?;
             provider.codex_list_turns(thread_id).await
         }
@@ -2413,10 +2410,7 @@ impl Core {
             Ok(())
         } else {
             let provider = self
-                .inner
-                .remote_nodes
-                .get(&HostId::new(host_id))
-                .cloned()
+                .remote_node(&HostId::new(host_id))
                 .ok_or_else(|| ApiError::not_found(format!("unknown remote host {host_id}")))?;
             provider
                 .codex_revert_thread(thread_id, before_turn_id)

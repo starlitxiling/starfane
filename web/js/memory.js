@@ -3,11 +3,15 @@ import {
   applyMemoryImportApi,
   createMemoryApi,
   deleteMemoryApi,
+  exportMemoryManagedBlockApi,
   loadMemories,
+  loadSkillsInventoryApi,
+  pullRemoteMemoriesApi,
   scanMemoryImportApi,
   syncLocalMemoriesApi,
   updateMemoryApi,
 } from './api.js';
+import { viewSkillsHub } from './skills.js';
 import {
   ago,
   agentTag,
@@ -135,6 +139,37 @@ async function openImportScannerModal() {
   APP.rerender();
 }
 
+function openPullRemoteMemoryModal() {
+  const remoteHosts = sortedHosts().filter((x) => x.id !== 'local');
+  const defaultHost = remoteHosts.find((x) => x.status === 'online')?.id || remoteHosts[0]?.id || '';
+  UI.memPullModal = {
+    hostId: defaultHost,
+    overwriteUpdated: false,
+    report: null,
+    busy: false,
+    err: '',
+  };
+  UI.modal = 'memory-pull-remote';
+  APP.rerender();
+  if (defaultHost) {
+    pullRemoteMemoriesApi({ host_id: defaultHost, dry_run: true });
+  }
+}
+
+function openExportBlockModal() {
+  UI.memExportModal = {
+    hostId: 'local',
+    targetFile: 'agents',
+    scope: 'shared',
+    report: null,
+    busy: false,
+    err: '',
+  };
+  UI.modal = 'memory-export-block';
+  APP.rerender();
+  exportMemoryManagedBlockApi({ host_id: 'local', target_file: 'agents', scope: 'shared', dry_run: true });
+}
+
 function resetFilters() {
   UI.memQuery = '';
   UI.memScope = '';
@@ -208,6 +243,18 @@ function renderMemoryCard(hit) {
           ),
         })
         : null,
+      btn(hostMeta.key === 'shared' ? L('设为本机', 'Host-Only') : L('跨机共享', 'Share'), {
+        cls: 'xs ghost',
+        busyKey: `mem-upd:${m.id}`,
+        title: hostMeta.key === 'shared'
+          ? L('改为本机专属记忆（不再作为默认跨机共享）', 'Restrict visibility to local host only')
+          : L('提升为跨机共享记忆（所有机器的 Agent 共享且可导出到规则块）', 'Promote to cross-host shared memory'),
+        onclick: () => updateMemoryApi(
+          m.id,
+          { source_host: hostMeta.key === 'shared' ? 'local' : '' },
+          hostMeta.key === 'shared' ? L('已设为本机专属', 'Set to local-only') : L('已设为跨机共享', 'Promoted to shared'),
+        ),
+      }),
       btn(m.pinned ? L('取消置顶', 'Unpin') : L('置顶', 'Pin'), {
         cls: 'xs ghost',
         busyKey: `mem-upd:${m.id}`,
@@ -416,40 +463,96 @@ export function viewMemory() {
     `Read-only sync of local (${localName}) Claude, Codex, and AGY memories only (never scrapes remote SSH host files or modifies disk)`,
   );
 
+  const activeTab = UI.memTab === 'skills' ? 'skills' : 'memories';
+  const skillCount = Array.isArray(S.skillsInventory?.skills) ? S.skillsInventory.skills.length : null;
+  const tabBar = h('div', { class: 'mem-hub-tabs', role: 'tablist' },
+    h('button', {
+      type: 'button',
+      role: 'tab',
+      'aria-selected': String(activeTab === 'memories'),
+      class: `mem-hub-tab${activeTab === 'memories' ? ' on' : ''}`,
+      'data-mem-tab': 'memories',
+      onclick: () => {
+        UI.memTab = 'memories';
+        APP.rerender();
+      },
+    }, L('记忆库', 'Memories'), span('tag tabular', String(st.active || 0))),
+    h('button', {
+      type: 'button',
+      role: 'tab',
+      'aria-selected': String(activeTab === 'skills'),
+      class: `mem-hub-tab${activeTab === 'skills' ? ' on' : ''}`,
+      'data-mem-tab': 'skills',
+      onclick: () => {
+        UI.memTab = 'skills';
+        if (S.skillsState === 'idle') loadSkillsInventoryApi({ refresh: false, silent: true });
+        APP.rerender();
+      },
+    }, L('Skills 资产矩阵', 'Skills Hub'), skillCount != null ? span('tag tabular', String(skillCount)) : null));
+
+  if (activeTab === 'skills') {
+    return h('div', { class: 'mem-shell' },
+      h('div', { class: 'view-head mem-head' },
+        h('div', null,
+          h('h1', null, L('记忆与 Skills 资产中心', 'Memory & Skills Hub')),
+          h('p', { class: 'muted mem-sub' }, L(
+            '统一盘点本机与远程机器上的 Claude / Codex / AGY Skills，支持差异对比、按需推送与可选自动同步，覆盖前自动备份。',
+            'Inspect Claude, Codex & AGY skills across all hosts with per-file diff, on-demand sync, optional auto-sync, and automatic backups.',
+          ))),
+        tabBar),
+      viewSkillsHub());
+  }
+
+  const hasRemoteHosts = sortedHosts().some((x) => x.id !== 'local');
+
   return h('div', { class: 'mem-shell' },
     h('div', { class: 'view-head mem-head' },
       h('div', null,
-        h('h1', null, L('统一记忆中心', 'Unified Memory')),
+        h('h1', null, L('记忆与 Skills 资产中心', 'Memory & Skills Hub')),
         h('p', { class: 'muted mem-sub' }, L(
-          `仅自动只读同步本机（${localName}）的 Claude Code 自动记忆、Codex 归纳摘要与 AGY 规则/知识（不自动拉取远端 SSH 主机文件；卡片清晰标注所属机器，手改自动锁定、归档记墓碑防复活），并通过 MCP 按需共享检索。`,
-          `Read-only auto-sync of local (${localName}) Claude, Codex, and AGY memories only (remote SSH hosts are never scraped automatically), with explicit host badges and MCP search.`,
+          `自动只读同步本机（${localName}）记忆，支持按需拉取远端记忆与导出受控规则块，并通过 MCP 跨 Agent 检索。`,
+          `Read-only auto-sync of local (${localName}) memories, plus opt-in remote pull, managed-block export, and MCP search.`,
         ))),
-      h('div', { class: 'mem-head-actions' },
-        btn(L('+ 新建记忆', '+ New Memory'), {
-          cls: 'primary sm',
-          onclick: () => openCreateMemoryModal(),
-        }),
-        btn(L('立即同步本机记忆', 'Sync Local Memories'), {
-          cls: 'sm',
-          busyKey: 'mem-sync',
-          title: syncTip,
-          onclick: syncLocalMemoriesApi,
-        }),
-        btn(L('高级扫描导入', 'Advanced Import'), {
-          cls: 'sm ghost',
-          busyKey: 'mem-scan',
-          title: L('预览全部候选文件（含可选 Codex 单会话 rollout_summaries 或恢复已忽略墓碑条目）', 'Preview all files including optional Codex rollout_summaries or tombstoned entries'),
-          onclick: openImportScannerModal,
-        }),
-        h('a', {
-          class: 'btn sm ghost',
-          href: '/api/memories/export',
-          download: 'starfane-memories.md',
-        }, L('⬇ 导出 Markdown', '⬇ Export Markdown')),
-        btn(L('MCP 指引', 'MCP Guide'), {
-          cls: 'sm ghost',
-          onclick: () => { UI.modal = 'memory-guide'; APP.rerender(); },
-        }))),
+      h('div', { class: 'mem-head-right' },
+        tabBar,
+        h('div', { class: 'mem-head-actions' },
+          btn(L('+ 新建记忆', '+ New Memory'), {
+            cls: 'primary sm',
+            onclick: () => openCreateMemoryModal(),
+          }),
+          btn(L('立即同步本机', 'Sync Local'), {
+            cls: 'sm',
+            busyKey: 'mem-sync',
+            title: syncTip,
+            onclick: syncLocalMemoriesApi,
+          }),
+          hasRemoteHosts ? btn(L('拉取远端记忆', 'Pull Remote'), {
+            cls: 'sm ghost',
+            'data-testid': 'pull-remote-mem-btn',
+            title: L('按需只读扫描并导入指定远程机器的 Claude / Codex / AGY 记忆', 'On-demand read-only scan & import from a remote host'),
+            onclick: openPullRemoteMemoryModal,
+          }) : null,
+          btn(L('导出规则块', 'Export Block'), {
+            cls: 'sm ghost',
+            'data-testid': 'export-mem-block-btn',
+            title: L('将跨机共享/置顶记忆写入受控区块（<!-- starfane:memory:begin -->），保留你手写的规则', 'Write shared/pinned memories into a delimited managed block without touching manual rules'),
+            onclick: openExportBlockModal,
+          }),
+          btn(L('高级扫描导入', 'Advanced Import'), {
+            cls: 'sm ghost',
+            busyKey: 'mem-scan',
+            title: L('预览全部候选文件（含可选 Codex 单会话 rollout_summaries 或恢复已忽略墓碑条目）', 'Preview all files including optional Codex rollout_summaries or tombstoned entries'),
+            onclick: openImportScannerModal,
+          }),
+          h('a', {
+            class: 'btn sm ghost',
+            href: '/api/memories/export',
+            download: 'starfane-memories.md',
+          }, L('⬇ 导出 Markdown', '⬇ Export MD')),
+          btn(L('MCP 指引', 'MCP Guide'), {
+            cls: 'sm ghost',
+            onclick: () => { UI.modal = 'memory-guide'; APP.rerender(); },
+          })))),
     h('div', { class: 'mem-stats-bar' },
       h('span', { class: `tag ${syncTone} mem-sync-pill tabular`, title: sync?.last_error || syncTip },
         h('i', { class: `dot ${sync?.last_error ? 'warn' : (sync?.enabled !== false ? 'ok' : 'muted')}` }),
@@ -537,6 +640,16 @@ export function computeMemoryModalSig(want) {
     const selSig = [...UI.memImportSelected].sort().join(',');
     const expSig = [...UI.memImportExpanded].sort().join(',');
     return `memory-import|${getLang()}|${rep ? rep.counts?.total : 'loading'}|${UI.memImportFilter}|${selSig}|${expSig}|${UI.memImportOverwrite ? 1 : 0}|${busy}`;
+  }
+  if (want === 'memory-pull-remote') {
+    const mp = UI.memPullModal || {};
+    const rep = mp.report;
+    return `memory-pull-remote|${getLang()}|${mp.hostId || ''}|${mp.overwriteUpdated ? 1 : 0}|${mp.busy ? 1 : 0}|${mp.err || ''}|${rep ? `${rep.scanned}:${rep.new_count}:${rep.updated_count}:${rep.imported_count}:${rep.dry_run ? 1 : 0}` : 'none'}`;
+  }
+  if (want === 'memory-export-block') {
+    const me = UI.memExportModal || {};
+    const rep = me.report;
+    return `memory-export-block|${getLang()}|${me.hostId || ''}|${me.targetFile || ''}|${me.scope || ''}|${me.busy ? 1 : 0}|${me.err || ''}|${rep ? `${rep.entries_included}:${rep.action}:${rep.dry_run ? 1 : 0}:${rep.backup_path || ''}` : 'none'}`;
   }
   return `memory-guide|${getLang()}`;
 }
@@ -885,8 +998,154 @@ function buildGuideModalBody() {
       })));
 }
 
+function buildPullRemoteMemoryModalBody() {
+  const mp = UI.memPullModal || { hostId: '', overwriteUpdated: false, report: null, busy: false, err: '' };
+  const remotes = sortedHosts().filter((x) => x.id !== 'local');
+  const rep = mp.report;
+  return h('div', { class: 'modal-shell mem-pull-box' },
+    h('div', { class: 'sheet-handle', 'aria-hidden': 'true' }),
+    h('div', { class: 'modal-head' },
+      h('h3', null, L('按需拉取远端主机记忆', 'Pull Remote Host Memories')),
+      btn(L('关闭', 'Close'), { cls: 'ghost sm', onclick: () => APP.closeModal() })),
+    h('div', { class: 'modal-body stack' },
+      h('p', { class: 'muted', style: 'margin:0;font-size:12.5px' },
+        L('仅在您主动触发时只读扫描所选远程机器上的 Claude / Codex / AGY 记忆文件，预览无误后再导入本机统一记忆库（自动标注所属机器，绝不修改远端原文件）。',
+          'Read-only scan of Claude / Codex / AGY memories on the chosen remote host. Preview before importing; remote files are never modified.')),
+      h('div', { class: 'row', style: 'gap:8px;flex-wrap:wrap;align-items:center' },
+        h('select', {
+          class: 'inp',
+          style: 'flex:1;min-width:180px',
+          disabled: mp.busy,
+          onchange: (e) => {
+            mp.hostId = e.target.value;
+            mp.report = null;
+            mp.err = '';
+            APP.schedule();
+            if (mp.hostId) pullRemoteMemoriesApi({ host_id: mp.hostId, dry_run: true });
+          },
+        }, ...remotes.map((r) => h('option', { value: r.id, selected: r.id === mp.hostId }, `${r.display_name || r.id} (${r.id})`))),
+        btn(mp.busy ? L('扫描中...', 'Scanning...') : L('重新扫描预览', 'Rescan Preview'), {
+          cls: 'sm',
+          disabled: mp.busy || !mp.hostId,
+          onclick: () => pullRemoteMemoriesApi({ host_id: mp.hostId, dry_run: true }),
+        })),
+      h('label', { class: 'row', style: 'font-size:12px;gap:6px;cursor:pointer' },
+        h('input', {
+          type: 'checkbox',
+          checked: Boolean(mp.overwriteUpdated),
+          onchange: (e) => { mp.overwriteUpdated = e.target.checked; APP.schedule(); },
+        }),
+        h('span', null, L('同时覆盖已更新的同路径远端记忆（受手改锁定保护）', 'Also update previously imported items whose remote file changed'))),
+      mp.err ? h('div', { class: 'callout err', style: 'font-size:12px' }, mp.err) : null,
+      mp.busy && !rep ? h('div', { class: 'card' }, skeleton(4)) : null,
+      rep ? h('div', { class: 'stack-sm' },
+        h('div', { class: 'row', style: 'gap:6px;flex-wrap:wrap' },
+          span('tag info', L(`共扫描 ${rep.scanned} 条`, `Scanned ${rep.scanned}`)),
+          span('tag ok', L(`新增 ${rep.new_count}`, `New ${rep.new_count}`)),
+          span('tag warn', L(`有更新 ${rep.updated_count}`, `Updated ${rep.updated_count}`)),
+          span('tag muted', L(`已存在 ${rep.duplicate_count}`, `Duplicate ${rep.duplicate_count}`)),
+          !rep.dry_run ? span('tag ok', L(`已导入 ${rep.imported_count} 条`, `Imported ${rep.imported_count}`)) : null),
+        rep.items?.length
+          ? h('div', { class: 'mem-pull-list' }, ...rep.items.slice(0, 30).map((it) => h('div', { class: 'mem-pull-item' },
+            h('div', { class: 'row', style: 'gap:6px;align-items:center' },
+              span(`tag ${it.status === 'new' ? 'ok' : it.status === 'updated' ? 'warn' : 'muted'}`, it.status),
+              h('strong', { style: 'font-size:12.5px' }, it.title),
+              span('muted mono', it.source_path)),
+            h('div', { class: 'muted', style: 'font-size:11.5px;margin-top:3px' }, it.preview))))
+          : h('div', { class: 'dim', style: 'font-size:12px' }, L('该远端机器上未发现可导入的记忆文件。', 'No memory files found on this remote host.'))) : null),
+    h('div', { class: 'modal-foot' },
+      btn(L('关闭', 'Close'), { cls: 'ghost', disabled: mp.busy, onclick: () => APP.closeModal() }),
+      btn(L('确认导入到统一记忆库', 'Import into Unified Memory'), {
+        cls: 'primary',
+        disabled: mp.busy || !mp.hostId || !rep || (rep.new_count === 0 && (!mp.overwriteUpdated || rep.updated_count === 0)),
+        onclick: () => pullRemoteMemoriesApi({
+          host_id: mp.hostId,
+          dry_run: false,
+          overwrite_updated: mp.overwriteUpdated,
+        }),
+      })));
+}
+
+function buildExportBlockModalBody() {
+  const me = UI.memExportModal || { hostId: 'local', targetFile: 'agents', scope: 'shared', report: null, busy: false, err: '' };
+  const allHosts = sortedHosts();
+  const rep = me.report;
+  const refreshPreview = () => exportMemoryManagedBlockApi({
+    host_id: me.hostId,
+    target_file: me.targetFile,
+    scope: me.scope,
+    dry_run: true,
+  });
+
+  return h('div', { class: 'modal-shell mem-export-box' },
+    h('div', { class: 'sheet-handle', 'aria-hidden': 'true' }),
+    h('div', { class: 'modal-head' },
+      h('h3', null, L('导出受控记忆规则块', 'Export Managed Memory Block')),
+      btn(L('关闭', 'Close'), { cls: 'ghost sm', onclick: () => APP.closeModal() })),
+    h('div', { class: 'modal-body stack' },
+      h('p', { class: 'muted', style: 'margin:0;font-size:12.5px' },
+        L('仅更新目标文件中 <!-- starfane:memory:begin --> 与 <!-- starfane:memory:end --> 之间的区块，完整保留区块外所有手写规则，并在写入前自动生成 .bak 备份。',
+          'Replaces only content between <!-- starfane:memory:begin --> and <!-- starfane:memory:end -->, preserving all handwritten rules outside markers and creating a .bak backup.')),
+      h('div', { class: 'opt-grid' },
+        h('div', { class: 'stack-xs' },
+          h('label', { class: 'lbl', style: 'margin:0' }, L('目标机器', 'Target Host')),
+          h('select', {
+            class: 'inp',
+            disabled: me.busy,
+            onchange: (e) => { me.hostId = e.target.value; me.report = null; APP.schedule(); refreshPreview(); },
+          }, ...allHosts.map((hs) => h('option', { value: hs.id, selected: hs.id === me.hostId },
+            hs.id === 'local' ? `${L('本机', 'Local')} · ${hs.display_name}` : `${hs.display_name || hs.id} (${hs.id})`)))),
+        h('div', { class: 'stack-xs' },
+          h('label', { class: 'lbl', style: 'margin:0' }, L('目标规则文件', 'Target Rules File')),
+          h('select', {
+            class: 'inp',
+            disabled: me.busy,
+            onchange: (e) => { me.targetFile = e.target.value; me.report = null; APP.schedule(); refreshPreview(); },
+          },
+          h('option', { value: 'agents', selected: me.targetFile === 'agents' }, '~/.agents/AGENTS.md'),
+          h('option', { value: 'claude', selected: me.targetFile === 'claude' }, '~/.claude/CLAUDE.md'),
+          h('option', { value: 'codex', selected: me.targetFile === 'codex' }, '~/.codex/AGENTS.md'),
+          h('option', { value: 'agy', selected: me.targetFile === 'agy' }, '~/.gemini/config/AGENTS.md')))),
+      h('div', { class: 'chips' },
+        h('button', {
+          type: 'button',
+          class: `chip${me.scope === 'shared' ? ' on' : ''}`,
+          disabled: me.busy,
+          onclick: () => { me.scope = 'shared'; refreshPreview(); },
+        }, L('仅跨机共享 + 置顶记忆（推荐）', 'Shared + Pinned Only')),
+        h('button', {
+          type: 'button',
+          class: `chip${me.scope === 'all' ? ' on' : ''}`,
+          disabled: me.busy,
+          onclick: () => { me.scope = 'all'; refreshPreview(); },
+        }, L('全部全局 + 置顶记忆', 'All Global + Pinned'))),
+      me.err ? h('div', { class: 'callout err', style: 'font-size:12px' }, me.err) : null,
+      me.busy && !rep ? h('div', { class: 'card' }, skeleton(4)) : null,
+      rep ? h('div', { class: 'stack-xs' },
+        h('div', { class: 'row', style: 'gap:6px;flex-wrap:wrap' },
+          span('tag info', L(`包含 ${rep.entries_included} 条记忆`, `${rep.entries_included} entries`)),
+          span('tag mono', rep.target_path),
+          span('tag ok', rep.action === 'replace' ? L('原地替换已有区块', 'Replace existing block') : L('末尾追加新区块', 'Append new block')),
+          rep.backup_path ? span('tag ok mono', L(`已备份：${rep.backup_path}`, `Backup: ${rep.backup_path}`)) : null),
+        h('pre', { class: 'mem-imp-pre', style: 'max-height:260px' }, rep.block_markdown || '')) : null),
+    h('div', { class: 'modal-foot' },
+      btn(L('关闭', 'Close'), { cls: 'ghost', disabled: me.busy, onclick: () => APP.closeModal() }),
+      btn(L('确认安全写入规则块', 'Write Managed Block'), {
+        cls: 'primary',
+        disabled: me.busy || !rep,
+        onclick: () => exportMemoryManagedBlockApi({
+          host_id: me.hostId,
+          target_file: me.targetFile,
+          scope: me.scope,
+          dry_run: false,
+        }),
+      })));
+}
+
 export function memoryModalBody(want) {
   if (want === 'memory-edit') return buildEditMemoryModalBody();
   if (want === 'memory-import') return buildImportModalBody();
+  if (want === 'memory-pull-remote') return buildPullRemoteMemoryModalBody();
+  if (want === 'memory-export-block') return buildExportBlockModalBody();
   return buildGuideModalBody();
 }

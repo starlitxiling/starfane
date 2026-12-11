@@ -317,14 +317,12 @@ pub(crate) fn build_remote_exec_for_host(
     host_id: &str,
     timeout: Duration,
 ) -> Result<(Arc<dyn ExecTransport>, Option<String>), ApiError> {
-    if let Some(cfg) = core.inner.cfg.nodes.iter().find(|n| {
-        n.id.trim() == host_id
-            && n.enabled
-            && n.kind == NodeKindConfig::Bridge
-            && !n.exec_cmd.is_empty()
-    }) {
+    if let Some(cfg) = core
+        .node_config_for(host_id)
+        .filter(|n| n.enabled && n.kind == NodeKindConfig::Bridge && !n.exec_cmd.is_empty())
+    {
         let hid = HostId::new(host_id);
-        if let Some(provider) = core.inner.remote_nodes.get(&hid) {
+        if let Some(provider) = core.remote_node(&hid) {
             if provider.circuit_status() == HostStatus::Offline {
                 if let Some(next_ms) = provider.next_retry_ms() {
                     if next_ms > id::now_ms() {
@@ -353,7 +351,7 @@ pub(crate) fn build_ssh_exec_for_host(
     timeout: Duration,
 ) -> Result<(SshExec, String), ApiError> {
     let hid = HostId::new(host_id);
-    if let Some(provider) = core.inner.remote_nodes.get(&hid) {
+    if let Some(provider) = core.remote_node(&hid) {
         if provider.circuit_status() == HostStatus::Offline {
             if let Some(next_ms) = provider.next_retry_ms() {
                 let now = id::now_ms();
@@ -368,11 +366,8 @@ pub(crate) fn build_ssh_exec_for_host(
     }
 
     let node_cfg = core
-        .inner
-        .cfg
-        .nodes
-        .iter()
-        .find(|n| n.id.trim() == host_id && n.enabled && !n.ssh_target.trim().is_empty());
+        .node_config_for(host_id)
+        .filter(|n| n.enabled && !n.ssh_target.trim().is_empty());
 
     let (ssh_target, ssh_bin, connect_timeout, compression, extra_args, is_peer) =
         if let Some(cfg) = node_cfg {
@@ -385,14 +380,12 @@ pub(crate) fn build_ssh_exec_for_host(
                 cfg.kind == NodeKindConfig::Peer,
             )
         } else if let Some(target) = core
-            .inner
-            .remote_nodes
-            .get(&hid)
-            .and_then(|p| p.ssh_target_hint())
-            .map(str::trim)
+            .remote_node(&hid)
+            .and_then(|p| p.ssh_target_hint().map(str::to_string))
+            .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
         {
-            (target.to_string(), None, 5, true, Vec::new(), false)
+            (target, None, 5, true, Vec::new(), false)
         } else {
             return Err(ApiError::new(
                 ErrorCode::Conflict,
@@ -2092,10 +2085,7 @@ impl Core {
         if !session.is_local_host() {
             let hid = HostId::new(&host_id);
             let provider = self
-                .inner
-                .remote_nodes
-                .get(&hid)
-                .cloned()
+                .remote_node(&hid)
                 .ok_or_else(|| ApiError::not_found(format!("unknown remote host {host_id}")))?;
             return provider
                 .session_git_diff(

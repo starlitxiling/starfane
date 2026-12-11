@@ -267,9 +267,7 @@ impl Core {
             .or_else(|| {
                 (host_id != LOCAL_HOST_ID)
                     .then(|| {
-                        self.inner
-                            .remote_nodes
-                            .get(&hid)
+                        self.remote_node(&hid)
                             .map(|p| p.default_display_name().to_string())
                     })
                     .flatten()
@@ -278,9 +276,7 @@ impl Core {
         let kind = if host_id == LOCAL_HOST_ID {
             HostKind::Local
         } else {
-            self.inner
-                .remote_nodes
-                .get(&hid)
+            self.remote_node(&hid)
                 .map(|p| p.kind())
                 .or_else(|| st.hosts.get(&hid).map(|h| h.kind))
                 .unwrap_or(HostKind::Ssh)
@@ -395,7 +391,7 @@ impl Core {
         let mut out = vec![LOCAL_HOST_ID.to_string()];
         let mut seen: HashSet<String> = HashSet::new();
         seen.insert(LOCAL_HOST_ID.to_string());
-        for node in &self.inner.cfg.nodes {
+        for node in self.node_configs_snapshot() {
             if !node.enabled {
                 continue;
             }
@@ -403,15 +399,14 @@ impl Core {
             if trimmed.is_empty() || seen.contains(trimmed) {
                 continue;
             }
-            if self.inner.remote_nodes.contains_key(&HostId::new(trimmed)) {
+            if self.has_remote_provider(&HostId::new(trimmed)) {
                 seen.insert(trimmed.to_string());
                 out.push(trimmed.to_string());
             }
         }
         let mut extra: Vec<String> = self
-            .inner
-            .remote_nodes
-            .keys()
+            .remote_host_ids()
+            .into_iter()
             .map(|h| h.as_str().to_string())
             .filter(|id| !seen.contains(id))
             .collect();
@@ -461,10 +456,7 @@ impl Core {
         let _ = validate_remote_backup_host_id(&hid_str)?;
         let hid = HostId::new(&hid_str);
         let provider = self
-            .inner
-            .remote_nodes
-            .get(&hid)
-            .cloned()
+            .remote_node(&hid)
             .ok_or_else(|| ApiError::not_found(format!("unknown remote host {hid_str}")))?;
         let meta = {
             let st = lock(&self.inner.state);
@@ -505,7 +497,7 @@ impl Core {
                 target_hosts.push(hid);
                 continue;
             }
-            if let Some(provider) = self.inner.remote_nodes.get(&HostId::new(&hid)) {
+            if let Some(provider) = self.remote_node(&HostId::new(&hid)) {
                 if provider.kind() == HostKind::Ssh {
                     target_hosts.push(hid);
                 }
@@ -834,17 +826,15 @@ impl Core {
     ) -> Result<RestoreReport, ApiError> {
         let hid_str = self.normalize_backup_host_id(host_id)?;
         let dir = self.host_tmux_backups_dir(Some(&hid_str))?;
-        let remote_provider =
-            if hid_str == LOCAL_HOST_ID {
-                None
-            } else {
-                let hid = HostId::new(&hid_str);
-                let p =
-                    self.inner.remote_nodes.get(&hid).cloned().ok_or_else(|| {
-                        ApiError::not_found(format!("unknown remote host {hid_str}"))
-                    })?;
-                Some((hid, p))
-            };
+        let remote_provider = if hid_str == LOCAL_HOST_ID {
+            None
+        } else {
+            let hid = HostId::new(&hid_str);
+            let p = self
+                .remote_node(&hid)
+                .ok_or_else(|| ApiError::not_found(format!("unknown remote host {hid_str}")))?;
+            Some((hid, p))
+        };
 
         let (path, snap) = match file.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             Some(raw) => {
@@ -1054,8 +1044,8 @@ impl Core {
     ) -> Result<Vec<SnapshotSummary>, ApiError> {
         let hid_str = self.normalize_backup_host_id(host_id)?;
         let dir = self.host_tmux_backups_dir(Some(&hid_str))?;
-        let known_host = hid_str == LOCAL_HOST_ID
-            || self.inner.remote_nodes.contains_key(&HostId::new(&hid_str));
+        let known_host =
+            hid_str == LOCAL_HOST_ID || self.has_remote_provider(&HostId::new(&hid_str));
         let store = self.inner.store.clone();
         let hid_for_task = hid_str.clone();
         tokio::task::spawn_blocking(move || {
@@ -1092,9 +1082,7 @@ impl Core {
                     let auto_restore = if hid == LOCAL_HOST_ID {
                         self.inner.cfg.tmux.backup.auto_restore_on_start
                     } else {
-                        self.inner
-                            .remote_nodes
-                            .get(&HostId::new(&hid))
+                        self.remote_node(&HostId::new(&hid))
                             .is_some_and(|p| p.auto_restore_on_reboot())
                     };
                     (hid, meta, dir, auto_restore)
@@ -1190,7 +1178,7 @@ impl Core {
     /// Automatically restore `latest.json` for a remote SSH host once per snapshot timestamp
     /// when `auto_restore_on_reboot` is enabled and the host comes back online with 0 live sessions.
     pub(crate) async fn maybe_auto_restore_remote_host(&self, host_id: &HostId) {
-        let Some(provider) = self.inner.remote_nodes.get(host_id).cloned() else {
+        let Some(provider) = self.remote_node(host_id) else {
             return;
         };
         if provider.kind() != HostKind::Ssh || !provider.auto_restore_on_reboot() {

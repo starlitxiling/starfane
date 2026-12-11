@@ -729,6 +729,11 @@ fn cross_host_handoff_and_inspection_payloads_roundtrip() {
                 available_agents: vec![],
             },
             known_projects: vec!["/srv/repo".into()],
+            skills_summary: Some(HostSkillsSummary {
+                count: 2,
+                names: vec!["codex-subagent".into(), "nature-writing".into()],
+                scanned_ms: Some(1_700_000_000_500),
+            }),
         }],
         agent_policies: BTreeMap::from([(
             "codex".into(),

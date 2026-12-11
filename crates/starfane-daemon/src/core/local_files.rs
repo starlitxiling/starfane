@@ -2151,10 +2151,7 @@ impl Core {
 
         let hid = starfane_proto::HostId::new(&host_id);
         let provider = self
-            .inner
-            .remote_nodes
-            .get(&hid)
-            .cloned()
+            .remote_node(&hid)
             .ok_or_else(|| ApiError::not_found(format!("unknown remote host {host_id}")))?;
         provider
             .read_session_file(&session, raw_path, line_start, line_end, eff_max_bytes)
@@ -2178,18 +2175,15 @@ impl Core {
 
     fn resolve_host_ssh_target(&self, host_id: &str) -> Option<String> {
         let hid = starfane_proto::HostId::new(host_id);
-        if let Some(p) = self.inner.remote_nodes.get(&hid) {
+        if let Some(p) = self.remote_node(&hid) {
             if let Some(t) = p.ssh_target_hint() {
                 if !t.trim().is_empty() {
                     return Some(t.trim().to_string());
                 }
             }
         }
-        self.inner
-            .cfg
-            .nodes
-            .iter()
-            .find(|n| n.id == host_id && !n.ssh_target.trim().is_empty())
+        self.node_config_for(host_id)
+            .filter(|n| !n.ssh_target.trim().is_empty())
             .map(|n| n.ssh_target.trim().to_string())
     }
 
@@ -2212,7 +2206,7 @@ impl Core {
         let mut download_url: Option<String> = None;
         let mut remote_note: Option<String> = None;
 
-        if let Some(provider) = self.inner.remote_nodes.get(&hid).cloned() {
+        if let Some(provider) = self.remote_node(&hid) {
             match provider
                 .read_remote_file(&raw_str, &roots, 0, 512, false)
                 .await
@@ -2351,10 +2345,7 @@ impl Core {
         let hid_str = s.effective_host_id().to_string();
         let hid = starfane_proto::HostId::new(&hid_str);
         let provider = self
-            .inner
-            .remote_nodes
-            .get(&hid)
-            .cloned()
+            .remote_node(&hid)
             .ok_or_else(|| ApiError::not_found(format!("unknown remote host {hid_str}")))?;
         let roots = Self::remote_extra_roots(s);
         let host_badge = s.host_display_name.as_deref().unwrap_or(&hid_str);

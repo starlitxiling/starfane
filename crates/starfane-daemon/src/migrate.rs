@@ -2473,12 +2473,9 @@ pub async fn run_preflight(
 
     if target_host.as_str() != LOCAL_HOST_ID
         && !core
-            .inner
-            .cfg
-            .nodes
-            .iter()
-            .any(|n| n.enabled && n.id.trim() == target_host.as_str())
-        && !core.inner.remote_nodes.contains_key(&target_host)
+            .node_config_for(target_host.as_str())
+            .is_some_and(|n| n.enabled)
+        && !core.has_remote_provider(&target_host)
     {
         return Err(ApiError::not_found(format!(
             "unknown target host {target_host}"
@@ -2504,10 +2501,11 @@ pub async fn run_preflight(
         validate_migration_path(explicit_dir).map_err(ApiError::bad_request)?;
     }
 
+    let cfg_now = core.cfg_with_current_nodes();
     let source_ep_res =
-        resolve_host_endpoint(&core.inner.cfg, &core.inner.state_dir, source_host.as_str());
+        resolve_host_endpoint(&cfg_now, &core.inner.state_dir, source_host.as_str());
     let target_ep_res =
-        resolve_host_endpoint(&core.inner.cfg, &core.inner.state_dir, target_host.as_str());
+        resolve_host_endpoint(&cfg_now, &core.inner.state_dir, target_host.as_str());
 
     let mut warnings: Vec<String> = Vec::new();
     let mut native_block_reason: Option<String> = None;
@@ -2806,12 +2804,9 @@ pub async fn run_migration_job(
 
     if target_host.as_str() != LOCAL_HOST_ID
         && !core
-            .inner
-            .cfg
-            .nodes
-            .iter()
-            .any(|n| n.enabled && n.id.trim() == target_host.as_str())
-        && !core.inner.remote_nodes.contains_key(&target_host)
+            .node_config_for(target_host.as_str())
+            .is_some_and(|n| n.enabled)
+        && !core.has_remote_provider(&target_host)
     {
         job.fail_stage(
             MigrateStage::Preflight,
@@ -2865,8 +2860,9 @@ pub async fn run_migration_job(
         .map(|s| normalize_dir_str(&s))
         .unwrap_or_default();
 
+    let cfg_now = core.cfg_with_current_nodes();
     let source_ep =
-        match resolve_host_endpoint(&core.inner.cfg, &core.inner.state_dir, source_host.as_str()) {
+        match resolve_host_endpoint(&cfg_now, &core.inner.state_dir, source_host.as_str()) {
             Ok(ep) => Some(ep),
             Err(reason) => {
                 if job.mode == MigrateMode::Native || job.code_sync == CodeSyncMode::Rsync {
@@ -2877,7 +2873,7 @@ pub async fn run_migration_job(
             }
         };
     let target_ep =
-        match resolve_host_endpoint(&core.inner.cfg, &core.inner.state_dir, target_host.as_str()) {
+        match resolve_host_endpoint(&cfg_now, &core.inner.state_dir, target_host.as_str()) {
             Ok(ep) => Some(ep),
             Err(reason) => {
                 if job.mode == MigrateMode::Native || job.code_sync == CodeSyncMode::Rsync {
@@ -4740,9 +4736,7 @@ printf 'SPAWN_OUT=%s\n' "$OUT"
             let host_display_name = {
                 let st = lock(&core.inner.state);
                 st.host_display_names.get(target_host).cloned().or_else(|| {
-                    core.inner
-                        .remote_nodes
-                        .get(target_host)
+                    core.remote_node(target_host)
                         .map(|p| p.default_display_name().to_string())
                 })
             };
