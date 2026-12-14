@@ -349,6 +349,9 @@ pub fn router(core: Core) -> Router {
         .route("/api/quota/reset-credit", post(quota_reset_credit))
         .route("/api/models", get(models))
         .route("/api/slash-commands", get(slash_commands))
+        .route("/api/codex/threads", get(codex_threads))
+        .route("/api/codex/threads/resume", post(resume_codex_thread))
+        .route("/api/doctor/codex", get(codex_doctor))
         .route("/api/events", get(events))
         .route("/api/sessions", get(sessions))
         .route("/api/sessions/search", get(search_sessions))
@@ -1215,8 +1218,9 @@ async fn usage_summary(
 }
 
 async fn models(State(core): State<Core>, Query(q): Query<HashMap<String, String>>) -> Response {
+    let force_refresh = flag(&q, "refresh");
     let r = core
-        .model_catalog_for_host(q.get("host").map(String::as_str))
+        .model_catalog_for_host_with_refresh(q.get("host").map(String::as_str), force_refresh)
         .await
         .and_then(|c| serde_json::to_value(c).map_err(|e| ApiError::internal(e.to_string())));
     respond(r)
@@ -1678,6 +1682,47 @@ async fn switch_session_model(
     respond(r.await)
 }
 
+async fn codex_threads(
+    State(core): State<Core>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Response {
+    let host = q
+        .get("host_id")
+        .or_else(|| q.get("host"))
+        .map(String::as_str);
+    let query = q.get("q").map(String::as_str);
+    let limit = q.get("limit").and_then(|v| v.trim().parse::<usize>().ok());
+    let include_archived = flag(&q, "include_archived");
+    let r = core
+        .list_codex_threads(host, query, limit, include_archived)
+        .await
+        .and_then(|res| serde_json::to_value(res).map_err(|e| ApiError::internal(e.to_string())));
+    respond(r)
+}
+
+async fn resume_codex_thread(State(core): State<Core>, body: Bytes) -> Response {
+    let r = async {
+        let req: crate::core::codex_history::ResumeCodexThreadRequest = parse_body(&body)?;
+        core.resume_codex_thread(req).await
+    };
+    respond(r.await)
+}
+
+async fn codex_doctor(
+    State(core): State<Core>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Response {
+    let host = q
+        .get("host_id")
+        .or_else(|| q.get("host"))
+        .map(String::as_str);
+    let r = core
+        .codex_doctor(host)
+        .await
+        .and_then(|res| serde_json::to_value(res).map_err(|e| ApiError::internal(e.to_string())));
+    respond(r)
+}
+
 async fn session_ports(
     State(core): State<Core>,
     Path(id): Path<String>,
@@ -1970,6 +2015,12 @@ struct SpawnSessionBody {
     #[serde(default)]
     permission_mode: Option<String>,
     #[serde(default)]
+    codex_sandbox: Option<String>,
+    #[serde(default)]
+    codex_approval: Option<String>,
+    #[serde(default)]
+    codex_web_search: bool,
+    #[serde(default)]
     prompt: Option<String>,
     #[serde(default)]
     name: Option<String>,
@@ -2102,6 +2153,41 @@ async fn spawn_session(State(core): State<Core>, body: Bytes) -> Response {
                 )));
             }
         }
+        let codex_sandbox = match b
+            .codex_sandbox
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(raw) => Some(
+                starfane_adapters::normalize_codex_sandbox_mode(raw)
+                    .ok_or_else(|| {
+                        ApiError::bad_request(format!(
+                            "invalid codex_sandbox {raw:?}; expected read-only, workspace-write, or danger-full-access"
+                        ))
+                    })?
+                    .to_string(),
+            ),
+            None => None,
+        };
+        let codex_approval = match b
+            .codex_approval
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(raw) => Some(
+                starfane_adapters::normalize_codex_approval_policy(raw)
+                    .ok_or_else(|| {
+                        ApiError::bad_request(format!(
+                            "invalid codex_approval {raw:?}; expected on-request or never"
+                        ))
+                    })?
+                    .to_string(),
+            ),
+            None => None,
+        };
+        let codex_web_search = b.codex_web_search;
         if let Some(pm) = permission_mode.as_deref() {
             let is_dsh = explicit_custom.is_none() && builtin_agent == Some(AgentKind::Dsh);
             if !is_dsh && pm != starfane_adapters::DEFAULT_DSH_PERMISSION_MODE {
@@ -2109,6 +2195,13 @@ async fn spawn_session(State(core): State<Core>, body: Bytes) -> Response {
                     "permission_mode {pm:?} is only supported for dsh"
                 )));
             }
+        }
+        if (codex_sandbox.is_some() || codex_approval.is_some() || codex_web_search)
+            && !(explicit_custom.is_none() && builtin_agent == Some(AgentKind::Codex))
+        {
+            return Err(ApiError::bad_request(
+                "codex_sandbox, codex_approval, and codex_web_search are only supported for codex",
+            ));
         }
         let mut agy_orchestrator = b.agy_orchestrator;
         if let Some(ref mut orch) = agy_orchestrator {
@@ -2221,6 +2314,11 @@ async fn spawn_session(State(core): State<Core>, body: Bytes) -> Response {
                 service_tier,
                 agy_orchestrator,
                 permission_mode,
+                crate::core::discover::CodexSpawnOptions {
+                    sandbox: codex_sandbox,
+                    approval_policy: codex_approval,
+                    web_search: codex_web_search,
+                },
                 b.prompt,
                 b.name,
                 eff_create_dir,

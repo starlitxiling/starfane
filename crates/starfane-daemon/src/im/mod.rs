@@ -727,6 +727,7 @@ impl ImDispatcher {
                         None,
                         None,
                         None,
+                        crate::core::discover::CodexSpawnOptions::default(),
                         None,
                         None,
                         false,

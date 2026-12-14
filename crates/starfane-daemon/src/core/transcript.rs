@@ -2938,6 +2938,17 @@ pub(crate) fn resolve_transcript_path_in(home: &Path, session: &SessionRecord) -
             None
         }
         AgentKind::Codex => {
+            if session.is_subagent {
+                let sub_id = sid
+                    .split_once('/')
+                    .map(|(_, sub)| sub)
+                    .unwrap_or(sid)
+                    .trim();
+                if !sub_id.is_empty() && !sub_id.starts_with("tmux-") {
+                    return resolve_codex_transcript_by_id_in(home, sub_id);
+                }
+                return None;
+            }
             if session.discovered_only || sid.starts_with("tmux-") || sid.contains('/') {
                 return None;
             }
@@ -3978,6 +3989,20 @@ not valid json at all
         ag_rec.session_id = SessionId::new("sub-conv-9");
         ag_rec.discovered_only = true;
         assert_eq!(resolve_transcript_path_in(&home, &ag_rec), Some(ag_sub));
+
+        let cx_sub = home.join(
+            ".codex/sessions/2026/05/01/rollout-2026-05-01T10-00-00-019d8f44-aaaa-7bbb-cccc-111122223333.jsonl",
+        );
+        std::fs::create_dir_all(cx_sub.parent().unwrap()).unwrap();
+        std::fs::write(&cx_sub, "{}\n").unwrap();
+        let mut cx_rec = ag_rec;
+        cx_rec.agent = AgentKind::Codex;
+        cx_rec.session_id = SessionId::new("tmux-%5/019d8f44-aaaa-7bbb-cccc-111122223333");
+        cx_rec.parent_session_id = Some(SessionId::new("tmux-%5"));
+        cx_rec.is_subagent = true;
+        cx_rec.discovered_only = true;
+        cx_rec.transcript_path = None;
+        assert_eq!(resolve_transcript_path_in(&home, &cx_rec), Some(cx_sub));
 
         let _ = std::fs::remove_dir_all(&home);
     }

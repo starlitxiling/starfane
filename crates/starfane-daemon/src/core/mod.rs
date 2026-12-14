@@ -2,6 +2,7 @@
 
 pub mod backup;
 pub use backup::{AllHostsBackupReport, HostBackupOutcome, HostBackupStatus};
+pub mod codex_history;
 mod delivery;
 pub(crate) mod discover;
 mod engine;
@@ -81,6 +82,7 @@ const FEISHU_RATE_WINDOW_MS: u64 = 60_000;
 
 type RemoteSlashCacheMap =
     HashMap<(String, Option<AgentKind>), (Instant, slash::SlashCommandsResponse)>;
+type CachedLocalModelCatalog = (Instant, Vec<(u64, u64)>, models::ModelCatalog);
 const MAX_FEISHU_NOTICES_PER_WINDOW: usize = 6;
 /// Maximum serialized byte size of inline `appended_messages` in `DaemonEvent::Output` (32 KiB).
 pub(crate) const MAX_INLINE_OUTPUT_BYTES: usize = 32 * 1024;
@@ -224,7 +226,7 @@ pub(crate) struct Inner {
     pub shutdown_tx: watch::Sender<bool>,
     pub startup_restore_done: AtomicBool,
     pub last_attention: Mutex<Vec<AttentionItem>>,
-    pub model_catalog: Mutex<Option<models::ModelCatalog>>,
+    pub model_catalog: Mutex<Option<CachedLocalModelCatalog>>,
     pub remote_model_catalogs: Mutex<HashMap<String, (Instant, models::ModelCatalog)>>,
     pub slash_cache: Mutex<slash::SlashCache>,
     pub remote_slash_cache: Mutex<RemoteSlashCacheMap>,
@@ -1604,7 +1606,8 @@ impl Core {
         }
         let hid = HostId::new(&resolved_host);
         if let Some(provider) = self.remote_node(&hid) {
-            if provider.kind() == HostKind::Peer && provider.circuit_status() != HostStatus::Offline
+            if matches!(provider.kind(), HostKind::Peer | HostKind::Ssh)
+                && provider.circuit_status() != HostStatus::Offline
             {
                 match provider.fetch_slash_commands(agent).await {
                     Ok(resp) => {
@@ -1614,7 +1617,7 @@ impl Core {
                     }
                     Err(e) => {
                         log::debug!(
-                            "remote slash catalog fetch failed on peer {resolved_host}: {}",
+                            "remote slash catalog fetch failed on host {resolved_host}: {}",
                             e.message
                         );
                     }
@@ -1629,51 +1632,99 @@ impl Core {
         self.model_catalog_for_host(None).await
     }
 
-    /// Host-aware model catalog (`Peer` proxies `GET /api/models` with a 120s TTL cache;
-    /// `Ssh`/offline/404/error gracefully returns the pure built-in catalog without SSH scans).
+    /// Host-aware model catalog (`local` uses 5-min TTL + instant config/models_cache.json
+    /// mtime invalidation; `Peer` proxies `GET /api/models`; `Ssh` reads remote Codex & AGY
+    /// catalogs with a 120s TTL; `force_refresh` bypasses caches; always merges live session models).
     pub async fn model_catalog_for_host(
         &self,
         host_id: Option<&str>,
     ) -> Result<models::ModelCatalog, ApiError> {
+        self.model_catalog_for_host_with_refresh(host_id, false)
+            .await
+    }
+
+    pub async fn model_catalog_for_host_with_refresh(
+        &self,
+        host_id: Option<&str>,
+        force_refresh: bool,
+    ) -> Result<models::ModelCatalog, ApiError> {
         let resolved_host = self.resolve_quota_host(host_id.unwrap_or(""))?;
+        let observed: Vec<(AgentKind, String)> = {
+            let st = lock(&self.inner.state);
+            st.sessions
+                .values()
+                .filter(|s| {
+                    !s.is_subagent
+                        && s.custom_agent.is_none()
+                        && s.state != SessionState::Ended
+                        && s.effective_host_id() == resolved_host
+                })
+                .filter_map(|s| s.model.as_deref().map(|m| (s.agent, m.to_string())))
+                .collect()
+        };
+
         if resolved_host == LOCAL_HOST_ID {
-            if let Some(hit) = lock(&self.inner.model_catalog).clone() {
-                return Ok(hit);
+            const LOCAL_MODEL_TTL: Duration = Duration::from_secs(300);
+            let home_env = self.effective_home_dir();
+            let cur_fp = models::local_model_catalog_fingerprint(home_env.as_deref());
+            if !force_refresh {
+                if let Some((ts, cached_fp, cached_cat)) = lock(&self.inner.model_catalog).as_ref()
+                {
+                    if ts.elapsed() < LOCAL_MODEL_TTL && *cached_fp == cur_fp {
+                        let mut cat = cached_cat.clone();
+                        models::merge_observed_session_models(&mut cat, &observed);
+                        return Ok(cat);
+                    }
+                }
             }
             let agy_bin = self.inner.cfg.agent_bin(AgentKind::Agy);
             let cat = tokio::task::spawn_blocking(move || models::discover_model_catalog(&agy_bin))
                 .await
                 .map_err(|e| ApiError::internal(e.to_string()))?;
-            *lock(&self.inner.model_catalog) = Some(cat.clone());
-            return Ok(cat);
+            *lock(&self.inner.model_catalog) = Some((Instant::now(), cur_fp, cat.clone()));
+            let mut merged = cat;
+            models::merge_observed_session_models(&mut merged, &observed);
+            return Ok(merged);
         }
 
         const REMOTE_MODEL_TTL: Duration = Duration::from_secs(120);
-        if let Some((ts, cached)) = lock(&self.inner.remote_model_catalogs).get(&resolved_host) {
-            if ts.elapsed() < REMOTE_MODEL_TTL {
-                return Ok(cached.clone());
+        if !force_refresh {
+            if let Some((ts, cached)) = lock(&self.inner.remote_model_catalogs).get(&resolved_host)
+            {
+                if ts.elapsed() < REMOTE_MODEL_TTL {
+                    let mut cat = cached.clone();
+                    models::merge_observed_session_models(&mut cat, &observed);
+                    return Ok(cat);
+                }
             }
         }
         let hid = HostId::new(&resolved_host);
         if let Some(provider) = self.remote_node(&hid) {
-            if provider.kind() == HostKind::Peer && provider.circuit_status() != HostStatus::Offline
+            if matches!(provider.kind(), HostKind::Peer | HostKind::Ssh)
+                && provider.circuit_status() != HostStatus::Offline
             {
-                match provider.fetch_model_catalog().await {
-                    Ok(cat) => {
+                match provider
+                    .fetch_model_catalog_with_refresh(force_refresh)
+                    .await
+                {
+                    Ok(mut cat) => {
                         lock(&self.inner.remote_model_catalogs)
                             .insert(resolved_host, (Instant::now(), cat.clone()));
+                        models::merge_observed_session_models(&mut cat, &observed);
                         return Ok(cat);
                     }
                     Err(e) => {
                         log::debug!(
-                            "remote model catalog fetch failed on peer {resolved_host}: {}",
+                            "remote model catalog fetch failed on host {resolved_host}: {}",
                             e.message
                         );
                     }
                 }
             }
         }
-        Ok(models::builtin_model_catalog())
+        let mut fallback = models::builtin_model_catalog();
+        models::merge_observed_session_models(&mut fallback, &observed);
+        Ok(fallback)
     }
 
     fn resolve_quota_host(&self, raw_host: &str) -> Result<String, ApiError> {

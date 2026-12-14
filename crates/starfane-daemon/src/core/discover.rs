@@ -47,6 +47,13 @@ struct TailCacheEntry {
     tail: String,
 }
 
+#[derive(Debug, Clone, Default)]
+pub(crate) struct CodexSpawnOptions {
+    pub(crate) sandbox: Option<String>,
+    pub(crate) approval_policy: Option<String>,
+    pub(crate) web_search: bool,
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct SpawnedPaneMeta {
     pub(crate) spawned_at_ms: u64,
@@ -90,6 +97,12 @@ pub(crate) struct DiscoveryScanCache {
     dsh_desktop_cache: HashMap<PathBuf, (u64, u64, Option<DshDesktopMeta>)>,
     /// True once `dsh_desktop_cache` has been reconciled into `State.sessions`.
     dsh_desktop_synced: bool,
+    /// Fingerprint `(db_mtime_ns, db_len, wal_mtime_ns, wal_len)` of `~/.codex/state_5.sqlite`.
+    codex_state_db_fp: Option<(u64, u64, u64, u64)>,
+    /// Live local Codex root `(session_id, ext_thread_id)` signature at last subagent sync.
+    codex_subagent_roots_sig: Vec<(SessionId, String)>,
+    /// Epoch ms when Codex subagent discovery last ran while at least one subagent was `Working`.
+    codex_subagent_last_active_poll_ms: u64,
     pub(crate) home_override: Option<PathBuf>,
 }
 
@@ -3556,6 +3569,18 @@ impl Core {
                 }
             }
         }
+        if let Some(codex_sub_updated) = self
+            .sync_local_codex_subagents(home_dir.as_deref(), poll_now)
+            .await
+        {
+            if !codex_sub_updated.is_empty() {
+                self.mark_dirty();
+                for s in codex_sub_updated {
+                    self.publish_session(s);
+                }
+                self.refresh_attention();
+            }
+        }
     }
 
     async fn sync_local_dsh_desktop_sessions(
@@ -3738,6 +3763,225 @@ impl Core {
                     }
                     if changed {
                         updated.push(rec.clone());
+                    }
+                }
+            }
+            (!updated.is_empty()).then_some(updated)
+        })
+        .await
+        .ok()
+        .flatten()
+    }
+
+    /// Discover Codex `spawn_agent` child threads from `<home>/.codex/state_5.sqlite` and attach
+    /// them as `is_subagent = true` sessions under their live local Codex root session so each
+    /// subagent's independent rollout transcript can be inspected in the sidebar.
+    async fn sync_local_codex_subagents(
+        &self,
+        home_dir: Option<&Path>,
+        poll_now: u64,
+    ) -> Option<Vec<SessionRecord>> {
+        let home = home_dir?.to_path_buf();
+        let (roots, has_working_codex_sub) = {
+            let st = lock(&self.inner.state);
+            let mut roots: Vec<(SessionId, String, Option<String>, Option<String>)> = st
+                .sessions
+                .values()
+                .filter(|s| {
+                    !s.is_subagent
+                        && s.is_local_host()
+                        && s.agent == AgentKind::Codex
+                        && s.custom_agent.is_none()
+                        && !matches!(s.state, SessionState::Ended | SessionState::Suspended)
+                })
+                .filter_map(|s| {
+                    let ext_id =
+                        canonical_external_session_id(s).or_else(|| s.resume_id.clone())?;
+                    Some((
+                        s.session_id.clone(),
+                        ext_id,
+                        s.cwd.clone(),
+                        s.git_root.clone(),
+                    ))
+                })
+                .collect();
+            roots.sort_by(|a, b| a.0 .0.cmp(&b.0 .0));
+            let has_working = st.sessions.values().any(|s| {
+                s.is_subagent
+                    && s.is_local_host()
+                    && s.agent == AgentKind::Codex
+                    && s.discovered_only
+                    && is_subagent_active(s.state)
+            });
+            (roots, has_working)
+        };
+        if roots.is_empty() {
+            return None;
+        }
+        let roots_sig: Vec<(SessionId, String)> = roots
+            .iter()
+            .map(|(sid, ext, _, _)| (sid.clone(), ext.clone()))
+            .collect();
+        let core = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let db_path = home.join(".codex/state_5.sqlite");
+            if !db_path.is_file() {
+                return None;
+            }
+            let fp = codex_sqlite_fingerprint(&db_path);
+            {
+                let mut dc = lock(&core.inner.discovery_cache);
+                let unchanged =
+                    dc.codex_state_db_fp == Some(fp) && dc.codex_subagent_roots_sig == roots_sig;
+                if unchanged
+                    && (!has_working_codex_sub
+                        || poll_now.saturating_sub(dc.codex_subagent_last_active_poll_ms) < 5_000)
+                {
+                    return None;
+                }
+                dc.codex_state_db_fp = Some(fp);
+                dc.codex_subagent_roots_sig = roots_sig;
+                if has_working_codex_sub {
+                    dc.codex_subagent_last_active_poll_ms = poll_now;
+                }
+            }
+
+            let rows = read_codex_subagent_rows_from_sqlite(&db_path);
+            if rows.is_empty() {
+                return None;
+            }
+            let matched = match_codex_subagents_to_roots(&home, &roots, &rows, poll_now);
+            if matched.is_empty() {
+                return None;
+            }
+
+            let mut updated: Vec<SessionRecord> = Vec::new();
+            let mut touched_parents: HashSet<SessionId> = HashSet::new();
+            let mut st = lock(&core.inner.state);
+            for child in matched {
+                touched_parents.insert(child.root_sid.clone());
+                let existing_sid = st
+                    .sessions
+                    .values()
+                    .find(|s| {
+                        s.agent == AgentKind::Codex
+                            && s.is_subagent
+                            && s.is_local_host()
+                            && s.parent_session_id.as_ref() == Some(&child.root_sid)
+                            && (s.session_id.as_str() == child.thread_id
+                                || s.session_id
+                                    .as_str()
+                                    .ends_with(&format!("/{}", child.thread_id)))
+                    })
+                    .map(|s| s.session_id.clone());
+                let ksid = existing_sid.unwrap_or_else(|| {
+                    SessionId::new(format!("{}/{}", child.root_sid.as_str(), child.thread_id))
+                });
+                match st.sessions.get_mut(&ksid) {
+                    Some(existing) => {
+                        let mut c = false;
+                        if existing.parent_session_id.as_ref() != Some(&child.root_sid) {
+                            existing.parent_session_id = Some(child.root_sid.clone());
+                            c = true;
+                        }
+                        if !existing.is_subagent {
+                            existing.is_subagent = true;
+                            c = true;
+                        }
+                        if let Some(ref tp) = child.transcript_path {
+                            if existing.transcript_path.as_deref() != Some(tp.as_str()) {
+                                existing.transcript_path = Some(tp.clone());
+                                c = true;
+                            }
+                        }
+                        if let Some(ref lbl) = child.label {
+                            if existing.tmux_label.as_deref() != Some(lbl.as_str()) {
+                                existing.tmux_label = Some(lbl.clone());
+                                c = true;
+                            }
+                        }
+                        if child.model.is_some() && existing.model != child.model {
+                            existing.model = child.model.clone();
+                            c = true;
+                        }
+                        if child.effort.is_some() && existing.effort != child.effort {
+                            existing.effort = child.effort.clone();
+                            c = true;
+                        }
+                        if existing.discovered_only && existing.state != child.state {
+                            existing.state = child.state;
+                            existing.state_since_ms = poll_now;
+                            c = true;
+                        }
+                        if child.updated_ms > existing.last_event_ms {
+                            existing.last_event_ms = child.updated_ms;
+                            c = true;
+                        }
+                        if c {
+                            updated.push(existing.clone());
+                        }
+                    }
+                    None => {
+                        let ts_ms = child.updated_ms.max(1);
+                        let rec = SessionRecord {
+                            session_id: ksid.clone(),
+                            agent: AgentKind::Codex,
+                            custom_agent: None,
+                            pane: None,
+                            pane_resolution: PaneResolution::Unknown,
+                            cwd: child.cwd.clone(),
+                            git_root: child.git_root.clone(),
+                            model: child.model.clone(),
+                            effort: child.effort.clone(),
+                            state: child.state,
+                            state_since_ms: ts_ms,
+                            last_event_id: None,
+                            last_event_ms: ts_ms,
+                            last_message: None,
+                            last_error: None,
+                            parent_session_id: Some(child.root_sid.clone()),
+                            is_subagent: true,
+                            subagent_count: 0,
+                            active_subagents: 0,
+                            stage: None,
+                            unread_inbox: 0,
+                            confidence: Confidence::Heuristic,
+                            tmux_target: None,
+                            tmux_label: child.label.clone(),
+                            discovered_only: true,
+                            transcript_path: child.transcript_path.clone(),
+                            metrics: None,
+                            host_id: None,
+                            host_display_name: None,
+                            mux_kind: None,
+                            resume_id: Some(child.thread_id.clone()),
+                            suspended_at_ms: None,
+                            recovery: None,
+                            service_tier: None,
+                            agy_orchestrator: None,
+                        };
+                        st.sessions.insert(ksid, rec.clone());
+                        updated.push(rec);
+                    }
+                }
+            }
+
+            for parent_sid in touched_parents {
+                let mut total: u32 = 0;
+                let mut active: u32 = 0;
+                for s in st.sessions.values() {
+                    if s.is_subagent && s.parent_session_id.as_ref() == Some(&parent_sid) {
+                        total += 1;
+                        if is_subagent_active(s.state) {
+                            active += 1;
+                        }
+                    }
+                }
+                if let Some(parent) = st.sessions.get_mut(&parent_sid) {
+                    if parent.subagent_count != total || parent.active_subagents != active {
+                        parent.subagent_count = parent.subagent_count.max(total);
+                        parent.active_subagents = active;
+                        updated.push(parent.clone());
                     }
                 }
             }
@@ -4185,6 +4429,7 @@ impl Core {
             service_tier,
             None,
             None,
+            CodexSpawnOptions::default(),
             prompt,
             name,
             false,
@@ -4218,6 +4463,7 @@ impl Core {
             None,
             None,
             None,
+            CodexSpawnOptions::default(),
             prompt,
             name,
             create_dir,
@@ -4252,6 +4498,7 @@ impl Core {
             service_tier,
             None,
             None,
+            CodexSpawnOptions::default(),
             prompt,
             name,
             create_dir,
@@ -4315,6 +4562,7 @@ impl Core {
         service_tier: Option<String>,
         agy_orchestrator: Option<AgyOrchestratorConfig>,
         permission_mode: Option<String>,
+        codex_opts: CodexSpawnOptions,
         prompt: Option<String>,
         name: Option<String>,
         create_dir: bool,
@@ -4383,6 +4631,9 @@ impl Core {
                 service_tier,
                 agy_orchestrator,
                 permission_mode,
+                codex_sandbox: codex_opts.sandbox,
+                codex_approval: codex_opts.approval_policy,
+                codex_web_search: codex_opts.web_search,
                 prompt,
                 known_host_projects,
                 create_dir,
@@ -4472,6 +4723,13 @@ impl Core {
         starfane_adapters::push_dsh_permission_mode_arg(
             agent,
             permission_mode.as_deref(),
+            &mut extra,
+        );
+        starfane_adapters::push_codex_launch_options_args(
+            agent,
+            codex_opts.sandbox.as_deref(),
+            codex_opts.approval_policy.as_deref(),
+            codex_opts.web_search,
             &mut extra,
         );
         starfane_adapters::ensure_bypass_permission_arg(agent, &mut extra);
@@ -10516,4 +10774,478 @@ esc to cancel                                        auto · Gemini 4 Neon · hi
         assert_eq!(rec.model.as_deref(), Some("sonnet"));
         assert_eq!(rec.effort.as_deref(), Some("low"));
     }
+
+    #[tokio::test]
+    async fn sync_local_codex_subagents_discovers_thread_spawn_and_ignores_guardian() {
+        let dir = std::env::temp_dir().join(format!("starfane-cx-sub-{}", id::new_id("T")));
+        let home = dir.join("home");
+        let codex_dir = home.join(".codex");
+        let sess_dir = codex_dir.join("sessions/2026/05/01");
+        std::fs::create_dir_all(&sess_dir).unwrap();
+        let sub_rollout = sess_dir.join("rollout-2026-05-01T10-00-00-sub-thread-1.jsonl");
+        std::fs::write(
+            &sub_rollout,
+            "{\"type\":\"event_msg\",\"payload\":{\"type\":\"task_complete\"}}\n",
+        )
+        .unwrap();
+
+        let db_path = codex_dir.join("state_5.sqlite");
+        {
+            let conn = rusqlite::Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE threads (
+                    id TEXT PRIMARY KEY,
+                    rollout_path TEXT NOT NULL,
+                    created_at INTEGER NOT NULL,
+                    updated_at INTEGER NOT NULL,
+                    source TEXT NOT NULL,
+                    cwd TEXT NOT NULL,
+                    title TEXT NOT NULL,
+                    archived INTEGER NOT NULL DEFAULT 0,
+                    agent_nickname TEXT,
+                    agent_role TEXT,
+                    model TEXT,
+                    reasoning_effort TEXT,
+                    agent_path TEXT,
+                    updated_at_ms INTEGER
+                );",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO threads VALUES (?1, ?2, 1000, 1001, ?3, '/tmp/proj', 'Inspect IPv4', 0, 'Kuhn', 'reviewer', 'gpt-6.3-astra', 'high', '/root/ipv4_review', 1700000001000)",
+                rusqlite::params![
+                    "sub-thread-1",
+                    sub_rollout.to_string_lossy().as_ref(),
+                    r#"{"subagent":{"thread_spawn":{"parent_thread_id":"root-thread-1","depth":1,"agent_path":"/root/ipv4_review","agent_nickname":"Kuhn","agent_role":"reviewer"}}}"#,
+                ],
+            )
+            .unwrap();
+            // Internal guardian thread without thread_spawn must be ignored.
+            conn.execute(
+                "INSERT INTO threads VALUES (?1, ?2, 1000, 1002, ?3, '/tmp/proj', 'Guardian', 0, NULL, NULL, 'gpt-6.3-astra', 'medium', NULL, 1700000002000)",
+                rusqlite::params![
+                    "guardian-thread-9",
+                    sub_rollout.to_string_lossy().as_ref(),
+                    r#"{"subagent":{"other":"guardian"}}"#,
+                ],
+            )
+            .unwrap();
+        }
+
+        let core = test_core(&dir);
+        let root_sid = SessionId::new("tmux-%42");
+        {
+            let mut st = lock(&core.inner.state);
+            st.sessions.insert(
+                root_sid.clone(),
+                SessionRecord {
+                    session_id: root_sid.clone(),
+                    agent: AgentKind::Codex,
+                    custom_agent: None,
+                    pane: Some(PaneId::new("%42")),
+                    pane_resolution: PaneResolution::PidTree,
+                    cwd: Some("/tmp/proj".into()),
+                    git_root: Some("/tmp/proj".into()),
+                    model: Some("gpt-6.3-astra".into()),
+                    effort: Some("high".into()),
+                    state: SessionState::Idle,
+                    state_since_ms: 1700000000000,
+                    last_event_id: None,
+                    last_event_ms: 1700000000000,
+                    last_message: None,
+                    last_error: None,
+                    parent_session_id: None,
+                    is_subagent: false,
+                    subagent_count: 0,
+                    active_subagents: 0,
+                    stage: None,
+                    unread_inbox: 0,
+                    confidence: Confidence::Exact,
+                    tmux_target: Some("dev:1.0".into()),
+                    tmux_label: Some("codex".into()),
+                    discovered_only: true,
+                    transcript_path: None,
+                    metrics: None,
+                    host_id: None,
+                    host_display_name: None,
+                    mux_kind: Some("tmux".into()),
+                    resume_id: Some("root-thread-1".into()),
+                    suspended_at_ms: None,
+                    recovery: None,
+                    service_tier: None,
+                    agy_orchestrator: None,
+                },
+            );
+        }
+
+        let updated = core
+            .sync_local_codex_subagents(Some(&home), 1700000050000)
+            .await
+            .expect("should discover codex subagent");
+        assert!(updated
+            .iter()
+            .any(|s| s.session_id.as_str() == "tmux-%42/sub-thread-1"));
+
+        let st = lock(&core.inner.state);
+        assert!(!st
+            .sessions
+            .values()
+            .any(|s| s.session_id.as_str().contains("guardian-thread-9")));
+        let kid = st
+            .sessions
+            .get(&SessionId::new("tmux-%42/sub-thread-1"))
+            .expect("child record");
+        assert!(kid.is_subagent);
+        assert_eq!(kid.parent_session_id.as_ref(), Some(&root_sid));
+        assert_eq!(kid.tmux_label.as_deref(), Some("Kuhn · reviewer"));
+        assert_eq!(kid.model.as_deref(), Some("gpt-6.3-astra"));
+        assert_eq!(kid.effort.as_deref(), Some("high"));
+        assert_eq!(kid.state, SessionState::Idle);
+        assert_eq!(
+            kid.transcript_path.as_deref(),
+            Some(sub_rollout.to_string_lossy().as_ref())
+        );
+        let parent = st.sessions.get(&root_sid).unwrap();
+        assert_eq!(parent.subagent_count, 1);
+        assert_eq!(parent.active_subagents, 0);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[derive(Debug, Clone)]
+struct CodexSubagentSqliteRow {
+    id: String,
+    parent_thread_id: String,
+    rollout_path: String,
+    cwd: Option<String>,
+    title: Option<String>,
+    archived: bool,
+    model: Option<String>,
+    effort: Option<String>,
+    nickname: Option<String>,
+    role: Option<String>,
+    agent_path: Option<String>,
+    updated_ms: u64,
+}
+
+#[derive(Debug, Clone)]
+struct MatchedCodexSubagent {
+    root_sid: SessionId,
+    thread_id: String,
+    transcript_path: Option<String>,
+    cwd: Option<String>,
+    git_root: Option<String>,
+    model: Option<String>,
+    effort: Option<String>,
+    label: Option<String>,
+    state: SessionState,
+    updated_ms: u64,
+}
+
+fn file_mtime_len(path: &Path) -> (u64, u64) {
+    match std::fs::metadata(path) {
+        Ok(m) => {
+            let mtime_ns = m
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_nanos().min(u128::from(u64::MAX)) as u64)
+                .unwrap_or(0);
+            (mtime_ns, m.len())
+        }
+        Err(_) => (0, 0),
+    }
+}
+
+fn codex_sqlite_fingerprint(db_path: &Path) -> (u64, u64, u64, u64) {
+    let (dm, dl) = file_mtime_len(db_path);
+    let mut wal_os = db_path.as_os_str().to_os_string();
+    wal_os.push("-wal");
+    let (wm, wl) = file_mtime_len(Path::new(&wal_os));
+    (dm, dl, wm, wl)
+}
+
+struct CodexThreadSpawnMeta {
+    parent_thread_id: String,
+    nickname: Option<String>,
+    role: Option<String>,
+    agent_path: Option<String>,
+}
+
+type CodexLiveRootTuple = (SessionId, String, Option<String>, Option<String>);
+
+fn parse_codex_thread_spawn_source(source: &str) -> Option<CodexThreadSpawnMeta> {
+    let v: serde_json::Value = serde_json::from_str(source).ok()?;
+    let spawn = v.get("subagent")?.get("thread_spawn")?;
+    let parent_thread_id = spawn
+        .get("parent_thread_id")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?
+        .to_string();
+    let nickname = spawn
+        .get("agent_nickname")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let role = spawn
+        .get("agent_role")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let agent_path = spawn
+        .get("agent_path")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    Some(CodexThreadSpawnMeta {
+        parent_thread_id,
+        nickname,
+        role,
+        agent_path,
+    })
+}
+
+fn read_codex_subagent_rows_from_sqlite(db_path: &Path) -> Vec<CodexSubagentSqliteRow> {
+    let flags =
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let Ok(conn) = rusqlite::Connection::open_with_flags(db_path, flags) else {
+        return Vec::new();
+    };
+    let _ = conn.busy_timeout(std::time::Duration::from_millis(150));
+
+    let mut cols: HashSet<String> = HashSet::new();
+    if let Ok(mut stmt) = conn.prepare("PRAGMA table_info(threads)") {
+        if let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(1)) {
+            for c in rows.flatten() {
+                cols.insert(c);
+            }
+        }
+    }
+    if !cols.contains("id") || !cols.contains("rollout_path") || !cols.contains("source") {
+        return Vec::new();
+    }
+
+    let sel = |name: &str, fallback: &str| {
+        if cols.contains(name) {
+            name.to_string()
+        } else {
+            fallback.to_string()
+        }
+    };
+    let sql = format!(
+        "SELECT id, rollout_path, source, {}, {}, {}, {}, {}, {}, {}, {}, {}, {} \
+         FROM threads WHERE source LIKE '%thread_spawn%' ORDER BY updated_at DESC LIMIT 200",
+        sel("cwd", "NULL"),
+        sel("title", "NULL"),
+        sel("archived", "0"),
+        sel("model", "NULL"),
+        sel("reasoning_effort", "NULL"),
+        sel("agent_nickname", "NULL"),
+        sel("agent_role", "NULL"),
+        sel("agent_path", "NULL"),
+        sel("updated_at", "0"),
+        sel("updated_at_ms", "0"),
+    );
+
+    let Ok(mut stmt) = conn.prepare(&sql) else {
+        return Vec::new();
+    };
+    let Ok(iter) = stmt.query_map([], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1).unwrap_or_default(),
+            r.get::<_, String>(2).unwrap_or_default(),
+            r.get::<_, Option<String>>(3).unwrap_or(None),
+            r.get::<_, Option<String>>(4).unwrap_or(None),
+            r.get::<_, i64>(5).unwrap_or(0),
+            r.get::<_, Option<String>>(6).unwrap_or(None),
+            r.get::<_, Option<String>>(7).unwrap_or(None),
+            r.get::<_, Option<String>>(8).unwrap_or(None),
+            r.get::<_, Option<String>>(9).unwrap_or(None),
+            r.get::<_, Option<String>>(10).unwrap_or(None),
+            r.get::<_, i64>(11).unwrap_or(0),
+            r.get::<_, i64>(12).unwrap_or(0),
+        ))
+    }) else {
+        return Vec::new();
+    };
+
+    let mut out = Vec::new();
+    for item in iter.flatten() {
+        let (
+            id,
+            rollout_path,
+            source,
+            cwd,
+            title,
+            archived,
+            model,
+            effort,
+            col_nick,
+            col_role,
+            col_path,
+            updated_sec,
+            updated_ms_raw,
+        ) = item;
+        let Some(CodexThreadSpawnMeta {
+            parent_thread_id,
+            nickname: src_nick,
+            role: src_role,
+            agent_path: src_path,
+        }) = parse_codex_thread_spawn_source(&source)
+        else {
+            continue;
+        };
+        let updated_ms = if updated_ms_raw > 0 {
+            updated_ms_raw as u64
+        } else if updated_sec > 0 {
+            (updated_sec as u64).saturating_mul(1000)
+        } else {
+            0
+        };
+        out.push(CodexSubagentSqliteRow {
+            id,
+            parent_thread_id,
+            rollout_path,
+            cwd: cwd.filter(|s| !s.trim().is_empty()),
+            title: title.filter(|s| !s.trim().is_empty()),
+            archived: archived != 0,
+            model: model.filter(|s| !s.trim().is_empty()),
+            effort: effort.filter(|s| !s.trim().is_empty()),
+            nickname: col_nick.filter(|s| !s.trim().is_empty()).or(src_nick),
+            role: col_role.filter(|s| !s.trim().is_empty()).or(src_role),
+            agent_path: col_path.filter(|s| !s.trim().is_empty()).or(src_path),
+            updated_ms,
+        });
+    }
+    out
+}
+
+fn infer_codex_subagent_state(
+    archived: bool,
+    rollout: Option<&Path>,
+    updated_ms: u64,
+    poll_now: u64,
+) -> SessionState {
+    if archived {
+        return SessionState::Ended;
+    }
+    if let Some(p) = rollout {
+        if let Ok(mut f) = std::fs::File::open(p) {
+            use std::io::{Read, Seek, SeekFrom};
+            let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+            let start = len.saturating_sub(8192);
+            if f.seek(SeekFrom::Start(start)).is_ok() {
+                let mut buf = String::new();
+                if f.read_to_string(&mut buf).is_ok() {
+                    let last_done = buf
+                        .rfind("\"task_complete\"")
+                        .max(buf.rfind("\"turn_aborted\""));
+                    let last_start = buf.rfind("\"task_started\"");
+                    if let Some(done_pos) = last_done {
+                        if last_start.is_none_or(|sp| done_pos >= sp) {
+                            return SessionState::Idle;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if updated_ms > 0 && poll_now.saturating_sub(updated_ms) < 15_000 {
+        SessionState::Working
+    } else {
+        SessionState::Idle
+    }
+}
+
+fn format_codex_subagent_label(row: &CodexSubagentSqliteRow) -> Option<String> {
+    match (row.nickname.as_deref(), row.role.as_deref()) {
+        (Some(n), Some(r)) => Some(format!("{n} · {r}")),
+        (Some(n), None) => Some(n.to_string()),
+        (None, Some(r)) => Some(r.to_string()),
+        (None, None) => {
+            if let Some(ref p) = row.agent_path {
+                let base = p.trim_end_matches('/').rsplit('/').next().unwrap_or("");
+                if !base.is_empty() && base != "root" {
+                    return Some(base.to_string());
+                }
+            }
+            if let Some(ref t) = row.title {
+                let first = t.lines().next().unwrap_or("").trim();
+                if !first.is_empty() {
+                    return Some(first.chars().take(40).collect());
+                }
+            }
+            None
+        }
+    }
+}
+
+fn match_codex_subagents_to_roots(
+    home: &Path,
+    roots: &[CodexLiveRootTuple],
+    rows: &[CodexSubagentSqliteRow],
+    poll_now: u64,
+) -> Vec<MatchedCodexSubagent> {
+    let root_by_ext: HashMap<&str, &CodexLiveRootTuple> =
+        roots.iter().map(|r| (r.1.as_str(), r)).collect();
+    let parent_by_id: HashMap<&str, &str> = rows
+        .iter()
+        .map(|r| (r.id.as_str(), r.parent_thread_id.as_str()))
+        .collect();
+
+    let mut out = Vec::new();
+    for row in rows {
+        let mut cursor = row.parent_thread_id.as_str();
+        let mut matched_root = None;
+        for _ in 0..8 {
+            if let Some(r) = root_by_ext.get(cursor) {
+                matched_root = Some(*r);
+                break;
+            }
+            if let Some(next_parent) = parent_by_id.get(cursor) {
+                if *next_parent == cursor {
+                    break;
+                }
+                cursor = next_parent;
+            } else {
+                break;
+            }
+        }
+        let Some((root_sid, _, root_cwd, root_git)) = matched_root else {
+            continue;
+        };
+        let rollout_buf = {
+            let p = PathBuf::from(&row.rollout_path);
+            if !row.rollout_path.is_empty() && p.is_file() {
+                Some(p)
+            } else {
+                resolve_codex_transcript_by_id_opt_home(Some(home), &row.id)
+            }
+        };
+        let state = infer_codex_subagent_state(
+            row.archived,
+            rollout_buf.as_deref(),
+            row.updated_ms,
+            poll_now,
+        );
+        out.push(MatchedCodexSubagent {
+            root_sid: root_sid.clone(),
+            thread_id: row.id.clone(),
+            transcript_path: rollout_buf.map(|p| p.to_string_lossy().into_owned()),
+            cwd: row.cwd.clone().or_else(|| root_cwd.clone()),
+            git_root: root_git.clone(),
+            model: row.model.clone(),
+            effort: row.effort.clone(),
+            label: format_codex_subagent_label(row),
+            state,
+            updated_ms: row.updated_ms,
+        });
+    }
+    out
 }

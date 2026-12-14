@@ -230,6 +230,131 @@ pub(crate) fn save_agy_global_settings(
     Ok(())
 }
 
+/// Atomically persist the selected Codex model / reasoning effort / speed tier into
+/// `<home>/.codex/config.toml` via `toml_edit` while preserving comments, `notify`,
+/// `[hooks.state]`, `[projects.*]`, and `[mcp_servers.*]`.
+pub(crate) fn save_codex_global_settings(
+    home: &Path,
+    model: &str,
+    effort: Option<&str>,
+    service_tier: Option<&str>,
+) -> Result<(), ApiError> {
+    let dir = home.join(".codex");
+    std::fs::create_dir_all(&dir)
+        .map_err(|e| ApiError::internal(format!("create codex config dir: {e}")))?;
+    let path = dir.join("config.toml");
+
+    let mut doc = match std::fs::read_to_string(&path) {
+        Ok(text) => text.parse::<toml_edit::DocumentMut>().map_err(|e| {
+            ApiError::internal(format!(
+                "parse existing Codex config.toml ({}): {e}",
+                path.display()
+            ))
+        })?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => toml_edit::DocumentMut::new(),
+        Err(e) => {
+            return Err(ApiError::internal(format!(
+                "read Codex config.toml ({}): {e}",
+                path.display()
+            )));
+        }
+    };
+
+    doc["model"] = toml_edit::value(model.trim());
+    if let Some(eff) = effort.map(str::trim).filter(|s| !s.is_empty()) {
+        doc["model_reasoning_effort"] = toml_edit::value(eff);
+    }
+    if let Some(raw_tier) = service_tier.map(str::trim).filter(|s| !s.is_empty()) {
+        let config_tier = match starfane_adapters::normalize_codex_service_tier(raw_tier) {
+            Some("priority") => "fast",
+            Some("ultrafast") => "ultrafast",
+            Some("default") => "default",
+            _ => raw_tier,
+        };
+        doc["service_tier"] = toml_edit::value(config_tier);
+    }
+
+    let mut out = doc.to_string();
+    if !out.ends_with('\n') {
+        out.push('\n');
+    }
+    let tmp = dir.join(format!(".config.toml.tmp.{}", id::new_id("m")));
+    crate::store::write_private(&tmp, out.as_bytes())
+        .map_err(|e| ApiError::internal(format!("write Codex config temp file: {e}")))?;
+    if let Err(e) = std::fs::rename(&tmp, &path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(ApiError::internal(format!(
+            "replace Codex config.toml ({}): {e}",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
+/// Decide the zero-restart in-place slash commands for a live idle Codex session, if safe.
+///
+/// Empirically verified on `codex-cli 0.177.4`:
+/// - `/model <slug>` switches the active model in-place without restarting or mutating
+///   `~/.codex/config.toml`, and resets reasoning effort to the model's `default_reasoning_level`.
+/// - `/model <slug> <effort>` does NOT change reasoning effort, and `/ultrafast` does not exist.
+/// - Bare `/fast` toggles `default <-> fast` in-place AND persists to `~/.codex/config.toml`,
+///   so we only use it when `save_global_default` is explicitly requested and the current tier is known.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn plan_codex_inplace_commands(
+    cur_model: Option<&str>,
+    next_model: Option<&str>,
+    cur_effort: Option<&str>,
+    next_effort: Option<&str>,
+    cur_service_tier: Option<&str>,
+    next_service_tier: Option<&str>,
+    target_model_default_effort: Option<&str>,
+    save_global_default: bool,
+) -> Option<Vec<String>> {
+    let cur_tier_norm = cur_service_tier
+        .and_then(starfane_adapters::normalize_codex_service_tier)
+        .unwrap_or("default");
+    let next_tier_norm = next_service_tier
+        .and_then(starfane_adapters::normalize_codex_service_tier)
+        .unwrap_or("default");
+
+    let model_changed = next_model != cur_model;
+    let effort_changed = next_effort != cur_effort;
+    let tier_changed = next_tier_norm != cur_tier_norm;
+
+    // Case 1: Model change only (no tier change), and desired effort matches the target model's
+    // built-in default reasoning effort (or no explicit effort was requested).
+    if model_changed && !tier_changed {
+        let target_m = next_model?.trim();
+        if target_m.is_empty() || target_m.chars().any(char::is_whitespace) {
+            return None;
+        }
+        let effort_ok = match next_effort {
+            None => true,
+            Some(ne) => target_model_default_effort.is_some_and(|de| de.eq_ignore_ascii_case(ne)),
+        };
+        if effort_ok {
+            return Some(vec![format!("/model {target_m}")]);
+        }
+        return None;
+    }
+
+    // Case 2: Explicit global-default fast toggle (`default <-> priority`) with no model/effort change.
+    if !model_changed
+        && !effort_changed
+        && tier_changed
+        && save_global_default
+        && cur_service_tier.is_some()
+        && matches!(
+            (cur_tier_norm, next_tier_norm),
+            ("default", "priority") | ("priority", "default")
+        )
+    {
+        return Some(vec!["/fast".to_string()]);
+    }
+
+    None
+}
+
 fn measure_local_transcript_len(
     agent: AgentKind,
     home: Option<&Path>,
@@ -445,11 +570,11 @@ impl Core {
 
         if req.save_global_default
             && (host_id.as_str() != LOCAL_HOST_ID
-                || rec_snap.agent != AgentKind::Agy
+                || !matches!(rec_snap.agent, AgentKind::Agy | AgentKind::Codex)
                 || rec_snap.custom_agent.is_some())
         {
             return Err(ApiError::bad_request(
-                "save_global_default is only supported for local AGY sessions",
+                "save_global_default is only supported for local AGY and Codex sessions",
             ));
         }
 
@@ -536,8 +661,8 @@ impl Core {
             }
         }
 
-        // Load catalog when AGY Orchestrator or global settings persistence needs labels/defaults.
-        let agy_catalog = if rec_snap.agent == AgentKind::Agy
+        // Load catalog when AGY Orchestrator, Codex in-place planning, or global settings persistence needs labels/defaults.
+        let (agy_catalog, codex_catalog) = if rec_snap.agent == AgentKind::Agy
             && rec_snap.custom_agent.is_none()
             && (req.save_global_default
                 || req.agy_orchestrator.is_some()
@@ -546,14 +671,27 @@ impl Core {
                     .or(rec_snap.model.as_deref())
                     .is_some_and(starfane_adapters::is_fixed_effort_agy_model))
         {
-            Some(
-                self.model_catalog_for_host(Some(host_id.as_str()))
-                    .await
-                    .unwrap_or_else(|_| builtin_model_catalog())
-                    .agy,
+            (
+                Some(
+                    self.model_catalog_for_host(Some(host_id.as_str()))
+                        .await
+                        .unwrap_or_else(|_| builtin_model_catalog())
+                        .agy,
+                ),
+                None,
+            )
+        } else if rec_snap.agent == AgentKind::Codex && rec_snap.custom_agent.is_none() {
+            (
+                None,
+                Some(
+                    self.model_catalog_for_host(Some(host_id.as_str()))
+                        .await
+                        .unwrap_or_else(|_| builtin_model_catalog())
+                        .codex,
+                ),
             )
         } else {
-            None
+            (None, None)
         };
 
         let cur_model = rec_snap.model.clone();
@@ -651,6 +789,27 @@ impl Core {
             }
         };
 
+        // Helper closure-style block for optional global settings persistence.
+        let agy_models_ref: &[ModelOption] = agy_catalog
+            .as_ref()
+            .map(|c| c.models.as_slice())
+            .unwrap_or(&[]);
+
+        let persist_global_default = |home: &Path,
+                                      model: &str,
+                                      effort: Option<&str>,
+                                      tier: Option<&str>,
+                                      orch: Option<&AgyOrchestratorConfig>|
+         -> Result<(), ApiError> {
+            match rec_snap.agent {
+                AgentKind::Agy => {
+                    save_agy_global_settings(home, model, effort, orch, agy_models_ref)
+                }
+                AgentKind::Codex => save_codex_global_settings(home, model, effort, tier),
+                _ => Ok(()),
+            }
+        };
+
         if next_model == cur_model
             && next_effort == cur_effort
             && next_service_tier == cur_service_tier
@@ -659,21 +818,17 @@ impl Core {
             let mut saved_global = false;
             if req.save_global_default {
                 let home = self.effective_home_dir().ok_or_else(|| {
-                    ApiError::internal("HOME directory is unavailable for AGY settings update")
+                    ApiError::internal("HOME directory is unavailable for global settings update")
                 })?;
                 let model_for_save = next_model
                     .as_deref()
-                    .ok_or_else(|| ApiError::bad_request("missing target AGY model"))?;
-                let cat_models = agy_catalog
-                    .as_ref()
-                    .map(|c| c.models.as_slice())
-                    .unwrap_or(&[]);
-                save_agy_global_settings(
+                    .ok_or_else(|| ApiError::bad_request("missing target model"))?;
+                persist_global_default(
                     &home,
                     model_for_save,
                     next_effort.as_deref(),
+                    next_service_tier.as_deref(),
                     next_orch.as_ref(),
-                    cat_models,
                 )?;
                 *lock(&self.inner.model_catalog) = None;
                 saved_global = true;
@@ -687,12 +842,6 @@ impl Core {
                 session: rec_snap,
             });
         }
-
-        // Helper closure-style block for optional global settings persistence.
-        let agy_models_ref: &[ModelOption] = agy_catalog
-            .as_ref()
-            .map(|c| c.models.as_slice())
-            .unwrap_or(&[]);
 
         // Path 1: Suspended session -> update stored configuration + refresh tmux waiter script.
         if rec_snap.state == SessionState::Suspended {
@@ -732,12 +881,12 @@ impl Core {
             let mut saved_global = false;
             if req.save_global_default {
                 if let (Some(home), Some(m)) = (self.effective_home_dir(), next_model.as_deref()) {
-                    save_agy_global_settings(
+                    persist_global_default(
                         &home,
                         m,
                         next_effort.as_deref(),
+                        next_service_tier.as_deref(),
                         next_orch.as_ref(),
-                        agy_models_ref,
                     )?;
                     *lock(&self.inner.model_catalog) = None;
                     saved_global = true;
@@ -776,9 +925,34 @@ impl Core {
         let next_is_orch = next_model
             .as_deref()
             .is_some_and(starfane_adapters::is_fixed_effort_agy_model);
+        let codex_target_default_effort = codex_catalog.as_ref().and_then(|cat| {
+            let nm = next_model.as_deref()?;
+            cat.models
+                .iter()
+                .find(|m| m.id.eq_ignore_ascii_case(nm))
+                .and_then(|m| m.default_effort.clone())
+        });
+        let codex_inplace_cmds = if rec_snap.agent == AgentKind::Codex
+            && rec_snap.custom_agent.is_none()
+            && rec_snap.pane.is_some()
+        {
+            plan_codex_inplace_commands(
+                cur_model.as_deref(),
+                next_model.as_deref(),
+                cur_effort.as_deref(),
+                next_effort.as_deref(),
+                cur_service_tier.as_deref(),
+                next_service_tier.as_deref(),
+                codex_target_default_effort.as_deref(),
+                req.save_global_default,
+            )
+        } else {
+            None
+        };
         let can_inplace_slash = rec_snap.custom_agent.is_none()
             && rec_snap.pane.is_some()
             && (matches!(rec_snap.agent, AgentKind::Claude | AgentKind::Dsh)
+                || codex_inplace_cmds.is_some()
                 || (rec_snap.agent == AgentKind::Agy
                     && !cur_is_orch
                     && !next_is_orch
@@ -788,19 +962,24 @@ impl Core {
                     }
                     && next_effort.is_some()));
 
-        // Path 2: Live zero-restart in-place `/model` and/or `/effort` command injection.
+        // Path 2: Live zero-restart in-place `/model`, `/effort`, or Codex `/fast` injection.
         if can_inplace_slash {
-            let mut cmds: Vec<String> = Vec::new();
-            if rec_snap.agent != AgentKind::Agy && next_model != cur_model {
-                if let Some(ref m) = next_model {
-                    cmds.push(format!("/model {m}"));
+            let cmds: Vec<String> = if let Some(cx_cmds) = codex_inplace_cmds {
+                cx_cmds
+            } else {
+                let mut v: Vec<String> = Vec::new();
+                if rec_snap.agent != AgentKind::Agy && next_model != cur_model {
+                    if let Some(ref m) = next_model {
+                        v.push(format!("/model {m}"));
+                    }
                 }
-            }
-            if next_effort != cur_effort {
-                if let Some(ref e) = next_effort {
-                    cmds.push(format!("/effort {e}"));
+                if next_effort != cur_effort {
+                    if let Some(ref e) = next_effort {
+                        v.push(format!("/effort {e}"));
+                    }
                 }
-            }
+                v
+            };
             if !cmds.is_empty() {
                 let home = self.effective_home_dir();
                 let baseline_transcript_len =
@@ -831,6 +1010,7 @@ impl Core {
                         .ok_or_else(|| ApiError::not_found(format!("session {session_id}")))?;
                     rec.model = next_model.clone();
                     rec.effort = next_effort.clone();
+                    rec.service_tier = next_service_tier.clone();
                     rec.agy_orchestrator = None;
                     rec.clone()
                 };
@@ -841,6 +1021,7 @@ impl Core {
                         if let Some(meta) = dc.spawned_panes.get_mut(p) {
                             meta.model = next_model.clone();
                             meta.effort = next_effort.clone();
+                            meta.service_tier = next_service_tier.clone();
                             meta.agy_orchestrator = None;
                         }
                     }
@@ -848,12 +1029,12 @@ impl Core {
                 let mut saved_global = false;
                 if req.save_global_default {
                     if let (Some(h), Some(m)) = (home, next_model.as_deref()) {
-                        save_agy_global_settings(
+                        persist_global_default(
                             &h,
                             m,
                             next_effort.as_deref(),
+                            next_service_tier.as_deref(),
                             None,
-                            agy_models_ref,
                         )?;
                         *lock(&self.inner.model_catalog) = None;
                         saved_global = true;
@@ -979,12 +1160,12 @@ impl Core {
         let mut saved_global = false;
         if req.save_global_default {
             if let (Some(home), Some(m)) = (self.effective_home_dir(), next_model.as_deref()) {
-                save_agy_global_settings(
+                persist_global_default(
                     &home,
                     m,
                     next_effort.as_deref(),
+                    next_service_tier.as_deref(),
                     next_orch.as_ref(),
-                    agy_models_ref,
                 )?;
                 *lock(&self.inner.model_catalog) = None;
                 saved_global = true;
@@ -1328,5 +1509,116 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn save_codex_global_settings_preserves_notify_hooks_and_comments() {
+        let home = std::env::temp_dir().join(format!("starfane-codex-glob-{}", id::new_id("T")));
+        let dir = home.join(".codex");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("config.toml"),
+            r#"# User comment preserved
+model = "gpt-6.2-sol"
+model_reasoning_effort = "medium"
+notify = ["starfane", "hook", "codex", "notify"]
+
+[hooks.state]
+"/Users/test/.codex/hooks.json" = "abc123"
+
+[projects."/Users/test/proj"]
+trust_level = "trusted"
+"#,
+        )
+        .unwrap();
+
+        save_codex_global_settings(&home, "gpt-6.3-astra", Some("persistent"), Some("priority"))
+            .unwrap();
+
+        let text = std::fs::read_to_string(dir.join("config.toml")).unwrap();
+        assert!(text.contains("# User comment preserved"));
+        assert!(text.contains("model = \"gpt-6.3-astra\""));
+        assert!(text.contains("model_reasoning_effort = \"persistent\""));
+        assert!(text.contains("service_tier = \"fast\""));
+        assert!(text.contains("notify = [\"starfane\", \"hook\", \"codex\", \"notify\"]"));
+        assert!(text.contains("[hooks.state]"));
+        assert!(text.contains("abc123"));
+        assert!(text.contains("trust_level = \"trusted\""));
+
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn plan_codex_inplace_commands_routes_safely() {
+        // Model-only switch matching target model default effort -> in-place `/model <slug>`.
+        assert_eq!(
+            plan_codex_inplace_commands(
+                Some("gpt-6.3-astra"),
+                Some("gpt-6.2-sol"),
+                Some("medium"),
+                Some("low"),
+                Some("default"),
+                Some("default"),
+                Some("low"),
+                false,
+            ),
+            Some(vec!["/model gpt-6.2-sol".to_string()])
+        );
+        // Model switch requesting non-default effort -> must use lossless_resume (None).
+        assert_eq!(
+            plan_codex_inplace_commands(
+                Some("gpt-6.3-astra"),
+                Some("gpt-6.2-sol"),
+                Some("medium"),
+                Some("high"),
+                Some("default"),
+                Some("default"),
+                Some("low"),
+                false,
+            ),
+            None
+        );
+        // Fast toggle without save_global_default -> must use lossless_resume so config.toml is untouched.
+        assert_eq!(
+            plan_codex_inplace_commands(
+                Some("gpt-6.3-astra"),
+                Some("gpt-6.3-astra"),
+                Some("high"),
+                Some("high"),
+                Some("default"),
+                Some("priority"),
+                Some("medium"),
+                false,
+            ),
+            None
+        );
+        // Fast toggle WITH save_global_default and known current tier -> in-place `/fast`.
+        assert_eq!(
+            plan_codex_inplace_commands(
+                Some("gpt-6.3-astra"),
+                Some("gpt-6.3-astra"),
+                Some("high"),
+                Some("high"),
+                Some("default"),
+                Some("priority"),
+                Some("medium"),
+                true,
+            ),
+            Some(vec!["/fast".to_string()])
+        );
+        // Ultrafast always uses lossless_resume.
+        assert_eq!(
+            plan_codex_inplace_commands(
+                Some("gpt-6.2-sol"),
+                Some("gpt-6.2-sol"),
+                Some("low"),
+                Some("low"),
+                Some("default"),
+                Some("ultrafast"),
+                Some("low"),
+                true,
+            ),
+            None
+        );
     }
 }

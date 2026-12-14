@@ -453,6 +453,9 @@ pub struct RemoteSpawnReq {
     pub service_tier: Option<String>,
     pub agy_orchestrator: Option<starfane_proto::AgyOrchestratorConfig>,
     pub permission_mode: Option<String>,
+    pub codex_sandbox: Option<String>,
+    pub codex_approval: Option<String>,
+    pub codex_web_search: bool,
     pub prompt: Option<String>,
     pub known_host_projects: Vec<String>,
     pub create_dir: bool,
@@ -463,6 +466,13 @@ pub struct RemoteSpawnReq {
 #[derive(Debug, Clone)]
 pub struct RemoteSpawnOutcome {
     pub session: SessionRecord,
+    pub response: serde_json::Value,
+}
+
+/// Result of resuming a historical Codex thread on a remote host.
+#[derive(Debug, Clone)]
+pub struct RemoteResumeCodexOutcome {
+    pub session: Option<SessionRecord>,
     pub response: serde_json::Value,
 }
 
@@ -835,6 +845,13 @@ pub trait NodeProvider: Send + Sync {
         })
     }
 
+    fn fetch_model_catalog_with_refresh(
+        &self,
+        _force_refresh: bool,
+    ) -> BoxFuture<'_, Result<crate::core::models::ModelCatalog, ApiError>> {
+        self.fetch_model_catalog()
+    }
+
     fn fetch_slash_commands(
         &self,
         _agent: Option<AgentKind>,
@@ -843,6 +860,39 @@ pub trait NodeProvider: Send + Sync {
             Err(ApiError::new(
                 ErrorCode::Unavailable,
                 "remote slash command catalog unsupported on this node kind",
+            ))
+        })
+    }
+
+    fn list_codex_threads<'a>(
+        &'a self,
+        _query: Option<&'a str>,
+        _limit: usize,
+        _include_archived: bool,
+    ) -> BoxFuture<'a, Result<Vec<crate::core::codex_history::CodexThreadItem>, ApiError>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+
+    fn resume_codex_thread<'a>(
+        &'a self,
+        _host_display_name: &'a str,
+        _req: &'a crate::core::codex_history::ResumeCodexThreadRequest,
+    ) -> BoxFuture<'a, Result<RemoteResumeCodexOutcome, ApiError>> {
+        Box::pin(async {
+            Err(ApiError::new(
+                ErrorCode::Unavailable,
+                "remote codex thread resume unsupported on this node kind",
+            ))
+        })
+    }
+
+    fn codex_doctor(
+        &self,
+    ) -> BoxFuture<'_, Result<crate::core::codex_history::CodexDoctorResponse, ApiError>> {
+        Box::pin(async {
+            Err(ApiError::new(
+                ErrorCode::Unavailable,
+                "remote codex doctor unsupported on this node kind",
             ))
         })
     }
@@ -8525,6 +8575,13 @@ impl NodeProvider for SshMuxNodeProvider {
                 req.permission_mode.as_deref(),
                 &mut extra,
             );
+            starfane_adapters::push_codex_launch_options_args(
+                req.agent,
+                req.codex_sandbox.as_deref(),
+                req.codex_approval.as_deref(),
+                req.codex_web_search,
+                &mut extra,
+            );
             starfane_adapters::ensure_bypass_permission_arg(req.agent, &mut extra);
             starfane_adapters::ensure_ancestor_trust_args_remote(
                 req.agent,
@@ -10047,6 +10104,460 @@ printf '%s\n' "$META"
                 ));
             }
             Ok(())
+        })
+    }
+
+    fn fetch_model_catalog(
+        &self,
+    ) -> BoxFuture<'_, Result<crate::core::models::ModelCatalog, ApiError>> {
+        let agy_bin_cfg = self.agent_bin(AgentKind::Agy).trim().to_string();
+        Box::pin(async move {
+            let agy_bin = if agy_bin_cfg.is_empty() {
+                "agy".to_string()
+            } else {
+                agy_bin_cfg
+            };
+            let agy_q = shell_single_quote(&agy_bin);
+            let script = format!(
+                "{bootstrap}printf '===SF_CX_CFG===\\n'; \
+                 if [ -f \"$HOME/.codex/config.toml\" ]; then head -c 65536 \"$HOME/.codex/config.toml\"; fi; \
+                 printf '\\n===SF_CX_CACHE===\\n'; \
+                 if [ -f \"$HOME/.codex/models_cache.json\" ]; then head -c 524288 \"$HOME/.codex/models_cache.json\"; fi; \
+                 printf '\\n===SF_AGY_CFG===\\n'; \
+                 if [ -f \"$HOME/.gemini/antigravity-cli/settings.json\" ]; then head -c 65536 \"$HOME/.gemini/antigravity-cli/settings.json\"; fi; \
+                 printf '\\n===SF_AGY_MODELS===\\n'; \
+                 if command -v {agy_q} >/dev/null 2>&1 || [ -x {agy_q} ]; then \
+                   if command -v timeout >/dev/null 2>&1; then timeout 3 {agy_q} models 2>/dev/null | head -c 65536 || true; \
+                   elif command -v gtimeout >/dev/null 2>&1; then gtimeout 3 {agy_q} models 2>/dev/null | head -c 65536 || true; \
+                   elif command -v python3 >/dev/null 2>&1; then python3 -c 'import subprocess,sys; p=subprocess.run([sys.argv[1],\"models\"],stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,timeout=3); sys.stdout.buffer.write(p.stdout[:65536])' {agy_q} 2>/dev/null || true; \
+                   fi; \
+                 fi; \
+                 printf '\\n===SF_CX_END===\\n'\n",
+                bootstrap = REMOTE_PATH_BOOTSTRAP,
+            );
+            let out = self
+                .conduit_pool
+                .exec_bytes(
+                    ConduitLane::Background,
+                    &script,
+                    None,
+                    Duration::from_secs(8),
+                )
+                .await
+                .map_err(|e| {
+                    ApiError::new(ErrorCode::Unavailable, format!("ssh model catalog: {e}"))
+                })?
+                .into_utf8_lossy();
+            if !out.success {
+                return Err(ApiError::new(
+                    ErrorCode::Unavailable,
+                    format!("ssh model catalog failed (exit {:?})", out.code),
+                ));
+            }
+            let (cfg_text, cache_text, agy_cfg, agy_models) =
+                parse_ssh_model_catalog_output(&out.stdout);
+            let mut cat = crate::core::models::builtin_model_catalog();
+            if cfg_text.is_some() || cache_text.is_some() {
+                cat.codex = crate::core::models::build_codex_catalog_from_texts(
+                    cfg_text.as_deref(),
+                    cache_text.as_deref(),
+                    &[],
+                );
+            }
+            if agy_cfg.is_some() || agy_models.is_some() {
+                cat.agy = crate::core::models::build_agy_catalog_from_texts(
+                    agy_models.as_deref(),
+                    agy_cfg.as_deref(),
+                    &[],
+                );
+            }
+            Ok(cat)
+        })
+    }
+
+    fn fetch_slash_commands(
+        &self,
+        agent: Option<AgentKind>,
+    ) -> BoxFuture<'_, Result<crate::core::slash::SlashCommandsResponse, ApiError>> {
+        Box::pin(async move {
+            if let Some(a) = agent {
+                if a != AgentKind::Codex {
+                    return Ok(crate::core::slash::build_catalog(
+                        agent,
+                        &std::collections::BTreeMap::new(),
+                        false,
+                    ));
+                }
+            }
+            let script = r#"
+for f in "$HOME/.codex/prompts/"*.md; do
+  [ -f "$f" ] || continue
+  base="${f##*/}"
+  stem="${base%.md}"
+  case "$stem" in .*|"") continue ;; esac
+  printf '===SF_PROMPT:%s===\n' "$stem"
+  head -c 4096 "$f"
+  printf '\n'
+done
+for root in "$HOME/.codex/skills" "$HOME/.agents/skills"; do
+  for d in "$root/"*; do
+    [ -f "$d/SKILL.md" ] || continue
+    base="${d##*/}"
+    case "$base" in .*|"") continue ;; esac
+    printf '===SF_SKILL:%s===\n' "$base"
+    head -c 4096 "$d/SKILL.md"
+    printf '\n'
+  done
+done
+printf '===SF_SLASH_END===\n'
+"#;
+            let out = self
+                .conduit_pool
+                .exec_bytes(
+                    ConduitLane::Background,
+                    script,
+                    None,
+                    Duration::from_secs(6),
+                )
+                .await
+                .map_err(|e| {
+                    ApiError::new(ErrorCode::Unavailable, format!("ssh slash catalog: {e}"))
+                })?
+                .into_utf8_lossy();
+            if !out.success {
+                return Err(ApiError::new(
+                    ErrorCode::Unavailable,
+                    format!("ssh slash catalog failed (exit {:?})", out.code),
+                ));
+            }
+            let (prompts, skills) = parse_ssh_codex_slash_output(&out.stdout);
+            let mut map = std::collections::BTreeMap::new();
+            map.insert(
+                AgentKind::Codex,
+                crate::core::slash::parse_codex_remote_entries(&prompts, &skills),
+            );
+            Ok(crate::core::slash::build_catalog(agent, &map, false))
+        })
+    }
+
+    fn list_codex_threads<'a>(
+        &'a self,
+        query: Option<&'a str>,
+        limit: usize,
+        include_archived: bool,
+    ) -> BoxFuture<'a, Result<Vec<crate::core::codex_history::CodexThreadItem>, ApiError>> {
+        let q = query.unwrap_or("").trim().to_string();
+        let cap = limit.clamp(1, 100);
+        Box::pin(async move {
+            let py = r#"import json, os, sqlite3, sys
+db = os.path.expanduser("~/.codex/state_5.sqlite")
+if not os.path.isfile(db):
+    print("[]")
+    sys.exit(0)
+q = (sys.argv[1] if len(sys.argv) > 1 else "").strip().lower()
+cap = int(sys.argv[2]) if len(sys.argv) > 2 else 40
+inc_arch = (sys.argv[3] if len(sys.argv) > 3 else "0") == "1"
+conn = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=0.3)
+cols = {r[1] for r in conn.execute("PRAGMA table_info(threads)")}
+if "id" not in cols or "cwd" not in cols:
+    print("[]")
+    sys.exit(0)
+def sel(name, fb): return name if name in cols else fb
+order = "COALESCE(NULLIF(updated_at_ms,0), updated_at*1000)" if "updated_at_ms" in cols else ("updated_at" if "updated_at" in cols else "rowid")
+fetch_cap = 400 if q else max(80, cap * 3)
+sql = f"SELECT id, {sel('title','\"\"')}, {sel('first_user_message','NULL')}, {sel('cwd','\"\"')}, {sel('git_branch','NULL')}, {sel('model','NULL')}, {sel('reasoning_effort','NULL')}, {sel('tokens_used','0')}, {sel('archived','0')}, {sel('created_at','0')}, {sel('updated_at','0')}, {sel('created_at_ms','0')}, {sel('updated_at_ms','0')}, {sel('source','\"\"')}, {sel('rollout_path','NULL')} FROM threads ORDER BY {order} DESC LIMIT {fetch_cap}"
+out = []
+for row in conn.execute(sql):
+    tid, title, first_msg, cwd, branch, model, eff, toks, arch, c_s, u_s, c_ms, u_ms, src, rpath = row
+    src_s = str(src or "")
+    if '"subagent"' in src_s:
+        continue
+    is_arch = bool(arch)
+    if is_arch and not inc_arch:
+        continue
+    t_clean = (str(title or "").splitlines()[0].strip()[:160]) if title else ""
+    f_clean = (str(first_msg or "").splitlines()[0].strip()[:200]) if first_msg else None
+    disp = t_clean or f_clean or tid
+    if q:
+        hay = " ".join([tid, disp, str(cwd or ""), str(branch or ""), str(f_clean or "")]).lower()
+        if q not in hay:
+            continue
+    created_ms = int(c_ms or 0) or (int(c_s or 0) * 1000)
+    updated_ms = int(u_ms or 0) or (int(u_s or 0) * 1000) or created_ms
+    out.append({
+        "id": tid,
+        "title": disp,
+        "first_user_message": f_clean,
+        "cwd": str(cwd or ""),
+        "git_branch": branch or None,
+        "model": model or None,
+        "reasoning_effort": eff or None,
+        "tokens_used": int(toks or 0),
+        "archived": is_arch,
+        "created_at_ms": created_ms,
+        "updated_at_ms": updated_ms,
+        "rollout_path": rpath or None,
+    })
+    if len(out) >= cap:
+        break
+print(json.dumps(out))
+"#;
+            let script = format!(
+                "{bootstrap}if ! command -v python3 >/dev/null 2>&1; then echo '[]'; exit 0; fi\npython3 -c {py} {q} {cap} {arch}\n",
+                bootstrap = REMOTE_PATH_BOOTSTRAP,
+                py = shell_single_quote(py),
+                q = shell_single_quote(&q),
+                cap = cap,
+                arch = if include_archived { "1" } else { "0" },
+            );
+            let out = self
+                .conduit_pool
+                .exec_bytes(
+                    ConduitLane::Background,
+                    &script,
+                    None,
+                    Duration::from_secs(8),
+                )
+                .await
+                .map_err(|e| {
+                    ApiError::new(ErrorCode::Unavailable, format!("ssh codex threads: {e}"))
+                })?
+                .into_utf8_lossy();
+            if !out.success {
+                return Err(ApiError::new(
+                    ErrorCode::Unavailable,
+                    format!("ssh codex threads failed: {}", out.stderr.trim()),
+                ));
+            }
+            let items: Vec<crate::core::codex_history::CodexThreadItem> =
+                serde_json::from_str(out.stdout.trim()).unwrap_or_default();
+            Ok(items)
+        })
+    }
+
+    fn resume_codex_thread<'a>(
+        &'a self,
+        host_display_name: &'a str,
+        req: &'a crate::core::codex_history::ResumeCodexThreadRequest,
+    ) -> BoxFuture<'a, Result<RemoteResumeCodexOutcome, ApiError>> {
+        let tid = req.thread_id.trim().to_string();
+        let req_cwd = req.cwd.clone();
+        let req_sess = req
+            .tmux_session
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(starfane_tmux::DEFAULT_DETACHED_SESSION)
+            .to_string();
+        let req_name = req.name.clone();
+        let req_model = req.model.clone();
+        let req_effort = req.effort.clone();
+        let req_tier = req.service_tier.clone();
+        let disp = host_display_name.to_string();
+        Box::pin(async move {
+            let _permit = self
+                .interactive_sem
+                .clone()
+                .acquire_owned()
+                .await
+                .map_err(|_| ApiError::internal("ssh interactive semaphore closed"))?;
+            let raw_bin = self.agent_bin(AgentKind::Codex).trim();
+            let bin = if raw_bin.is_empty() { "codex" } else { raw_bin };
+            let eff_clean = req_effort
+                .as_deref()
+                .and_then(Effort::parse)
+                .map(|e| e.for_agent(AgentKind::Codex).to_string());
+            let argv = starfane_adapters::build_resume_cmd(&starfane_adapters::ResumeRequest {
+                agent: AgentKind::Codex,
+                bin: Some(PathBuf::from(bin)),
+                resume_id: tid.clone(),
+                cwd: req_cwd.clone(),
+                model: req_model.clone(),
+                effort: eff_clean.clone(),
+                bypass_permissions: true,
+                service_tier: req_tier.clone(),
+                agy_orchestrator: None,
+            })
+            .map_err(|e| ApiError::bad_request(format!("remote codex resume cmd: {e}")))?;
+            let win_label = req_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && !s.chars().any(char::is_control))
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("codex-{}", tid.chars().take(8).collect::<String>()));
+            let quoted_cmd = argv
+                .iter()
+                .map(|a| shell_single_quote(a))
+                .collect::<Vec<_>>()
+                .join(" ");
+            let cwd_dir = req_cwd
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("");
+            let tmux = self.tmux_cmd_prefix();
+            let sess_q = shell_single_quote(&req_sess);
+            let win_q = shell_single_quote(&win_label);
+            let cwd_q = shell_single_quote(cwd_dir);
+            let spawn_ms = id::now_ms();
+            let script = format!(
+                "{bootstrap}DIR={cwd_q}\n[ -n \"$DIR\" ] && [ -d \"$DIR\" ] || DIR=\"$HOME\"\n\
+                 if ! {tmux} has-session -t {sess_q} 2>/dev/null; then\n\
+                   {tmux} new-session -d -s {sess_q} -n {win_q} -c \"$DIR\" -e STARFANE_SPAWNED_AT_MS={spawn_ms} -P -F '#{{pane_id}}\t#{{session_name}}:#{{window_index}}.#{{pane_index}}' -- /bin/sh -lc {cmd_q}\n\
+                 else\n\
+                   {tmux} new-window -t {sess_q} -n {win_q} -c \"$DIR\" -e STARFANE_SPAWNED_AT_MS={spawn_ms} -P -F '#{{pane_id}}\t#{{session_name}}:#{{window_index}}.#{{pane_index}}' -- /bin/sh -lc {cmd_q}\n\
+                 fi\n",
+                bootstrap = REMOTE_PATH_BOOTSTRAP,
+                cmd_q = shell_single_quote(&quoted_cmd),
+            );
+            let out = self
+                .conduit_pool
+                .exec_bytes(
+                    ConduitLane::Interactive,
+                    &script,
+                    None,
+                    self.transport.timeout(),
+                )
+                .await
+                .map_err(|e| {
+                    ApiError::new(ErrorCode::Unavailable, format!("ssh codex resume: {e}"))
+                })?
+                .into_utf8_lossy();
+            if !out.success {
+                return Err(ApiError::new(
+                    ErrorCode::Unavailable,
+                    format!("ssh codex resume failed: {}", out.stderr.trim()),
+                ));
+            }
+            let line = out
+                .stdout
+                .lines()
+                .rev()
+                .find(|l| !l.trim().is_empty())
+                .unwrap_or("");
+            let (raw_pane, tmux_target) = line
+                .split_once('\t')
+                .map(|(p, t)| (p.trim().to_string(), t.trim().to_string()))
+                .unwrap_or_else(|| (line.trim().to_string(), line.trim().to_string()));
+            if !raw_pane.starts_with('%') {
+                return Err(ApiError::new(
+                    ErrorCode::Unavailable,
+                    format!(
+                        "ssh codex resume returned unexpected tmux pane output: {:?}",
+                        line
+                    ),
+                ));
+            }
+            let local_pane = PaneId::new(raw_pane.clone());
+            let qual_pane = qualify_host_pane(&self.host_id, &local_pane);
+            let qual_sid = SessionId::new(format!("{}:tmux-{raw_pane}", self.host_id.as_str()));
+            let now = id::now_ms();
+            let rec = SessionRecord {
+                session_id: qual_sid.clone(),
+                agent: AgentKind::Codex,
+                custom_agent: None,
+                pane: Some(qual_pane.clone()),
+                pane_resolution: PaneResolution::Env,
+                cwd: req_cwd,
+                git_root: None,
+                model: req_model,
+                effort: eff_clean,
+                state: SessionState::Starting,
+                state_since_ms: now,
+                last_event_id: None,
+                last_event_ms: now,
+                last_message: None,
+                last_error: None,
+                parent_session_id: None,
+                is_subagent: false,
+                subagent_count: 0,
+                active_subagents: 0,
+                stage: None,
+                unread_inbox: 0,
+                confidence: Confidence::Exact,
+                tmux_target: Some(tmux_target.clone()),
+                tmux_label: Some(win_label),
+                discovered_only: true,
+                transcript_path: None,
+                metrics: None,
+                host_id: Some(self.host_id.clone()),
+                host_display_name: Some(disp),
+                mux_kind: Some("tmux".to_string()),
+                resume_id: Some(tid.clone()),
+                suspended_at_ms: None,
+                recovery: None,
+                service_tier: req_tier,
+                agy_orchestrator: None,
+            };
+            Ok(RemoteResumeCodexOutcome {
+                session: Some(rec),
+                response: serde_json::json!({
+                    "ok": true,
+                    "already_live": false,
+                    "woken": false,
+                    "session_id": qual_sid,
+                    "pane_id": qual_pane,
+                    "host_id": self.host_id,
+                    "tmux_target": tmux_target,
+                    "thread_id": tid,
+                }),
+            })
+        })
+    }
+
+    fn codex_doctor(
+        &self,
+    ) -> BoxFuture<'_, Result<crate::core::codex_history::CodexDoctorResponse, ApiError>> {
+        let hid = self.host_id.0.clone();
+        Box::pin(async move {
+            let script = format!(
+                "{bootstrap}printf '===SF_DOC_BIN===\\n'; command -v codex 2>/dev/null || true; \
+                 printf '\\n===SF_DOC_HOME===\\n'; printf '%s/.codex/hooks.json' \"$HOME\"; \
+                 printf '\\n===SF_DOC_HOOKS===\\n'; [ -f \"$HOME/.codex/hooks.json\" ] && head -c 32768 \"$HOME/.codex/hooks.json\" || true; \
+                 printf '\\n===SF_DOC_CFG===\\n'; [ -f \"$HOME/.codex/config.toml\" ] && head -c 65536 \"$HOME/.codex/config.toml\" || true; \
+                 printf '\\n===SF_DOC_END===\\n'\n",
+                bootstrap = REMOTE_PATH_BOOTSTRAP,
+            );
+            let out = self
+                .conduit_pool
+                .exec_bytes(
+                    ConduitLane::Background,
+                    &script,
+                    None,
+                    Duration::from_secs(6),
+                )
+                .await
+                .map_err(|e| {
+                    ApiError::new(ErrorCode::Unavailable, format!("ssh codex doctor: {e}"))
+                })?
+                .into_utf8_lossy();
+            if !out.success {
+                return Err(ApiError::new(
+                    ErrorCode::Unavailable,
+                    format!("ssh codex doctor failed (exit {:?})", out.code),
+                ));
+            }
+            let extract = |start: &str, end: &str| -> Option<String> {
+                let (_, after) = out.stdout.split_once(start)?;
+                let body = after
+                    .split_once(end)
+                    .map(|(a, _)| a)
+                    .unwrap_or(after)
+                    .trim();
+                (!body.is_empty()).then(|| body.to_string())
+            };
+            let bin = extract("===SF_DOC_BIN===\n", "===SF_DOC_HOME===");
+            let hooks_hint =
+                extract("===SF_DOC_HOME===\n", "===SF_DOC_HOOKS===").unwrap_or_default();
+            let hooks = extract("===SF_DOC_HOOKS===\n", "===SF_DOC_CFG===");
+            let cfg = extract("===SF_DOC_CFG===\n", "===SF_DOC_END===");
+            Ok(crate::core::codex_history::evaluate_remote_codex_doctor(
+                &hid,
+                bin.as_deref(),
+                hooks.as_deref(),
+                cfg.as_deref(),
+                &hooks_hint,
+            ))
         })
     }
 
@@ -13473,6 +13984,25 @@ impl NodeProvider for PeerDaemonNodeProvider {
             {
                 body.insert("permission_mode".into(), Value::String(pm.to_string()));
             }
+            if let Some(sb) = req
+                .codex_sandbox
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                body.insert("codex_sandbox".into(), Value::String(sb.to_string()));
+            }
+            if let Some(ap) = req
+                .codex_approval
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                body.insert("codex_approval".into(), Value::String(ap.to_string()));
+            }
+            if req.codex_web_search {
+                body.insert("codex_web_search".into(), Value::Bool(true));
+            }
             if let Some(p) = req
                 .prompt
                 .as_deref()
@@ -13961,6 +14491,101 @@ impl NodeProvider for PeerDaemonNodeProvider {
         })
     }
 
+    fn list_codex_threads<'a>(
+        &'a self,
+        query: Option<&'a str>,
+        limit: usize,
+        include_archived: bool,
+    ) -> BoxFuture<'a, Result<Vec<crate::core::codex_history::CodexThreadItem>, ApiError>> {
+        let mut qs = format!("limit={}", limit.clamp(1, 100));
+        if let Some(q) = query.map(str::trim).filter(|s| !s.is_empty()) {
+            qs.push_str(&format!("&q={}", pct_encode(q)));
+        }
+        if include_archived {
+            qs.push_str("&include_archived=1");
+        }
+        let path = format!("/api/codex/threads?{qs}");
+        Box::pin(async move {
+            {
+                let cb = self.circuit.lock().unwrap_or_else(|p| p.into_inner());
+                cb.fast_fail_if_offline(&self.host_id, id::now_ms())?;
+            }
+            let (_, env) = self
+                .request_json("GET", &path, None)
+                .await
+                .map_err(|e| e.into_api_error("peer codex threads failed"))?;
+            let data = env.get("data").cloned().unwrap_or(env);
+            let resp: crate::core::codex_history::CodexThreadsResponse =
+                serde_json::from_value(data)
+                    .map_err(|e| ApiError::internal(format!("decode peer codex threads: {e}")))?;
+            Ok(resp.threads)
+        })
+    }
+
+    fn resume_codex_thread<'a>(
+        &'a self,
+        _host_display_name: &'a str,
+        req: &'a crate::core::codex_history::ResumeCodexThreadRequest,
+    ) -> BoxFuture<'a, Result<RemoteResumeCodexOutcome, ApiError>> {
+        let mut body_req = req.clone();
+        body_req.host_id = None;
+        let host_id = self.host_id.clone();
+        Box::pin(async move {
+            {
+                let cb = self.circuit.lock().unwrap_or_else(|p| p.into_inner());
+                cb.fast_fail_if_offline(&self.host_id, id::now_ms())?;
+            }
+            let body = serde_json::to_value(&body_req)
+                .map_err(|e| ApiError::internal(format!("encode peer codex resume: {e}")))?;
+            let (_, env) = self
+                .request_json("POST", "/api/codex/threads/resume", Some(&body))
+                .await
+                .map_err(|e| e.into_api_error("peer codex resume failed"))?;
+            let mut data = env.get("data").cloned().unwrap_or(env);
+            if let Some(obj) = data.as_object_mut() {
+                if let Some(sid) = obj
+                    .get("session_id")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+                {
+                    if !sid.starts_with(&format!("{}:", host_id.as_str())) {
+                        obj.insert(
+                            "session_id".into(),
+                            Value::String(format!("{}:{sid}", host_id.as_str())),
+                        );
+                    }
+                }
+                obj.insert("host_id".into(), Value::String(host_id.0.clone()));
+            }
+            Ok(RemoteResumeCodexOutcome {
+                session: None,
+                response: data,
+            })
+        })
+    }
+
+    fn codex_doctor(
+        &self,
+    ) -> BoxFuture<'_, Result<crate::core::codex_history::CodexDoctorResponse, ApiError>> {
+        let host_id = self.host_id.0.clone();
+        Box::pin(async move {
+            {
+                let cb = self.circuit.lock().unwrap_or_else(|p| p.into_inner());
+                cb.fast_fail_if_offline(&self.host_id, id::now_ms())?;
+            }
+            let (_, env) = self
+                .request_json("GET", "/api/doctor/codex", None)
+                .await
+                .map_err(|e| e.into_api_error("peer codex doctor failed"))?;
+            let data = env.get("data").cloned().unwrap_or(env);
+            let mut resp: crate::core::codex_history::CodexDoctorResponse =
+                serde_json::from_value(data)
+                    .map_err(|e| ApiError::internal(format!("decode peer codex doctor: {e}")))?;
+            resp.host_id = host_id;
+            Ok(resp)
+        })
+    }
+
     fn fetch_transcript<'a>(
         &'a self,
         remote_session: &'a SessionId,
@@ -14052,13 +14677,25 @@ impl NodeProvider for PeerDaemonNodeProvider {
     fn fetch_model_catalog(
         &self,
     ) -> BoxFuture<'_, Result<crate::core::models::ModelCatalog, ApiError>> {
+        self.fetch_model_catalog_with_refresh(false)
+    }
+
+    fn fetch_model_catalog_with_refresh(
+        &self,
+        force_refresh: bool,
+    ) -> BoxFuture<'_, Result<crate::core::models::ModelCatalog, ApiError>> {
+        let path = if force_refresh {
+            "/api/models?refresh=1"
+        } else {
+            "/api/models"
+        };
         Box::pin(async move {
             {
                 let cb = self.circuit.lock().unwrap_or_else(|p| p.into_inner());
                 cb.fast_fail_if_offline(&self.host_id, id::now_ms())?;
             }
             let (_, env) = self
-                .request_json("GET", "/api/models", None)
+                .request_json("GET", path, None)
                 .await
                 .map_err(|e| e.into_api_error("peer model catalog failed"))?;
             let data = env.get("data").cloned().unwrap_or(env);
@@ -15018,6 +15655,80 @@ pub fn split_session_host(sid: &str, known_hosts: &HashSet<HostId>) -> Option<(H
     }
 }
 
+type SshModelCatalogParts = (
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+);
+
+fn parse_ssh_model_catalog_output(stdout: &str) -> SshModelCatalogParts {
+    let extract = |start: &str, end: &str| -> Option<String> {
+        let (_, after) = stdout.split_once(start)?;
+        let body = after
+            .split_once(end)
+            .map(|(a, _)| a)
+            .unwrap_or(after)
+            .trim();
+        (!body.is_empty()).then(|| body.to_string())
+    };
+    let cx_cfg = extract("===SF_CX_CFG===\n", "===SF_CX_CACHE===");
+    let cx_cache = extract("===SF_CX_CACHE===\n", "===SF_AGY_CFG===");
+    let agy_cfg = extract("===SF_AGY_CFG===\n", "===SF_AGY_MODELS===");
+    let agy_models = extract("===SF_AGY_MODELS===\n", "===SF_CX_END===");
+    (cx_cfg, cx_cache, agy_cfg, agy_models)
+}
+
+type SshCodexSlashEntries = Vec<(String, String)>;
+
+fn parse_ssh_codex_slash_output(stdout: &str) -> (SshCodexSlashEntries, SshCodexSlashEntries) {
+    let mut prompts: Vec<(String, String)> = Vec::new();
+    let mut skills: Vec<(String, String)> = Vec::new();
+    enum Kind {
+        Prompt,
+        Skill,
+    }
+    let mut cur: Option<(Kind, String, String)> = None;
+    let flush = |cur: &mut Option<(Kind, String, String)>,
+                 prompts: &mut Vec<(String, String)>,
+                 skills: &mut Vec<(String, String)>| {
+        if let Some((kind, name, body)) = cur.take() {
+            match kind {
+                Kind::Prompt => prompts.push((name, body)),
+                Kind::Skill => skills.push((name, body)),
+            }
+        }
+    };
+    for line in stdout.lines() {
+        if line == "===SF_SLASH_END===" {
+            flush(&mut cur, &mut prompts, &mut skills);
+            break;
+        }
+        if let Some(rest) = line
+            .strip_prefix("===SF_PROMPT:")
+            .and_then(|s| s.strip_suffix("==="))
+        {
+            flush(&mut cur, &mut prompts, &mut skills);
+            cur = Some((Kind::Prompt, rest.to_string(), String::new()));
+            continue;
+        }
+        if let Some(rest) = line
+            .strip_prefix("===SF_SKILL:")
+            .and_then(|s| s.strip_suffix("==="))
+        {
+            flush(&mut cur, &mut prompts, &mut skills);
+            cur = Some((Kind::Skill, rest.to_string(), String::new()));
+            continue;
+        }
+        if let Some((_, _, ref mut body)) = cur {
+            body.push_str(line);
+            body.push('\n');
+        }
+    }
+    flush(&mut cur, &mut prompts, &mut skills);
+    (prompts, skills)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -15924,6 +16635,9 @@ gpt-5.4 high · 90% context left · ~/repo
                     service_tier: None,
                     agy_orchestrator: None,
                     permission_mode: None,
+                    codex_sandbox: None,
+                    codex_approval: None,
+                    codex_web_search: false,
                     prompt: None,
                     known_host_projects: Vec::new(),
                     create_dir: false,
@@ -15945,6 +16659,9 @@ gpt-5.4 high · 90% context left · ~/repo
                     service_tier: None,
                     agy_orchestrator: None,
                     permission_mode: None,
+                    codex_sandbox: None,
+                    codex_approval: None,
+                    codex_web_search: false,
                     prompt: None,
                     known_host_projects: Vec::new(),
                     create_dir: false,

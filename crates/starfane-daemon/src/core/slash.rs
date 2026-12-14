@@ -107,6 +107,8 @@ pub fn build_catalog(
                             localized.desc = "Local custom command".to_string();
                         } else if localized.desc == "本地技能" {
                             localized.desc = "Local skill".to_string();
+                        } else if localized.desc == "Codex 自定义提示词" {
+                            localized.desc = "Codex custom prompt".to_string();
                         }
                     }
                     commands.push(localized);
@@ -519,6 +521,7 @@ pub fn scan_all_local_skills(home: Option<&Path>) -> BTreeMap<AgentKind, Vec<Sla
     map.insert(AgentKind::Claude, claude);
 
     let mut codex = Vec::new();
+    scan_codex_prompts(&home.join(".codex").join("prompts"), &mut codex);
     scan_skill_dirs(
         &home.join(".codex").join("skills"),
         AgentKind::Codex,
@@ -643,6 +646,110 @@ fn scan_skill_dirs(dir: &Path, agent: AgentKind, out: &mut Vec<SlashCommand>) {
             agent: Some(agent.as_str().to_string()),
         });
     }
+}
+
+fn scan_codex_prompts(dir: &Path, out: &mut Vec<SlashCommand>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(fname) = path.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if fname.starts_with('.') {
+            continue;
+        }
+        if path.extension().and_then(|e| e.to_str()) != Some("md") || !path.is_file() {
+            continue;
+        }
+        let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        let head = read_head(&path);
+        if let Some(cmd) = build_codex_prompt_command(stem, head.as_deref()) {
+            out.push(cmd);
+        }
+    }
+}
+
+fn build_codex_prompt_command(stem: &str, head: Option<&str>) -> Option<SlashCommand> {
+    let slug = sanitize_command_slug(stem)?;
+    let (_, fm_desc) = head.map(parse_frontmatter).unwrap_or((None, None));
+    let fm_hint = head.and_then(parse_frontmatter_argument_hint);
+    let desc = fm_desc
+        .filter(|d| !d.is_empty())
+        .or_else(|| head.and_then(first_body_summary))
+        .unwrap_or_else(|| "Codex 自定义提示词".to_string());
+    Some(SlashCommand {
+        cmd: format!("/prompts:{slug}"),
+        args_hint: fm_hint.unwrap_or_else(|| "[参数]".to_string()),
+        desc: truncate_chars(&desc, MAX_DESC_CHARS),
+        group: "skill".to_string(),
+        needs_args: Some(false),
+        action: None,
+        agent: Some(AgentKind::Codex.as_str().to_string()),
+    })
+}
+
+/// Build Codex slash commands from remote `(stem/dirname, head_text)` prompt & skill pairs.
+pub(crate) fn parse_codex_remote_entries(
+    prompts: &[(String, String)],
+    skills: &[(String, String)],
+) -> Vec<SlashCommand> {
+    let mut out = Vec::new();
+    for (stem, head) in prompts {
+        if let Some(cmd) = build_codex_prompt_command(stem, Some(head.as_str())) {
+            out.push(cmd);
+        }
+    }
+    for (dirname, head) in skills {
+        let (fm_name, fm_desc) = parse_frontmatter(head);
+        let Some(cmd_slug) = fm_name
+            .as_deref()
+            .and_then(sanitize_command_slug)
+            .or_else(|| sanitize_command_slug(dirname))
+        else {
+            continue;
+        };
+        let desc = fm_desc
+            .filter(|d| !d.is_empty())
+            .or_else(|| first_body_summary(head))
+            .unwrap_or_else(|| "本地技能".to_string());
+        out.push(SlashCommand {
+            cmd: format!("/{cmd_slug}"),
+            args_hint: "[参数]".to_string(),
+            desc: truncate_chars(&desc, MAX_DESC_CHARS),
+            group: "skill".to_string(),
+            needs_args: Some(false),
+            action: None,
+            agent: Some(AgentKind::Codex.as_str().to_string()),
+        });
+    }
+    sort_and_dedup(&mut out);
+    out
+}
+
+fn parse_frontmatter_argument_hint(text: &str) -> Option<String> {
+    let mut lines = text.lines();
+    if lines.next()?.trim().trim_start_matches('\u{FEFF}') != "---" {
+        return None;
+    }
+    for line in lines {
+        let trimmed = line.trim();
+        if trimmed == "---" || trimmed == "..." {
+            break;
+        }
+        if let Some((key, val)) = line.split_once(':') {
+            if key.trim() == "argument-hint" {
+                let v = unquote_yaml(val);
+                if !v.is_empty() {
+                    return Some(truncate_chars(&v, 40));
+                }
+            }
+        }
+    }
+    None
 }
 
 fn read_head(path: &Path) -> Option<String> {
@@ -808,9 +915,16 @@ mod tests {
         fs::create_dir_all(root.join(".claude/commands")).unwrap();
         fs::create_dir_all(root.join(".claude/skills/my-skill")).unwrap();
         fs::create_dir_all(root.join(".claude/skills/.hidden")).unwrap();
+        fs::create_dir_all(root.join(".codex/prompts")).unwrap();
         fs::create_dir_all(root.join(".codex/skills/review-loop")).unwrap();
         fs::create_dir_all(root.join(".agents/skills/shared-codex")).unwrap();
         fs::create_dir_all(root.join(".gemini/config/skills/excalidraw-diagram")).unwrap();
+
+        fs::write(
+            root.join(".codex/prompts/audit-pr.md"),
+            "---\ndescription: 严格审计 PR 变更\nargument-hint: \"<PR#>\"\n---\nReview PR",
+        )
+        .unwrap();
 
         fs::write(
             root.join(".claude/commands/quick-fix.md"),
@@ -865,6 +979,13 @@ mod tests {
             && c.action.as_deref() == Some("mode_feature")));
 
         let codex_res = build_catalog(Some(AgentKind::Codex), scanned, false);
+        assert!(codex_res
+            .commands
+            .iter()
+            .any(|c| c.cmd == "/prompts:audit-pr"
+                && c.desc == "严格审计 PR 变更"
+                && c.args_hint == "<PR#>"
+                && c.group == "skill"));
         assert!(codex_res.commands.iter().any(|c| c.cmd == "/review-loop"));
         assert!(codex_res.commands.iter().any(|c| c.cmd == "/shared-codex"));
         assert!(codex_res

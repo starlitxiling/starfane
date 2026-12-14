@@ -2167,6 +2167,13 @@ printf '\n__SF_PF_AGENT_CFG__\n'
                 req.permission_mode.as_deref(),
                 &mut extra,
             );
+            starfane_adapters::push_codex_launch_options_args(
+                req.agent,
+                req.codex_sandbox.as_deref(),
+                req.codex_approval.as_deref(),
+                req.codex_web_search,
+                &mut extra,
+            );
             starfane_adapters::ensure_bypass_permission_arg(req.agent, &mut extra);
             starfane_adapters::ensure_ancestor_trust_args_remote(
                 req.agent,

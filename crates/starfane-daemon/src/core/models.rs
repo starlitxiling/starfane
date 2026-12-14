@@ -14,9 +14,25 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-const EFFORT_ORDER: [&str; 6] = ["low", "medium", "high", "xhigh", "max", "ultra"];
+const EFFORT_ORDER: [&str; 7] = [
+    "low",
+    "medium",
+    "high",
+    "xhigh",
+    "max",
+    "ultra",
+    "persistent",
+];
 const CLAUDE_EFFORTS: [&str; 4] = ["low", "medium", "high", "max"];
-const CODEX_EFFORTS: [&str; 6] = ["low", "medium", "high", "xhigh", "max", "ultra"];
+const CODEX_EFFORTS: [&str; 7] = [
+    "low",
+    "medium",
+    "high",
+    "xhigh",
+    "max",
+    "ultra",
+    "persistent",
+];
 const CODEX_SPEED_ORDER: [&str; 2] = ["fast", "ultrafast"];
 const AGY_DEFAULT_EFFORTS: [&str; 4] = ["low", "medium", "high", "xhigh"];
 const DSH_EFFORTS: [&str; 4] = ["off", "low", "high", "max"];
@@ -29,6 +45,8 @@ pub struct ModelOption {
     pub efforts: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub speed_tiers: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_effort: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -81,6 +99,138 @@ pub fn discover_model_catalog(agy_bin: &str) -> ModelCatalog {
         codex,
         agy,
         dsh,
+    }
+}
+
+/// Fast mtime+length fingerprint of local agent model-catalog config/cache files so newly
+/// released models (e.g. updated `~/.codex/models_cache.json`) invalidate cache immediately.
+pub(crate) fn local_model_catalog_fingerprint(home: Option<&Path>) -> Vec<(u64, u64)> {
+    let Some(h) = home else {
+        return Vec::new();
+    };
+    const REL_PATHS: [&str; 5] = [
+        ".codex/models_cache.json",
+        ".codex/config.toml",
+        ".gemini/antigravity-cli/settings.json",
+        ".claude/settings.json",
+        ".dsh/config.json",
+    ];
+    REL_PATHS
+        .iter()
+        .map(|rel| match std::fs::metadata(h.join(rel)) {
+            Ok(m) => {
+                let mtime_ns = m
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|d| d.as_nanos().min(u128::from(u64::MAX)) as u64)
+                    .unwrap_or(0);
+                (mtime_ns, m.len())
+            }
+            Err(_) => (0, 0),
+        })
+        .collect()
+}
+
+/// Merge model IDs observed in live/suspended Starfane sessions on the same host into `cat`
+/// so newly released models already running in terminals immediately appear in pickers.
+pub(crate) fn merge_observed_session_models(
+    cat: &mut ModelCatalog,
+    observed: &[(starfane_proto::AgentKind, String)],
+) {
+    for (agent, raw) in observed {
+        let clean = raw.trim();
+        if clean.is_empty()
+            || clean == "<synthetic>"
+            || clean == "codex-auto-review"
+            || clean == "gemini-flash-worker-agy"
+            || clean.contains("-tiered-")
+        {
+            continue;
+        }
+        match agent {
+            starfane_proto::AgentKind::Codex => {
+                if !cat
+                    .codex
+                    .models
+                    .iter()
+                    .any(|m| m.id.eq_ignore_ascii_case(clean))
+                {
+                    cat.codex.models.push(ModelOption {
+                        id: clean.to_string(),
+                        label: clean.to_string(),
+                        efforts: str_vec(&CODEX_EFFORTS),
+                        speed_tiers: str_vec(codex_fallback_speed_tiers(clean)),
+                        default_effort: None,
+                    });
+                }
+            }
+            starfane_proto::AgentKind::Claude => {
+                if !cat
+                    .claude
+                    .models
+                    .iter()
+                    .any(|m| m.id.eq_ignore_ascii_case(clean))
+                {
+                    cat.claude.models.push(ModelOption {
+                        id: clean.to_string(),
+                        label: clean.to_string(),
+                        efforts: str_vec(&CLAUDE_EFFORTS),
+                        speed_tiers: Vec::new(),
+                        default_effort: None,
+                    });
+                }
+            }
+            starfane_proto::AgentKind::Agy => {
+                let norm = starfane_adapters::normalize_agy_model_id_for_cli(clean);
+                let (base, eff) = split_agy_id_effort(&norm);
+                if !base.is_empty()
+                    && !cat
+                        .agy
+                        .models
+                        .iter()
+                        .any(|m| m.id.eq_ignore_ascii_case(base))
+                {
+                    let mut effs = if starfane_adapters::is_fixed_effort_agy_model(base) {
+                        Vec::new()
+                    } else {
+                        str_vec(&AGY_DEFAULT_EFFORTS)
+                    };
+                    if let Some(e) = eff {
+                        if !starfane_adapters::is_fixed_effort_agy_model(base)
+                            && !effs.iter().any(|x| x == e)
+                        {
+                            effs.push(e.to_string());
+                            sort_efforts_canonical(&mut effs);
+                        }
+                    }
+                    cat.agy.models.push(ModelOption {
+                        id: base.to_string(),
+                        label: base.to_string(),
+                        efforts: effs,
+                        speed_tiers: Vec::new(),
+                        default_effort: None,
+                    });
+                }
+            }
+            starfane_proto::AgentKind::Dsh => {
+                if !cat
+                    .dsh
+                    .models
+                    .iter()
+                    .any(|m| m.id.eq_ignore_ascii_case(clean))
+                {
+                    cat.dsh.models.push(ModelOption {
+                        id: clean.to_string(),
+                        label: clean.to_string(),
+                        efforts: str_vec(&DSH_EFFORTS),
+                        speed_tiers: Vec::new(),
+                        default_effort: None,
+                    });
+                }
+            }
+            starfane_proto::AgentKind::Shell => {}
+        }
     }
 }
 
@@ -163,6 +313,7 @@ fn push_unique_model_with_tiers(
             },
             efforts: str_vec(efforts),
             speed_tiers: str_vec(speed_tiers),
+            default_effort: None,
         });
     }
 }
@@ -292,7 +443,7 @@ fn sort_speed_tiers_canonical(tiers: &mut Vec<String>) {
 
 fn codex_fallback_speed_tiers(id: &str) -> &'static [&'static str] {
     let low = id.trim().to_ascii_lowercase();
-    if low == "gpt-6.2-sol" {
+    if low == "gpt-6.2-sol" || low == "gpt-6.3-astra" {
         &["fast", "ultrafast"]
     } else if low.starts_with("gpt-6") || low.starts_with("gpt-5.6") {
         &["fast"]
@@ -301,14 +452,8 @@ fn codex_fallback_speed_tiers(id: &str) -> &'static [&'static str] {
     }
 }
 
-fn read_codex_models_cache(home: Option<&Path>) -> Vec<ModelOption> {
-    let Some(h) = home else {
-        return Vec::new();
-    };
-    let Ok(text) = std::fs::read_to_string(h.join(".codex/models_cache.json")) else {
-        return Vec::new();
-    };
-    let Ok(root) = serde_json::from_str::<Value>(&text) else {
+pub(crate) fn parse_codex_models_cache_text(text: &str) -> Vec<ModelOption> {
+    let Ok(root) = serde_json::from_str::<Value>(text) else {
         return Vec::new();
     };
     let Some(items) = root.get("models").and_then(Value::as_array) else {
@@ -345,6 +490,11 @@ fn read_codex_models_cache(home: Option<&Path>) -> Vec<ModelOption> {
             .filter(|s| !s.is_empty())
             .unwrap_or(slug)
             .to_string();
+        let default_effort = item
+            .get("default_reasoning_level")
+            .and_then(Value::as_str)
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty());
         let mut efforts: Vec<String> = item
             .get("supported_reasoning_levels")
             .and_then(Value::as_array)
@@ -391,28 +541,57 @@ fn read_codex_models_cache(home: Option<&Path>) -> Vec<ModelOption> {
             label,
             efforts,
             speed_tiers,
+            default_effort,
         });
     }
     out
 }
 
+fn read_codex_models_cache(home: Option<&Path>) -> Vec<ModelOption> {
+    let Some(h) = home else {
+        return Vec::new();
+    };
+    let Ok(text) = std::fs::read_to_string(h.join(".codex/models_cache.json")) else {
+        return Vec::new();
+    };
+    parse_codex_models_cache_text(&text)
+}
+
 pub(crate) fn build_codex_catalog(home: Option<&Path>, recent: &[String]) -> AgentModelCatalog {
+    let config_toml = home.and_then(|h| std::fs::read_to_string(h.join(".codex/config.toml")).ok());
+    let cached = read_codex_models_cache(home);
+    build_codex_catalog_from_parts(config_toml.as_deref(), cached, recent)
+}
+
+pub(crate) fn build_codex_catalog_from_texts(
+    config_toml: Option<&str>,
+    models_cache_json: Option<&str>,
+    recent: &[String],
+) -> AgentModelCatalog {
+    let cached = models_cache_json
+        .map(parse_codex_models_cache_text)
+        .unwrap_or_default();
+    build_codex_catalog_from_parts(config_toml, cached, recent)
+}
+
+fn build_codex_catalog_from_parts(
+    config_toml: Option<&str>,
+    cached: Vec<ModelOption>,
+    recent: &[String],
+) -> AgentModelCatalog {
     let mut default_model: Option<String> = None;
     let mut default_effort_raw: Option<String> = None;
     let mut default_speed_raw: Option<String> = None;
-    if let Some(h) = home {
-        if let Ok(text) = std::fs::read_to_string(h.join(".codex/config.toml")) {
-            default_model = parse_toml_string_field(&text, "model");
-            default_effort_raw = parse_toml_string_field(&text, "model_reasoning_effort");
-            default_speed_raw = parse_toml_string_field(&text, "service_tier");
-        }
+    if let Some(text) = config_toml {
+        default_model = parse_toml_string_field(text, "model");
+        default_effort_raw = parse_toml_string_field(text, "model_reasoning_effort");
+        default_speed_raw = parse_toml_string_field(text, "service_tier");
     }
-    let cached = read_codex_models_cache(home);
     let default = default_model.unwrap_or_else(|| {
         cached
             .first()
             .map(|m| m.id.clone())
-            .unwrap_or_else(|| "gpt-6.2-sol".to_string())
+            .unwrap_or_else(|| "gpt-6.3-astra".to_string())
     });
     let default_effort =
         normalize_effort_choice(default_effort_raw.as_deref(), &CODEX_EFFORTS, "high");
@@ -455,6 +634,7 @@ pub(crate) fn build_codex_catalog(home: Option<&Path>, recent: &[String]) -> Age
         );
     }
     for id in [
+        "gpt-6.3-astra",
         "gpt-6.2-sol",
         "gpt-6.2-astra",
         "gpt-6.1-terra",
@@ -600,6 +780,7 @@ pub(crate) fn parse_agy_models_aggregated(stdout: &str) -> Vec<ModelOption> {
                 },
                 efforts: Vec::new(),
                 speed_tiers: Vec::new(),
+                default_effort: None,
             }
         });
         if let Some(e) = eff {
@@ -626,95 +807,93 @@ fn builtin_agy_models() -> Vec<ModelOption> {
             label: "Gemini 4 Neon".into(),
             efforts: str_vec(&["low", "medium", "high", "xhigh"]),
             speed_tiers: Vec::new(),
+            default_effort: None,
         },
         ModelOption {
             id: "gemini-4-carbon".into(),
             label: "Gemini 4 Carbon".into(),
             efforts: str_vec(&["low", "medium", "high"]),
             speed_tiers: Vec::new(),
+            default_effort: None,
         },
         ModelOption {
             id: "gemini-4-argon".into(),
             label: "Gemini 4 Argon".into(),
             efforts: str_vec(&["low", "medium", "high"]),
             speed_tiers: Vec::new(),
+            default_effort: None,
         },
         ModelOption {
             id: "gemini-4-hydrogen".into(),
             label: "Gemini 4 Hydrogen".into(),
             efforts: str_vec(&["low", "medium", "high", "xhigh"]),
             speed_tiers: Vec::new(),
+            default_effort: None,
         },
         ModelOption {
             id: "gemini-3.8-flash".into(),
             label: "Gemini 3.8 Flash".into(),
             efforts: str_vec(&["low", "medium", "high"]),
             speed_tiers: Vec::new(),
+            default_effort: None,
         },
         ModelOption {
             id: "claude-opus-5-5".into(),
             label: "Claude Opus 5.5".into(),
             efforts: str_vec(&["low", "medium", "high"]),
             speed_tiers: Vec::new(),
+            default_effort: None,
         },
         ModelOption {
             id: "claude-sonnet-5-5".into(),
             label: "Claude Sonnet 5.5".into(),
             efforts: str_vec(&["low", "medium", "high"]),
             speed_tiers: Vec::new(),
+            default_effort: None,
         },
         ModelOption {
             id: "gemini-pro-orchestrator-neon".into(),
             label: "Orchestrator (Neon)".into(),
             efforts: Vec::new(),
             speed_tiers: Vec::new(),
+            default_effort: None,
         },
         ModelOption {
             id: "gemini-pro-orchestrator".into(),
             label: "Orchestrator (Carbon)".into(),
             efforts: Vec::new(),
             speed_tiers: Vec::new(),
+            default_effort: None,
         },
         ModelOption {
             id: "gemini-pro-orchestrator-argon".into(),
             label: "Orchestrator (Argon)".into(),
             efforts: Vec::new(),
             speed_tiers: Vec::new(),
+            default_effort: None,
         },
         ModelOption {
             id: "gpt-oss-120b".into(),
             label: "GPT-OSS 120B".into(),
             efforts: str_vec(&["medium"]),
             speed_tiers: Vec::new(),
+            default_effort: None,
         },
     ]
 }
 
-pub(crate) fn build_agy_catalog(
-    home: Option<&Path>,
-    agy_bin: &str,
+pub(crate) fn build_agy_catalog_from_texts(
+    agy_models_stdout: Option<&str>,
+    settings_json_text: Option<&str>,
     recent: &[String],
 ) -> AgentModelCatalog {
-    let mut models = if agy_bin.trim().is_empty() {
-        Vec::new()
-    } else {
-        Command::new(agy_bin)
-            .arg("models")
-            .output()
-            .ok()
-            .filter(|o| o.status.success())
-            .and_then(|o| String::from_utf8(o.stdout).ok())
-            .map(|s| parse_agy_models_aggregated(&s))
-            .unwrap_or_default()
-    };
-
+    let mut models = agy_models_stdout
+        .map(parse_agy_models_aggregated)
+        .unwrap_or_default();
     let has_live_cli = !models.is_empty();
     if models.is_empty() {
         models = builtin_agy_models();
     }
-
-    // Only merge historical `cc-switch.db` entries when live `agy models` CLI was unavailable,
-    // and always filter internal workers / tiered aliases / dot-separated duplicates.
     if !has_live_cli {
         let mut seen: HashSet<String> = models.iter().map(|m| m.id.to_ascii_lowercase()).collect();
         for raw in recent {
@@ -743,15 +922,13 @@ pub(crate) fn build_agy_catalog(
                     label: base.to_string(),
                     efforts: effs,
                     speed_tiers: Vec::new(),
+                    default_effort: None,
                 });
             }
         }
     }
-
-    let settings_json: Option<Value> = home.and_then(|h| {
-        let text = std::fs::read_to_string(h.join(".gemini/antigravity-cli/settings.json")).ok()?;
-        serde_json::from_str::<Value>(&text).ok()
-    });
+    let settings_json: Option<Value> =
+        settings_json_text.and_then(|text| serde_json::from_str::<Value>(text).ok());
     let settings_val = settings_json
         .as_ref()
         .and_then(|v| v.get("model"))
@@ -759,13 +936,11 @@ pub(crate) fn build_agy_catalog(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string);
-
     let (default, default_effort) = resolve_agy_default(&models, settings_val.as_deref());
     let default_orchestrator = Some(resolve_agy_default_orchestrator(
         &models,
         settings_json.as_ref(),
     ));
-
     let mut all_efforts: Vec<String> = models
         .iter()
         .flat_map(|m| m.efforts.iter().cloned())
@@ -775,7 +950,6 @@ pub(crate) fn build_agy_catalog(
     } else {
         sort_efforts_canonical(&mut all_efforts);
     }
-
     AgentModelCatalog {
         default,
         default_effort,
@@ -784,6 +958,27 @@ pub(crate) fn build_agy_catalog(
         efforts: all_efforts,
         models,
     }
+}
+
+pub(crate) fn build_agy_catalog(
+    home: Option<&Path>,
+    agy_bin: &str,
+    recent: &[String],
+) -> AgentModelCatalog {
+    let stdout = if agy_bin.trim().is_empty() {
+        None
+    } else {
+        Command::new(agy_bin)
+            .arg("models")
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .and_then(|o| String::from_utf8(o.stdout).ok())
+    };
+    let settings_text = home.and_then(|h| {
+        std::fs::read_to_string(h.join(".gemini/antigravity-cli/settings.json")).ok()
+    });
+    build_agy_catalog_from_texts(stdout.as_deref(), settings_text.as_deref(), recent)
 }
 
 /// Format an AGY `(model, effort)` into its exact display label using catalog `models`
@@ -1047,7 +1242,15 @@ gpt-oss-120b-medium\tGPT-OSS 120B (Medium)
         assert_eq!(cx.default_speed_tier.as_deref(), Some("fast"));
         assert_eq!(
             cx.efforts,
-            vec!["low", "medium", "high", "xhigh", "max", "ultra"]
+            vec![
+                "low",
+                "medium",
+                "high",
+                "xhigh",
+                "max",
+                "ultra",
+                "persistent"
+            ]
         );
 
         // Verify `.codex/models_cache.json` filtering and per-model effort & speed tier discovery.
@@ -1145,5 +1348,41 @@ gpt-oss-120b-medium\tGPT-OSS 120B (Medium)
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn merge_observed_session_models_and_fingerprint_detect_new_releases() {
+        let mut cat = builtin_model_catalog();
+        merge_observed_session_models(
+            &mut cat,
+            &[
+                (starfane_proto::AgentKind::Codex, "gpt-6.4-nova".into()),
+                (starfane_proto::AgentKind::Codex, "codex-auto-review".into()),
+                (starfane_proto::AgentKind::Agy, "gemini-5-alpha-high".into()),
+                (
+                    starfane_proto::AgentKind::Agy,
+                    "gemini-flash-worker-agy".into(),
+                ),
+            ],
+        );
+        assert!(cat.codex.models.iter().any(|m| m.id == "gpt-6.4-nova"));
+        assert!(!cat.codex.models.iter().any(|m| m.id == "codex-auto-review"));
+        assert!(cat.agy.models.iter().any(|m| m.id == "gemini-5-alpha"));
+        assert!(!cat
+            .agy
+            .models
+            .iter()
+            .any(|m| m.id == "gemini-flash-worker-agy"));
+
+        let home = std::env::temp_dir().join(format!(
+            "starfane-mod-fp-{}",
+            starfane_proto::id::new_id("T")
+        ));
+        std::fs::create_dir_all(home.join(".codex")).unwrap();
+        let fp1 = local_model_catalog_fingerprint(Some(&home));
+        std::fs::write(home.join(".codex/models_cache.json"), "{\"models\":[]}").unwrap();
+        let fp2 = local_model_catalog_fingerprint(Some(&home));
+        assert_ne!(fp1, fp2);
+        let _ = std::fs::remove_dir_all(&home);
     }
 }
