@@ -1933,6 +1933,80 @@ export async function consumeCodexResetCredit(hostId = S.quotaHost, creditId = n
   }
 }
 
+export async function loadCodexThreads(hostId = 'local', { q = '', includeArchived = false, limit = 40 } = {}) {
+  const hid = String(hostId || 'local').trim() || 'local';
+  S.codexThreadsState.set(hid, 'loading');
+  S.codexThreadsErr.delete(hid);
+  APP.schedule();
+  try {
+    const params = new URLSearchParams();
+    params.set('host_id', hid);
+    params.set('limit', String(limit));
+    if (String(q || '').trim()) params.set('q', String(q).trim());
+    if (includeArchived) params.set('include_archived', '1');
+    const res = await api('GET', `/api/codex/threads?${params.toString()}`);
+    S.codexThreadsByHost.set(hid, Array.isArray(res?.threads) ? res.threads : []);
+    S.codexThreadsState.set(hid, 'ok');
+    APP.schedule();
+    return res;
+  } catch (e) {
+    S.codexThreadsState.set(hid, 'err');
+    S.codexThreadsErr.set(hid, errText(e));
+    APP.schedule();
+    return undefined;
+  }
+}
+
+export async function resumeCodexThreadApi(payload) {
+  const tid = String(payload?.thread_id || '').trim();
+  if (!tid) return undefined;
+  const busyKey = `resume-cx:${tid}`;
+  if (UI.busy.has(busyKey)) return undefined;
+  UI.busy.add(busyKey);
+  APP.schedule();
+  try {
+    const res = await api('POST', '/api/codex/threads/resume', payload);
+    UI.modal = null;
+    await loadAll();
+    if (res?.session_id) APP.openSession(res.session_id);
+    if (res?.already_live) {
+      toast(L('该 Codex 线程已在线，已为你跳转打开', 'Codex thread is already live; switched to it'), 'info');
+    } else if (res?.woken) {
+      toast(L('已唤醒休眠中的 Codex 线程', 'Woke suspended Codex thread'), 'ok');
+    } else {
+      const tgt = res?.tmux_target || res?.pane_id || '';
+      toast(L(`已在 tmux 恢复 Codex 线程 ${tgt}`, `Resumed Codex thread in tmux ${tgt}`), 'ok');
+    }
+    return res;
+  } catch (e) {
+    toast(L(`恢复 Codex 线程失败：${errText(e)}`, `Failed to resume Codex thread: ${errText(e)}`), 'err');
+    return undefined;
+  } finally {
+    UI.busy.delete(busyKey);
+    APP.schedule();
+  }
+}
+
+export async function loadCodexDoctor(hostId = 'local', { force = false } = {}) {
+  const hid = String(hostId || 'local').trim() || 'local';
+  if (!force && (S.codexDoctorByHost.has(hid) || S.codexDoctorLoading.has(hid))) {
+    return S.codexDoctorByHost.get(hid);
+  }
+  S.codexDoctorLoading.add(hid);
+  APP.schedule();
+  try {
+    const res = await api('GET', `/api/doctor/codex?host_id=${enc(hid)}`);
+    S.codexDoctorByHost.set(hid, res);
+    return res;
+  } catch (e) {
+    S.codexDoctorByHost.set(hid, { host_id: hid, ok: false, warnings: 0, errors: 1, error: errText(e), findings: [], fix_cmd: 'starfane install --agent codex' });
+    return undefined;
+  } finally {
+    S.codexDoctorLoading.delete(hid);
+    APP.schedule();
+  }
+}
+
 export async function suspendSessionApi(sessionId, { allowFresh = false } = {}) {
   const sid = String(sessionId || '').trim();
   if (!sid) return undefined;
@@ -2892,22 +2966,37 @@ export function connectSSE({ force = false } = {}) {
 }
 
 const modelsInFlight = new Set();
+const MODELS_CLIENT_TTL_MS = 120_000;
 
-export async function loadModels(hostId = 'local') {
+export async function loadModels(hostId = 'local', { force = false } = {}) {
   const hid = (hostId && String(hostId).trim()) || 'local';
   if (modelsInFlight.has(hid)) return S.modelsByHost.get(hid) || null;
+  if (!force) {
+    const lastTs = S.modelsFetchedAt.get(hid) || 0;
+    if (S.modelsByHost.has(hid) && lastTs && Date.now() - lastTs < MODELS_CLIENT_TTL_MS) {
+      return S.modelsByHost.get(hid);
+    }
+  }
   modelsInFlight.add(hid);
+  S.modelsLoading.add(hid);
+  if (UI.modal === 'model-switch' || UI.modal === 'spawn') APP.schedule();
   try {
-    const path = hid === 'local' ? '/api/models' : `/api/models${qs({ host: hid })}`;
+    const params = {};
+    if (hid !== 'local') params.host = hid;
+    if (force) params.refresh = 1;
+    const path = Object.keys(params).length ? `/api/models${qs(params)}` : '/api/models';
     const data = await api('GET', path);
     if (data && typeof data === 'object') {
       S.modelsByHost.set(hid, data);
+      S.modelsFetchedAt.set(hid, Date.now());
       if (hid === 'local') S.models = data;
       APP.schedule();
       return data;
     }
   } catch (e) { console.warn('GET /api/models fallback', hid, e); } finally {
     modelsInFlight.delete(hid);
+    S.modelsLoading.delete(hid);
+    if (UI.modal === 'model-switch' || UI.modal === 'spawn') APP.schedule();
   }
   return null;
 }

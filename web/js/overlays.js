@@ -74,6 +74,8 @@ import {
   listHostBackupsApi,
   loadAll,
   loadCheckpoints,
+  loadCodexDoctor,
+  loadCodexThreads,
   loadHandoffs,
   loadHostBackupsStatus,
   loadHostConfigsApi,
@@ -96,6 +98,7 @@ import {
   refreshReview,
   renameHostApi,
   restoreHostTmuxApi,
+  resumeCodexThreadApi,
   resumeSessionApi,
   resumeSyncApi,
   rewindSessionApi,
@@ -153,6 +156,7 @@ import {
   rootSessions,
   rttTone,
   saveSpawnPrefs,
+  setQuotaDisplayMode,
   sessionAgentId,
   sessionDisplayGrouping,
   sessionLabel,
@@ -289,6 +293,7 @@ export function openSpawnModal() {
   UI.drafts.set('sp:host', defaultHost);
   loadModels(defaultHost);
   loadTmuxSessions(defaultHost);
+  UI.spawnTab = 'new';
   UI.modal = 'spawn';
   APP.schedule();
 }
@@ -610,7 +615,7 @@ export function openModelSwitchModal(sessionId) {
   UI.modelSwitchErr = '';
   UI.modelSwitchNeedsFresh = false;
   UI.modal = 'model-switch';
-  if (!S.modelsByHost.has(hid)) loadModels(hid);
+  loadModels(hid);
   APP.schedule();
 }
 
@@ -700,7 +705,10 @@ function computeDrawerSig(d) {
       ? `1:${hRec?.has_ssh_target ? 1 : 0}:${syncOverviewSig({ available: true, version: S.sync?.version || '', syncs: sessSyncs })}`
       : '0';
     const evs = (S.activity || []).filter((e) => e.session_id === d.sessionId || (s?.pane && e.pane === s.pane)).slice(0, 15);
-    return `session|${lang}|${d.sessionId}|${s?.state || ''}|${s?.agent || ''}|${s?.is_subagent ? 1 : 0}|${s?.last_event_ms || 0}|${s?.last_error || ''}|${s?.recovery?.status || ''}|${s?.recovery?.attempt || 0}|${s?.recovery?.next_retry_ms || 0}|${s?.tmux_target || ''}|${s?.pane || ''}|${s?.suspended_at_ms || 0}|${s?.metrics?.context_used_tokens || 0}|${s?.metrics?.total_output_tokens || 0}|${ho?.state || ''}|${ho?.items?.length || 0}|${evs.map((e) => e.id).join(',')}|${syncSig}|${S.hosts.size}|${hRec?.status || ''}|${busySig}`;
+    const cxDocHid = s?.agent === 'codex' && !s.custom_agent ? hostOf(s) : '';
+    const cxDoc = cxDocHid ? S.codexDoctorByHost.get(cxDocHid) : null;
+    const cxDocSig = cxDocHid ? `${S.codexDoctorLoading.has(cxDocHid) ? 1 : 0}:${cxDoc ? `${cxDoc.ok ? 1 : 0}:${cxDoc.warnings || 0}:${cxDoc.errors || 0}:${(cxDoc.findings || []).length}` : 'none'}` : '';
+    return `session|${lang}|${d.sessionId}|${s?.state || ''}|${s?.agent || ''}|${s?.is_subagent ? 1 : 0}|${s?.last_event_ms || 0}|${s?.last_error || ''}|${s?.recovery?.status || ''}|${s?.recovery?.attempt || 0}|${s?.recovery?.next_retry_ms || 0}|${s?.tmux_target || ''}|${s?.pane || ''}|${s?.suspended_at_ms || 0}|${s?.metrics?.context_used_tokens || 0}|${s?.metrics?.total_output_tokens || 0}|${ho?.state || ''}|${ho?.items?.length || 0}|${evs.map((e) => e.id).join(',')}|${syncSig}|${S.hosts.size}|${hRec?.status || ''}|${cxDocSig}|${busySig}`;
   }
   if (d.kind === 'terminal') {
     const dMode = UI.drawerPvLines;
@@ -1218,6 +1226,7 @@ function drawerSession(s) {
           onclick: () => probeHostApi(hid),
         }))) : null,
     drawerMetricsCard(s.metrics, s),
+    (s.agent === 'codex' && !s.custom_agent) ? renderCodexDoctorStrip(hid) : null,
     kvGrid([
       [L('所属主机', 'Host'), h('span', { class: 'row', style: 'gap:6px' },
         h('strong', null, hostDisplayName(hid, s)),
@@ -1545,7 +1554,7 @@ export function renderModal() {
       ? `${UI.quotaResetConfirm.hostId}:${UI.quotaResetConfirm.creditId || '__next__'}`
       : '';
     const sig = tab === 'quota'
-      ? `usage|quota|${getLang()}|${hid}|${qSnap?.updated_ms || 0}|${qAgentsSig}|${S.quotaErrByHost.get(hid) || ''}|${[...S.quotaLoading].sort().join(',')}|${S.hosts.size}|${resetConfirmSig}|${UI.quotaResetBusyKey || ''}`
+      ? `usage|quota|${getLang()}|${hid}|${UI.quotaDisplayMode || 'auto'}|${qSnap?.updated_ms || 0}|${qAgentsSig}|${S.quotaErrByHost.get(hid) || ''}|${[...S.quotaLoading].sort().join(',')}|${S.hosts.size}|${resetConfirmSig}|${UI.quotaResetBusyKey || ''}`
       : `usage|tokens|${getLang()}|${S.usageDays || 14}|${S.usageState}|${S.usageErr || ''}|${S.usageSelDate || ''}|${S.usage?.daily?.length || 0}|${S.usage?.today?.total_tokens ?? ''}|${S.usage?.range_totals?.total_tokens ?? ''}`;
     if (wasOpen && lastModalKey === 'usage' && lastModalCoreSig === sig) return;
     lastModalKey = 'usage';
@@ -2133,9 +2142,28 @@ function quotaTabBody() {
       span(null, hostDisplayName(hostRec.id)));
     }));
 
+  const qPinMode = UI.quotaDisplayMode || 'auto';
+  const pinOpts = [
+    ['auto', L('自动', 'Auto')],
+    ['agy', 'AGY'],
+    ['codex', 'Codex'],
+    ['both', L('双显', 'Both')],
+  ];
+  const pinSeg = h('div', { class: 'quota-pin-wrap' },
+    span('muted', L('顶栏胶囊：', 'Topbar:')),
+    h('div', { class: 'view-seg quota-pin-seg', role: 'radiogroup', 'aria-label': L('顶栏额度显示偏好', 'Topbar quota pill mode') },
+      pinOpts.map(([val, lbl]) => h('button', {
+        type: 'button',
+        role: 'radio',
+        class: qPinMode === val ? 'on' : '',
+        'aria-checked': qPinMode === val ? 'true' : 'false',
+        onclick: () => setQuotaDisplayMode(val),
+      }, lbl))));
+
   const toolbar = h('div', { class: 'quota-toolbar' },
     hostPills,
     h('div', { class: 'quota-toolbar-right' },
+      pinSeg,
       span('tag soft-slate quota-policy-badge', L('按需查询 · 不后台轮询', 'On-demand · No polling'))));
 
   let cardsEl;
@@ -3257,6 +3285,56 @@ function buildSpawnModalContext() {
   };
 }
 
+function renderCodexDoctorStrip(hostId = 'local') {
+  const hid = String(hostId || 'local').trim() || 'local';
+  const doc = S.codexDoctorByHost.get(hid);
+  const loading = S.codexDoctorLoading.has(hid);
+  if (!doc && !loading) {
+    queueMicrotask(() => loadCodexDoctor(hid));
+  }
+  if (loading && !doc) {
+    return h('div', { class: 'codex-doc-strip is-loading' },
+      span('muted', L('正在检查 Codex 集成状态…', 'Checking Codex integration…')));
+  }
+  if (!doc) return null;
+  const issues = (doc.findings || []).filter((f) => f.level === 'warn' || f.level === 'error');
+  if (doc.ok && !issues.length) {
+    return h('div', { class: 'codex-doc-strip is-ok' },
+      h('span', { class: 'codex-doc-msg' },
+        L('✓ Codex 集成诊断正常（hooks / trust / MCP env_vars）', '✓ Codex diagnostics healthy (hooks / trust / MCP env_vars)')),
+      btn(L('重检', 'Recheck'), {
+        cls: 'ghost xs',
+        disabled: loading,
+        onclick: () => loadCodexDoctor(hid, { force: true }),
+      }));
+  }
+  const fixCmd = doc.fix_cmd || 'starfane install --agent codex';
+  return h('div', { class: `codex-doc-strip ${doc.errors ? 'is-err' : 'is-warn'}` },
+    h('div', { class: 'codex-doc-head' },
+      h('strong', null, L(
+        `Codex 集成提示（${issues.length || 1} 项待注意）`,
+        `Codex Diagnostics (${issues.length || 1} issue${issues.length === 1 ? '' : 's'})`,
+      )),
+      h('div', { class: 'row-nowrap', style: 'gap:6px' },
+        btn(L('复制修复命令', 'Copy fix cmd'), {
+          cls: 'xs',
+          onclick: () => copyText(fixCmd, L('已复制修复命令', 'Copied fix command')),
+        }),
+        btn(L('重检', 'Recheck'), {
+          cls: 'ghost xs',
+          disabled: loading,
+          onclick: () => loadCodexDoctor(hid, { force: true }),
+        }))),
+    doc.error
+      ? h('div', { class: 'codex-doc-line' }, doc.error)
+      : h('ul', { class: 'codex-doc-list' },
+        ...issues.slice(0, 4).map((f) => h('li', null,
+          span('mono', f.id),
+          ' — ',
+          f.message,
+          f.fix_hint ? h('div', { class: 'muted', style: 'font-size:11px' }, f.fix_hint) : null))));
+}
+
 function createSpawnModalView() {
   const dlId = 'sp-projects';
   const localDlId = 'sp-local-projects';
@@ -3275,12 +3353,20 @@ function createSpawnModalView() {
   const agentBlock = h('div', null, agentLbl, agentChipsWrap);
 
   const modelLbl = h('label', { class: 'lbl', style: 'margin:0' });
+  const modelRefreshBtn = h('button', {
+    type: 'button',
+    class: 'btn ghost xs',
+    style: 'padding:1px 6px;font-size:11px',
+    title: L('从目标主机重新拉取最新可用模型列表', 'Refresh available models from target host'),
+    onclick: () => loadModels(latestCtx.targetHost, { force: true }),
+  }, '↻');
+  const modelLblRow = h('div', { class: 'row', style: 'justify-content:space-between;align-items:center;gap:6px' }, modelLbl, modelRefreshBtn);
   const modelSel = h('select', { class: 'inp', style: 'width:100%' });
   const customModelInp = field('sp:modelCustom', { class: 'inp sm mono ws-hidden', autocomplete: 'off' });
   const effortLbl = h('label', { class: 'lbl', style: 'margin:0' });
   const effortSel = h('select', { class: 'inp', style: 'width:100%' });
   const modelEffortGrid = h('div', { class: 'opt-grid' },
-    h('div', { class: 'stack-xs' }, modelLbl, modelSel, customModelInp),
+    h('div', { class: 'stack-xs' }, modelLblRow, modelSel, customModelInp),
     h('div', { class: 'stack-xs' }, effortLbl, effortSel));
 
   const speedSlot = h('div', { class: 'ws-hidden' });
@@ -3289,15 +3375,19 @@ function createSpawnModalView() {
   const promptLbl = h('label', { class: 'lbl' });
   const promptTa = attachModalAutoGrow(field('sp:prompt', { tag: 'textarea', rows: 3, class: 'inp modal-autogrow-ta' }));
   const promptBlock = h('div', null, promptLbl, promptTa);
+  const codexHistorySlot = h('div', { class: 'ws-hidden stack-sm' });
 
   const headTitle = h('h3', null);
+  const headTabs = h('div', { class: 'view-seg spawn-head-tabs', role: 'tablist' });
   const closeBtnEl = btn(L('关闭', 'Close'), { cls: 'ghost sm', onclick: closeModal });
   const cancelBtnEl = btn(L('取消', 'Cancel'), { cls: 'ghost', onclick: closeModal });
   const submitBtnEl = h('button', { type: 'button', class: 'btn primary' });
 
   const root = h('div', { class: 'modal-shell' },
     h('div', { class: 'sheet-handle', 'aria-hidden': 'true' }),
-    h('div', { class: 'modal-head' }, headTitle, closeBtnEl),
+    h('div', { class: 'modal-head' },
+      h('div', { class: 'row', style: 'gap:10px;flex-wrap:wrap;min-width:0' }, headTitle, headTabs),
+      closeBtnEl),
     h('div', { class: 'modal-body stack' },
       dlProj,
       dlLocal,
@@ -3308,7 +3398,8 @@ function createSpawnModalView() {
       speedSlot,
       workspaceSlot,
       tmuxSlot,
-      promptBlock),
+      promptBlock,
+      codexHistorySlot),
     h('div', { class: 'modal-foot' }, cancelBtnEl, submitBtnEl));
 
   let latestCtx = buildSpawnModalContext();
@@ -3456,6 +3547,9 @@ function createSpawnModalView() {
       const proj = draft('sp:dir', '').trim();
       const wsGroup = useWorkspaceSync ? readWsGroup() : '';
       const tmuxSess = draft('sp:session').trim();
+      const codexSandbox = ag === 'codex' ? (UI.drafts.get('sp:codexSandbox') || '').trim() : '';
+      const codexApproval = ag === 'codex' ? (UI.drafts.get('sp:codexApproval') || '').trim() : '';
+      const codexWebSearch = ag === 'codex' && UI.drafts.get('sp:codexSearch') === '1';
       const payload = {
         agent: ag,
         host_id: effHost,
@@ -3466,6 +3560,9 @@ function createSpawnModalView() {
         service_tier: ag === 'codex' && serviceTier ? serviceTier : undefined,
         agy_orchestrator: agyOrch,
         permission_mode: ag === 'dsh' && permMode ? permMode : undefined,
+        codex_sandbox: codexSandbox || undefined,
+        codex_approval: codexApproval || undefined,
+        codex_web_search: codexWebSearch || undefined,
         name: draft('sp:name').trim() || undefined,
         prompt: draft('sp:prompt').trim() || undefined,
         create_dir: wantCreateDir || undefined,
@@ -3719,7 +3816,7 @@ function createSpawnModalView() {
               if (draft('sp:dir').trim()) UI.drafts.delete('sp:dir');
               UI.spawnMissingDir = null;
               UI.spawnErr = '';
-              if (!S.modelsByHost.has(nextHost)) loadModels(nextHost);
+              loadModels(nextHost);
               if (!S.tmuxSessionsByHost.has(nextHost)) loadTmuxSessions(nextHost);
             }
             refreshSpawnModalInPlace();
@@ -3739,15 +3836,25 @@ function createSpawnModalView() {
       ? [['', L('固定配置（下方双模型）', 'Fixed (dual-model below)')]]
       : (ctx.fixedEffort ? [['', L('固定配置', 'Fixed')]] : ctx.effs.map((e) => [e, effortLabel(e)]));
     if (document.activeElement !== modelSel) syncSelectOptionsInPlace(modelSel, modelOpts, ctx.curSel);
+    const modelsBusy = S.modelsLoading.has(ctx.targetHost);
+    modelRefreshBtn.disabled = modelsBusy || ctx.targetOffline;
+    modelRefreshBtn.textContent = modelsBusy ? '…' : L('↻ 刷新', '↻ Refresh');
     customModelInp.classList.toggle('ws-hidden', ctx.curSel !== '__custom__');
     effortSel.disabled = ctx.fixedEffort;
     if (document.activeElement !== effortSel) syncSelectOptionsInPlace(effortSel, effortOpts, ctx.fixedEffort ? '' : ctx.curEff);
 
     // 4. Agent-specific option panel (AGY Orchestrator dual-model OR Codex service tier OR DSH permission preset).
+    const curCodexSandbox = ctx.agent === 'codex' ? (UI.drafts.get('sp:codexSandbox') || '') : '';
+    const curCodexApproval = ctx.agent === 'codex' ? (UI.drafts.get('sp:codexApproval') || '') : '';
+    const curCodexSearch = ctx.agent === 'codex' && UI.drafts.get('sp:codexSearch') === '1';
+    const cxDoc = ctx.agent === 'codex' ? S.codexDoctorByHost.get(ctx.targetHost) : null;
+    const cxDocSig = ctx.agent === 'codex'
+      ? `${ctx.targetHost}:${S.codexDoctorLoading.has(ctx.targetHost) ? 1 : 0}:${cxDoc ? `${cxDoc.ok ? 1 : 0}:${cxDoc.warnings || 0}:${cxDoc.errors || 0}` : 'none'}`
+      : '';
     const speedKeySig = (ctx.agent === 'agy' && ctx.isAgyOrch)
       ? `agy-orch|${lang}|${ctx.curSel}|${ctx.orchPlannerModel}|${ctx.orchPlannerEff}|${ctx.orchExecModel}|${ctx.orchExecEff}|${ctx.mInfo.models.length}`
       : ctx.agent === 'codex'
-        ? `codex|${lang}|${ctx.curSel}|${ctx.curEff}|${ctx.curSpeed}|${ctx.speedTiers.join(',')}|${ctx.mInfo.models.length}`
+        ? `codex|${lang}|${ctx.curSel}|${ctx.curEff}|${ctx.curSpeed}|${ctx.speedTiers.join(',')}|${ctx.mInfo.models.length}|${curCodexSandbox}|${curCodexApproval}|${curCodexSearch ? 1 : 0}|${cxDocSig}`
         : ctx.agent === 'dsh'
           ? `dsh|${lang}|${ctx.curPerm}`
           : 'none';
@@ -3845,6 +3952,31 @@ function createSpawnModalView() {
         };
         const isUltrafastActive = ctx.curSpeed === 'ultrafast';
         const isUltraFastActive = ctx.curEff === 'ultra' && ctx.curSpeed === 'fast';
+        const sandboxOpts = [
+          ['', L('默认全权绕过 (bypass)', 'Default bypass (full)')],
+          ['workspace-write', L('workspace-write · 工作区可写', 'workspace-write')],
+          ['read-only', L('read-only · 仅只读', 'read-only')],
+          ['danger-full-access', L('danger-full-access · 完全访问', 'danger-full-access')],
+        ];
+        const approvalOpts = [
+          ['', L('跟随默认', 'Default')],
+          ['on-request', L('on-request · 按需审批', 'on-request')],
+          ['never', L('never · 永不询问', 'never')],
+        ];
+        const sandboxSel = selectField('sp:codexSandbox', sandboxOpts, curCodexSandbox, { class: 'inp sm', style: 'width:100%' });
+        sandboxSel.addEventListener('change', () => refreshSpawnModalInPlace());
+        const approvalSel = selectField('sp:codexApproval', approvalOpts, curCodexApproval, { class: 'inp sm', style: 'width:100%' });
+        approvalSel.addEventListener('change', () => refreshSpawnModalInPlace());
+        const searchToggle = h('label', { class: 'codex-launch-check' },
+          h('input', {
+            type: 'checkbox',
+            checked: curCodexSearch,
+            onchange: (e) => {
+              UI.drafts.set('sp:codexSearch', e.target.checked ? '1' : '0');
+              refreshSpawnModalInPlace();
+            },
+          }),
+          h('span', null, L('启用实时联网搜索 (--search)', 'Enable live web search (--search)')));
         speedSlot.replaceChildren(h('div', { class: 'opt-panel', style: 'margin-top:2px' },
           h('div', { class: 'opt-grid', style: 'align-items:end' },
             h('div', { class: 'stack-xs' },
@@ -3867,9 +3999,18 @@ function createSpawnModalView() {
                   title: L('Ultra 最高思考强度 + Fast 2x 加速（比 Ultrafast 慢但推理更深）', 'Ultra reasoning effort + Fast 2x tier (deeper reasoning than Ultrafast)'),
                   onclick: applyUltraFastPreset,
                 }, 'Ultra + Fast')))),
-          h('div', { class: 'muted', style: 'font-size:11.5px;line-height:1.45' },
-            L('/ultrafast 延迟最低（当前仅 GPT-6.2-Sol 支持）；Ultra + Fast 将思考强度设为 ultra 并开启 /fast 2x 加速。',
-              '/ultrafast minimizes latency (GPT-6.2-Sol); Ultra + Fast pairs ultra effort with /fast 2x priority speed.'))));
+          h('div', { class: 'opt-grid', style: 'margin-top:8px;align-items:end' },
+            h('div', { class: 'stack-xs' },
+              h('label', { class: 'lbl', style: 'margin:0' }, L('沙箱隔离 (-s / --sandbox)', 'Sandbox (-s / --sandbox)')),
+              sandboxSel),
+            h('div', { class: 'stack-xs' },
+              h('label', { class: 'lbl', style: 'margin:0' }, L('审批策略 (-a / --ask-for-approval)', 'Approval (-a / --ask-for-approval)')),
+              approvalSel)),
+          h('div', { style: 'margin-top:6px' }, searchToggle),
+          h('div', { class: 'muted', style: 'font-size:11.5px;line-height:1.45;margin-top:4px' },
+            L('留空沙箱/审批时默认开启全权绕过；指定任一选项后将按严格沙箱策略启动。',
+              'Defaults to full bypass when unset; selecting sandbox or approval launches with explicit Codex policy flags.')),
+          h('div', { style: 'margin-top:8px' }, renderCodexDoctorStrip(ctx.targetHost))));
       }
     }
 
@@ -4131,7 +4272,145 @@ function createSpawnModalView() {
       if (nameInp) nameInp.placeholder = L(`留空顺延命名（如 ${ctx.agent}-1）`, `Auto-numbered if blank (e.g. ${ctx.agent}-1)`);
     }
 
-    // 7. Submit button state in place.
+    // 7. Spawn vs Codex Historical Threads tab mode + Submit button state in place.
+    const isHistoryTab = UI.spawnTab === 'codex_history';
+    const tabSig = `${lang}|${isHistoryTab ? 'hist' : 'new'}`;
+    if (sigs.tabs !== tabSig) {
+      sigs.tabs = tabSig;
+      headTabs.replaceChildren(
+        h('button', {
+          type: 'button',
+          role: 'tab',
+          class: !isHistoryTab ? 'on' : '',
+          'aria-selected': !isHistoryTab ? 'true' : 'false',
+          onclick: () => {
+            UI.spawnTab = 'new';
+            refreshSpawnModalInPlace();
+          },
+        }, L('新建会话', 'New Session')),
+        h('button', {
+          type: 'button',
+          role: 'tab',
+          class: isHistoryTab ? 'on' : '',
+          'aria-selected': isHistoryTab ? 'true' : 'false',
+          onclick: () => {
+            UI.spawnTab = 'codex_history';
+            if (!S.codexThreadsByHost.has(ctx.targetHost) && S.codexThreadsState.get(ctx.targetHost) !== 'loading') {
+              loadCodexThreads(ctx.targetHost, { q: UI.codexHistoryQuery, includeArchived: UI.codexHistoryArchived });
+            }
+            refreshSpawnModalInPlace();
+          },
+        }, L('Codex 历史线程', 'Codex History')),
+      );
+    }
+
+    agentBlock.classList.toggle('ws-hidden', isHistoryTab);
+    modelEffortGrid.classList.toggle('ws-hidden', isHistoryTab);
+    if (isHistoryTab) speedSlot.classList.add('ws-hidden');
+    else if (ctx.agent === 'codex' || ctx.agent === 'dsh' || (ctx.agent === 'agy' && ctx.isAgyOrch)) speedSlot.classList.remove('ws-hidden');
+    workspaceSlot.classList.toggle('ws-hidden', isHistoryTab);
+    tmuxSlot.classList.toggle('ws-hidden', isHistoryTab);
+    promptBlock.classList.toggle('ws-hidden', isHistoryTab);
+    codexHistorySlot.classList.toggle('ws-hidden', !isHistoryTab);
+    submitBtnEl.classList.toggle('ws-hidden', isHistoryTab);
+
+    if (isHistoryTab) {
+      const hState = S.codexThreadsState.get(ctx.targetHost) || 'idle';
+      const hErr = S.codexThreadsErr.get(ctx.targetHost) || '';
+      const threads = S.codexThreadsByHost.get(ctx.targetHost) || [];
+      if (hState === 'idle' && !ctx.targetOffline) {
+        queueMicrotask(() => loadCodexThreads(ctx.targetHost, { q: UI.codexHistoryQuery, includeArchived: UI.codexHistoryArchived }));
+      }
+      const busyResume = [...UI.busy].filter((k) => k.startsWith('resume-cx:')).sort().join(',');
+      const histSig = `${lang}|${ctx.targetHost}|${ctx.targetOffline ? 1 : 0}|${hState}|${hErr}|${UI.codexHistoryArchived ? 1 : 0}|${threads.map((t) => `${t.id}:${t.live_session_id || ''}:${t.live_state || ''}`).join(',')}|${busyResume}`;
+      if (sigs.codexHist !== histSig) {
+        sigs.codexHist = histSig;
+        const qInp = h('input', {
+          type: 'search',
+          class: 'inp sm grow',
+          placeholder: L('按标题、目录、分支或线程 ID 筛选…', 'Search title, cwd, branch, or thread ID…'),
+          value: UI.codexHistoryQuery || '',
+          onkeydown: (e) => {
+            if (e.key === 'Enter') {
+              e.preventDefault();
+              UI.codexHistoryQuery = qInp.value;
+              loadCodexThreads(ctx.targetHost, { q: UI.codexHistoryQuery, includeArchived: UI.codexHistoryArchived });
+            }
+          },
+          oninput: (e) => { UI.codexHistoryQuery = e.target.value; },
+        });
+        const archChk = h('label', { class: 'codex-launch-check', style: 'white-space:nowrap' },
+          h('input', {
+            type: 'checkbox',
+            checked: Boolean(UI.codexHistoryArchived),
+            onchange: (e) => {
+              UI.codexHistoryArchived = e.target.checked;
+              loadCodexThreads(ctx.targetHost, { q: UI.codexHistoryQuery, includeArchived: UI.codexHistoryArchived });
+            },
+          }),
+          h('span', null, L('含已归档', 'Archived')));
+        const bar = h('div', { class: 'codex-hist-bar' },
+          qInp,
+          archChk,
+          btn(L('搜索', 'Search'), {
+            cls: 'sm',
+            disabled: hState === 'loading' || ctx.targetOffline,
+            onclick: () => {
+              UI.codexHistoryQuery = qInp.value;
+              loadCodexThreads(ctx.targetHost, { q: UI.codexHistoryQuery, includeArchived: UI.codexHistoryArchived });
+            },
+          }));
+        let bodyNode;
+        if (ctx.targetOffline) {
+          bodyNode = emptyState(L('主机离线', 'Host Offline'), L('请先重连该主机后再读取 Codex 历史线程。', 'Reconnect this host to browse Codex threads.'));
+        } else if (hState === 'loading' && !threads.length) {
+          bodyNode = skeleton(4);
+        } else if (hState === 'err') {
+          bodyNode = errorBanner(
+            L(`读取 Codex 历史线程失败：${hErr}`, `Failed to load Codex threads: ${hErr}`),
+            L('重试', 'Retry'),
+            () => loadCodexThreads(ctx.targetHost, { q: UI.codexHistoryQuery, includeArchived: UI.codexHistoryArchived }),
+          );
+        } else if (!threads.length) {
+          bodyNode = emptyState(
+            L('未找到 Codex 历史线程', 'No Codex Threads Found'),
+            L('该主机的 ~/.codex/state_5.sqlite 中暂无匹配的根会话记录。', 'No matching root threads in ~/.codex/state_5.sqlite on this host.'),
+          );
+        } else {
+          bodyNode = h('div', { class: 'codex-hist-list' }, threads.map((t) => {
+            const isLive = Boolean(t.live_session_id && t.live_state !== 'suspended');
+            const isSusp = Boolean(t.live_session_id && t.live_state === 'suspended');
+            const actionBtn = isLive
+              ? btn(L('已在线 · 打开', 'Open Live'), {
+                cls: 'sm ghost',
+                onclick: () => { closeModal(); APP.openSession(t.live_session_id); },
+              })
+              : btn(isSusp ? L('唤醒线程', 'Wake') : L('恢复线程', 'Resume'), {
+                cls: 'sm primary',
+                busyKey: `resume-cx:${t.id}`,
+                onclick: () => resumeCodexThreadApi({
+                  thread_id: t.id,
+                  host_id: ctx.targetHost,
+                  cwd: t.cwd || undefined,
+                }),
+              });
+            return h('div', { class: 'codex-hist-item' },
+              h('div', { class: 'codex-hist-main' },
+                h('div', { class: 'codex-hist-title' }, t.title || t.id),
+                h('div', { class: 'codex-hist-meta' },
+                  t.model ? span('tag mono', t.model) : null,
+                  t.reasoning_effort ? span('tag mono', t.reasoning_effort) : null,
+                  t.git_branch ? span('tag soft-slate mono', t.git_branch) : null,
+                  t.archived ? span('tag soft-amber', L('已归档', 'Archived')) : null,
+                  t.updated_at_ms ? span('muted tabular', ago(t.updated_at_ms)) : null),
+                t.cwd ? h('div', { class: 'codex-hist-cwd mono trunc', title: t.cwd }, t.cwd) : null),
+              h('div', { class: 'codex-hist-act' }, actionBtn));
+          }));
+        }
+        codexHistorySlot.replaceChildren(bar, bodyNode);
+      }
+    }
+
     const isBusy = UI.busy.has('spawn-sess');
     submitBtnEl.textContent = isBusy
       ? (isSyncedWsMode ? L('同步并创建…', 'Syncing & Creating…') : L('创建中…', 'Creating…'))
@@ -5303,7 +5582,7 @@ function computeModelSwitchModalSig() {
   const s = sid ? S.sessions.get(sid) : null;
   const hid = s ? hostOf(s) : 'local';
   const mInfo = s ? modelsForAgent(sessionAgentId(s), hid) : null;
-  const modelCnt = mInfo?.models?.length || 0;
+  const modelIdsSig = (mInfo?.models || []).map((m) => m.id).join(',');
   return [
     getLang(),
     sid,
@@ -5312,7 +5591,8 @@ function computeModelSwitchModalSig() {
     s?.effort || '',
     s?.service_tier || '',
     s?.agy_orchestrator ? `${s.agy_orchestrator.planner_model}:${s.agy_orchestrator.planner_effort || ''}->${s.agy_orchestrator.executor_model}:${s.agy_orchestrator.executor_effort || ''}` : '',
-    modelCnt,
+    modelIdsSig,
+    S.modelsLoading.has(hid) ? 1 : 0,
     draft('ms:modelSel'),
     draft('ms:modelCustom'),
     draft('ms:effort'),
@@ -5342,7 +5622,16 @@ function modelSwitchModalBody() {
   const ag = s.custom_agent ? s.custom_agent : (s.agent || 'claude');
   const hid = hostOf(s);
   const mInfo = modelsForAgent(ag, hid);
-  const curSel = draft('ms:modelSel', mInfo.default || '');
+  let curSel = draft('ms:modelSel', mInfo.default || '');
+  if (curSel === '__custom__') {
+    const customId = draft('ms:modelCustom').trim();
+    const matched = customId && (mInfo.models || []).find((m) => String(m.id || '').toLowerCase() === customId.toLowerCase());
+    if (matched) {
+      curSel = matched.id;
+      UI.drafts.set('ms:modelSel', matched.id);
+      UI.drafts.delete('ms:modelCustom');
+    }
+  }
   const effs = effortsForModel(mInfo, curSel);
   const fixedEffort = effs.length === 0;
   const isOrch = ag === 'agy' && !s.custom_agent && isAgyOrchestratorModel(curSel === '__custom__' ? draft('ms:modelCustom') : curSel);
@@ -5368,6 +5657,17 @@ function modelSwitchModalBody() {
   const curBase = ag === 'agy' && !s.custom_agent ? modelBaseOf(normalizeAgyModelIdClient(s.model), s.effort) : String(s.model || '');
   const targetBase = ag === 'agy' && !s.custom_agent ? modelBaseOf(normalizeAgyModelIdClient(targetModelVal), curEff) : targetModelVal;
 
+  const canSaveGlobal = (ag === 'agy' || ag === 'codex') && !s.custom_agent && hid === 'local';
+  const saveGlobalChecked = canSaveGlobal && draft('ms:saveGlobal', '0') === '1';
+
+  const curCodexTier = ag === 'codex' ? ((s.service_tier === 'fast' || s.service_tier === 'priority') ? 'priority' : (s.service_tier || 'default')) : '';
+  const targetCodexModelObj = ag === 'codex' ? (mInfo.models || []).find((m) => String(m.id || '').toLowerCase() === targetModelVal.toLowerCase()) : null;
+  const codexDefaultEff = targetCodexModelObj?.default_effort ? String(targetCodexModelObj.default_effort).toLowerCase() : '';
+  const codexModelChanged = ag === 'codex' && targetModelVal && targetModelVal !== String(s.model || '');
+  const codexTierChanged = ag === 'codex' && targetServiceTier !== curCodexTier;
+  const codexCanHotModel = ag === 'codex' && !s.custom_agent && codexModelChanged && !codexTierChanged && (!curEff || (codexDefaultEff && curEff.toLowerCase() === codexDefaultEff));
+  const codexCanHotFast = ag === 'codex' && !s.custom_agent && !codexModelChanged && (!curEff || curEff === String(s.effort || '')) && codexTierChanged && saveGlobalChecked && Boolean(s.service_tier) && ((curCodexTier === 'default' && targetServiceTier === 'priority') || (curCodexTier === 'priority' && targetServiceTier === 'default'));
+
   let hintCls = 'model-switch-hint';
   let hintText = '';
   if (s.state === 'suspended') {
@@ -5386,6 +5686,18 @@ function modelSwitchModalBody() {
     hintText = L(
       '原地热切换（0 重启）：同一模型调整思考强度将直接发送 /effort，不重启 AGY 进程。',
       'Live in-place switch (zero restart): changing effort on the same AGY model dispatches /effort in-place.',
+    );
+  } else if (codexCanHotModel) {
+    hintCls += ' is-hot';
+    hintText = L(
+      '原地热切换（0 重启）：目标思考强度与该 Codex 模型默认值一致，将直接注入 /model 立即生效且不改写全局配置。',
+      'Live in-place switch (zero restart): target effort matches this Codex model default; dispatches /model in-place.',
+    );
+  } else if (codexCanHotFast) {
+    hintCls += ' is-hot';
+    hintText = L(
+      '原地热切换（0 重启）：将直接发送 /fast 切换 Fast 档位并同步更新 ~/.codex/config.toml。',
+      'Live in-place switch (zero restart): dispatches /fast and updates ~/.codex/config.toml.',
     );
   } else {
     hintCls += ' is-resume';
@@ -5527,9 +5839,6 @@ function modelSwitchModalBody() {
             }, 'Ultra + Fast')))));
   }
 
-  const canSaveGlobal = ag === 'agy' && !s.custom_agent && hid === 'local';
-  const saveGlobalChecked = canSaveGlobal && draft('ms:saveGlobal', '0') === '1';
-
   const submitSwitch = (allowFresh = false) => {
     if (!targetModelVal) {
       UI.modelSwitchErr = L('请选择或输入目标模型。', 'Please select or enter a target model.');
@@ -5581,7 +5890,16 @@ function modelSwitchModalBody() {
         })) : null,
       h('div', { class: 'opt-grid' },
         h('div', { class: 'stack-xs' },
-          h('label', { class: 'lbl', style: 'margin:0' }, L('目标模型', 'Target Model')),
+          h('div', { class: 'row', style: 'justify-content:space-between;align-items:center;gap:6px' },
+            h('label', { class: 'lbl', style: 'margin:0' }, L('目标模型', 'Target Model')),
+            h('button', {
+              type: 'button',
+              class: 'btn ghost xs',
+              style: 'padding:1px 6px;font-size:11px',
+              disabled: S.modelsLoading.has(hid),
+              title: L('从该主机重新拉取最新可用模型列表', 'Refresh available models from this host'),
+              onclick: () => loadModels(hid, { force: true }),
+            }, S.modelsLoading.has(hid) ? '…' : L('↻ 刷新', '↻ Refresh'))),
           modelSelEl,
           customInpEl),
         h('div', { class: 'stack-xs' },
@@ -5598,10 +5916,15 @@ function modelSwitchModalBody() {
             APP.schedule();
           },
         }),
-        h('span', null, L(
-          '同步设为本机 AGY 全局默认 (~/.gemini/antigravity-cli/settings.json)',
-          'Also save as local AGY global default (~/.gemini/antigravity-cli/settings.json)',
-        ))) : null,
+        h('span', null, ag === 'codex'
+          ? L(
+              '同步设为本机 Codex 全局默认 (~/.codex/config.toml)',
+              'Also save as local Codex global default (~/.codex/config.toml)',
+            )
+          : L(
+              '同步设为本机 AGY 全局默认 (~/.gemini/antigravity-cli/settings.json)',
+              'Also save as local AGY global default (~/.gemini/antigravity-cli/settings.json)',
+            ))) : null,
       UI.modelSwitchErr ? h('div', { class: 'callout err stack-xs' },
         h('div', null, UI.modelSwitchErr),
         UI.modelSwitchNeedsFresh ? h('div', null, btn(L('以新模型重启空白会话（不保留旧上下文）', 'Relaunch fresh with new model (discards blank pane)'), {

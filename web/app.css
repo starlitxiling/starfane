@@ -2654,3 +2654,30 @@ html.is-focus-mode{--mob-nav-h:0px}
 :root[data-theme="dark"] .orch-role-card{background:#1F2024;border-color:rgba(255,252,245,0.12)}
 :root[data-theme="dark"] .model-switch-hint.is-hot{border-color:rgba(74,222,128,0.28);background:rgba(74,222,128,0.10)}
 :root[data-theme="dark"] .model-switch-hint.is-resume{border-color:rgba(96,165,250,0.30);background:rgba(96,165,250,0.10)}
+
+/* Codex launch options, doctor strip, historical threads browser, and topbar quota pin */
+.codex-launch-check{display:inline-flex;align-items:center;gap:6px;font-size:12.5px;color:var(--ink-2);cursor:pointer;user-select:none}
+.codex-launch-check input{accent-color:var(--accent);margin:0}
+.codex-doc-strip{display:flex;flex-direction:column;gap:6px;padding:8px 10px;border-radius:10px;border:1px solid var(--border);background:var(--surface-2);font-size:12px;line-height:1.45}
+.codex-doc-strip.is-ok{flex-direction:row;align-items:center;justify-content:space-between;border-color:rgba(34,197,94,0.30);background:rgba(34,197,94,0.08)}
+.codex-doc-strip.is-warn{border-color:rgba(245,158,11,0.35);background:rgba(245,158,11,0.08)}
+.codex-doc-strip.is-err{border-color:rgba(239,68,68,0.35);background:rgba(239,68,68,0.08)}
+.codex-doc-msg{color:var(--ink-2);font-weight:500}
+.codex-doc-head{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}
+.codex-doc-list{margin:0;padding-left:16px;display:flex;flex-direction:column;gap:4px;color:var(--ink-2)}
+.spawn-head-tabs{font-size:12px}
+.codex-hist-bar{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.codex-hist-list{display:flex;flex-direction:column;gap:6px;max-height:360px;overflow-y:auto;padding-right:2px}
+.codex-hist-item{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:9px 11px;border-radius:10px;border:1px solid var(--border);background:var(--surface-2)}
+.codex-hist-main{min-width:0;flex:1;display:flex;flex-direction:column;gap:4px}
+.codex-hist-title{font-size:13px;font-weight:600;color:var(--ink);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.codex-hist-meta{display:flex;align-items:center;gap:5px;flex-wrap:wrap;font-size:11.5px}
+.codex-hist-cwd{font-size:11.5px;color:var(--ink-3)}
+.codex-hist-act{flex-shrink:0}
+.quota-pin-wrap{display:inline-flex;align-items:center;gap:6px;font-size:12px}
+.quota-pin-seg button{padding:3px 8px;font-size:11.5px}
+@media (max-width:640px){
+  .codex-hist-item{flex-direction:column;align-items:stretch}
+  .codex-hist-act{display:flex;justify-content:flex-end}
+  .quota-pin-wrap{width:100%;justify-content:space-between}
+}

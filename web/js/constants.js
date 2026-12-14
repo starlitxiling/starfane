@@ -13,7 +13,7 @@ export function viewLabel(v) {
 }
 export const AGENTS = ['claude', 'codex', 'agy', 'dsh'];
 export const AGENT_DISPLAY = { claude: 'Claude', codex: 'Codex', agy: 'AGY', dsh: 'DSH', shell: 'Shell' };
-export const EFFORTS = ['off', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'];
+export const EFFORTS = ['off', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent'];
 export const DEPTHS = ['D0', 'D1', 'D2', 'D3'];
 export const SEVERITIES = ['blocker', 'major', 'minor', 'nit'];
 export const SSE_TYPES = ['event', 'session', 'host', 'output', 'pipeline', 'artifact', 'review', 'delivery', 'attention', 'notifiers', 'migration', 'memories', 'resync', 'ping', 'restarting'];
@@ -130,6 +130,7 @@ export const DEFAULT_TMUX_SESSION = 'agent-session';
 export const AGENT_AUTO_TMUX_SESSION = 'starfane-sessions';
 export const NON_TMUX_OPEN_KEY = 'starfane_nontmux_open';
 export const SHOW_ALL_SUSPENDED_KEY = 'starfane_show_all_suspended';
+export const QUOTA_DISPLAY_KEY = 'starfane_quota_display_mode';
 export const PASTE_CHAR_LIMIT = 1500;
 export const PASTE_LINE_LIMIT = 24;
 export const IMG_MAX_BYTES = 10 * 1024 * 1024;
@@ -142,6 +143,7 @@ export function effortLabel(e) {
     xhigh: L('xhigh · 超高', 'xhigh'),
     max: L('max · 最大', 'max'),
     ultra: L('ultra · 极限', 'ultra'),
+    persistent: L('persistent · 持久深思', 'persistent'),
   }[e] || String(e ?? '');
 }
 export function starfaneSlash() {
@@ -233,12 +235,13 @@ export const FALLBACK_MODELS = {
     ],
   },
   codex: {
-    default: 'gpt-6.2-sol',
+    default: 'gpt-6.3-astra',
     default_effort: 'high',
     default_speed_tier: 'default',
-    efforts: ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'],
+    efforts: ['low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent'],
     models: [
-      { id: 'gpt-6.2-sol', label: 'GPT-6.2-Sol', efforts: ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'], speed_tiers: ['fast', 'ultrafast'] },
+      { id: 'gpt-6.3-astra', label: 'GPT-6.3-Astra', efforts: ['low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent'], speed_tiers: ['fast'], default_effort: 'medium' },
+      { id: 'gpt-6.2-sol', label: 'GPT-6.2-Sol', efforts: ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'], speed_tiers: ['fast', 'ultrafast'], default_effort: 'low' },
       { id: 'gpt-6.2-astra', label: 'GPT-6.2-Astra', efforts: ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'], speed_tiers: ['fast'] },
       { id: 'gpt-6.1-sol', label: 'GPT-6.1-Sol', efforts: ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'], speed_tiers: ['fast'] },
       { id: 'gpt-6-astra', label: 'GPT-6-Astra', efforts: ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'], speed_tiers: ['fast'] },

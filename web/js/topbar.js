@@ -1056,16 +1056,29 @@ export function renderTop() {
     const dshRep = (qSnap?.agents || []).find((a) => a?.agent === 'dsh');
     const agyBest = findMinBucket(agyRep);
     const codexBest = findMinBucket(codexRep);
-    const primary = agyBest
-      ? { agentLabel: 'AGY', ...agyBest }
-      : (codexBest ? { agentLabel: 'Codex', ...codexBest } : null);
-    const minRem = primary ? Math.round(primary.pct) : null;
+    const qMode = UI.quotaDisplayMode || 'auto';
     const anyLoading = [...S.quotaLoading].some((k) => k.startsWith('local:'));
-    TOP.quotaBtn.textContent = anyLoading
-      ? L('查额中…', 'Quota…')
-      : minRem != null
-        ? L(`额度 ${minRem}%`, `Quota ${minRem}%`)
+    let pillText = L('额度', 'Quota');
+    if (anyLoading) {
+      pillText = L('查额中…', 'Quota…');
+    } else if (qMode === 'codex') {
+      pillText = codexBest ? `CX ${Math.round(codexBest.pct)}%` : 'CX —';
+    } else if (qMode === 'agy') {
+      pillText = agyBest ? `AGY ${Math.round(agyBest.pct)}%` : 'AGY —';
+    } else if (qMode === 'both') {
+      const segs = [];
+      if (agyBest) segs.push(`AGY ${Math.round(agyBest.pct)}%`);
+      if (codexBest) segs.push(`CX ${Math.round(codexBest.pct)}%`);
+      pillText = segs.length ? segs.join(' · ') : L('额度', 'Quota');
+    } else {
+      const primary = agyBest
+        ? { agentLabel: 'AGY', ...agyBest }
+        : (codexBest ? { agentLabel: 'Codex', ...codexBest } : null);
+      pillText = primary != null
+        ? L(`额度 ${Math.round(primary.pct)}%`, `Quota ${Math.round(primary.pct)}%`)
         : L('额度', 'Quota');
+    }
+    TOP.quotaBtn.textContent = pillText;
     const parts = [];
     if (agyBest) {
       const agyRound = Math.round(agyBest.pct);

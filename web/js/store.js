@@ -12,6 +12,7 @@ import {
   NON_TMUX_OPEN_KEY,
   OUTLINE_COLLAPSED_KEY,
   PREVIEW_LINES,
+  QUOTA_DISPLAY_KEY,
   SHOW_ALL_SUSPENDED_KEY,
   SPAWN_PREFS_KEY,
   STATE_PRIO,
@@ -126,6 +127,24 @@ export function setShowAllSuspended(val) {
   } catch { /* ignore */ }
 }
 
+function loadQuotaDisplayMode() {
+  try {
+    const v = localStorage.getItem(QUOTA_DISPLAY_KEY);
+    return (v === 'auto' || v === 'agy' || v === 'codex' || v === 'both') ? v : 'auto';
+  } catch {
+    return 'auto';
+  }
+}
+
+export function setQuotaDisplayMode(mode) {
+  const next = (mode === 'agy' || mode === 'codex' || mode === 'both') ? mode : 'auto';
+  UI.quotaDisplayMode = next;
+  try {
+    localStorage.setItem(QUOTA_DISPLAY_KEY, next);
+  } catch { /* ignore */ }
+  APP.schedule();
+}
+
 function loadGlyphMode() {
   try {
     const v = localStorage.getItem(GLYPH_MODE_KEY);
@@ -191,6 +210,8 @@ export const S = {
   attention: [],
   models: null,
   modelsByHost: new Map(),
+  modelsFetchedAt: new Map(),
+  modelsLoading: new Set(),
   tmuxSessions: [],
   tmuxSessionsByHost: new Map(),
   terminalFont: '',
@@ -217,6 +238,11 @@ export const S = {
   quotaByHost: new Map(),
   quotaLoading: new Set(),
   quotaErrByHost: new Map(),
+  codexThreadsByHost: new Map(),
+  codexThreadsState: new Map(),
+  codexThreadsErr: new Map(),
+  codexDoctorByHost: new Map(),
+  codexDoctorLoading: new Set(),
   activity: [],
   muteUntil: Number(localStorage.getItem('starfane_mute_until') || 0),
   channelMutes: {},
@@ -292,6 +318,10 @@ export const UI = {
   arg: null,
   modal: null,
   usageTab: 'tokens',
+  quotaDisplayMode: loadQuotaDisplayMode(),
+  spawnTab: 'new',
+  codexHistoryQuery: '',
+  codexHistoryArchived: false,
   drawer: null,
   renameHostId: null,
   machineModal: {
