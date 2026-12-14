@@ -101,6 +101,73 @@ pub fn push_codex_service_tier_arg(
     }
 }
 
+/// Canonicalize a Codex `--sandbox` (`-s`) mode.
+pub fn normalize_codex_sandbox_mode(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "read-only" | "read_only" | "readonly" | "ro" => Some("read-only"),
+        "workspace-write" | "workspace_write" | "workspace" => Some("workspace-write"),
+        "danger-full-access" | "danger_full_access" | "full-access" | "full" => {
+            Some("danger-full-access")
+        }
+        _ => None,
+    }
+}
+
+/// Canonicalize a Codex `--ask-for-approval` (`-a`) policy (`codex-cli 0.177+`).
+pub fn normalize_codex_approval_policy(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "on-request" | "on_request" => Some("on-request"),
+        "never" => Some("never"),
+        _ => None,
+    }
+}
+
+/// Append optional Codex launch flags (`-s <sandbox>`, `-a <approval>`, `--search`) before
+/// `ensure_bypass_permission_arg` runs. When `-s` or `-a` is added, `ensure_bypass_permission_arg`
+/// automatically skips `--dangerously-bypass-approvals-and-sandbox`.
+pub fn push_codex_launch_options_args(
+    agent: AgentKind,
+    sandbox: Option<&str>,
+    approval_policy: Option<&str>,
+    web_search: bool,
+    extra: &mut Vec<String>,
+) {
+    if agent != AgentKind::Codex {
+        return;
+    }
+    let has_bypass = extra
+        .iter()
+        .any(|arg| arg.trim() == "--dangerously-bypass-approvals-and-sandbox");
+    if let Some(sb) = sandbox.and_then(normalize_codex_sandbox_mode) {
+        let has_sb = has_bypass
+            || extra.iter().any(|arg| {
+                let a = arg.trim();
+                a == "-s" || a == "--sandbox" || a.starts_with("--sandbox=")
+            });
+        if !has_sb {
+            extra.push("-s".into());
+            extra.push(sb.to_string());
+        }
+    }
+    if let Some(ap) = approval_policy.and_then(normalize_codex_approval_policy) {
+        let has_ap = has_bypass
+            || extra.iter().any(|arg| {
+                let a = arg.trim();
+                a == "-a"
+                    || a == "--ask-for-approval"
+                    || a.starts_with("--ask-for-approval=")
+                    || a == "--approve-for-me"
+            });
+        if !has_ap {
+            extra.push("-a".into());
+            extra.push(ap.to_string());
+        }
+    }
+    if web_search && !extra.iter().any(|arg| arg.trim() == "--search") {
+        extra.push("--search".into());
+    }
+}
+
 /// True for AGY models that have a fixed reasoning configuration (e.g. Orchestrator variants)
 /// and must NOT receive a `-<effort>` suffix or `--effort` flag.
 pub fn is_fixed_effort_agy_model(model: &str) -> bool {
@@ -1071,6 +1138,50 @@ mod tests {
         let mut agy_extra = Vec::new();
         push_codex_service_tier_arg(AgentKind::Agy, Some("ultrafast"), &mut agy_extra);
         assert!(agy_extra.is_empty());
+    }
+
+    #[test]
+    fn codex_launch_options_override_bypass_and_support_web_search() {
+        assert_eq!(normalize_codex_sandbox_mode("ro"), Some("read-only"));
+        assert_eq!(
+            normalize_codex_sandbox_mode("workspace-write"),
+            Some("workspace-write")
+        );
+        assert_eq!(
+            normalize_codex_sandbox_mode("danger-full-access"),
+            Some("danger-full-access")
+        );
+        assert_eq!(normalize_codex_sandbox_mode("evil;rm"), None);
+        assert_eq!(
+            normalize_codex_approval_policy("on-request"),
+            Some("on-request")
+        );
+        assert_eq!(normalize_codex_approval_policy("never"), Some("never"));
+        assert_eq!(normalize_codex_approval_policy("untrusted"), None);
+
+        // Explicit sandbox + approval skips `--dangerously-bypass-approvals-and-sandbox`.
+        let mut extra = Vec::new();
+        push_codex_launch_options_args(
+            AgentKind::Codex,
+            Some("workspace-write"),
+            Some("on-request"),
+            true,
+            &mut extra,
+        );
+        ensure_bypass_permission_arg(AgentKind::Codex, &mut extra);
+        assert_eq!(
+            extra,
+            vec!["-s", "workspace-write", "-a", "on-request", "--search"]
+        );
+
+        // Web search alone still preserves default full bypass flag.
+        let mut search_only = Vec::new();
+        push_codex_launch_options_args(AgentKind::Codex, None, None, true, &mut search_only);
+        ensure_bypass_permission_arg(AgentKind::Codex, &mut search_only);
+        assert_eq!(
+            search_only,
+            vec!["--dangerously-bypass-approvals-and-sandbox", "--search"]
+        );
     }
 
     #[test]

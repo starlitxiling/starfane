@@ -101,6 +101,7 @@ pub enum Effort {
     Xhigh,
     Max,
     Ultra,
+    Persistent,
 }
 
 impl Effort {
@@ -112,6 +113,7 @@ impl Effort {
             Effort::Xhigh => "xhigh",
             Effort::Max => "max",
             Effort::Ultra => "ultra",
+            Effort::Persistent => "persistent",
         }
     }
 
@@ -120,16 +122,16 @@ impl Effort {
         match agent {
             AgentKind::Codex => self.as_str(),
             AgentKind::Claude => match self {
-                Effort::Ultra => "max",
+                Effort::Ultra | Effort::Persistent => "max",
                 other => other.as_str(),
             },
             AgentKind::Agy | AgentKind::Shell => match self {
-                Effort::Ultra => "xhigh",
+                Effort::Ultra | Effort::Persistent => "xhigh",
                 other => other.as_str(),
             },
             AgentKind::Dsh => match self {
                 Effort::Medium => "high",
-                Effort::Xhigh | Effort::Ultra => "max",
+                Effort::Xhigh | Effort::Ultra | Effort::Persistent => "max",
                 other => other.as_str(),
             },
         }
@@ -143,6 +145,7 @@ impl Effort {
             "xhigh" | "extra_high" | "extra-high" => Some(Effort::Xhigh),
             "max" => Some(Effort::Max),
             "ultra" => Some(Effort::Ultra),
+            "persistent" => Some(Effort::Persistent),
             _ => None,
         }
     }

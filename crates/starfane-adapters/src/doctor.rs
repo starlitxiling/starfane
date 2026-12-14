@@ -196,6 +196,31 @@ pub fn doctor_checks(env: &DoctorEnv) -> Vec<DoctorFinding> {
     findings
 }
 
+/// Run read-only Codex-specific diagnostics (binary, hooks.json, notify coexistence,
+/// `[hooks.state]` trust hash, and `[mcp_servers.starfane]` `env_vars`).
+pub fn codex_doctor_checks(env: &DoctorEnv) -> Vec<DoctorFinding> {
+    let mut findings = Vec::new();
+    match resolve_agent_bin(AgentKind::Codex, env) {
+        Some(bin) => findings.push(DoctorFinding {
+            id: "bin.codex".into(),
+            agent: Some(AgentKind::Codex),
+            level: Level::Ok,
+            message: format!("found codex at {}", bin.display()),
+            fix_hint: None,
+        }),
+        None => findings.push(DoctorFinding {
+            id: "bin.codex".into(),
+            agent: Some(AgentKind::Codex),
+            level: Level::Warn,
+            message: "codex CLI not found in PATH".into(),
+            fix_hint: Some("install codex or ensure it is on PATH".into()),
+        }),
+    }
+    check_agent_hooks(AgentKind::Codex, env, &mut findings);
+    check_codex_trust_and_notify(env, &mut findings);
+    findings
+}
+
 fn check_agent_hooks(agent: AgentKind, env: &DoctorEnv, findings: &mut Vec<DoctorFinding>) {
     let path = hook_config_path(agent, &env.home, &Scope::User);
     let id = format!("hooks.{}", agent.as_str());
@@ -313,51 +338,75 @@ fn check_codex_trust_and_notify(env: &DoctorEnv, findings: &mut Vec<DoctorFindin
 
     // Count starfane hook entries in hooks.json and compare with trusted hashes in [hooks.state].
     let starfane_hook_count = count_codex_starfane_hooks(&hooks_path, &env.starfane_bin);
-    if starfane_hook_count == 0 {
-        return;
+    if starfane_hook_count > 0 {
+        let hooks_path_str = hooks_path.to_string_lossy();
+        let trusted_entries = cfg
+            .get("hooks")
+            .and_then(toml::Value::as_table)
+            .and_then(|h| h.get("state"))
+            .and_then(toml::Value::as_table)
+            .map(|state| {
+                state
+                    .iter()
+                    .filter(|(k, v)| {
+                        k.starts_with(hooks_path_str.as_ref())
+                            && v.as_table()
+                                .and_then(|t| t.get("trusted_hash"))
+                                .and_then(toml::Value::as_str)
+                                .is_some()
+                    })
+                    .count()
+            })
+            .unwrap_or(0);
+
+        if trusted_entries >= starfane_hook_count {
+            findings.push(DoctorFinding {
+                id: "codex.hook_trust".into(),
+                agent: Some(AgentKind::Codex),
+                level: Level::Ok,
+                message: format!(
+                    "Codex hook trust hashes present ({trusted_entries} trusted entries in config.toml)"
+                ),
+                fix_hint: None,
+            });
+        } else {
+            findings.push(DoctorFinding {
+                id: "codex.hook_trust".into(),
+                agent: Some(AgentKind::Codex),
+                level: Level::Warn,
+                message: format!(
+                    "Codex has {starfane_hook_count} starfane hooks in hooks.json but only {trusted_entries} trusted entries in [hooks.state]"
+                ),
+                fix_hint: Some(
+                    "launch `codex` interactively once and approve the new hooks.json entries"
+                        .into(),
+                ),
+            });
+        }
     }
 
-    let hooks_path_str = hooks_path.to_string_lossy();
-    let trusted_entries = cfg
-        .get("hooks")
-        .and_then(toml::Value::as_table)
-        .and_then(|h| h.get("state"))
-        .and_then(toml::Value::as_table)
-        .map(|state| {
-            state
-                .iter()
-                .filter(|(k, v)| {
-                    k.starts_with(hooks_path_str.as_ref())
-                        && v.as_table()
-                            .and_then(|t| t.get("trusted_hash"))
-                            .and_then(toml::Value::as_str)
-                            .is_some()
-                })
-                .count()
-        })
-        .unwrap_or(0);
-
-    if trusted_entries >= starfane_hook_count {
+    if crate::trust::codex_mcp_env_vars_override_from_toml(&raw_cfg).is_some() {
         findings.push(DoctorFinding {
-            id: "codex.hook_trust".into(),
-            agent: Some(AgentKind::Codex),
-            level: Level::Ok,
-            message: format!(
-                "Codex hook trust hashes present ({trusted_entries} trusted entries in config.toml)"
-            ),
-            fix_hint: None,
-        });
-    } else {
-        findings.push(DoctorFinding {
-            id: "codex.hook_trust".into(),
+            id: "codex.mcp_env_vars".into(),
             agent: Some(AgentKind::Codex),
             level: Level::Warn,
-            message: format!(
-                "Codex has {starfane_hook_count} starfane hooks in hooks.json but only {trusted_entries} trusted entries in [hooks.state]"
-            ),
+            message: "[mcp_servers.starfane] in config.toml is missing TMUX/ZELLIJ entries in env_vars".into(),
             fix_hint: Some(
-                "launch `codex` interactively once and approve the new hooks.json entries".into(),
+                "add `env_vars = [\"TMUX_PANE\", \"TMUX\", \"ZELLIJ_PANE_ID\", \"ZELLIJ_SESSION_NAME\", \"STARFANE_BIND\"]` under [mcp_servers.starfane]".into(),
             ),
+        });
+    } else if cfg
+        .get("mcp_servers")
+        .and_then(toml::Value::as_table)
+        .and_then(|m| m.get("starfane"))
+        .is_some()
+    {
+        findings.push(DoctorFinding {
+            id: "codex.mcp_env_vars".into(),
+            agent: Some(AgentKind::Codex),
+            level: Level::Ok,
+            message: "[mcp_servers.starfane] forwards TMUX/ZELLIJ env_vars".into(),
+            fix_hint: None,
         });
     }
 }
@@ -568,4 +617,43 @@ fn is_executable(path: &Path) -> bool {
         return false;
     };
     meta.is_file() && (meta.permissions().mode() & 0o111 != 0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn codex_doctor_reports_missing_mcp_env_vars_even_without_hooks_json() {
+        let home = std::env::temp_dir().join(format!(
+            "starfane-doc-codex-{}",
+            starfane_proto::id::new_id("T")
+        ));
+        let codex_dir = home.join(".codex");
+        fs::create_dir_all(&codex_dir).unwrap();
+        fs::write(
+            codex_dir.join("config.toml"),
+            r#"
+[mcp_servers.starfane]
+command = "starfane"
+args = ["mcp"]
+"#,
+        )
+        .unwrap();
+
+        let env = DoctorEnv {
+            home: home.clone(),
+            path_var: String::new(),
+            starfane_bin: PathBuf::from("starfane"),
+        };
+        let findings = codex_doctor_checks(&env);
+        assert!(findings
+            .iter()
+            .any(|f| f.id == "codex.mcp_env_vars" && f.level == Level::Warn));
+        assert!(findings
+            .iter()
+            .any(|f| f.id == "hooks.codex" && f.level == Level::Warn));
+
+        let _ = fs::remove_dir_all(&home);
+    }
 }
