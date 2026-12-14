@@ -13,8 +13,11 @@
   ```bash
   ./scripts/remote-build.sh deploy-fast   # 远程 release-fast 增量编包 + 安装 + 重启 LaunchAgent/daemon
   ./scripts/remote-build.sh deploy        # 远程 release (LTO) 编包 + 安装 + 重启 LaunchAgent/daemon
-  ./scripts/remote-build.sh check         # 远程 node --check + cargo fmt + cargo clippy
-  ./scripts/remote-build.sh verify        # 远程 check + 全量 cargo test --workspace
+  ./scripts/remote-build.sh check         # 远程 node --check + cargo fmt + cargo clippy（构建后自动裁剪过期产物）
+  ./scripts/remote-build.sh verify        # 远程 check + 全量 cargo test --workspace（测试后自动清理大体积测试二进制）
+  ./scripts/remote-build.sh prune-remote  # 手动裁剪远端过期 hash / 增量缓存 / 冲突 profile
+  ./scripts/remote-build.sh disk-remote   # 查看远端 target/ 与磁盘占用
+  ./scripts/remote-build.sh clean-remote  # 全量清空远端 target/
   ./scripts/remote-build.sh clean-local   # 安全清空本机 target/（确认 ~/.local/bin/starfane 非软链后执行）
   ```
 - **提交与云端 CI 出包（`.github/workflows/ci.yml` + `scripts/install-from-ci.sh`）**：`git push` 到 `main` 或发起 PR 后，GitHub Actions 自动在 `ubuntu-24.04` 跑 `node --check` / `fmt` / `clippy` / `cargo test --workspace --locked`，并在 `macos-15` 编译 `aarch64-apple-darwin` release 产物。可直接从最新 CI 拉取校验后安装到 `~/.local/bin/starfane`：
