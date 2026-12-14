@@ -750,6 +750,129 @@ fn format_url_host(host: &str) -> String {
     }
 }
 
+fn is_bare_single_label_alias(host: &str) -> bool {
+    let h = host.trim();
+    !h.is_empty() && !h.contains('.') && !h.contains(':')
+}
+
+fn is_non_loopback_routable_ip(ip: &str) -> bool {
+    let clean = ip
+        .trim()
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(ip.trim());
+    if clean.is_empty() || is_loopback_bind(clean) {
+        return false;
+    }
+    if clean.starts_with("169.254.") || clean.starts_with("fe80:") || clean.starts_with("0.") {
+        return false;
+    }
+    is_valid_ipv4_literal(clean) || clean.contains(':')
+}
+
+/// Extract the effective `hostname` line from `ssh -G <target>` output.
+pub(crate) fn parse_ssh_g_hostname(stdout: &str) -> Option<String> {
+    for line in stdout.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("hostname ") {
+            let val = rest.trim();
+            if let Some(host) = extract_ssh_host_part(val) {
+                return Some(host);
+            }
+        }
+    }
+    None
+}
+
+/// Resolve an SSH `Host` alias (such as `mac-xiling` in `~/.ssh/config`) to its browser-reachable
+/// `HostName` (e.g. `10.144.144.2`) via local `ssh -G` (zero network I/O).
+fn resolve_ssh_preview_host(
+    ssh_bin: &str,
+    ssh_target: &str,
+    ssh_args: &[String],
+) -> Option<String> {
+    let target = ssh_target.trim();
+    if target.is_empty() || target.starts_with('-') {
+        return None;
+    }
+    let raw_host = extract_ssh_host_part(target)?;
+    if is_valid_ipv4_literal(&raw_host) || raw_host.contains(':') {
+        return Some(raw_host);
+    }
+    let bin = if ssh_bin.trim().is_empty() {
+        "ssh"
+    } else {
+        ssh_bin.trim()
+    };
+    let mut cmd = std::process::Command::new(bin);
+    // Preserve explicit `-F <config>` overrides from node `ssh_args` when evaluating `ssh -G`.
+    let mut i = 0;
+    while i < ssh_args.len() {
+        if ssh_args[i] == "-F" && i + 1 < ssh_args.len() {
+            cmd.arg("-F").arg(&ssh_args[i + 1]);
+            i += 2;
+            continue;
+        }
+        if let Some(rest) = ssh_args[i].strip_prefix("-F") {
+            if !rest.is_empty() {
+                cmd.arg(&ssh_args[i]);
+            }
+        }
+        i += 1;
+    }
+    cmd.arg("-G")
+        .arg("--")
+        .arg(target)
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    match cmd.output() {
+        Ok(out) if out.status.success() => {
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            parse_ssh_g_hostname(&stdout).or(Some(raw_host))
+        }
+        _ => Some(raw_host),
+    }
+}
+
+fn pick_remote_preview_host(
+    concrete_bind: Option<&str>,
+    resolved_ssh_host: Option<&str>,
+    ssh_alias_host: Option<&str>,
+    url_hint: Option<&ExtractedUrlHint>,
+    remote_local_ips: &HashSet<String>,
+) -> Option<String> {
+    if let Some(ip) = concrete_bind {
+        return Some(format_url_host(ip));
+    }
+    if let Some(h) = resolved_ssh_host.filter(|h| !h.is_empty() && !is_bare_single_label_alias(h)) {
+        return Some(format_url_host(h));
+    }
+    if let Some(u) = url_hint {
+        let uh = u
+            .host
+            .trim()
+            .strip_prefix('[')
+            .and_then(|s| s.strip_suffix(']'))
+            .unwrap_or(u.host.trim());
+        if is_non_loopback_routable_ip(uh) && remote_local_ips.contains(uh) {
+            return Some(format_url_host(uh));
+        }
+    }
+    let mut candidate_v4: Vec<&str> = remote_local_ips
+        .iter()
+        .map(String::as_str)
+        .filter(|ip| is_valid_ipv4_literal(ip) && is_non_loopback_routable_ip(ip))
+        .collect();
+    candidate_v4.sort_unstable();
+    if let Some(ip) = candidate_v4.first() {
+        return Some(format_url_host(ip));
+    }
+    resolved_ssh_host
+        .or(ssh_alias_host)
+        .filter(|h| !h.is_empty())
+        .map(format_url_host)
+}
+
 fn extract_ssh_port_flag(ssh_args: &[String]) -> Option<u16> {
     let mut i = 0;
     while i < ssh_args.len() {
@@ -814,6 +937,7 @@ pub(crate) fn resolve_detected_ports(
     )
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn resolve_detected_ports_with_context(
     pane_pid: Option<u32>,
@@ -827,6 +951,42 @@ pub(crate) fn resolve_detected_ports_with_context(
     last_message: Option<&str>,
     is_remote: bool,
     ssh_target: Option<&str>,
+    ssh_port_override: Option<u16>,
+) -> Vec<DetectedPort> {
+    let empty_ips = HashSet::new();
+    resolve_detected_ports_with_hosts(
+        pane_pid,
+        other_pane_pids,
+        ps_out,
+        lsof_out,
+        ss_out,
+        cwd_out,
+        project_roots,
+        scrollback,
+        last_message,
+        is_remote,
+        ssh_target,
+        None,
+        &empty_ips,
+        ssh_port_override,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn resolve_detected_ports_with_hosts(
+    pane_pid: Option<u32>,
+    other_pane_pids: &[u32],
+    ps_out: &str,
+    lsof_out: &str,
+    ss_out: &str,
+    cwd_out: &str,
+    project_roots: &[&str],
+    scrollback: &str,
+    last_message: Option<&str>,
+    is_remote: bool,
+    ssh_target: Option<&str>,
+    resolved_remote_host: Option<&str>,
+    remote_local_ips: &HashSet<String>,
     ssh_port_override: Option<u16>,
 ) -> Vec<DetectedPort> {
     let ps_info = parse_ps_tree_with_args(ps_out);
@@ -961,10 +1121,14 @@ pub(crate) fn resolve_detected_ports_with_context(
         } else if !local_only {
             let concrete_bind = (!matches!(bind_addr.as_str(), "*" | "0.0.0.0" | "::"))
                 .then_some(bind_addr.as_str());
-            concrete_bind
-                .map(format_url_host)
-                .or_else(|| remote_host.as_deref().map(format_url_host))
-                .map(|h| format!("{protocol}://{h}:{port}{path}"))
+            pick_remote_preview_host(
+                concrete_bind,
+                resolved_remote_host,
+                remote_host.as_deref(),
+                url_hint,
+                remote_local_ips,
+            )
+            .map(|h| format!("{protocol}://{h}:{port}{path}"))
         } else {
             Some(format!("{protocol}://127.0.0.1:{port}{path}"))
         };
@@ -1430,7 +1594,32 @@ impl Core {
             }
         }
 
-        let mut ports = resolve_detected_ports_with_context(
+        let local_ips = parse_local_ips(&probe.ips_out);
+        let resolved_remote_host = if is_remote {
+            if let Some(target) = ssh_target.clone() {
+                let node_cfg = self.node_config_for(&host_id);
+                let ssh_bin = node_cfg
+                    .as_ref()
+                    .and_then(|n| n.ssh_bin_override())
+                    .unwrap_or_else(|| "ssh".to_string());
+                let ssh_args = node_cfg
+                    .as_ref()
+                    .map(|n| n.ssh_args.clone())
+                    .unwrap_or_default();
+                tokio::task::spawn_blocking(move || {
+                    resolve_ssh_preview_host(&ssh_bin, &target, &ssh_args)
+                })
+                .await
+                .ok()
+                .flatten()
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let mut ports = resolve_detected_ports_with_hosts(
             probe.pane_pid,
             &probe.other_pane_pids,
             &probe.ps_out,
@@ -1442,10 +1631,11 @@ impl Core {
             session.last_message.as_deref(),
             is_remote,
             ssh_target.as_deref(),
+            resolved_remote_host.as_deref(),
+            &local_ips,
             ssh_port_override,
         );
 
-        let local_ips = parse_local_ips(&probe.ips_out);
         let remote_candidates =
             collect_remote_url_candidates(&url_corpus, session.last_message.as_deref(), &local_ips);
         if !remote_candidates.is_empty() {
@@ -1894,5 +2084,73 @@ mod tests {
             Some("http://10.144.144.1:8688/")
         );
         assert_eq!(ports[1].source, "remote_url");
+    }
+
+    #[test]
+    fn resolves_ssh_config_alias_to_reachable_ip_for_remote_preview_url() {
+        let ssh_g_out = "user xiling\nhostname 10.144.144.2\nport 22\n";
+        assert_eq!(
+            parse_ssh_g_hostname(ssh_g_out).as_deref(),
+            Some("10.144.144.2")
+        );
+
+        let ps = "  500   1 zsh\n 96762 500 python3 -m http.server 8088\n";
+        let lsof = "COMMAND PID USER FD TYPE DEVICE SIZE/OFF NODE NAME\n\
+                    python3 96762 xiling 4u IPv6 0x1 0t0 TCP *:8088 (LISTEN)\n";
+        let mut local_ips = HashSet::new();
+        local_ips.insert("127.0.0.1".to_string());
+        local_ips.insert("10.144.144.2".to_string());
+
+        // Case 1: `ssh -G mac-xiling` resolved HostName -> 10.144.144.2.
+        // Preview URL uses reachable IP, while ssh_tunnel_cmd keeps the `mac-xiling` alias.
+        let ports = resolve_detected_ports_with_hosts(
+            Some(500),
+            &[],
+            ps,
+            lsof,
+            "",
+            "",
+            &[],
+            "Serving HTTP on http://0.0.0.0:8088/",
+            None,
+            true,
+            Some("mac-xiling"),
+            Some("10.144.144.2"),
+            &local_ips,
+            None,
+        );
+        assert_eq!(ports.len(), 1);
+        assert_eq!(
+            ports[0].preview_url.as_deref(),
+            Some("http://10.144.144.2:8088/")
+        );
+        assert_eq!(
+            ports[0].ssh_tunnel_cmd.as_deref(),
+            Some("ssh -NL 8088:127.0.0.1:8088 mac-xiling")
+        );
+
+        // Case 2: Bare SSH alias could not be resolved by `ssh -G` (or Bridge node without ssh_target):
+        // falls back to remote host's non-loopback IP from `local_ips` instead of unresolvable `mac-xiling`.
+        let fallback_ports = resolve_detected_ports_with_hosts(
+            Some(500),
+            &[],
+            ps,
+            lsof,
+            "",
+            "",
+            &[],
+            "EasyTier http://10.144.144.2:8088/index.html",
+            None,
+            true,
+            Some("mac-xiling"),
+            Some("mac-xiling"),
+            &local_ips,
+            None,
+        );
+        assert_eq!(fallback_ports.len(), 1);
+        assert_eq!(
+            fallback_ports[0].preview_url.as_deref(),
+            Some("http://10.144.144.2:8088/index.html")
+        );
     }
 }
