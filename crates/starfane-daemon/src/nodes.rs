@@ -11356,7 +11356,7 @@ printf 'STATUS:OK\n'
                 return true;
             };
             let pane_fmt = shell_single_quote(starfane_tmux::PANE_FORMAT);
-            let client_fmt = shell_single_quote(SSH_TMUX_CLIENT_FORMAT);
+            let client_fmt = shell_single_quote(starfane_tmux::CLIENT_FORMAT);
             let script = format!(
                 concat!(
                     "{bootstrap}",
@@ -12784,8 +12784,15 @@ pub(crate) fn parse_remote_file_read_output(
     })
 }
 
-const SSH_TMUX_CLIENT_FORMAT: &str =
-    "#{client_tty}\t#{client_session}\t#{client_activity}\t#{client_flags}\t#{session_group}\t#{window_id}";
+/// Extract lines strictly between sentinel markers, stripping only `\r`/`\n` boundaries so
+/// leading/trailing TAB fields (such as an empty `#{client_tty}` on `tmux -C` control-mode
+/// clients) are NEVER eaten by `.trim()`.
+fn extract_delimited_lines<'a>(raw: &'a str, begin: &str, end: &str) -> Option<&'a str> {
+    let start_idx = raw.find(begin)? + begin.len();
+    let tail = &raw[start_idx..];
+    let end_idx = tail.find(end)?;
+    Some(tail[..end_idx].trim_matches(|c| c == '\r' || c == '\n'))
+}
 
 /// Parse output of the lightweight SSH tmux pane+client watch probe.
 /// Fail-closed: returns `true` whenever output is incomplete, errored, or pane cannot be verified.
@@ -12801,6 +12808,7 @@ pub(crate) fn parse_ssh_watch_probe(
             .and_then(|s| s.trim().parse::<u64>().ok())
             .filter(|&v| v > 0)
     else {
+        log::warn!("ssh watch probe ({expected_pane}): missing/invalid NOW section (fail-closed)");
         return true;
     };
     let pane_rc = stdout
@@ -12808,17 +12816,24 @@ pub(crate) fn parse_ssh_watch_probe(
         .find_map(|l| l.strip_prefix("__SF_WATCH_PANE_RC__"))
         .and_then(|s| s.trim().parse::<i32>().ok());
     if pane_rc != Some(0) {
+        log::warn!("ssh watch probe ({expected_pane}): list-panes rc={pane_rc:?} (fail-closed)");
         return true;
     }
     let Some(panes_raw) =
-        extract_delimited_section(stdout, "__SF_WATCH_PANE_BEGIN__", "__SF_WATCH_PANE_END__")
+        extract_delimited_lines(stdout, "__SF_WATCH_PANE_BEGIN__", "__SF_WATCH_PANE_END__")
     else {
+        log::warn!("ssh watch probe ({expected_pane}): missing PANE section (fail-closed)");
         return true;
     };
-    let Ok(panes) = parse_panes(panes_raw) else {
-        return true;
+    let panes = match parse_panes(panes_raw) {
+        Ok(p) => p,
+        Err(e) => {
+            log::warn!("ssh watch probe ({expected_pane}): parse_panes failed (fail-closed): {e}");
+            return true;
+        }
     };
     let Some(pane) = panes.into_iter().find(|p| &p.pane_id == expected_pane) else {
+        log::warn!("ssh watch probe ({expected_pane}): target pane absent (fail-closed)");
         return true;
     };
     let clients_rc = stdout
@@ -12826,17 +12841,27 @@ pub(crate) fn parse_ssh_watch_probe(
         .find_map(|l| l.strip_prefix("__SF_WATCH_CLIENTS_RC__"))
         .and_then(|s| s.trim().parse::<i32>().ok());
     if clients_rc != Some(0) {
+        log::warn!(
+            "ssh watch probe ({expected_pane}): list-clients rc={clients_rc:?} (fail-closed)"
+        );
         return true;
     }
-    let Some(clients_raw) = extract_delimited_section(
+    let Some(clients_raw) = extract_delimited_lines(
         stdout,
         "__SF_WATCH_CLIENTS_BEGIN__",
         "__SF_WATCH_CLIENTS_END__",
     ) else {
+        log::warn!("ssh watch probe ({expected_pane}): missing CLIENTS section (fail-closed)");
         return true;
     };
-    let Ok(clients) = parse_clients(clients_raw) else {
-        return true;
+    let clients = match parse_clients(clients_raw) {
+        Ok(c) => c,
+        Err(e) => {
+            log::warn!(
+                "ssh watch probe ({expected_pane}): parse_clients failed (fail-closed): {e}"
+            );
+            return true;
+        }
     };
     is_user_watching(&pane, &clients, now_sec, inactive_secs)
 }
@@ -17240,6 +17265,35 @@ EOF
         let stale_client = "/dev/pts/1\twork\t940\tattached\t\t@1";
         let stale = mk_out(1000, &mk_pane_line("%1", 1, 1, 1), 0, stale_client, 0);
         assert!(!parse_ssh_watch_probe(&stale, &target, 15));
+
+        // Regression: Starfane's own `tmux -C` control-mode watcher over `ssh -T` has an EMPTY
+        // `#{client_tty}`, producing a leading `\t` in `list-clients`. Neither leading-TAB
+        // preservation nor `control-mode` flags may falsely report `user_watching = true`!
+        let control_mode_client =
+            "\twork\t999\tattached,focused,control-mode,ignore-size,pause-after=2,UTF-8\t\t@1";
+        let detached_other = format!(
+            "%37\tstarfane-sessions\t@33\t2\t0\t13661\tagy\t/repo\t1\t0\t0\t0\t0\t0\t0\t2\t37\tcarbon\t\t213\t40\n{}",
+            mk_pane_line("%1", 1, 1, 1)
+        );
+        let probe_with_cm = mk_out(1000, &detached_other, 0, control_mode_client, 0);
+        assert!(
+            !parse_ssh_watch_probe(&probe_with_cm, &PaneId::new("%37"), 15),
+            "detached session pane must NOT fail-closed due to leading-TAB control-mode client"
+        );
+        assert!(
+            !parse_ssh_watch_probe(&probe_with_cm, &target, 15),
+            "session attached ONLY by a tmux -C control-mode client must NOT count as user_watching"
+        );
+
+        // Real interactive human client alongside a control-mode client MUST still be detected!
+        let mixed_clients = format!("{control_mode_client}\n{active_client}");
+        let probe_mixed = mk_out(1000, &detached_other, 0, &mixed_clients, 0);
+        assert!(parse_ssh_watch_probe(&probe_mixed, &target, 15));
+        assert!(!parse_ssh_watch_probe(
+            &probe_mixed,
+            &PaneId::new("%37"),
+            15
+        ));
 
         // Attached & visible with empty clients output -> conservative fail-closed (true).
         let empty_clients = mk_out(1000, &mk_pane_line("%1", 1, 1, 1), 0, "", 0);

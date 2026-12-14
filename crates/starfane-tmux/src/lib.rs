@@ -55,8 +55,8 @@ pub use gate::{
 };
 pub use model::{
     parse_client_line, parse_clients, parse_pane_line, parse_panes, parse_window_line,
-    parse_windows, split_tmux_fields, ClientInfo, PaneInfo, PaneStatus, WindowInfo, FIELD_SEP,
-    PANE_FORMAT, TMUX_FIELD_SEP,
+    parse_windows, split_tmux_fields, ClientInfo, PaneInfo, PaneStatus, WindowInfo, CLIENT_FORMAT,
+    FIELD_SEP, PANE_FORMAT, TMUX_FIELD_SEP,
 };
 pub use mux::{
     is_tmux_pane_id, is_zellij_pane_id, pane_mux_kind, parse_zellij_pane_id, qualify_host_pane,
@@ -781,8 +781,11 @@ impl Tmux {
         clients: &'a [ClientInfo],
         target_session: &str,
     ) -> Option<&'a ClientInfo> {
-        let same: Vec<&ClientInfo> = clients
+        let interactive: Vec<&ClientInfo> =
+            clients.iter().filter(|c| !c.is_control_mode()).collect();
+        let same: Vec<&ClientInfo> = interactive
             .iter()
+            .copied()
             .filter(|c| c.session_name == target_session)
             .collect();
         if !same.is_empty() {
@@ -791,9 +794,9 @@ impl Tmux {
                 .into_iter()
                 .max_by_key(|c| Self::focus_client_rank(c, max_act, None));
         }
-        let max_act = clients.iter().map(|c| c.activity_s).max().unwrap_or(0);
-        clients
-            .iter()
+        let max_act = interactive.iter().map(|c| c.activity_s).max().unwrap_or(0);
+        interactive
+            .into_iter()
             .max_by_key(|c| Self::focus_client_rank(c, max_act, None))
     }
 
@@ -806,8 +809,11 @@ impl Tmux {
         pane: &PaneInfo,
         allow_cross_session_switch: bool,
     ) -> Option<&'a ClientInfo> {
-        let same: Vec<&ClientInfo> = clients
+        let interactive: Vec<&ClientInfo> =
+            clients.iter().filter(|c| !c.is_control_mode()).collect();
+        let same: Vec<&ClientInfo> = interactive
             .iter()
+            .copied()
             .filter(|c| pane.same_session_or_group(c))
             .collect();
         if !same.is_empty() {
@@ -819,9 +825,9 @@ impl Tmux {
         if !allow_cross_session_switch {
             return None;
         }
-        let max_act = clients.iter().map(|c| c.activity_s).max().unwrap_or(0);
-        clients
-            .iter()
+        let max_act = interactive.iter().map(|c| c.activity_s).max().unwrap_or(0);
+        interactive
+            .into_iter()
             .max_by_key(|c| Self::focus_client_rank(c, max_act, None))
     }
 

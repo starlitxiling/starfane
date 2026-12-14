@@ -2129,7 +2129,8 @@ impl Core {
                     );
                     if attempts >= MAX_IDLE_POKE_ATTEMPTS {
                         log::warn!(
-                            "idle poke {session_id}: exhausted {MAX_IDLE_POKE_ATTEMPTS} retries (gate={:?})",
+                            "idle poke {session_id}: exhausted {MAX_IDLE_POKE_ATTEMPTS} retries (ack={:?}, gate={:?})",
+                            report.ack.as_deref(),
                             report.gate.as_ref().and_then(|g| g.detail.as_deref())
                         );
                     }

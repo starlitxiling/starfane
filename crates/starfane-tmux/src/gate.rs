@@ -49,10 +49,13 @@ impl Default for GateConfig {
     }
 }
 
-/// True when `client` is attached to `pane`'s session (or shared `session_group`) AND
-/// currently viewing `pane`'s window. Falls back to `pane.window_active` when `client.window_id`
-/// is empty (legacy 4-field client records).
+/// True when `client` is an interactive (non-control-mode) client attached to `pane`'s
+/// session (or shared `session_group`) AND currently viewing `pane`'s window. Falls back to
+/// `pane.window_active` when `client.window_id` is empty (legacy 4-field client records).
 fn client_viewing_pane_window(client: &ClientInfo, pane: &PaneInfo) -> bool {
+    if client.is_control_mode() {
+        return false;
+    }
     if !pane.same_session_or_group(client) {
         return false;
     }
@@ -97,7 +100,10 @@ pub fn is_user_watching(
         return false;
     }
     let has_group_window_viewer = clients.iter().any(|c| {
-        pane.same_session_or_group(c) && !c.window_id.is_empty() && c.window_id == pane.window_id
+        !c.is_control_mode()
+            && pane.same_session_or_group(c)
+            && !c.window_id.is_empty()
+            && c.window_id == pane.window_id
     });
     if !pane.window_active && !has_group_window_viewer {
         return false;
@@ -2974,5 +2980,47 @@ esc to cancel    auto · Gemini 4 Neon · high";
             3,
             "继续"
         ));
+    }
+
+    #[test]
+    fn control_mode_client_never_triggers_user_watching_or_blocks_gate() {
+        let mut pane = sample_pane();
+        pane.session_name = "Baai".to_string();
+        pane.window_id = "@0".to_string();
+        pane.session_attached = 1;
+        pane.window_active = true;
+        pane.pane_active = true;
+
+        let cm_client = crate::model::parse_client_line(
+            "\tBaai\t1000\tattached,focused,control-mode,ignore-size,pause-after=2,UTF-8\t\t@0",
+        )
+        .unwrap();
+        assert!(cm_client.is_control_mode());
+        assert!(cm_client.tty.is_empty());
+
+        // Control-mode watcher alone must NOT mark the pane as watched or fail UserInactive.
+        assert!(!is_user_watching(
+            &pane,
+            std::slice::from_ref(&cm_client),
+            1001,
+            15
+        ));
+        let g = check_injection_gate(
+            &pane,
+            std::slice::from_ref(&cm_client),
+            SessionState::Idle,
+            AgentKind::Agy,
+            "> ",
+            &GateConfig::default(),
+            1001,
+        );
+        assert!(g.passed, "control-mode client should not block gate: {g:?}");
+
+        // Adding a real interactive client on the same window MUST still be detected.
+        let human =
+            crate::model::parse_client_line("/dev/ttys001\tBaai\t1000\tattached,focused\t\t@0")
+                .unwrap();
+        assert!(!human.is_control_mode());
+        assert!(is_user_watching(&pane, &[cm_client, human], 1001, 15));
     }
 }

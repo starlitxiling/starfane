@@ -3482,9 +3482,7 @@ rm -f "$TMP" 2>/dev/null || true
                 return true;
             };
             let pane_fmt = shell_single_quote(starfane_tmux::PANE_FORMAT);
-            let client_fmt = shell_single_quote(
-                "#{client_tty}\t#{client_session}\t#{session_group}\t#{window_id}\t#{pane_id}\t#{client_activity}\t#{client_flags}",
-            );
+            let client_fmt = shell_single_quote(starfane_tmux::CLIENT_FORMAT);
             let script = format!(
                 concat!(
                     "{bootstrap}",

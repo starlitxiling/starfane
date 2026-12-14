@@ -34,7 +34,7 @@ pub const PANE_FORMAT: &str = "#{pane_id}\t#{session_name}\t#{window_id}\t#{wind
 const LEGACY_PANE_FIELDS: usize = 18;
 const PANE_FIELDS: usize = 21;
 
-pub(crate) const CLIENT_FORMAT: &str =
+pub const CLIENT_FORMAT: &str =
     "#{client_tty}\t#{client_session}\t#{client_activity}\t#{client_flags}\t#{session_group}\t#{window_id}";
 const LEGACY_CLIENT_FIELDS: usize = 4;
 const CLIENT_FIELDS: usize = 6;
@@ -107,6 +107,16 @@ pub struct ClientInfo {
     /// `#{window_id}` currently displayed by this client (empty in legacy 4-field format).
     #[serde(default)]
     pub window_id: String,
+}
+
+impl ClientInfo {
+    /// True when this tmux client is a non-interactive control-mode client (`tmux -C`),
+    /// such as Starfane's own push watcher or an automation pipe, rather than a human terminal.
+    pub fn is_control_mode(&self) -> bool {
+        self.flags
+            .split(',')
+            .any(|f| f.trim().eq_ignore_ascii_case("control-mode"))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
