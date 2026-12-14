@@ -3709,7 +3709,7 @@ impl Core {
             self.publish_host(host);
         }
         for rs in remote_usage_records {
-            self.record_remote_session_usage(&rs);
+            self.record_remote_session_usage(&rs).await;
         }
 
         for delta in snap.output_deltas {

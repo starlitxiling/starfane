@@ -11,8 +11,8 @@
 //!   already recorded cleanly on disk.
 
 use super::metrics::{
-    epoch_ms_to_ymd, local_tz_offset_info, parse_transcript_usage_file, ymd_shift_days,
-    DailyTokenCounts,
+    canonical_external_session_id, epoch_ms_to_ymd, local_tz_offset_info,
+    parse_transcript_usage_file, ymd_shift_days, DailyTokenCounts,
 };
 use super::{id, lock, Core};
 use crate::store::Store;
@@ -99,12 +99,14 @@ pub(crate) struct UsageLedgerData {
 pub(crate) struct UsageFlushDelta {
     pub tz_offset: Option<String>,
     pub sources: Vec<(String, UsageSourceEntry)>,
+    pub deleted_keys: Vec<String>,
 }
 
 #[derive(Debug)]
 pub(crate) struct UsageLedger {
     data: UsageLedgerData,
     dirty_keys: HashSet<String>,
+    deleted_keys: HashSet<String>,
     tz_dirty: bool,
     last_flushed_ms: u64,
     today_cache_ymd: String,
@@ -141,6 +143,7 @@ impl UsageLedger {
         Self {
             data,
             dirty_keys: HashSet::new(),
+            deleted_keys: HashSet::new(),
             tz_dirty,
             last_flushed_ms: 0,
             today_cache_ymd: String::new(),
@@ -184,9 +187,49 @@ impl UsageLedger {
             return false;
         }
         self.data.sources.insert(source_key.clone(), entry);
+        self.deleted_keys.remove(&source_key);
         self.dirty_keys.insert(source_key);
         self.today_cache_valid = false;
         true
+    }
+
+    /// Migrate or retire legacy/ephemeral `remote:<host>:tmux-%N` entries once a remote session
+    /// has a stable identity (`remote:<host>:<agent>:<ext_id>`), strictly matching `agent` and
+    /// `session_id` so reused pane IDs from another agent are never touched or merged.
+    pub(crate) fn migrate_legacy_remote_keys(
+        &mut self,
+        primary_key: &str,
+        legacy_keys: &[String],
+        agent: AgentKind,
+        session_id: &str,
+    ) -> bool {
+        let mut changed = false;
+        for lk in legacy_keys {
+            if lk == primary_key {
+                continue;
+            }
+            let matches = self
+                .data
+                .sources
+                .get(lk)
+                .is_some_and(|e| e.agent == agent && e.session_id == session_id);
+            if !matches {
+                continue;
+            }
+            let Some(old) = self.data.sources.remove(lk) else {
+                continue;
+            };
+            self.dirty_keys.remove(lk);
+            self.deleted_keys.insert(lk.clone());
+            if !self.data.sources.contains_key(primary_key) {
+                self.data.sources.insert(primary_key.to_string(), old);
+                self.deleted_keys.remove(primary_key);
+                self.dirty_keys.insert(primary_key.to_string());
+            }
+            self.today_cache_valid = false;
+            changed = true;
+        }
+        changed
     }
 
     /// Upsert monotonic remote cumulative usage so multi-day sessions add ONLY today's positive delta
@@ -205,6 +248,10 @@ impl UsageLedger {
         }
         match self.data.sources.get_mut(&upd.source_key) {
             Some(existing) => {
+                // Guard against legacy key collision when a tmux pane ID was reused by a different agent.
+                if existing.agent != upd.agent {
+                    return false;
+                }
                 let mut sum_in = 0u64;
                 let mut sum_out = 0u64;
                 let mut sum_cr = 0u64;
@@ -214,7 +261,11 @@ impl UsageLedger {
                     sum_cr = sum_cr.saturating_add(c.cache_read_tokens);
                 }
                 let mut changed = false;
-                if existing.label != upd.label {
+                if existing.session_id != upd.session_id {
+                    existing.session_id = upd.session_id;
+                    changed = true;
+                }
+                if existing.label != upd.label && upd.label.is_some() {
                     existing.label = upd.label;
                     changed = true;
                 }
@@ -223,19 +274,20 @@ impl UsageLedger {
                     changed = true;
                 }
                 if cur_in < sum_in || cur_out < sum_out || cur_cr < sum_cr {
-                    // Counter reset (new rollout / compaction): replace cleanly into today's bucket.
-                    let mut daily = BTreeMap::new();
-                    daily.insert(
-                        upd.today_ymd.to_string(),
-                        DailyTokenCounts {
-                            input_tokens: cur_in,
-                            output_tokens: cur_out,
-                            cache_read_tokens: cur_cr,
-                        },
-                    );
-                    existing.daily = daily;
-                    existing.last_active_ms = upd.now_ms;
-                    changed = true;
+                    // Only treat as a same-day reset if this source has a single bucket for today;
+                    // NEVER wipe historical day buckets and dump lifetime totals into today on a dip.
+                    if existing.daily.len() == 1 && existing.daily.contains_key(upd.today_ymd) {
+                        existing.daily.insert(
+                            upd.today_ymd.to_string(),
+                            DailyTokenCounts {
+                                input_tokens: cur_in,
+                                output_tokens: cur_out,
+                                cache_read_tokens: cur_cr,
+                            },
+                        );
+                        existing.last_active_ms = upd.now_ms;
+                        changed = true;
+                    }
                 } else {
                     let d_in = cur_in.saturating_sub(sum_in);
                     let d_out = cur_out.saturating_sub(sum_out);
@@ -251,6 +303,7 @@ impl UsageLedger {
                     }
                 }
                 if changed {
+                    self.deleted_keys.remove(&upd.source_key);
                     self.dirty_keys.insert(upd.source_key);
                     self.today_cache_valid = false;
                 }
@@ -279,6 +332,7 @@ impl UsageLedger {
                         daily,
                     },
                 );
+                self.deleted_keys.remove(&upd.source_key);
                 self.dirty_keys.insert(upd.source_key);
                 self.today_cache_valid = false;
                 true
@@ -324,6 +378,7 @@ impl UsageLedger {
         });
         for k in removed_keys {
             self.dirty_keys.remove(&k);
+            self.deleted_keys.insert(k);
         }
         let removed = before.saturating_sub(self.data.sources.len());
         if removed > 0 {
@@ -505,7 +560,7 @@ impl UsageLedger {
     }
 
     pub(crate) fn take_flush_delta(&mut self, force: bool, now_ms: u64) -> Option<UsageFlushDelta> {
-        if self.dirty_keys.is_empty() && !self.tz_dirty {
+        if self.dirty_keys.is_empty() && self.deleted_keys.is_empty() && !self.tz_dirty {
             return None;
         }
         if !force
@@ -527,8 +582,13 @@ impl UsageLedger {
                 sources.push((k, entry.clone()));
             }
         }
+        let deleted_keys: Vec<String> = self.deleted_keys.drain().collect();
         self.last_flushed_ms = now_ms;
-        Some(UsageFlushDelta { tz_offset, sources })
+        Some(UsageFlushDelta {
+            tz_offset,
+            sources,
+            deleted_keys,
+        })
     }
 
     pub(crate) fn restore_dirty_delta(&mut self, delta: UsageFlushDelta) {
@@ -537,6 +597,11 @@ impl UsageLedger {
         }
         for (k, _) in delta.sources {
             self.dirty_keys.insert(k);
+        }
+        for k in delta.deleted_keys {
+            if !self.data.sources.contains_key(&k) {
+                self.deleted_keys.insert(k);
+            }
         }
     }
 }
@@ -790,11 +855,131 @@ impl Core {
         lock(&self.inner.usage_ledger).upsert_source(source_key, entry);
     }
 
-    /// Record cumulative token totals from a remote session when no local file breakdown exists.
-    pub(crate) fn record_remote_session_usage(&self, session: &starfane_proto::SessionRecord) {
+    /// Compute a reboot-stable usage ledger `source_key` for a remote session, plus any legacy
+    /// ephemeral `tmux-%N` keys that should be migrated/retired once a stable ID is known.
+    ///
+    /// Key precedence:
+    /// 1. `remote:<host>:<agent>:<external_id>` (from `canonical_external_session_id` or `resume_id`)
+    /// 2. `remote:<host>:<agent>:path:<transcript_path>`
+    /// 3. `remote:<host>:<agent>:<session_id>` (always scoped by agent so pane reuse never mixes agents)
+    pub(crate) fn stable_remote_usage_source_key(
+        session: &starfane_proto::SessionRecord,
+    ) -> (String, Vec<String>) {
+        let host = session.effective_host_id();
+        let ag = session.agent.as_str();
+        let raw_sid = session.session_id.as_str();
+        let legacy_bare = format!("remote:{raw_sid}");
+        let legacy_typed = format!("remote:{host}:{ag}:{raw_sid}");
+
+        let stable_ext = canonical_external_session_id(session)
+            .or_else(|| session.resume_id.clone())
+            .map(|s| s.trim().to_string())
+            .filter(|s| {
+                !s.is_empty() && !s.starts_with("tmux-") && !s.starts_with(&format!("{host}:tmux-"))
+            });
+        if let Some(ext) = stable_ext {
+            let primary = format!("remote:{host}:{ag}:{ext}");
+            return (primary, vec![legacy_bare, legacy_typed]);
+        }
+        if let Some(tp) = session
+            .transcript_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let primary = format!("remote:{host}:{ag}:path:{tp}");
+            return (primary, vec![legacy_bare, legacy_typed]);
+        }
+        (legacy_typed, vec![legacy_bare])
+    }
+
+    /// Record token usage from a remote session:
+    /// 1. Uses a reboot-stable key (`remote:<host>:<agent>:<ext_id>`) so pane ID changes after
+    ///    host reboot never double-count historical totals or collide across different agents.
+    /// 2. When a full (`base_offset == 0`) local mirror exists in `remote-cache/`, parses exact
+    ///    per-date token totals from the mirror file (zero extra IO when `(len, mtime)` unchanged).
+    /// 3. Falls back to monotonic cumulative delta tracking under the stable key otherwise.
+    pub(crate) async fn record_remote_session_usage(
+        &self,
+        session: &starfane_proto::SessionRecord,
+    ) {
         if session.is_local_host() || session.agent.is_shell() {
             return;
         }
+        let host = session.effective_host_id().to_string();
+        let (source_key, legacy_keys) = Self::stable_remote_usage_source_key(session);
+        let label = session
+            .tmux_label
+            .clone()
+            .or_else(|| session.tmux_target.clone());
+        let (tz_ms, _) = local_tz_offset_info();
+        let now_ms = id::now_ms();
+
+        // Path A: Full local mirror (`base_offset == 0`) -> exact per-message daily breakdown.
+        if let Some(remote_tp) = session
+            .transcript_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if let Some((local_mirror, file_len, mtime_ns)) = self
+                .inner
+                .shared_remote_mirror
+                .full_mirror_file_info(&host, session.agent, remote_tp)
+            {
+                let already_fresh = {
+                    let mut ledger = lock(&self.inner.usage_ledger);
+                    ledger.migrate_legacy_remote_keys(
+                        &source_key,
+                        &legacy_keys,
+                        session.agent,
+                        session.session_id.as_str(),
+                    );
+                    ledger.source_matches_sig(&source_key, file_len, mtime_ns)
+                };
+                if already_fresh {
+                    return;
+                }
+                let fallback_ts = session
+                    .metrics
+                    .as_ref()
+                    .map(|m| m.updated_ms.max(session.last_event_ms))
+                    .unwrap_or(session.last_event_ms);
+                let agent = session.agent;
+                let parsed = tokio::task::spawn_blocking(move || {
+                    parse_transcript_usage_file(agent, &local_mirror, tz_ms, Some(fallback_ts))
+                })
+                .await;
+                if let Ok(Ok(parsed_usage)) = parsed {
+                    if !parsed_usage.daily.is_empty() {
+                        let entry = UsageSourceEntry {
+                            agent: session.agent,
+                            session_id: session.session_id.0.clone(),
+                            label,
+                            model: session.model.clone().or(parsed_usage.model),
+                            file_len,
+                            mtime_ns,
+                            last_active_ms: parsed_usage
+                                .latest_ts
+                                .unwrap_or(fallback_ts)
+                                .max(session.last_event_ms),
+                            daily: parsed_usage.daily,
+                        };
+                        let mut ledger = lock(&self.inner.usage_ledger);
+                        ledger.migrate_legacy_remote_keys(
+                            &source_key,
+                            &legacy_keys,
+                            session.agent,
+                            session.session_id.as_str(),
+                        );
+                        ledger.upsert_source(source_key, entry);
+                        return;
+                    }
+                }
+            }
+        }
+
+        // Path B: Monotonic cumulative delta tracking under reboot-stable `source_key`.
         let Some(ref m) = session.metrics else {
             return;
         };
@@ -804,16 +989,16 @@ impl Core {
         if inp == 0 && out == 0 && cr == 0 {
             return;
         }
-        let (tz_ms, _) = local_tz_offset_info();
-        let now_ms = id::now_ms();
         let act_ms = m.updated_ms.max(session.last_event_ms);
         let ymd = epoch_ms_to_ymd(act_ms, tz_ms);
-        let source_key = format!("remote:{}", session.session_id.as_str());
-        let label = session
-            .tmux_label
-            .clone()
-            .or_else(|| session.tmux_target.clone());
-        lock(&self.inner.usage_ledger).upsert_remote_cumulative(RemoteUsageUpdate {
+        let mut ledger = lock(&self.inner.usage_ledger);
+        ledger.migrate_legacy_remote_keys(
+            &source_key,
+            &legacy_keys,
+            session.agent,
+            session.session_id.as_str(),
+        );
+        ledger.upsert_remote_cumulative(RemoteUsageUpdate {
             source_key,
             agent: session.agent,
             session_id: session.session_id.0.clone(),
@@ -855,6 +1040,18 @@ impl Core {
                     s.session_id.0.clone(),
                     (lbl.clone(), s.model.clone(), active),
                 );
+                if !s.is_local_host() && !s.agent.is_shell() {
+                    let (stable_key, _) = Self::stable_remote_usage_source_key(s);
+                    path_rows.push((
+                        stable_key,
+                        LiveSessionMeta {
+                            session_id: s.session_id.0.clone(),
+                            label: lbl.clone(),
+                            model: s.model.clone(),
+                            active,
+                        },
+                    ));
+                }
                 if let Some(tp) = s.transcript_path.as_deref().filter(|p| !p.is_empty()) {
                     path_rows.push((
                         tp.to_string(),
@@ -916,10 +1113,15 @@ impl Core {
         };
         let restore_tz = delta.tz_offset.is_some();
         let restore_keys: Vec<String> = delta.sources.iter().map(|(k, _)| k.clone()).collect();
+        let restore_deleted: Vec<String> = delta.deleted_keys.clone();
         let core = self.clone();
         let store = self.inner.store.clone();
         let res = tokio::task::spawn_blocking(move || {
-            store.flush_usage_delta(delta.tz_offset.as_deref(), &delta.sources)
+            store.flush_usage_delta(
+                delta.tz_offset.as_deref(),
+                &delta.sources,
+                &delta.deleted_keys,
+            )
         })
         .await;
         match res {
@@ -933,6 +1135,11 @@ impl Core {
                 for k in restore_keys {
                     l.dirty_keys.insert(k);
                 }
+                for k in restore_deleted {
+                    if !l.data.sources.contains_key(&k) {
+                        l.deleted_keys.insert(k);
+                    }
+                }
             }
             Err(e) => {
                 log::warn!("usage ledger write task failed: {e}");
@@ -943,6 +1150,11 @@ impl Core {
                 for k in restore_keys {
                     l.dirty_keys.insert(k);
                 }
+                for k in restore_deleted {
+                    if !l.data.sources.contains_key(&k) {
+                        l.deleted_keys.insert(k);
+                    }
+                }
             }
         }
     }
@@ -952,11 +1164,11 @@ impl Core {
         let Some(delta) = lock(&self.inner.usage_ledger).take_flush_delta(true, now_ms) else {
             return;
         };
-        if let Err(e) = self
-            .inner
-            .store
-            .flush_usage_delta(delta.tz_offset.as_deref(), &delta.sources)
-        {
+        if let Err(e) = self.inner.store.flush_usage_delta(
+            delta.tz_offset.as_deref(),
+            &delta.sources,
+            &delta.deleted_keys,
+        ) {
             log::warn!("usage ledger sync write failed: {e}");
             lock(&self.inner.usage_ledger).restore_dirty_delta(delta);
         }
@@ -1186,7 +1398,11 @@ mod tests {
             let delta = ledger.take_flush_delta(true, now_ms).unwrap();
             assert_eq!(delta.sources.len(), 1);
             store
-                .flush_usage_delta(delta.tz_offset.as_deref(), &delta.sources)
+                .flush_usage_delta(
+                    delta.tz_offset.as_deref(),
+                    &delta.sources,
+                    &delta.deleted_keys,
+                )
                 .unwrap();
         }
 
@@ -1282,5 +1498,203 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&leg_dir);
+    }
+
+    #[test]
+    fn remote_stable_key_prevents_reboot_double_count_agent_collision_and_dip_corruption() {
+        let dir = std::env::temp_dir().join(format!("starfane-usage-rem-{}", id::new_id("U")));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut ledger = UsageLedger::load(&dir);
+
+        let mk_remote = |sid: &str, agent: AgentKind, rid: Option<&str>, tp: Option<&str>| {
+            starfane_proto::SessionRecord {
+                session_id: starfane_proto::SessionId::new(sid),
+                agent,
+                custom_agent: None,
+                pane: None,
+                pane_resolution: starfane_proto::PaneResolution::Unknown,
+                cwd: None,
+                git_root: None,
+                model: Some("gemini-4-neon-high".into()),
+                effort: None,
+                state: starfane_proto::SessionState::Idle,
+                state_since_ms: 1_000,
+                last_event_id: None,
+                last_event_ms: 1_000,
+                last_message: None,
+                last_error: None,
+                parent_session_id: None,
+                is_subagent: false,
+                subagent_count: 0,
+                active_subagents: 0,
+                stage: None,
+                unread_inbox: 0,
+                confidence: starfane_proto::Confidence::Exact,
+                tmux_target: Some("dev:1.0".into()),
+                tmux_label: Some("proj".into()),
+                discovered_only: true,
+                transcript_path: tp.map(str::to_string),
+                metrics: None,
+                host_id: Some(starfane_proto::HostId::new("mac-xiling")),
+                host_display_name: Some("mac-xiling".into()),
+                mux_kind: Some("tmux".into()),
+                resume_id: rid.map(str::to_string),
+                suspended_at_ms: None,
+                recovery: None,
+                service_tier: None,
+                agy_orchestrator: None,
+            }
+        };
+
+        // 1. Reboot changes tmux pane from %55 -> %26, but stable key stays identical via resume_id.
+        let before = mk_remote(
+            "mac-xiling:tmux-%55",
+            AgentKind::Agy,
+            Some("conv-uuid-1"),
+            None,
+        );
+        let after = mk_remote(
+            "mac-xiling:tmux-%26",
+            AgentKind::Agy,
+            Some("conv-uuid-1"),
+            None,
+        );
+        let (k1, _) = Core::stable_remote_usage_source_key(&before);
+        let (k2, _) = Core::stable_remote_usage_source_key(&after);
+        assert_eq!(k1, "remote:mac-xiling:agy:conv-uuid-1");
+        assert_eq!(k1, k2);
+
+        // Day 1 records 45M; after reboot on Day 2 with same cumulative 45M -> delta is 0!
+        ledger.upsert_remote_cumulative(RemoteUsageUpdate {
+            source_key: k1.clone(),
+            agent: AgentKind::Agy,
+            session_id: before.session_id.0.clone(),
+            label: Some("proj".into()),
+            model: Some("gemini-4-neon-high".into()),
+            now_ms: 1_000,
+            today_ymd: "2026-12-08",
+            counts: DailyTokenCounts {
+                input_tokens: 45_000_000,
+                output_tokens: 200_000,
+                cache_read_tokens: 40_000_000,
+            },
+        });
+        ledger.upsert_remote_cumulative(RemoteUsageUpdate {
+            source_key: k2.clone(),
+            agent: AgentKind::Agy,
+            session_id: after.session_id.0.clone(),
+            label: Some("proj".into()),
+            model: Some("gemini-4-neon-high".into()),
+            now_ms: 2_000,
+            today_ymd: "2026-12-13",
+            counts: DailyTokenCounts {
+                input_tokens: 45_000_000,
+                output_tokens: 200_000,
+                cache_read_tokens: 40_000_000,
+            },
+        });
+        let entry = ledger.data.sources.get(&k1).unwrap();
+        assert_eq!(
+            entry.daily.get("2026-12-08").unwrap().input_tokens,
+            45_000_000
+        );
+        assert!(!entry.daily.contains_key("2026-12-13"));
+
+        // 2. Non-monotonic counter dip on a multi-day session must NOT wipe historical days.
+        ledger.upsert_remote_cumulative(RemoteUsageUpdate {
+            source_key: k1.clone(),
+            agent: AgentKind::Agy,
+            session_id: after.session_id.0.clone(),
+            label: Some("proj".into()),
+            model: Some("gemini-4-neon-high".into()),
+            now_ms: 3_000,
+            today_ymd: "2026-12-13",
+            counts: DailyTokenCounts {
+                input_tokens: 44_000_000,
+                output_tokens: 190_000,
+                cache_read_tokens: 39_000_000,
+            },
+        });
+        let entry2 = ledger.data.sources.get(&k1).unwrap();
+        assert_eq!(
+            entry2.daily.get("2026-12-08").unwrap().input_tokens,
+            45_000_000
+        );
+        assert!(!entry2.daily.contains_key("2026-12-13"));
+
+        // 3. Legacy key collision when tmux-%34 is reused by a different agent (codex -> agy) is blocked.
+        ledger.upsert_remote_cumulative(RemoteUsageUpdate {
+            source_key: "remote:mac-xiling:tmux-%34".into(),
+            agent: AgentKind::Codex,
+            session_id: "mac-xiling:tmux-%34".into(),
+            label: Some("old-codex".into()),
+            model: Some("gpt-6.1-sol".into()),
+            now_ms: 1_000,
+            today_ymd: "2026-11-29",
+            counts: DailyTokenCounts {
+                input_tokens: 269_000_000,
+                output_tokens: 1_000_000,
+                cache_read_tokens: 200_000_000,
+            },
+        });
+        let agy_reused = mk_remote(
+            "mac-xiling:tmux-%34",
+            AgentKind::Agy,
+            Some("agy-conv-34"),
+            None,
+        );
+        let (agy_key, agy_legacy) = Core::stable_remote_usage_source_key(&agy_reused);
+        assert!(!ledger.migrate_legacy_remote_keys(
+            &agy_key,
+            &agy_legacy,
+            AgentKind::Agy,
+            "mac-xiling:tmux-%34"
+        ));
+        // Old codex record stays untouched and isolated from the new AGY record.
+        assert_eq!(
+            ledger
+                .data
+                .sources
+                .get("remote:mac-xiling:tmux-%34")
+                .unwrap()
+                .agent,
+            AgentKind::Codex
+        );
+
+        // 4. Same-agent legacy key migration moves history cleanly and marks legacy key for SQLite deletion.
+        ledger.upsert_remote_cumulative(RemoteUsageUpdate {
+            source_key: "remote:mac-xiling:tmux-%99".into(),
+            agent: AgentKind::Agy,
+            session_id: "mac-xiling:tmux-%99".into(),
+            label: Some("same-agy".into()),
+            model: None,
+            now_ms: 1_000,
+            today_ymd: "2026-12-10",
+            counts: DailyTokenCounts {
+                input_tokens: 10_000,
+                output_tokens: 500,
+                cache_read_tokens: 8_000,
+            },
+        });
+        assert!(ledger.migrate_legacy_remote_keys(
+            "remote:mac-xiling:agy:new-uuid-99",
+            &["remote:mac-xiling:tmux-%99".to_string()],
+            AgentKind::Agy,
+            "mac-xiling:tmux-%99",
+        ));
+        assert!(!ledger
+            .data
+            .sources
+            .contains_key("remote:mac-xiling:tmux-%99"));
+        assert!(ledger
+            .data
+            .sources
+            .contains_key("remote:mac-xiling:agy:new-uuid-99"));
+        let delta = ledger.take_flush_delta(true, 5_000).unwrap();
+        assert!(delta
+            .deleted_keys
+            .contains(&"remote:mac-xiling:tmux-%99".to_string()));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

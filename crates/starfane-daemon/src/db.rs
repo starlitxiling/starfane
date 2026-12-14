@@ -1553,6 +1553,7 @@ impl SqliteDb {
         &self,
         tz_offset: Option<&str>,
         changed_sources: &[(String, UsageSourceEntry)],
+        deleted_keys: &[String],
     ) -> io::Result<()> {
         let mut conn = self.conn.lock().unwrap_or_else(|p| p.into_inner());
         let tx = conn
@@ -1563,6 +1564,16 @@ impl SqliteDb {
         }
         if let Some(tz) = tz_offset {
             meta_set_tx(&tx, META_USAGE_TZ_OFFSET, tz)?;
+        }
+        if !deleted_keys.is_empty() {
+            let mut del_stmt = tx
+                .prepare_cached("DELETE FROM usage_sources WHERE source_key = ?1")
+                .map_err(map_sql_err("prepare usage_sources delete"))?;
+            for key in deleted_keys {
+                del_stmt
+                    .execute(params![key])
+                    .map_err(map_sql_err("delete usage_source"))?;
+            }
         }
         upsert_usage_entries_tx(&tx, changed_sources.iter().map(|(k, v)| (k.as_str(), v)))?;
         tx.commit().map_err(map_sql_err("commit flush_usage_delta"))
@@ -3797,6 +3808,7 @@ mod tests {
                     daily,
                 },
             )],
+            &[],
         )
         .unwrap();
         let loaded_usage = db.load_usage().unwrap().unwrap();
@@ -3805,6 +3817,10 @@ mod tests {
             loaded_usage.sources["/tmp/a.jsonl"].mtime_ns,
             99_999_999_999_999_999_u128
         );
+        db.flush_usage_delta(None, &[], &["/tmp/a.jsonl".to_string()])
+            .unwrap();
+        let after_del = db.load_usage().unwrap().unwrap();
+        assert!(!after_del.sources.contains_key("/tmp/a.jsonl"));
 
         let now_ms = 200 * DAY_MS;
         let mk_ev = |ts_ms: u64| NormalizedEvent {

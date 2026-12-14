@@ -190,8 +190,10 @@ impl Store {
         &self,
         tz_offset: Option<&str>,
         changed_sources: &[(String, UsageSourceEntry)],
+        deleted_keys: &[String],
     ) -> io::Result<()> {
-        self.db()?.flush_usage_delta(tz_offset, changed_sources)
+        self.db()?
+            .flush_usage_delta(tz_offset, changed_sources, deleted_keys)
     }
 
     pub fn migrate_legacy_audit_if_needed(&self) -> io::Result<()> {

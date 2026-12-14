@@ -316,6 +316,33 @@ impl RemoteTranscriptMirror {
         self.cache_paths(host_id, agent, remote_path).local_path
     }
 
+    /// Return `(local_path, file_len, mtime_ns)` when a valid **full** (`base_offset == 0`)
+    /// local mirror exists on disk for `(host_id, agent, remote_path)`. Tail-only mirrors
+    /// (`base_offset > 0`) return `None` because their truncated prefix omits earlier days.
+    pub fn full_mirror_file_info(
+        &self,
+        host_id: &str,
+        agent: AgentKind,
+        remote_path: &str,
+    ) -> Option<(PathBuf, u64, u128)> {
+        let paths = self.cache_paths(host_id, agent, remote_path);
+        let meta = self.load_valid_meta_cached(&paths.local_path, &paths.meta_path, remote_path)?;
+        if meta.base_offset != 0 {
+            return None;
+        }
+        let fs_meta = fs::metadata(&paths.local_path).ok()?;
+        if !fs_meta.is_file() || fs_meta.len() == 0 {
+            return None;
+        }
+        let mtime_ns = fs_meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        Some((paths.local_path, fs_meta.len(), mtime_ns))
+    }
+
     /// Return the currently mirrored `(remote_ino, synced_offset)` for `(host_id, agent, remote_path)`
     /// when a valid local mirror exists on disk (`None` if unmirrored or inconsistent).
     pub fn cached_sync_cursor(
