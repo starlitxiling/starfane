@@ -193,6 +193,9 @@ struct ConduitSession {
     stderr_buf: Arc<std::sync::Mutex<Vec<u8>>>,
     stderr_task: Option<JoinHandle<()>>,
     meta: ConduitMeta,
+    /// `(dev, ino)` of `SshExec::control_path()` captured after handshake so a stale lane dying
+    /// later never tears down a newer healthy ControlMaster created by another lane.
+    control_socket_id: Option<(u64, u64)>,
 }
 
 impl ConduitSession {
@@ -359,82 +362,143 @@ impl PersistentSshConduit {
             .map(ExecBytesOutput::into_utf8_lossy)
     }
 
+    async fn take_or_spawn_session(
+        &self,
+        guard: &mut Option<ConduitSession>,
+        deadline: Instant,
+        timeout: Duration,
+    ) -> Result<(ConduitSession, bool), ConduitCallError> {
+        if let Some(mut sess) = guard.take() {
+            match sess.child.try_wait() {
+                Ok(None) => return Ok((sess, true)),
+                Ok(Some(status)) => {
+                    let sock_id = sess.control_socket_id;
+                    let (reaped_code, _) = sess.terminate_and_collect(false).await;
+                    let code = status.code().or(reaped_code);
+                    if code == Some(255) {
+                        clear_stale_control_socket_if_matching_async(&self.ssh, sock_id).await;
+                    }
+                }
+                Err(_) => {
+                    let sock_id = sess.control_socket_id;
+                    let (code, _) = sess.terminate_and_collect(true).await;
+                    if code == Some(255) {
+                        clear_stale_control_socket_if_matching_async(&self.ssh, sock_id).await;
+                    }
+                }
+            }
+        }
+        let fresh = self.spawn_and_handshake(deadline, timeout).await?;
+        Ok((fresh, false))
+    }
+
     async fn ping_detailed(&self, timeout: Duration) -> Result<u64, ConduitCallError> {
         let deadline = Instant::now() + timeout;
         let mut guard = self.session.lock().await;
         // Take ownership out of `guard` before any awaitable I/O so future cancellation or
         // timeout drops the session (`kill_on_drop(true)`) instead of leaving a desynced pipe.
-        let mut sess = match guard.take() {
-            Some(s) => s,
-            None => self.spawn_and_handshake(deadline, timeout).await?,
-        };
+        let (mut sess, mut reused) = self
+            .take_or_spawn_session(&mut guard, deadline, timeout)
+            .await?;
 
-        let seq = self.next_seq.fetch_add(1, Ordering::Relaxed);
-        let remaining = remaining_until(deadline);
-        if remaining.is_zero() {
-            let _ = sess.terminate_and_collect(true).await;
-            clear_stale_control_socket_async(&self.ssh).await;
-            return Err(ConduitCallError::Other(TmuxError::Timeout {
-                args: format!("ssh conduit ping {}", self.ssh.target()),
-                secs: timeout.as_secs(),
-            }));
-        }
-
-        let started = Instant::now();
-        let req = format!("PING {seq}\n");
-        let ping_io = async {
-            sess.stdin
-                .write_all(req.as_bytes())
-                .await
-                .map_err(|source| TmuxError::Io {
-                    what: format!("conduit write PING ({})", self.ssh.target()),
-                    source,
-                })?;
-            sess.stdin.flush().await.map_err(|source| TmuxError::Io {
-                what: format!("conduit flush PING ({})", self.ssh.target()),
-                source,
-            })?;
-            let line = read_line_bounded(&mut sess.stdout, MAX_HEADER_LINE_BYTES)
-                .await
-                .map_err(|source| TmuxError::Io {
-                    what: format!("conduit read SF_PONG ({})", self.ssh.target()),
-                    source,
-                })?;
-            let Some(line) = line else {
-                return Err(TmuxError::Parse(
-                    "unexpected EOF waiting for SF_PONG".into(),
-                ));
-            };
-            parse_pong_header(&line, seq)
-        };
-
-        match tokio::time::timeout(remaining, ping_io).await {
-            Ok(Ok(())) => {
-                let sample_ms = started.elapsed().as_millis().min(u64::MAX as u128 - 1) as u64;
-                self.ssh.record_rtt_sample(sample_ms);
-                *guard = Some(sess);
-                Ok(sample_ms)
-            }
-            Ok(Err(err)) => {
-                let (code, stderr) = sess.terminate_and_collect(false).await;
-                if code == Some(255) {
-                    clear_stale_control_socket_async(&self.ssh).await;
-                }
-                Err(ConduitCallError::Other(enrich_conduit_error(
-                    err,
-                    code,
-                    &stderr,
-                    self.ssh.target(),
-                )))
-            }
-            Err(_) => {
-                // Zero-fork PING timed out: transport/ControlMaster is wedged or half-open.
+        loop {
+            let seq = self.next_seq.fetch_add(1, Ordering::Relaxed);
+            let remaining = remaining_until(deadline);
+            if remaining.is_zero() {
+                let sock_id = sess.control_socket_id;
                 let _ = sess.terminate_and_collect(true).await;
-                clear_stale_control_socket_async(&self.ssh).await;
-                Err(ConduitCallError::Other(TmuxError::Timeout {
+                clear_stale_control_socket_if_matching_async(&self.ssh, sock_id).await;
+                return Err(ConduitCallError::Other(TmuxError::Timeout {
                     args: format!("ssh conduit ping {}", self.ssh.target()),
                     secs: timeout.as_secs(),
-                }))
+                }));
+            }
+
+            let started = Instant::now();
+            let req = format!("PING {seq}\n");
+            enum PingIoErr {
+                PreWriteBrokenPipe(TmuxError),
+                Other(TmuxError),
+            }
+            let ping_io = async {
+                sess.stdin
+                    .write_all(req.as_bytes())
+                    .await
+                    .map_err(|source| {
+                        let is_broken_pipe = source.kind() == std::io::ErrorKind::BrokenPipe;
+                        let err = TmuxError::Io {
+                            what: format!("conduit write PING ({})", self.ssh.target()),
+                            source,
+                        };
+                        if is_broken_pipe {
+                            PingIoErr::PreWriteBrokenPipe(err)
+                        } else {
+                            PingIoErr::Other(err)
+                        }
+                    })?;
+                sess.stdin.flush().await.map_err(|source| {
+                    PingIoErr::Other(TmuxError::Io {
+                        what: format!("conduit flush PING ({})", self.ssh.target()),
+                        source,
+                    })
+                })?;
+                let line = read_line_bounded(&mut sess.stdout, MAX_HEADER_LINE_BYTES)
+                    .await
+                    .map_err(|source| {
+                        PingIoErr::Other(TmuxError::Io {
+                            what: format!("conduit read SF_PONG ({})", self.ssh.target()),
+                            source,
+                        })
+                    })?;
+                let Some(line) = line else {
+                    return Err(PingIoErr::Other(TmuxError::Parse(
+                        "unexpected EOF waiting for SF_PONG".into(),
+                    )));
+                };
+                parse_pong_header(&line, seq).map_err(PingIoErr::Other)
+            };
+
+            match tokio::time::timeout(remaining, ping_io).await {
+                Ok(Ok(())) => {
+                    let sample_ms = started.elapsed().as_millis().min(u64::MAX as u128 - 1) as u64;
+                    self.ssh.record_rtt_sample(sample_ms);
+                    *guard = Some(sess);
+                    return Ok(sample_ms);
+                }
+                Ok(Err(PingIoErr::PreWriteBrokenPipe(_)))
+                    if reused && !remaining_until(deadline).is_zero() =>
+                {
+                    let sock_id = sess.control_socket_id;
+                    let (code, _) = sess.terminate_and_collect(false).await;
+                    if code == Some(255) {
+                        clear_stale_control_socket_if_matching_async(&self.ssh, sock_id).await;
+                    }
+                    sess = self.spawn_and_handshake(deadline, timeout).await?;
+                    reused = false;
+                }
+                Ok(Err(PingIoErr::PreWriteBrokenPipe(err) | PingIoErr::Other(err))) => {
+                    let sock_id = sess.control_socket_id;
+                    let (code, stderr) = sess.terminate_and_collect(false).await;
+                    if code == Some(255) {
+                        clear_stale_control_socket_if_matching_async(&self.ssh, sock_id).await;
+                    }
+                    return Err(ConduitCallError::Other(enrich_conduit_error(
+                        err,
+                        code,
+                        &stderr,
+                        self.ssh.target(),
+                    )));
+                }
+                Err(_) => {
+                    // Zero-fork PING timed out: transport/ControlMaster is wedged or half-open.
+                    let sock_id = sess.control_socket_id;
+                    let _ = sess.terminate_and_collect(true).await;
+                    clear_stale_control_socket_if_matching_async(&self.ssh, sock_id).await;
+                    return Err(ConduitCallError::Other(TmuxError::Timeout {
+                        args: format!("ssh conduit ping {}", self.ssh.target()),
+                        secs: timeout.as_secs(),
+                    }));
+                }
             }
         }
     }
@@ -447,131 +511,172 @@ impl PersistentSshConduit {
     ) -> Result<ExecBytesOutput, ConduitCallError> {
         let deadline = Instant::now() + timeout;
         let mut guard = self.session.lock().await;
-        let mut sess = match guard.take() {
-            Some(s) => s,
-            None => self.spawn_and_handshake(deadline, timeout).await?,
-        };
+        let (mut sess, mut reused) = self
+            .take_or_spawn_session(&mut guard, deadline, timeout)
+            .await?;
 
-        let seq = self.next_seq.fetch_add(1, Ordering::Relaxed);
-        let remaining = remaining_until(deadline);
-        if remaining.is_zero() {
-            let (code, _) = sess.terminate_and_collect(true).await;
-            if code == Some(255) {
-                clear_stale_control_socket_async(&self.ssh).await;
-            }
-            return Err(ConduitCallError::Other(TmuxError::Timeout {
-                args: format!("ssh conduit exec {}", self.ssh.target()),
-                secs: timeout.as_secs(),
-            }));
-        }
-
-        let frame = if stdin.is_none_or(<[u8]>::is_empty)
-            && !script.is_empty()
-            && script.len() <= 32_768
-            && !script.contains('\0')
-            && !script.contains('\r')
-        {
-            let body = script.strip_suffix('\n').unwrap_or(script);
-            let line_count = if body.is_empty() {
-                usize::MAX
-            } else {
-                body.split('\n').count()
-            };
-            if line_count <= 256 {
-                format!("EXECN {seq} {line_count}\n{body}\n")
-            } else {
-                let script_b64 = base64_encode(script.as_bytes());
-                format!("EXEC {seq} {script_b64} -\n")
-            }
-        } else {
-            let script_b64 = if script.is_empty() {
-                "-".to_string()
-            } else {
-                base64_encode(script.as_bytes())
-            };
-            let stdin_b64 = match stdin {
-                Some(bytes) if !bytes.is_empty() => base64_encode(bytes),
-                _ => "-".to_string(),
-            };
-            format!("EXEC {seq} {script_b64} {stdin_b64}\n")
-        };
-
-        let exec_io = async {
-            sess.stdin
-                .write_all(frame.as_bytes())
-                .await
-                .map_err(|source| TmuxError::Io {
-                    what: format!("conduit write EXEC ({})", self.ssh.target()),
-                    source,
-                })?;
-            sess.stdin.flush().await.map_err(|source| TmuxError::Io {
-                what: format!("conduit flush EXEC ({})", self.ssh.target()),
-                source,
-            })?;
-            let line = read_line_bounded(&mut sess.stdout, MAX_HEADER_LINE_BYTES)
-                .await
-                .map_err(|source| TmuxError::Io {
-                    what: format!("conduit read SF_RES ({})", self.ssh.target()),
-                    source,
-                })?;
-            let Some(line) = line else {
-                return Err(TmuxError::Parse("unexpected EOF waiting for SF_RES".into()));
-            };
-            let (rc, out_len, err_len) = parse_res_header(&line, seq)?;
-            let mut stdout = vec![0u8; out_len];
-            if out_len > 0 {
-                sess.stdout
-                    .read_exact(&mut stdout)
-                    .await
-                    .map_err(|source| TmuxError::Io {
-                        what: format!("conduit read stdout ({out_len}B)"),
-                        source,
-                    })?;
-            }
-            let mut stderr_raw = vec![0u8; err_len];
-            if err_len > 0 {
-                sess.stdout
-                    .read_exact(&mut stderr_raw)
-                    .await
-                    .map_err(|source| TmuxError::Io {
-                        what: format!("conduit read stderr ({err_len}B)"),
-                        source,
-                    })?;
-            }
-            Ok(ExecBytesOutput {
-                stdout,
-                stderr: String::from_utf8_lossy(&stderr_raw).into_owned(),
-                exit_code: Some(rc),
-            })
-        };
-
-        match tokio::time::timeout(remaining, exec_io).await {
-            Ok(Ok(out)) => {
-                *guard = Some(sess);
-                Ok(out)
-            }
-            Ok(Err(err)) => {
-                let (code, stderr) = sess.terminate_and_collect(false).await;
-                if code == Some(255) {
-                    clear_stale_control_socket_async(&self.ssh).await;
-                }
-                Err(ConduitCallError::Other(enrich_conduit_error(
-                    err,
-                    code,
-                    &stderr,
-                    self.ssh.target(),
-                )))
-            }
-            Err(_) => {
-                // Only kill this lane's child; keep ControlMaster alive unless child exited 255.
+        loop {
+            let seq = self.next_seq.fetch_add(1, Ordering::Relaxed);
+            let remaining = remaining_until(deadline);
+            if remaining.is_zero() {
+                let sock_id = sess.control_socket_id;
                 let (code, _) = sess.terminate_and_collect(true).await;
                 if code == Some(255) {
-                    clear_stale_control_socket_async(&self.ssh).await;
+                    clear_stale_control_socket_if_matching_async(&self.ssh, sock_id).await;
                 }
-                Err(ConduitCallError::Other(TmuxError::Timeout {
+                return Err(ConduitCallError::Other(TmuxError::Timeout {
                     args: format!("ssh conduit exec {}", self.ssh.target()),
                     secs: timeout.as_secs(),
-                }))
+                }));
+            }
+
+            let frame = if stdin.is_none_or(<[u8]>::is_empty)
+                && !script.is_empty()
+                && script.len() <= 32_768
+                && !script.contains('\0')
+                && !script.contains('\r')
+            {
+                let body = script.strip_suffix('\n').unwrap_or(script);
+                let line_count = if body.is_empty() {
+                    usize::MAX
+                } else {
+                    body.split('\n').count()
+                };
+                if line_count <= 256 {
+                    format!("EXECN {seq} {line_count}\n{body}\n")
+                } else {
+                    let script_b64 = base64_encode(script.as_bytes());
+                    format!("EXEC {seq} {script_b64} -\n")
+                }
+            } else {
+                let script_b64 = if script.is_empty() {
+                    "-".to_string()
+                } else {
+                    base64_encode(script.as_bytes())
+                };
+                let stdin_b64 = match stdin {
+                    Some(bytes) if !bytes.is_empty() => base64_encode(bytes),
+                    _ => "-".to_string(),
+                };
+                format!("EXEC {seq} {script_b64} {stdin_b64}\n")
+            };
+
+            enum ExecIoErr {
+                PreWriteBrokenPipe(TmuxError),
+                Other(TmuxError),
+            }
+            let exec_io = async {
+                sess.stdin
+                    .write_all(frame.as_bytes())
+                    .await
+                    .map_err(|source| {
+                        let is_broken_pipe = source.kind() == std::io::ErrorKind::BrokenPipe;
+                        let err = TmuxError::Io {
+                            what: format!("conduit write EXEC ({})", self.ssh.target()),
+                            source,
+                        };
+                        if is_broken_pipe {
+                            ExecIoErr::PreWriteBrokenPipe(err)
+                        } else {
+                            ExecIoErr::Other(err)
+                        }
+                    })?;
+                sess.stdin.flush().await.map_err(|source| {
+                    ExecIoErr::Other(TmuxError::Io {
+                        what: format!("conduit flush EXEC ({})", self.ssh.target()),
+                        source,
+                    })
+                })?;
+                let line = read_line_bounded(&mut sess.stdout, MAX_HEADER_LINE_BYTES)
+                    .await
+                    .map_err(|source| {
+                        ExecIoErr::Other(TmuxError::Io {
+                            what: format!("conduit read SF_RES ({})", self.ssh.target()),
+                            source,
+                        })
+                    })?;
+                let Some(line) = line else {
+                    return Err(ExecIoErr::Other(TmuxError::Parse(
+                        "unexpected EOF waiting for SF_RES".into(),
+                    )));
+                };
+                let (rc, out_len, err_len) =
+                    parse_res_header(&line, seq).map_err(ExecIoErr::Other)?;
+                let mut stdout = vec![0u8; out_len];
+                if out_len > 0 {
+                    sess.stdout
+                        .read_exact(&mut stdout)
+                        .await
+                        .map_err(|source| {
+                            ExecIoErr::Other(TmuxError::Io {
+                                what: format!("conduit read stdout ({out_len}B)"),
+                                source,
+                            })
+                        })?;
+                }
+                let mut stderr_raw = vec![0u8; err_len];
+                if err_len > 0 {
+                    sess.stdout
+                        .read_exact(&mut stderr_raw)
+                        .await
+                        .map_err(|source| {
+                            ExecIoErr::Other(TmuxError::Io {
+                                what: format!("conduit read stderr ({err_len}B)"),
+                                source,
+                            })
+                        })?;
+                }
+                Ok(ExecBytesOutput {
+                    stdout,
+                    stderr: String::from_utf8_lossy(&stderr_raw).into_owned(),
+                    exit_code: Some(rc),
+                })
+            };
+
+            match tokio::time::timeout(remaining, exec_io).await {
+                Ok(Ok(out)) => {
+                    *guard = Some(sess);
+                    return Ok(out);
+                }
+                Ok(Err(ExecIoErr::PreWriteBrokenPipe(_)))
+                    if reused && !remaining_until(deadline).is_zero() =>
+                {
+                    // Reused parked session closed its local stdin pipe before the EXEC frame
+                    // finished writing (so the remote conduit never received the terminating `\n`
+                    // and could not execute the command). Reap and respawn once transparently.
+                    let sock_id = sess.control_socket_id;
+                    let (code, _) = sess.terminate_and_collect(false).await;
+                    if code == Some(255) {
+                        clear_stale_control_socket_if_matching_async(&self.ssh, sock_id).await;
+                    }
+                    sess = self.spawn_and_handshake(deadline, timeout).await?;
+                    reused = false;
+                }
+                Ok(Err(ExecIoErr::PreWriteBrokenPipe(err) | ExecIoErr::Other(err))) => {
+                    let sock_id = sess.control_socket_id;
+                    let (code, stderr) = sess.terminate_and_collect(false).await;
+                    if code == Some(255) {
+                        clear_stale_control_socket_if_matching_async(&self.ssh, sock_id).await;
+                    }
+                    return Err(ConduitCallError::Other(enrich_conduit_error(
+                        err,
+                        code,
+                        &stderr,
+                        self.ssh.target(),
+                    )));
+                }
+                Err(_) => {
+                    // Only kill this lane's child; keep ControlMaster alive unless child exited 255.
+                    let sock_id = sess.control_socket_id;
+                    let (code, _) = sess.terminate_and_collect(true).await;
+                    if code == Some(255) {
+                        clear_stale_control_socket_if_matching_async(&self.ssh, sock_id).await;
+                    }
+                    return Err(ConduitCallError::Other(TmuxError::Timeout {
+                        args: format!("ssh conduit exec {}", self.ssh.target()),
+                        secs: timeout.as_secs(),
+                    }));
+                }
             }
         }
     }
@@ -644,6 +749,7 @@ impl PersistentSshConduit {
                 stat_mode: RemoteStatMode::Unknown,
                 remote_home: String::new(),
             },
+            control_socket_id: None,
         };
 
         let remaining = remaining_until(deadline);
@@ -705,6 +811,7 @@ impl PersistentSshConduit {
             Ok(Ok(meta)) => {
                 *self.meta_cache.lock().unwrap_or_else(|p| p.into_inner()) = Some(meta.clone());
                 sess.meta = meta;
+                sess.control_socket_id = control_socket_identity(self.ssh.control_path());
                 Ok(sess)
             }
             Ok(Err(err)) => {
@@ -1026,9 +1133,37 @@ fn remaining_until(deadline: Instant) -> Duration {
     deadline.saturating_duration_since(Instant::now())
 }
 
+#[cfg(unix)]
+fn control_socket_identity(path: &std::path::Path) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    Some((meta.dev(), meta.ino()))
+}
+
+#[cfg(not(unix))]
+fn control_socket_identity(_path: &std::path::Path) -> Option<(u64, u64)> {
+    None
+}
+
 async fn clear_stale_control_socket_async(ssh: &SshExec) {
     let ssh = ssh.clone();
     let _ = tokio::task::spawn_blocking(move || ssh.clear_stale_control_socket()).await;
+}
+
+async fn clear_stale_control_socket_if_matching_async(
+    ssh: &SshExec,
+    expected_id: Option<(u64, u64)>,
+) {
+    let ssh = ssh.clone();
+    let _ = tokio::task::spawn_blocking(move || {
+        if let Some(old_id) = expected_id {
+            if control_socket_identity(ssh.control_path()) != Some(old_id) {
+                return;
+            }
+        }
+        ssh.clear_stale_control_socket();
+    })
+    .await;
 }
 
 fn enrich_conduit_error(
@@ -1863,6 +1998,216 @@ done
         assert_eq!(h_bg2.await.unwrap().unwrap().stdout, "bg2");
         assert_eq!(h_ia1.await.unwrap().unwrap().stdout, "ia1");
         assert_eq!(h_ia2.await.unwrap().unwrap().stdout, "ia2");
+
+        pool.reset().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn conduit_respawns_transparently_when_parked_child_died_while_idle() {
+        let dir = temp_test_dir("parked-dead-respawn");
+        let log_file = dir.join("calls.log");
+        let fake_ssh = create_fake_ssh(&dir, &log_file, "");
+        let ssh = SshExec::new("gpu-stale", dir.join("cm.sock"))
+            .with_ssh_bin(Some(fake_ssh.to_string_lossy().into_owned()));
+        let pool = SshConduitPool::new(ssh);
+
+        // Warm ControlFast lane (spawn #1) and verify it works.
+        let out1 = pool
+            .exec_text(
+                ConduitLane::ControlFast,
+                "printf 'first-ok'",
+                None,
+                Duration::from_secs(5),
+            )
+            .await
+            .unwrap();
+        assert_eq!(out1.stdout, "first-ok");
+        assert_eq!(spawn_count(&log_file), 1);
+
+        // Simulate the parked ssh child dying while idle (e.g. ControlMaster exited externally).
+        {
+            let mut guard = pool.lane_control.session.lock().await;
+            let sess = guard
+                .as_mut()
+                .expect("ControlFast should hold a parked session");
+            sess.child.kill().await.unwrap();
+            let _ = sess.child.wait().await;
+        }
+
+        // Next EXEC call MUST transparently discard the dead parked child, respawn (#2), and
+        // succeed on the first attempt without surfacing BrokenPipe!
+        let out2 = pool
+            .exec_text(
+                ConduitLane::ControlFast,
+                "printf 'after-dead-park'",
+                None,
+                Duration::from_secs(5),
+            )
+            .await
+            .unwrap();
+        assert_eq!(out2.stdout, "after-dead-park");
+        assert_eq!(spawn_count(&log_file), 2);
+
+        // Also verify PING transparently respawns if the parked child dies while idle.
+        {
+            let mut guard = pool.lane_control.session.lock().await;
+            let sess = guard
+                .as_mut()
+                .expect("ControlFast should hold a parked session");
+            sess.child.kill().await.unwrap();
+            let _ = sess.child.wait().await;
+        }
+        let rtt = pool.ping(Duration::from_secs(5)).await.unwrap();
+        assert!(rtt < 5_000);
+        assert_eq!(spawn_count(&log_file), 3);
+
+        pool.reset().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn conduit_does_not_clear_replaced_control_socket_on_stale_lane_exit() {
+        let dir = temp_test_dir("socket-ino-guard");
+        let log_file = dir.join("calls.log");
+        let sock_path = dir.join("cm.sock");
+        // Seed an initial placeholder file representing ControlMaster #1.
+        std::fs::write(&sock_path, b"mux-1").unwrap();
+        let fake_ssh = create_fake_ssh(&dir, &log_file, "");
+        let ssh = SshExec::new("gpu-mux", sock_path.clone())
+            .with_ssh_bin(Some(fake_ssh.to_string_lossy().into_owned()));
+        let pool = SshConduitPool::new(ssh);
+
+        // Warm ControlFast while mux-1 is on disk (captures mux-1's (dev, ino)).
+        let out1 = pool
+            .exec_text(
+                ConduitLane::ControlFast,
+                "printf 'on-mux-1'",
+                None,
+                Duration::from_secs(5),
+            )
+            .await
+            .unwrap();
+        assert_eq!(out1.stdout, "on-mux-1");
+
+        // Another lane replaces cm.sock with a brand-new ControlMaster #2 (new inode!).
+        std::fs::remove_file(&sock_path).unwrap();
+        std::fs::write(&sock_path, b"mux-2").unwrap();
+        let mux2_id = control_socket_identity(&sock_path).unwrap();
+
+        // Simulate the old lane's ssh child dying with exit 255 after mux-1 disappeared.
+        {
+            let mut guard = pool.lane_control.session.lock().await;
+            let sess = guard.as_mut().unwrap();
+            // Spawn a short-lived exit-255 process in place of the live child.
+            let old_sock_id = sess.control_socket_id;
+            assert!(old_sock_id.is_some());
+            assert_ne!(old_sock_id, Some(mux2_id));
+            let _ = sess.child.kill().await;
+            let _ = sess.child.wait().await;
+            sess.child = Command::new("/bin/sh")
+                .args(["-c", "exit 255"])
+                .spawn()
+                .unwrap();
+            let _ = sess.child.wait().await;
+        }
+
+        // Next call must respawn cleanly AND preserve mux-2 on disk without running `ssh -O exit`.
+        let out2 = pool
+            .exec_text(
+                ConduitLane::ControlFast,
+                "printf 'on-mux-2'",
+                None,
+                Duration::from_secs(5),
+            )
+            .await
+            .unwrap();
+        assert_eq!(out2.stdout, "on-mux-2");
+        assert!(
+            sock_path.exists(),
+            "replaced healthy ControlMaster socket must not be deleted"
+        );
+        assert_eq!(
+            std::fs::read(&sock_path).unwrap(),
+            b"mux-2",
+            "mux-2 must remain intact"
+        );
+        let log_after = std::fs::read_to_string(&log_file).unwrap();
+        assert!(
+            !log_after.contains("EXIT|"),
+            "stale lane must not run `ssh -O exit` against replaced mux-2:\n{log_after}"
+        );
+
+        pool.reset().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn conduit_respawns_once_on_reused_pre_delivery_broken_pipe() {
+        let dir = temp_test_dir("pre-write-epipe");
+        let log_file = dir.join("calls.log");
+        let count_file = dir.join("spawn-seq");
+        // Spawn #1 completes handshake + 1 EXEC, then closes stdin while staying alive briefly
+        // so `try_wait()` still sees it alive and `write_all` hits `BrokenPipe` (EPIPE).
+        // Spawn #2 runs the normal conduit loop.
+        let epipe_once = format!(
+            r#"
+_n=0
+[ -f "{cf}" ] && _n=$(cat "{cf}")
+_n=$((_n + 1))
+printf '%s' "$_n" > "{cf}"
+if [ "$_n" -eq 1 ]; then
+  exec /bin/sh -c '
+    printf "\036SF_READY 1 bsd /tmp\n"
+    while IFS=" " read -r _op _seq _lines; do
+      if [ "$_op" = "EXECN" ]; then
+        _i=0
+        while [ "$_i" -lt "$_lines" ]; do
+          IFS= read -r _ln
+          _i=$((_i + 1))
+        done
+        printf "\036SF_RES %s 0 4 0\nok-1" "$_seq"
+        exec 0<&-
+        sleep 0.4
+        exit 255
+      fi
+    done
+  '
+fi
+"#,
+            cf = count_file.display()
+        );
+        let fake_ssh = create_fake_ssh(&dir, &log_file, &epipe_once);
+        let ssh = SshExec::new("gpu-epipe", dir.join("cm.sock"))
+            .with_ssh_bin(Some(fake_ssh.to_string_lossy().into_owned()));
+        let pool = SshConduitPool::new(ssh);
+
+        let out1 = pool
+            .exec_text(
+                ConduitLane::ControlFast,
+                "printf 'ok-1'",
+                None,
+                Duration::from_secs(5),
+            )
+            .await
+            .unwrap();
+        assert_eq!(out1.stdout, "ok-1");
+        assert_eq!(spawn_count(&log_file), 1);
+
+        // Give spawn #1 a moment to close stdin (while still sleeping 0.4s so try_wait() == Ok(None)).
+        tokio::time::sleep(Duration::from_millis(60)).await;
+
+        let out2 = pool
+            .exec_text(
+                ConduitLane::ControlFast,
+                "printf 'recovered-from-epipe'",
+                None,
+                Duration::from_secs(5),
+            )
+            .await
+            .unwrap();
+        assert_eq!(out2.stdout, "recovered-from-epipe");
+        assert_eq!(spawn_count(&log_file), 2);
 
         pool.reset().await;
         let _ = std::fs::remove_dir_all(&dir);
