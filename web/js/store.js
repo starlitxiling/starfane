@@ -154,9 +154,12 @@ export function saveTabFocusMode(on) {
   } catch { /* ignore */ }
 }
 
-export function workspaceHash(sid = '', focus = UI.focusMode) {
+export function workspaceHash(sid = '', focus = UI.focusMode, mode = '') {
   const baseHash = `#/workspace${sid ? `/${enc(sid)}` : ''}`;
-  return focus ? `${baseHash}?focus=1` : baseHash;
+  const params = [];
+  if (focus) params.push('focus=1');
+  if (mode === 'raw' || mode === 'reading') params.push(`mode=${mode}`);
+  return params.length ? `${baseHash}?${params.join('&')}` : baseHash;
 }
 
 export const S = {
@@ -625,6 +628,12 @@ export function reconcileOptimisticTurns(sid, tr = S.transcripts.get(sid)) {
   let changed = false;
   for (let i = 0; i < list.length; i++) {
     const item = list[i];
+    if (item.status === 'sending') {
+      // Never reconcile/drop an in-flight optimistic turn before POST /api/dispatch settles;
+      // otherwise a subsequent HTTP failure cannot match/rollback cleanly.
+      kept.push(item);
+      continue;
+    }
     if (item.status === 'sent') {
       if (isWorking) {
         if (item.idle_since_ms) {
@@ -1795,7 +1804,7 @@ export function pickDefaultSession() {
   const prevSid = UI.selSession;
   if (UI.view === 'workspace' && UI.arg && S.sessions.has(UI.arg)) {
     const target = S.sessions.get(UI.arg);
-    if (target && (UI.showEnded || target.state !== 'ended')) {
+    if (target) {
       if (UI.selSession !== target.session_id) {
         onLeaveSession(prevSid, target.session_id);
         UI.selSession = target.session_id;

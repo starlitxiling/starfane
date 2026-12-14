@@ -545,12 +545,18 @@ function route() {
       UI.focusMode = false;
       saveTabFocusMode(false);
     }
-  } else if (hashParams?.has('focus')) {
-    const want = hashParams.get('focus') === '1' || hashParams.get('focus') === 'true';
-    UI.focusMode = want;
-    saveTabFocusMode(want);
-  } else if (UI.focusMode && UI.arg) {
-    history.replaceState(null, '', workspaceHash(UI.arg, true));
+  } else {
+    if (hashParams?.has('mode')) {
+      const m = hashParams.get('mode');
+      if (m === 'raw' || m === 'reading') UI.outputMode = m;
+    }
+    if (hashParams?.has('focus')) {
+      const want = hashParams.get('focus') === '1' || hashParams.get('focus') === 'true';
+      UI.focusMode = want;
+      saveTabFocusMode(want);
+    } else if (UI.focusMode && UI.arg) {
+      history.replaceState(null, '', workspaceHash(UI.arg, true));
+    }
   }
   if (UI.view === 'workspace' && UI.arg && S.sessions.has(UI.arg)) {
     if (prevSid !== UI.arg) onLeaveSession(prevSid, UI.arg);

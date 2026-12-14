@@ -164,6 +164,7 @@ import {
   tmuxGroupOf,
   updateOptimisticTurnStatus,
   upsertSession,
+  workspaceHash,
 } from './store.js';
 import { hydrateMathInElement } from './math.js';
 import {
@@ -384,6 +385,40 @@ function focusModeIcon(active, size = 14) {
     'stroke-linejoin': 'round',
     'aria-hidden': 'true',
   }, paths);
+}
+
+function openNewTabIcon(size = 13) {
+  return wsSvg({
+    class: 'ws-newtab-ico',
+    viewBox: '0 0 16 16',
+    width: String(size),
+    height: String(size),
+    fill: 'none',
+    stroke: 'currentColor',
+    'stroke-width': '1.7',
+    'stroke-linecap': 'round',
+    'stroke-linejoin': 'round',
+    'aria-hidden': 'true',
+  }, [
+    ['path', { d: 'M9.5 2.5h4v4' }],
+    ['path', { d: 'M7 9l6.5-6.5' }],
+    ['path', { d: 'M13.5 9.5v2.5a1.5 1.5 0 0 1-1.5 1.5H4A1.5 1.5 0 0 1 2.5 12V4A1.5 1.5 0 0 1 4 2.5h2.5' }],
+  ]);
+}
+
+function buildOpenNewTabHeaderButton(s, effectiveMode) {
+  if (!s || UI.focusMode) return null;
+  const href = workspaceHash(s.session_id, true, effectiveMode === 'raw' && s.agent !== 'shell' ? 'raw' : '');
+  const tip = L('在新浏览器标签页中打开此会话（专注模式）', 'Open this session in a new focused browser tab');
+  return h('a', {
+    class: 'btn sm ws-newtab-btn',
+    href,
+    target: '_blank',
+    rel: 'noopener',
+    'data-action': 'open-new-tab',
+    'aria-label': tip,
+    title: tip,
+  }, openNewTabIcon(14));
 }
 
 function buildFocusModeHeaderButton() {
@@ -3209,14 +3244,44 @@ function createSidebarItemEntry(W, s) {
   const msgEl = h('div', { class: 'ws-item-msg ws-hidden' });
 
   let entry = null;
+  const openSessionInNewTab = (sid) => {
+    if (!sid) return;
+    window.open(workspaceHash(sid, true), '_blank', 'noopener');
+  };
   const cardBtn = h('button', {
     type: 'button',
     class: 'ws-item',
     'data-sid': s.session_id,
     onpointerenter: (e) => scheduleHoverPrefetch(entry.sess, e),
     onpointerleave: () => cancelHoverPrefetch(entry.sess?.session_id),
-    onclick: () => { cancelHoverPrefetch(); APP.openSession(entry.sess.session_id); },
+    onclick: (e) => {
+      cancelHoverPrefetch();
+      if (e.metaKey || e.ctrlKey) {
+        e.preventDefault();
+        openSessionInNewTab(entry.sess.session_id);
+        return;
+      }
+      APP.openSession(entry.sess.session_id);
+    },
+    onauxclick: (e) => {
+      if (e.button === 1) {
+        e.preventDefault();
+        cancelHoverPrefetch();
+        openSessionInNewTab(entry.sess.session_id);
+      }
+    },
   }, topRow, subRow, modelEl, metricsEl, msgEl);
+
+  const newTabBtn = h('a', {
+    class: 'ws-item-newtab',
+    href: workspaceHash(s.session_id, true),
+    target: '_blank',
+    rel: 'noopener',
+    'data-newtab-sid': s.session_id,
+    onclick: (e) => {
+      e.stopPropagation();
+    },
+  }, openNewTabIcon(12));
 
   const closeBtn = h('button', {
     type: 'button',
@@ -3228,7 +3293,8 @@ function createSidebarItemEntry(W, s) {
     },
   }, closeCrossIcon());
 
-  const wrapEl = h('div', { class: 'ws-item-wrap' }, cardBtn, closeBtn);
+  const actionsEl = h('div', { class: 'ws-item-actions' }, newTabBtn, closeBtn);
+  const wrapEl = h('div', { class: 'ws-item-wrap' }, cardBtn, actionsEl);
 
   const subToggleBtn = h('button', {
     type: 'button',
@@ -3248,6 +3314,8 @@ function createSidebarItemEntry(W, s) {
     rootEl,
     wrapEl,
     cardBtn,
+    actionsEl,
+    newTabBtn,
     closeBtn,
     dotEl,
     agentEl,
@@ -3480,6 +3548,19 @@ function reconcileSidebarItem(W, s, group, splitWindowKeys, curId, lang, seenIte
       if (entry.msgEl.textContent !== s.last_message) entry.msgEl.textContent = s.last_message;
     } else {
       entry.msgEl.classList.add('ws-hidden');
+    }
+
+    const newTabHref = workspaceHash(s.session_id, true);
+    if (entry.newTabBtn.getAttribute('href') !== newTabHref) {
+      entry.newTabBtn.setAttribute('href', newTabHref);
+    }
+    const newTabTip = L(
+      `在新标签页打开 ${sessionLabel(s)}（专注模式 · 也可 Cmd/中键点击卡片）`,
+      `Open ${sessionLabel(s)} in a new focused tab (or Cmd/Middle-click card)`,
+    );
+    if (entry.newTabBtn.title !== newTabTip) {
+      entry.newTabBtn.title = newTabTip;
+      entry.newTabBtn.setAttribute('aria-label', newTabTip);
     }
 
     entry.closeBtn.classList.toggle('ws-hidden', !closable);
@@ -4240,8 +4321,8 @@ export function createWorkspaceShell() {
 
     const rollbackOptimistic = () => {
       if (!useOptimistic || !optNonce) return;
-      const removed = removeOptimisticTurn(sid, optNonce);
-      if (removed) {
+      removeOptimisticTurn(sid, optNonce);
+      if (rawBefore) {
         if (comp.sid === sid) {
           if (!ta.value.trim()) {
             UI.drafts.set(dk, rawBefore);
@@ -4254,12 +4335,12 @@ export function createWorkspaceShell() {
         } else if (!draft(dk).trim()) {
           UI.drafts.set(dk, rawBefore);
         }
-        if (attsSnapshot.length) {
-          const curAtts = UI.attachments.get(sid) || [];
-          const existingIds = new Set(curAtts.map((a) => a.id));
-          const restored = [...attsSnapshot.filter((a) => !existingIds.has(a.id)), ...curAtts];
-          UI.attachments.set(sid, restored);
-        }
+      }
+      if (attsSnapshot.length) {
+        const curAtts = UI.attachments.get(sid) || [];
+        const existingIds = new Set(curAtts.map((a) => a.id));
+        const restored = [...attsSnapshot.filter((a) => !existingIds.has(a.id)), ...curAtts];
+        UI.attachments.set(sid, restored);
         if (comp.sid === sid) renderAttachBar(sid);
       }
       notifyOutputUpdated(sid);
@@ -4286,6 +4367,10 @@ export function createWorkspaceShell() {
           ts: Date.now(),
         });
         renderDeliveryAlert(S.sessions.get(sid) || s);
+        if (comp.sid === sid) {
+          ta.focus({ preventScroll: true });
+          return { __inlineHandled: true };
+        }
         throw e;
       }
 
@@ -4301,7 +4386,10 @@ export function createWorkspaceShell() {
           ts: Date.now(),
         });
         renderDeliveryAlert(S.sessions.get(sid) || s);
-        if (comp.sid === sid) ta.focus({ preventScroll: true });
+        if (comp.sid === sid) {
+          ta.focus({ preventScroll: true });
+          return { ...r, __inlineHandled: true };
+        }
         return r;
       }
 
@@ -4384,7 +4472,8 @@ export function createWorkspaceShell() {
       }
       return r;
     }, (r) => {
-      if (r && (r.status === 'delivered' || r.status === 'sent')) {
+      if (!r || r.__inlineHandled) return null;
+      if (r.status === 'delivered' || r.status === 'sent') {
         return { msg: L(`已发送：${deliveryText(r)}`, `Sent: ${deliveryText(r)}`), kind: 'ok' };
       }
       const reason = describeDeliveryIssue(r);
@@ -5415,7 +5504,9 @@ export function patchWorkspace(W) {
         mobModeBtn,
         suspendWakeBtn,
         detailsBtn,
-        buildFocusModeHeaderButton()),
+        h('div', { class: 'ws-head-focus-grp' },
+          buildOpenNewTabHeaderButton(s, effectiveMode),
+          buildFocusModeHeaderButton())),
     );
   } else if (W.telSig !== nextTelSig) {
     patchTelemetryStrip(s.session_id);
