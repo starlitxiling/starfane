@@ -292,7 +292,7 @@
     "name": "read_inbox"
   },
   {
-    "description": "Acknowledge a handoff (acked = started, done = finished).",
+    "description": "Acknowledge a handoff (acked = started, done = finished). Note: to send a reply/report back and wake the sender, call create_handoff(to={session_id: sender}) first; if you pass a substantive report in note with status='done' without a prior reply handoff, Starfane automatically forwards it as a callback handoff to the sender.",
     "inputSchema": {
       "properties": {
         "from_session": {

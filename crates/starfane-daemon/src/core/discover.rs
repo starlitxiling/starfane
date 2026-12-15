@@ -4590,6 +4590,15 @@ impl Core {
                 "spawning {agent} on host {effective_host:?} is disabled by [agents.{agent}].allowed_hosts"
             )));
         }
+        if self.is_upgrade_blocking_sessions(&effective_host, agent) {
+            return Err(ApiError::new(
+                ErrorCode::Conflict,
+                format!(
+                    "节点 {effective_host} 正在升级 {}，请等待升级完成后再启动会话",
+                    agent.as_str()
+                ),
+            ));
+        }
         if let Some(hid) = remote_host_id {
             let provider = self
                 .remote_node(&hid)
@@ -5573,6 +5582,26 @@ impl Core {
         session_id: &SessionId,
         allow_fresh: bool,
     ) -> Result<serde_json::Value, ApiError> {
+        self.suspend_session_inner(session_id, allow_fresh, false)
+            .await
+    }
+
+    /// Conditionally suspend a session ONLY if it is currently `Idle` with a live pane, a
+    /// verified `resume_id`, and no pending unconfirmed/inbox deliveries (re-checked right before
+    /// replacing the pane so a session that just entered `Working` is never interrupted).
+    pub(crate) async fn suspend_session_if_idle(
+        &self,
+        session_id: &SessionId,
+    ) -> Result<serde_json::Value, ApiError> {
+        self.suspend_session_inner(session_id, false, true).await
+    }
+
+    async fn suspend_session_inner(
+        &self,
+        session_id: &SessionId,
+        allow_fresh: bool,
+        require_idle: bool,
+    ) -> Result<serde_json::Value, ApiError> {
         let (
             rec_snapshot,
             pane,
@@ -5600,6 +5629,25 @@ impl Core {
                     ErrorCode::Conflict,
                     "session is already suspended",
                 ));
+            }
+            if require_idle {
+                if s.state != SessionState::Idle {
+                    return Err(ApiError::new(
+                        ErrorCode::Conflict,
+                        format!("session is no longer idle (state={:?})", s.state),
+                    ));
+                }
+                if s.unread_inbox > 0
+                    || st
+                        .unconfirmed
+                        .iter()
+                        .any(|u| u.session_id.as_ref() == Some(session_id))
+                {
+                    return Err(ApiError::new(
+                        ErrorCode::Conflict,
+                        "session has pending inbox or unconfirmed delivery",
+                    ));
+                }
             }
             let Some(pane) = s.pane.clone() else {
                 return Err(ApiError::bad_request(
@@ -5816,6 +5864,43 @@ impl Core {
                 &waiter_tag,
                 &resume_argv,
             )
+        };
+
+        // Serialize idle-only suspend against interactive injections to the same pane and re-verify
+        // idle state + pane ownership right before tearing down the live pane.
+        let _idle_pane_guard = if require_idle {
+            let pane_lock = super::delivery::acquire_pane_inject_lock(
+                std::sync::Arc::as_ptr(&self.inner) as usize,
+                &pane,
+            );
+            let guard = pane_lock.lock_owned().await;
+            let st = lock(&self.inner.state);
+            let Some(cur) = st.sessions.get(session_id) else {
+                return Err(ApiError::not_found(format!("session {session_id}")));
+            };
+            if cur.state != SessionState::Idle || cur.pane.as_ref() != Some(&pane) {
+                return Err(ApiError::new(
+                    ErrorCode::Conflict,
+                    format!(
+                        "session changed state or pane before suspend (state={:?})",
+                        cur.state
+                    ),
+                ));
+            }
+            if cur.unread_inbox > 0
+                || st
+                    .unconfirmed
+                    .iter()
+                    .any(|u| u.session_id.as_ref() == Some(session_id))
+            {
+                return Err(ApiError::new(
+                    ErrorCode::Conflict,
+                    "session received pending delivery before suspend",
+                ));
+            }
+            Some(guard)
+        } else {
+            None
         };
 
         let new_pane = if host_id.as_str() != LOCAL_HOST_ID {
@@ -6380,6 +6465,16 @@ impl Core {
                 ));
             }
             let host_id = HostId::new(s.effective_host_id());
+            if self.is_upgrade_blocking_sessions(host_id.as_str(), s.agent) {
+                return Err(ApiError::new(
+                    ErrorCode::Conflict,
+                    format!(
+                        "节点 {} 正在升级 {}，请等待升级完成后再恢复会话",
+                        host_id.as_str(),
+                        s.agent.as_str()
+                    ),
+                ));
+            }
             let bypass = self.inner.cfg.tmux.backup.restore_bypass_permissions;
             let bin = (host_id.as_str() == LOCAL_HOST_ID).then(|| {
                 if s.agent == AgentKind::Dsh {

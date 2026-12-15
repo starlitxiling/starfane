@@ -1,5 +1,6 @@
 //! `Core`: shared daemon state + command dispatch (contracts §7).
 
+pub mod agent_upgrade;
 pub mod backup;
 pub use backup::{AllHostsBackupReport, HostBackupOutcome, HostBackupStatus};
 pub mod codex_history;
@@ -250,6 +251,7 @@ pub(crate) struct Inner {
     pub(crate) ports_cache: Mutex<ports::PortsCache>,
     pub(crate) capture_cache: Mutex<CaptureCache>,
     pub(crate) disk_guard: Mutex<disk_guard::DiskGuardState>,
+    pub(crate) agent_upgrades: Mutex<agent_upgrade::AgentUpgradeState>,
     pub(crate) event_batch_tx: OnceLock<mpsc::UnboundedSender<EventBatchMsg>>,
 }
 
@@ -788,6 +790,7 @@ impl Core {
                 ports_cache: Mutex::new(ports::PortsCache::default()),
                 capture_cache: Mutex::new(CaptureCache::default()),
                 disk_guard: Mutex::new(disk_guard::DiskGuardState::default()),
+                agent_upgrades: Mutex::new(agent_upgrade::AgentUpgradeState::default()),
                 event_batch_tx: OnceLock::new(),
             }),
         })
@@ -1655,6 +1658,18 @@ impl Core {
         host_id: Option<&str>,
         force_refresh: bool,
     ) -> Result<models::ModelCatalog, ApiError> {
+        self.model_catalog_for_host_with_status(host_id, force_refresh)
+            .await
+            .map(|(cat, _)| cat)
+    }
+
+    /// Returns `(catalog, refreshed_live)` where `refreshed_live` is `false` when falling back
+    /// to the builtin catalog (e.g. Bridge host or unreachable remote node).
+    pub(crate) async fn model_catalog_for_host_with_status(
+        &self,
+        host_id: Option<&str>,
+        force_refresh: bool,
+    ) -> Result<(models::ModelCatalog, bool), ApiError> {
         let resolved_host = self.resolve_quota_host(host_id.unwrap_or(""))?;
         let observed: Vec<(AgentKind, String)> = {
             let st = lock(&self.inner.state);
@@ -1684,7 +1699,7 @@ impl Core {
                     if ts.elapsed() < LOCAL_MODEL_TTL && *cached_fp == cur_fp {
                         let mut cat = cached_cat.clone();
                         models::merge_observed_session_models(&mut cat, &observed);
-                        return Ok(cat);
+                        return Ok((cat, true));
                     }
                 }
             }
@@ -1694,7 +1709,7 @@ impl Core {
             *lock(&self.inner.model_catalog) = Some((Instant::now(), cur_fp, cat.clone()));
             let mut merged = cat;
             models::merge_observed_session_models(&mut merged, &observed);
-            return Ok(merged);
+            return Ok((merged, true));
         }
 
         const REMOTE_MODEL_TTL: Duration = Duration::from_secs(300);
@@ -1704,7 +1719,7 @@ impl Core {
                 if ts.elapsed() < REMOTE_MODEL_TTL {
                     let mut cat = cached.clone();
                     models::merge_observed_session_models(&mut cat, &observed);
-                    return Ok(cat);
+                    return Ok((cat, true));
                 }
             }
         }
@@ -1721,7 +1736,7 @@ impl Core {
                         lock(&self.inner.remote_model_catalogs)
                             .insert(resolved_host, (Instant::now(), cat.clone()));
                         models::merge_observed_session_models(&mut cat, &observed);
-                        return Ok(cat);
+                        return Ok((cat, true));
                     }
                     Err(e) => {
                         log::debug!(
@@ -1734,7 +1749,7 @@ impl Core {
         }
         let mut fallback = models::builtin_model_catalog();
         models::merge_observed_session_models(&mut fallback, &observed);
-        Ok(fallback)
+        Ok((fallback, false))
     }
 
     fn resolve_quota_host(&self, raw_host: &str) -> Result<String, ApiError> {
@@ -5794,7 +5809,7 @@ printf '__SF_DIR_OK__:%s\n' "$CANON"
                 handoff_id,
                 status,
                 note,
-            } => self.ack_handoff(&session_id, &handoff_id, status, note),
+            } => self.ack_handoff(&session_id, &handoff_id, status, note).await,
             C::SubmitArtifact {
                 session_id,
                 artifact,
@@ -6902,6 +6917,7 @@ pub(crate) fn build_core_with_mock_provider<P: NodeProvider + 'static>(
             ports_cache: Mutex::new(ports::PortsCache::default()),
             capture_cache: Mutex::new(CaptureCache::default()),
             disk_guard: Mutex::new(disk_guard::DiskGuardState::default()),
+            agent_upgrades: Mutex::new(agent_upgrade::AgentUpgradeState::default()),
             event_batch_tx: OnceLock::new(),
         }),
     }
@@ -7341,6 +7357,7 @@ mod push_tests {
                 ports_cache: Mutex::new(ports::PortsCache::default()),
                 capture_cache: Mutex::new(CaptureCache::default()),
                 disk_guard: Mutex::new(disk_guard::DiskGuardState::default()),
+                agent_upgrades: Mutex::new(agent_upgrade::AgentUpgradeState::default()),
                 event_batch_tx: OnceLock::new(),
             }),
         };
@@ -7858,6 +7875,7 @@ mod push_tests {
                 ports_cache: Mutex::new(ports::PortsCache::default()),
                 capture_cache: Mutex::new(CaptureCache::default()),
                 disk_guard: Mutex::new(disk_guard::DiskGuardState::default()),
+                agent_upgrades: Mutex::new(agent_upgrade::AgentUpgradeState::default()),
                 event_batch_tx: OnceLock::new(),
             }),
         };
@@ -8216,6 +8234,7 @@ mod push_tests {
                 ports_cache: Mutex::new(ports::PortsCache::default()),
                 capture_cache: Mutex::new(CaptureCache::default()),
                 disk_guard: Mutex::new(disk_guard::DiskGuardState::default()),
+                agent_upgrades: Mutex::new(agent_upgrade::AgentUpgradeState::default()),
                 event_batch_tx: OnceLock::new(),
             }),
         };

@@ -947,8 +947,10 @@ function extractLiveTail(rawText, maxLines = LIVE_TAIL_LINES) {
   const slice = s.slice(idx > 0 ? idx + 1 : 0, end);
   const formatted = formatTerminalText(slice).trim();
   if (!formatted) return '';
-  const lines = formatted.split('\n');
-  return lines.length > maxLines ? lines.slice(-maxLines).join('\n') : formatted;
+  const lines = formatted
+    .split('\n')
+    .map((line) => (/^[\s─━═\-_]{24,}$/.test(line) ? '─'.repeat(28) : line));
+  return lines.length > maxLines ? lines.slice(-maxLines).join('\n') : lines.join('\n');
 }
 
 function renderFloatDocPill(doc) {
@@ -4122,7 +4124,14 @@ export function createWorkspaceShell() {
     title: L('添加 SSH / Peer / Bridge 远程机器，支持从 ~/.ssh/config 选择导入', 'Add an SSH, Peer, or Bridge remote machine (with selectable ~/.ssh/config import)'),
     onclick: () => APP.openAddMachineModal(),
   }, h('span', { class: 'ws-add-machine-plus', 'aria-hidden': 'true' }, '+'), h('span', null, L('添加机器', 'Add Machine')));
-  const sideFoot = h('div', { class: 'ws-side-foot' }, sideAddMachineBtn);
+  const sideUpgradeAgentsBtn = h('button', {
+    type: 'button',
+    class: 'ws-add-machine-btn ws-upgrade-agents-btn',
+    'data-testid': 'agent-upgrade-btn',
+    title: L('查看全节点 claude / codex / agy / dsh 版本并一键安全升级', 'Inspect claude / codex / agy / dsh versions across all hosts and upgrade safely'),
+    onclick: () => APP.openAgentUpgradeModal?.(),
+  }, h('span', { class: 'ws-add-machine-plus', 'aria-hidden': 'true' }, '↑'), h('span', null, L('Agent 升级', 'Upgrades')));
+  const sideFoot = h('div', { class: 'ws-side-foot' }, sideAddMachineBtn, sideUpgradeAgentsBtn);
   const sidebar = h('aside', { class: 'ws-sidebar', 'aria-label': L('会话列表', 'Sessions') },
     h('div', { class: 'ws-side-head' },
       h('div', { class: 'ws-side-top' },

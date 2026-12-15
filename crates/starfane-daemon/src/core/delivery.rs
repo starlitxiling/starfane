@@ -807,6 +807,21 @@ impl Core {
         paste_path: Option<&Path>,
     ) -> Result<DeliveryReport, ApiError> {
         let (session_id, pane, discovered_only, agent) = self.resolve_interactive_target(target)?;
+        {
+            let (host_opt, _) = starfane_tmux::split_host_prefix(pane.as_str());
+            let target_host = host_opt.unwrap_or(LOCAL_HOST_ID);
+            if let Some(ag) = agent {
+                if self.is_upgrade_blocking_sessions(target_host, ag) {
+                    return Err(ApiError::new(
+                        ErrorCode::Conflict,
+                        format!(
+                            "节点 {target_host} 正在升级 {}，请等待升级完成后再发送输入",
+                            ag.as_str()
+                        ),
+                    ));
+                }
+            }
+        }
         let pre_state = session_id
             .as_ref()
             .and_then(|sid| lock(&self.inner.state).sessions.get(sid).map(|s| s.state));
@@ -1395,6 +1410,15 @@ impl Core {
                 ack: None,
             };
         };
+        if self.is_upgrade_blocking_sessions(session.effective_host_id(), session.agent) {
+            return DeliveryReport {
+                level: DeliveryLevel::L0Inbox,
+                status: DeliveryStatus::Queued,
+                gate: None,
+                pane: session.pane.clone(),
+                ack: Some("agent_upgrading".into()),
+            };
+        }
         let ack_timeout = Duration::from_millis(self.inner.cfg.gate.ack_timeout_ms.max(1000));
 
         if allow.contains(&DeliveryLevel::L1CodexQueue)

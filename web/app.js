@@ -50,6 +50,7 @@ import {
   renderModal,
 } from './js/overlays.js';
 import { consumeBootPairParam, openMobilePairModal, stopPairCountdownTimer } from './js/pairing.js';
+import { openAgentUpgradeModal } from './js/agent_upgrade.js';
 import {
   APP,
   S,
@@ -599,6 +600,7 @@ Object.assign(APP, {
   openMigrateSessionModal,
   openRewindModal,
   openMobilePairModal,
+  openAgentUpgradeModal,
   closeModal,
   notifyOutputUpdated,
   updateOutputClock,

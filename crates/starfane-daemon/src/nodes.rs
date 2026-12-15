@@ -916,6 +916,55 @@ pub trait NodeProvider: Send + Sync {
         })
     }
 
+    fn probe_agent_versions(
+        &self,
+    ) -> BoxFuture<'_, Result<crate::core::agent_upgrade::RawHostAgentProbe, ApiError>> {
+        Box::pin(async {
+            Err(ApiError::new(
+                ErrorCode::Unavailable,
+                "remote agent version probe unsupported on this node kind",
+            ))
+        })
+    }
+
+    fn run_agent_upgrade_script<'a>(
+        &'a self,
+        _script: &'a str,
+        _timeout: Duration,
+        _on_log: Arc<dyn Fn(&str) + Send + Sync>,
+    ) -> BoxFuture<'a, Result<(), ApiError>> {
+        Box::pin(async {
+            Err(ApiError::new(
+                ErrorCode::Unavailable,
+                "remote agent upgrade unsupported on this node kind",
+            ))
+        })
+    }
+
+    fn start_peer_agent_upgrade<'a>(
+        &'a self,
+        _req: &'a crate::core::agent_upgrade::AgentUpgradeRequest,
+    ) -> BoxFuture<'a, Result<crate::core::agent_upgrade::AgentUpgradeJob, ApiError>> {
+        Box::pin(async {
+            Err(ApiError::new(
+                ErrorCode::Unavailable,
+                "peer agent upgrade unsupported on this node kind",
+            ))
+        })
+    }
+
+    fn get_peer_agent_upgrade_job<'a>(
+        &'a self,
+        _job_id: &'a str,
+    ) -> BoxFuture<'a, Result<crate::core::agent_upgrade::AgentUpgradeJob, ApiError>> {
+        Box::pin(async {
+            Err(ApiError::new(
+                ErrorCode::Unavailable,
+                "peer agent upgrade polling unsupported on this node kind",
+            ))
+        })
+    }
+
     fn session_metrics<'a>(
         &'a self,
         _remote_session: &'a SessionId,
@@ -11200,6 +11249,165 @@ done
         })
     }
 
+    fn probe_agent_versions(
+        &self,
+    ) -> BoxFuture<'_, Result<crate::core::agent_upgrade::RawHostAgentProbe, ApiError>> {
+        let overrides = crate::core::agent_upgrade::AgentBinOverrides {
+            claude: self.agent_bin(AgentKind::Claude).to_string(),
+            codex: self.agent_bin(AgentKind::Codex).to_string(),
+            agy: self.agent_bin(AgentKind::Agy).to_string(),
+            dsh: self.agent_bin(AgentKind::Dsh).to_string(),
+        };
+        Box::pin(async move {
+            {
+                let cb = self.circuit.lock().unwrap_or_else(|p| p.into_inner());
+                cb.fast_fail_if_offline(&self.host_id, id::now_ms())?;
+            }
+            let script = crate::core::agent_upgrade::build_agent_probe_script(&overrides);
+            let out = self
+                .conduit_pool
+                .exec_bytes(
+                    ConduitLane::Background,
+                    &script,
+                    None,
+                    Duration::from_secs(12),
+                )
+                .await
+                .map_err(|e| {
+                    ApiError::new(
+                        ErrorCode::Unavailable,
+                        format!("ssh agent version probe: {e}"),
+                    )
+                })?
+                .into_utf8_lossy();
+            if !out.success {
+                return Err(ApiError::new(
+                    ErrorCode::Unavailable,
+                    format!(
+                        "ssh agent version probe failed (exit {:?}): {}",
+                        out.code,
+                        out.stderr.trim()
+                    ),
+                ));
+            }
+            Ok(crate::core::agent_upgrade::parse_agent_probe_output(
+                &out.stdout,
+            ))
+        })
+    }
+
+    fn run_agent_upgrade_script<'a>(
+        &'a self,
+        script: &'a str,
+        timeout: Duration,
+        on_log: Arc<dyn Fn(&str) + Send + Sync>,
+    ) -> BoxFuture<'a, Result<(), ApiError>> {
+        let script_owned = script.to_string();
+        Box::pin(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            {
+                let cb = self.circuit.lock().unwrap_or_else(|p| p.into_inner());
+                cb.fast_fail_if_offline(&self.host_id, id::now_ms())?;
+            }
+            let mut args = self.transport.build_ssh_base_args();
+            args.push(self.transport.target().to_string());
+            args.push("--".to_string());
+            args.push("/bin/sh -s".to_string());
+
+            let mut cmd = tokio::process::Command::new(self.transport.ssh_bin());
+            cmd.args(&args)
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .kill_on_drop(true);
+            #[cfg(unix)]
+            cmd.process_group(0);
+
+            let mut child = cmd.spawn().map_err(|e| {
+                ApiError::new(
+                    ErrorCode::Unavailable,
+                    format!("spawn ssh agent upgrade: {e}"),
+                )
+            })?;
+            let child_pid = child.id();
+
+            if let Some(mut stdin) = child.stdin.take() {
+                if let Err(e) = stdin.write_all(script_owned.as_bytes()).await {
+                    crate::core::agent_upgrade::terminate_child_tree(&mut child, child_pid).await;
+                    return Err(ApiError::new(
+                        ErrorCode::Unavailable,
+                        format!("write ssh upgrade script: {e}"),
+                    ));
+                }
+                let _ = stdin.shutdown().await;
+            }
+
+            let stdout = child.stdout.take();
+            let stderr = child.stderr.take();
+            let log_out = Arc::clone(&on_log);
+            let out_task = tokio::spawn(async move {
+                if let Some(mut r) = stdout {
+                    let mut buf = [0u8; 4096];
+                    while let Ok(n) = r.read(&mut buf).await {
+                        if n == 0 {
+                            break;
+                        }
+                        log_out(&String::from_utf8_lossy(&buf[..n]));
+                    }
+                }
+            });
+            let log_err = Arc::clone(&on_log);
+            let err_task = tokio::spawn(async move {
+                if let Some(mut r) = stderr {
+                    let mut buf = [0u8; 4096];
+                    while let Ok(n) = r.read(&mut buf).await {
+                        if n == 0 {
+                            break;
+                        }
+                        log_err(&String::from_utf8_lossy(&buf[..n]));
+                    }
+                }
+            });
+
+            let status = match tokio::time::timeout(timeout, child.wait()).await {
+                Ok(Ok(st)) => st,
+                Ok(Err(e)) => {
+                    crate::core::agent_upgrade::terminate_child_tree(&mut child, child_pid).await;
+                    out_task.abort();
+                    err_task.abort();
+                    return Err(ApiError::new(
+                        ErrorCode::Unavailable,
+                        format!("wait ssh upgrade: {e}"),
+                    ));
+                }
+                Err(_) => {
+                    crate::core::agent_upgrade::terminate_child_tree(&mut child, child_pid).await;
+                    out_task.abort();
+                    err_task.abort();
+                    return Err(ApiError::new(
+                        ErrorCode::Unavailable,
+                        format!("ssh agent upgrade timed out after {}s", timeout.as_secs()),
+                    ));
+                }
+            };
+            let drain = Duration::from_secs(2);
+            if tokio::time::timeout(drain, out_task).await.is_err() {
+                log::warn!("ssh agent upgrade stdout drain timed out; continuing");
+            }
+            if tokio::time::timeout(drain, err_task).await.is_err() {
+                log::warn!("ssh agent upgrade stderr drain timed out; continuing");
+            }
+
+            if !status.success() {
+                return Err(ApiError::new(
+                    ErrorCode::Unavailable,
+                    format!("ssh agent upgrade failed with exit {:?}", status.code()),
+                ));
+            }
+            Ok(())
+        })
+    }
+
     fn compact_agy_conversation<'a>(
         &'a self,
         conv_id: &'a str,
@@ -15445,6 +15653,97 @@ impl NodeProvider for PeerDaemonNodeProvider {
             let data = env.get("data").cloned().unwrap_or(env);
             serde_json::from_value(data)
                 .map_err(|e| ApiError::internal(format!("decode peer slash commands: {e}")))
+        })
+    }
+
+    fn probe_agent_versions(
+        &self,
+    ) -> BoxFuture<'_, Result<crate::core::agent_upgrade::RawHostAgentProbe, ApiError>> {
+        Box::pin(async move {
+            {
+                let cb = self.circuit.lock().unwrap_or_else(|p| p.into_inner());
+                cb.fast_fail_if_offline(&self.host_id, id::now_ms())?;
+            }
+            let (_, env) = self
+                .request_json(
+                    "GET",
+                    "/api/agents/versions?host=local&refresh=1&skip_upstream=1",
+                    None,
+                )
+                .await
+                .map_err(|e| e.into_api_error("peer agent versions probe failed"))?;
+            let data = env.get("data").cloned().unwrap_or(env);
+            let inv: crate::core::agent_upgrade::AgentVersionsInventory =
+                serde_json::from_value(data)
+                    .map_err(|e| ApiError::internal(format!("decode peer agent versions: {e}")))?;
+            let mut out = crate::core::agent_upgrade::RawHostAgentProbe::default();
+            if let Some(host) = inv.hosts.into_iter().next() {
+                if let Some(err) = host.error {
+                    return Err(ApiError::new(
+                        ErrorCode::Unavailable,
+                        format!("peer local agent probe failed: {err}"),
+                    ));
+                }
+                out.platform = host.platform;
+                for entry in host.agents {
+                    let mut raw = crate::core::agent_upgrade::RawAgentProbeEntry {
+                        binary_path: entry.binary_path,
+                        resolved_path: entry.resolved_path,
+                        version: entry.current_version,
+                        shadow_paths: Vec::new(),
+                    };
+                    if let Some(w) = entry.duplicate_install_warning {
+                        raw.shadow_paths.push(w);
+                    }
+                    out.entries.insert(entry.agent, raw);
+                }
+            } else {
+                return Err(ApiError::new(
+                    ErrorCode::Unavailable,
+                    "peer returned empty agent inventory",
+                ));
+            }
+            Ok(out)
+        })
+    }
+
+    fn start_peer_agent_upgrade<'a>(
+        &'a self,
+        req: &'a crate::core::agent_upgrade::AgentUpgradeRequest,
+    ) -> BoxFuture<'a, Result<crate::core::agent_upgrade::AgentUpgradeJob, ApiError>> {
+        let body = serde_json::to_value(req).unwrap_or_default();
+        Box::pin(async move {
+            {
+                let cb = self.circuit.lock().unwrap_or_else(|p| p.into_inner());
+                cb.fast_fail_if_offline(&self.host_id, id::now_ms())?;
+            }
+            let (_, env) = self
+                .request_json("POST", "/api/agents/upgrade", Some(&body))
+                .await
+                .map_err(|e| e.into_api_error("peer start agent upgrade failed"))?;
+            let data = env.get("data").cloned().unwrap_or(env);
+            serde_json::from_value(data)
+                .map_err(|e| ApiError::internal(format!("decode peer agent upgrade job: {e}")))
+        })
+    }
+
+    fn get_peer_agent_upgrade_job<'a>(
+        &'a self,
+        job_id: &'a str,
+    ) -> BoxFuture<'a, Result<crate::core::agent_upgrade::AgentUpgradeJob, ApiError>> {
+        let path = format!("/api/agents/upgrades/{}", pct_encode(job_id));
+        Box::pin(async move {
+            {
+                let cb = self.circuit.lock().unwrap_or_else(|p| p.into_inner());
+                cb.fast_fail_if_offline(&self.host_id, id::now_ms())?;
+            }
+            let (_, env) = self
+                .request_json("GET", &path, None)
+                .await
+                .map_err(|e| e.into_api_error("peer poll agent upgrade job failed"))?;
+            let data = env.get("data").cloned().unwrap_or(env);
+            serde_json::from_value(data)
+                .map_err(|e| ApiError::internal(format!("decode peer agent upgrade job: {e}")))
         })
     }
 

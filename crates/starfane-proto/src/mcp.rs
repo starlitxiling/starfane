@@ -448,7 +448,7 @@ pub fn mcp_tool_schemas() -> Value {
         ),
         tool(
             "ack_handoff",
-            "Acknowledge a handoff (acked = started, done = finished).",
+            "Acknowledge a handoff (acked = started, done = finished). Note: to send a reply/report back and wake the sender, call create_handoff(to={session_id: sender}) first; if you pass a substantive report in note with status='done' without a prior reply handoff, Starfane automatically forwards it as a callback handoff to the sender.",
             json!({
                 "handoff_id": string(),
                 "status": str_enum(&["acked", "done"]),

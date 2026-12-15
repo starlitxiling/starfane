@@ -4325,3 +4325,18 @@ export function fetchSessionFilesApi(sessionId, { q = '', limit = 40 } = {}) {
   if (!sessionId) return Promise.resolve({ items: [], total_indexed: 0, truncated: false, source: 'none' });
   return api('GET', `/api/sessions/${enc(sessionId)}/files${qs({ q, limit })}`, undefined, { timeoutMs: 5000 });
 }
+
+export function fetchAgentVersionsApi({ host = '', refresh = false } = {}) {
+  return api('GET', `/api/agents/versions${qs({
+    host: host || undefined,
+    refresh: refresh ? 1 : undefined,
+  })}`, undefined, { timeoutMs: 20000 });
+}
+
+export function startAgentUpgradeApi(payload) {
+  return api('POST', '/api/agents/upgrade', payload, { timeoutMs: 20000 });
+}
+
+export function getAgentUpgradeJobApi(jobId) {
+  return api('GET', `/api/agents/upgrades/${enc(jobId)}`, undefined, { timeoutMs: 8000 });
+}

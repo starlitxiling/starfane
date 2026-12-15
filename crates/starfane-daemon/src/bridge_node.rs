@@ -3519,6 +3519,77 @@ rm -f "$TMP" 2>/dev/null || true
         self.auto_restore_on_reboot
     }
 
+    fn probe_agent_versions(
+        &self,
+    ) -> BoxFuture<'_, Result<crate::core::agent_upgrade::RawHostAgentProbe, ApiError>> {
+        let overrides = crate::core::agent_upgrade::AgentBinOverrides {
+            claude: self.agent_bin(AgentKind::Claude).to_string(),
+            codex: self.agent_bin(AgentKind::Codex).to_string(),
+            agy: self.agent_bin(AgentKind::Agy).to_string(),
+            dsh: self.agent_bin(AgentKind::Dsh).to_string(),
+        };
+        Box::pin(async move {
+            let script = crate::core::agent_upgrade::build_agent_probe_script(&overrides);
+            let out = self
+                .exec_remote_script(&script, Duration::from_secs(12))
+                .await
+                .map_err(|e| {
+                    ApiError::new(
+                        ErrorCode::Unavailable,
+                        format!("bridge agent version probe: {e}"),
+                    )
+                })?
+                .into_utf8_lossy();
+            if !out.success {
+                return Err(ApiError::new(
+                    ErrorCode::Unavailable,
+                    format!(
+                        "bridge agent version probe failed (exit {:?}): {}",
+                        out.code,
+                        out.stderr.trim()
+                    ),
+                ));
+            }
+            Ok(crate::core::agent_upgrade::parse_agent_probe_output(
+                &out.stdout,
+            ))
+        })
+    }
+
+    fn run_agent_upgrade_script<'a>(
+        &'a self,
+        script: &'a str,
+        timeout: Duration,
+        on_log: Arc<dyn Fn(&str) + Send + Sync>,
+    ) -> BoxFuture<'a, Result<(), ApiError>> {
+        let script_owned = script.to_string();
+        Box::pin(async move {
+            let out = self
+                .exec_remote_script(&script_owned, timeout)
+                .await
+                .map_err(|e| {
+                    ApiError::new(
+                        ErrorCode::Unavailable,
+                        format!("bridge agent upgrade failed: {e}"),
+                    )
+                })?
+                .into_utf8_lossy();
+            if !out.stdout.is_empty() {
+                on_log(&out.stdout);
+            }
+            if !out.stderr.is_empty() {
+                on_log(&out.stderr);
+            }
+            if !out.success {
+                return Err(ApiError::new(
+                    ErrorCode::Unavailable,
+                    format!("bridge agent upgrade exited with code {:?}", out.code),
+                ));
+            }
+            Ok(())
+        })
+    }
+
     fn capture_backup_snapshot<'a>(
         &'a self,
         hints: &'a HashMap<PaneId, PaneAgentHint>,

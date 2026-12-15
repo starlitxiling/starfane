@@ -270,6 +270,11 @@ const EMBEDDED_ASSETS: &[(&str, &[u8], &str)] = &[
         "text/javascript; charset=utf-8",
     ),
     (
+        "js/agent_upgrade.js",
+        include_bytes!("../embedded/web/js/agent_upgrade.js"),
+        "text/javascript; charset=utf-8",
+    ),
+    (
         "js/overlays.js",
         include_bytes!("../embedded/web/js/overlays.js"),
         "text/javascript; charset=utf-8",
@@ -453,6 +458,10 @@ pub fn router(core: Core) -> Router {
         .route("/api/hosts/{id}/rename", post(rename_host))
         .route("/api/hosts/{id}/probe", post(probe_host))
         .route("/api/hosts/{id}/pause", post(pause_host_retry))
+        .route("/api/agents/versions", get(agent_versions))
+        .route("/api/agents/upgrade", post(start_agent_upgrade))
+        .route("/api/agents/upgrades", get(list_agent_upgrades))
+        .route("/api/agents/upgrades/{id}", get(get_agent_upgrade))
         .route("/api/notifiers", get(list_notifiers))
         .route("/api/notifiers/mute", post(notifiers_mute))
         .route("/api/notifiers/{id}/test", post(test_notifier))
@@ -1446,6 +1455,46 @@ async fn dismiss_disk_alert(State(core): State<Core>, Path(id): Path<String>) ->
         "id": id,
         "dismissed": dismissed,
     })))
+}
+
+async fn agent_versions(
+    State(core): State<Core>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Response {
+    let host_filter = q.get("host").map(|s| s.trim()).filter(|s| !s.is_empty());
+    let refresh = flag(&q, "refresh");
+    let skip_upstream = flag(&q, "skip_upstream");
+    let r = core
+        .agent_versions_inventory(host_filter, refresh, skip_upstream)
+        .await
+        .and_then(|inv| serde_json::to_value(inv).map_err(|e| ApiError::internal(e.to_string())));
+    respond(r)
+}
+
+async fn start_agent_upgrade(State(core): State<Core>, body: Bytes) -> Response {
+    let r = async {
+        let req: crate::core::agent_upgrade::AgentUpgradeRequest = parse_body(&body)?;
+        let job = core.start_agent_upgrade(req).await?;
+        serde_json::to_value(job).map_err(|e| ApiError::internal(e.to_string()))
+    };
+    respond(r.await)
+}
+
+async fn list_agent_upgrades(State(core): State<Core>) -> Response {
+    respond(Ok(serde_json::json!({
+        "jobs": core.list_agent_upgrade_jobs(),
+    })))
+}
+
+async fn get_agent_upgrade(State(core): State<Core>, Path(id): Path<String>) -> Response {
+    match core.get_agent_upgrade_job(&id) {
+        Some(job) => {
+            respond(serde_json::to_value(job).map_err(|e| ApiError::internal(e.to_string())))
+        }
+        None => respond(Err(ApiError::not_found(format!(
+            "unknown agent upgrade job {id:?}"
+        )))),
+    }
 }
 
 async fn resume_session(State(core): State<Core>, Path(id): Path<String>) -> Response {

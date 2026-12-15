@@ -2091,7 +2091,7 @@ impl Core {
         }
     }
 
-    pub(crate) fn ack_handoff(
+    pub(crate) async fn ack_handoff(
         &self,
         sid: &SessionId,
         hid: &HandoffId,
@@ -2102,7 +2102,7 @@ impl Core {
         if !matches!(status, HandoffStatus::Acked | HandoffStatus::Done) {
             return Err(ApiError::bad_request("status must be acked or done"));
         }
-        let updated = {
+        let (updated, was_done, has_reply_to_sender, sender_alive) = {
             let mut st = lock(&self.inner.state);
             let h = st
                 .handoffs
@@ -2114,9 +2114,23 @@ impl Core {
                     "handoff is addressed to another session",
                 ));
             }
+            let was_done = h.status == HandoffStatus::Done;
             h.status = status;
             h.updated_ms = Some(id::now_ms());
-            h.clone()
+            let cloned = h.clone();
+            let from_sid = cloned.from.session_id.clone();
+            let created_ms = cloned.created_ms;
+            let has_reply = st.handoffs.values().any(|r| {
+                r.id != *hid
+                    && r.from.session_id == *sid
+                    && r.to.session_id.as_ref() == Some(&from_sid)
+                    && r.created_ms >= created_ms
+            });
+            let sender_alive = st
+                .sessions
+                .get(&from_sid)
+                .is_some_and(|s| s.state != SessionState::Ended);
+            (cloned, was_done, has_reply, sender_alive)
         };
         self.persist_handoff_to_disk(&updated, None);
         self.mark_dirty();
@@ -2124,6 +2138,77 @@ impl Core {
             "handoff",
             serde_json::json!({"handoff": hid, "status": status, "note": note}),
         );
+
+        // Auto-callback guard: if the recipient puts a substantive report/result inside
+        // `ack_handoff(status="done", note=...)` without having called `create_handoff` back to
+        // the sender, forward it as a real callback handoff so the sender is never left hanging.
+        if status == HandoffStatus::Done
+            && !was_done
+            && updated.from.session_id != *sid
+            && updated.intent != HandoffIntent::Fyi
+            && !has_reply_to_sender
+        {
+            let trimmed_note = note.as_deref().map(str::trim).unwrap_or("");
+            if is_substantive_ack_note(trimmed_note) && sender_alive {
+                let first_line = trimmed_note
+                    .lines()
+                    .map(str::trim)
+                    .find(|l| !l.is_empty())
+                    .unwrap_or("已完成");
+                let summary =
+                    util::sanitize_line(&format!("交接 {} 完成回执：{}", hid, first_line), 120);
+                let body_md = format!(
+                    "（由 `ack_handoff(status=\"done\")` 自动回传，对应原交接 `{}`）\n\n{}",
+                    hid, trimmed_note
+                );
+                let callback_draft = HandoffDraft {
+                    from_session: sid.clone(),
+                    to: HandoffTarget {
+                        session_id: Some(updated.from.session_id.clone()),
+                        pane: None,
+                        agent: None,
+                        stage: None,
+                    },
+                    intent: updated.intent,
+                    mode: AccessMode::ReadOnly,
+                    summary,
+                    body_md,
+                    refs: Vec::new(),
+                    todo: Vec::new(),
+                    self_test: None,
+                    include_diff: Some(false),
+                };
+                match self.create_handoff(callback_draft).await {
+                    Ok(cb) => {
+                        return Ok(serde_json::json!({
+                            "sender_notified": true,
+                            "callback_handoff_id": cb.get("handoff_id").cloned().unwrap_or(serde_json::Value::Null),
+                            "callback_delivery": cb.get("delivery").cloned().unwrap_or(serde_json::Value::Null),
+                        }));
+                    }
+                    Err(e) => {
+                        log::warn!(
+                            "auto-callback handoff for ack_handoff {hid} -> {} failed: {}",
+                            updated.from.session_id,
+                            e.message
+                        );
+                        return Ok(serde_json::json!({
+                            "sender_notified": false,
+                            "callback_error": e.message,
+                        }));
+                    }
+                }
+            }
+            return Ok(serde_json::json!({
+                "sender_notified": false,
+                "hint": format!(
+                    "ack_handoff only marked status=done and did not wake sender {}. If the sender is waiting for your report/result, call create_handoff(to={{\"session_id\": \"{}\"}}).",
+                    updated.from.session_id,
+                    updated.from.session_id,
+                ),
+            }));
+        }
+
         Ok(serde_json::json!({}))
     }
 
@@ -3058,8 +3143,18 @@ fn render_handoff(h: &HandoffPacket) -> String {
             s.push_str("_（diff 已截断）_\n");
         }
     }
-    s.push_str("\n> 处理后请调用 ack_handoff。\n");
+    s.push_str(&format!(
+        "\n> 处理完成后如需向发起方（`{}`）汇报结论或审查报告，请先调用 `create_handoff(to={{\"session_id\": \"{}\"}})` 回传并唤醒发起方，再调用 `ack_handoff(status=\"done\")`。（若直接将完整报告写入 `ack_handoff(status=\"done\", note=...)` 且此前未发回执交接，Starfane 也会自动代转回发起方。）\n",
+        h.from.session_id, h.from.session_id
+    ));
     s
+}
+
+fn is_substantive_ack_note(trimmed: &str) -> bool {
+    if trimmed.is_empty() {
+        return false;
+    }
+    trimmed.contains('\n') || trimmed.chars().count() >= 40
 }
 
 /// Self-contained bounded handoff block (`<= 12 KiB` UTF-8 char-safe) for Tier 2
@@ -3387,8 +3482,8 @@ mod tests {
         assert!(inline.contains("dirty: src/main.rs, Cargo.toml"));
     }
 
-    #[test]
-    fn mark_handoff_delivered_and_ack_sync_disk_and_reject_superseded_ended_caller() {
+    #[tokio::test]
+    async fn mark_handoff_delivered_and_ack_sync_disk_and_reject_superseded_ended_caller() {
         let dir = std::env::temp_dir().join(format!(
             "starfane-handoff-disk-{}",
             starfane_proto::id::new_id("T")
@@ -3508,10 +3603,196 @@ mod tests {
         assert_eq!(disk_delivered.status, HandoffStatus::Delivered);
 
         core.ack_handoff(&s_to.session_id, &hid, HandoffStatus::Done, None)
+            .await
             .unwrap();
         let disk_done: HandoffPacket =
             serde_json::from_slice(&std::fs::read(&disk_path).unwrap()).unwrap();
         assert_eq!(disk_done.status, HandoffStatus::Done);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn ack_handoff_done_auto_callbacks_substantive_note_once_without_duplicating_reply() {
+        let dir = std::env::temp_dir().join(format!(
+            "starfane-ack-cb-{}",
+            starfane_proto::id::new_id("T")
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let core = Core::new(&crate::DaemonConfig {
+            state_dir: dir.join("state"),
+            socket: dir.join("state/starfaned.sock"),
+            config: crate::config::StarfaneConfig::default(),
+            web_dir: None,
+            foreground: true,
+        })
+        .unwrap();
+
+        let mk_sess = |id: &str, agent: AgentKind, pane: &str| SessionRecord {
+            session_id: SessionId::new(id),
+            agent,
+            custom_agent: None,
+            pane: Some(PaneId::new(pane)),
+            pane_resolution: PaneResolution::Env,
+            cwd: Some(dir.to_string_lossy().into_owned()),
+            git_root: None,
+            model: None,
+            effort: None,
+            state: SessionState::Idle,
+            state_since_ms: 10,
+            last_event_id: None,
+            last_event_ms: 10,
+            last_message: None,
+            last_error: None,
+            parent_session_id: None,
+            is_subagent: false,
+            subagent_count: 0,
+            active_subagents: 0,
+            stage: None,
+            unread_inbox: 0,
+            confidence: Confidence::Exact,
+            tmux_target: Some("work:0.0".into()),
+            tmux_label: None,
+            discovered_only: false,
+            transcript_path: None,
+            metrics: None,
+            host_id: None,
+            host_display_name: None,
+            mux_kind: None,
+            resume_id: None,
+            suspended_at_ms: None,
+            recovery: None,
+            service_tier: None,
+            agy_orchestrator: None,
+        };
+        let s_from = mk_sess("sess-main", AgentKind::Agy, "%13");
+        let s_to = mk_sess("sess-codex", AgentKind::Codex, "%119");
+        {
+            let mut st = lock(&core.inner.state);
+            st.sessions
+                .insert(s_from.session_id.clone(), s_from.clone());
+            st.sessions.insert(s_to.session_id.clone(), s_to.clone());
+        }
+
+        let mk_inbound = |hid_str: &str, created_ms: u64| HandoffPacket {
+            v: PROTO_VERSION,
+            id: HandoffId::new(hid_str),
+            pipeline_id: None,
+            from: AuthorRef {
+                agent: s_from.agent,
+                session_id: s_from.session_id.clone(),
+                model: None,
+            },
+            to: HandoffTarget {
+                session_id: Some(s_to.session_id.clone()),
+                ..Default::default()
+            },
+            intent: HandoffIntent::Review,
+            mode: AccessMode::ReadOnly,
+            repo: None,
+            summary: "architecture review".into(),
+            body_md: "please review".into(),
+            refs: vec![],
+            todo: vec![],
+            self_test: None,
+            diff: None,
+            status: HandoffStatus::Delivered,
+            created_ms,
+            updated_ms: Some(created_ms),
+        };
+
+        let base_ms = id::now_ms();
+        // Case 1: recipient stuffs entire review into `ack_handoff(done, note)` without calling `create_handoff`.
+        let h1 = HandoffId::new("H-ACK-AUTO-1");
+        core.store_handoff(&mk_inbound(h1.as_str(), base_ms), &s_from);
+        let report = "**No-Go，需修复阻断项。**\n- P0: host/input/thread.rs:138 人工接管失效。";
+        let res = core
+            .ack_handoff(
+                &s_to.session_id,
+                &h1,
+                HandoffStatus::Done,
+                Some(report.to_string()),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res["sender_notified"], serde_json::json!(true));
+        let cb_id = res["callback_handoff_id"].as_str().expect("callback id");
+        let inbox_from = core.read_inbox(&s_from.session_id, false).unwrap();
+        assert_eq!(inbox_from.len(), 1);
+        assert_eq!(inbox_from[0].id, cb_id);
+        assert!(inbox_from[0].body_md.contains("H-ACK-AUTO-1"));
+        assert!(inbox_from[0].body_md.contains("No-Go"));
+
+        // Case 2: idempotent second `ack_handoff(done)` must NOT duplicate callback.
+        let res_dup = core
+            .ack_handoff(
+                &s_to.session_id,
+                &h1,
+                HandoffStatus::Done,
+                Some(report.to_string()),
+            )
+            .await
+            .unwrap();
+        assert!(res_dup.get("callback_handoff_id").is_none());
+        assert_eq!(core.read_inbox(&s_from.session_id, false).unwrap().len(), 1);
+
+        // Case 3: recipient already sent a reply `create_handoff` before `ack_handoff(done)` -> NO duplicate callback.
+        let h2_ms = id::now_ms() + 1_000;
+        let h2 = HandoffId::new("H-ACK-AUTO-2");
+        core.store_handoff(&mk_inbound(h2.as_str(), h2_ms), &s_from);
+        let explicit_reply = HandoffPacket {
+            v: PROTO_VERSION,
+            id: HandoffId::new("H-REPLY-2"),
+            pipeline_id: None,
+            from: AuthorRef {
+                agent: s_to.agent,
+                session_id: s_to.session_id.clone(),
+                model: None,
+            },
+            to: HandoffTarget {
+                session_id: Some(s_from.session_id.clone()),
+                ..Default::default()
+            },
+            intent: HandoffIntent::Review,
+            mode: AccessMode::ReadOnly,
+            repo: None,
+            summary: "explicit review reply".into(),
+            body_md: "full report".into(),
+            refs: vec![],
+            todo: vec![],
+            self_test: None,
+            diff: None,
+            status: HandoffStatus::Delivered,
+            created_ms: h2_ms + 500,
+            updated_ms: Some(h2_ms + 500),
+        };
+        core.store_handoff(&explicit_reply, &s_to);
+        let res2 = core
+            .ack_handoff(
+                &s_to.session_id,
+                &h2,
+                HandoffStatus::Done,
+                Some(report.to_string()),
+            )
+            .await
+            .unwrap();
+        assert!(res2.get("callback_handoff_id").is_none());
+        assert_eq!(core.read_inbox(&s_from.session_id, false).unwrap().len(), 1);
+
+        // Case 4: empty/short `ack_handoff(done)` without prior reply -> no unsolicited wake, returns explicit hint.
+        let h3_ms = h2_ms + 2_000;
+        let h3 = HandoffId::new("H-ACK-AUTO-3");
+        core.store_handoff(&mk_inbound(h3.as_str(), h3_ms), &s_from);
+        let res3 = core
+            .ack_handoff(&s_to.session_id, &h3, HandoffStatus::Done, None)
+            .await
+            .unwrap();
+        assert_eq!(res3["sender_notified"], serde_json::json!(false));
+        assert!(res3["hint"]
+            .as_str()
+            .unwrap_or("")
+            .contains("create_handoff"));
+        assert_eq!(core.read_inbox(&s_from.session_id, false).unwrap().len(), 1);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

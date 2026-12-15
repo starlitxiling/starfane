@@ -46,7 +46,7 @@ Inspecting cross-host workspaces:\n\
 - Cross-host sessions do not share your local filesystem. Use `session_files` (listing or `grep`), `read_session_file` (bounded line-range reads confined to the session workspace), and `session_git_diff` (with `stat_only: true` first for large diffs) instead of asking the user to SSH or paste files.\n\
 \n\
 Receiving handoffs:\n\
-- Whenever you are woken with a `starfane:` handoff pointer, immediately call `read_inbox`, call `ack_handoff(status=\"acked\")` before starting work, and call `ack_handoff(status=\"done\")` when finished.";
+- Whenever you are woken with a `starfane:` handoff pointer, immediately call `read_inbox` and call `ack_handoff(status=\"acked\")` before starting work. When finished, if the sender expects a report or reply, call `create_handoff(to: { session_id: <sender> })` first to wake them with your results, then call `ack_handoff(status=\"done\")`.";
 
 // ---------------------------------------------------------------------------
 // Transport
