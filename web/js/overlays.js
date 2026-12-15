@@ -3966,7 +3966,7 @@ function createSpawnModalView() {
           ['danger-full-access', L('danger-full-access · 完全访问', 'danger-full-access')],
         ];
         const approvalOpts = [
-          ['', L('跟随默认', 'Default')],
+          ['', L('跟随默认（完全访问免审批）', 'Default (bypass on full access)')],
           ['on-request', L('on-request · 按需审批', 'on-request')],
           ['never', L('never · 永不询问', 'never')],
         ];

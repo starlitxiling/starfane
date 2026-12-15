@@ -138,29 +138,41 @@ pub fn push_codex_launch_options_args(
     let has_bypass = extra
         .iter()
         .any(|arg| arg.trim() == "--dangerously-bypass-approvals-and-sandbox");
-    if let Some(sb) = sandbox.and_then(normalize_codex_sandbox_mode) {
-        let has_sb = has_bypass
-            || extra.iter().any(|arg| {
-                let a = arg.trim();
-                a == "-s" || a == "--sandbox" || a.starts_with("--sandbox=")
-            });
-        if !has_sb {
-            extra.push("-s".into());
-            extra.push(sb.to_string());
+    let norm_sb = sandbox.and_then(normalize_codex_sandbox_mode);
+    let norm_ap = approval_policy.and_then(normalize_codex_approval_policy);
+    let has_explicit_sb = extra.iter().any(|arg| {
+        let a = arg.trim();
+        a == "-s" || a == "--sandbox" || a.starts_with("--sandbox=")
+    });
+    let has_explicit_ap = extra.iter().any(|arg| {
+        let a = arg.trim();
+        a == "-a"
+            || a == "--ask-for-approval"
+            || a.starts_with("--ask-for-approval=")
+            || a == "--approve-for-me"
+    });
+    // Selecting `danger-full-access` with default (`None`) or `never` approval must use
+    // `--dangerously-bypass-approvals-and-sandbox` rather than `-s danger-full-access` alone
+    // (which leaves Codex's approval policy at `on-request` and causes MCP tool prompts).
+    if norm_sb == Some("danger-full-access")
+        && matches!(norm_ap, None | Some("never"))
+        && !has_bypass
+        && !has_explicit_sb
+        && !has_explicit_ap
+    {
+        extra.push("--dangerously-bypass-approvals-and-sandbox".into());
+    } else {
+        if let Some(sb) = norm_sb {
+            if !has_bypass && !has_explicit_sb {
+                extra.push("-s".into());
+                extra.push(sb.to_string());
+            }
         }
-    }
-    if let Some(ap) = approval_policy.and_then(normalize_codex_approval_policy) {
-        let has_ap = has_bypass
-            || extra.iter().any(|arg| {
-                let a = arg.trim();
-                a == "-a"
-                    || a == "--ask-for-approval"
-                    || a.starts_with("--ask-for-approval=")
-                    || a == "--approve-for-me"
-            });
-        if !has_ap {
-            extra.push("-a".into());
-            extra.push(ap.to_string());
+        if let Some(ap) = norm_ap {
+            if !has_bypass && !has_explicit_ap {
+                extra.push("-a".into());
+                extra.push(ap.to_string());
+            }
         }
     }
     if web_search && !extra.iter().any(|arg| arg.trim() == "--search") {
@@ -1172,6 +1184,50 @@ mod tests {
         assert_eq!(
             extra,
             vec!["-s", "workspace-write", "-a", "on-request", "--search"]
+        );
+
+        // `danger-full-access` with default or `never` approval collapses to full bypass so
+        // Codex does not fall back to `on-request` and prompt on MCP tools (e.g. starfane).
+        let mut full_default = Vec::new();
+        push_codex_launch_options_args(
+            AgentKind::Codex,
+            Some("danger-full-access"),
+            None,
+            true,
+            &mut full_default,
+        );
+        ensure_bypass_permission_arg(AgentKind::Codex, &mut full_default);
+        assert_eq!(
+            full_default,
+            vec!["--dangerously-bypass-approvals-and-sandbox", "--search"]
+        );
+
+        let mut full_never = Vec::new();
+        push_codex_launch_options_args(
+            AgentKind::Codex,
+            Some("danger-full-access"),
+            Some("never"),
+            false,
+            &mut full_never,
+        );
+        ensure_bypass_permission_arg(AgentKind::Codex, &mut full_never);
+        assert_eq!(
+            full_never,
+            vec!["--dangerously-bypass-approvals-and-sandbox"]
+        );
+
+        let mut full_on_req = Vec::new();
+        push_codex_launch_options_args(
+            AgentKind::Codex,
+            Some("danger-full-access"),
+            Some("on-request"),
+            false,
+            &mut full_on_req,
+        );
+        ensure_bypass_permission_arg(AgentKind::Codex, &mut full_on_req);
+        assert_eq!(
+            full_on_req,
+            vec!["-s", "danger-full-access", "-a", "on-request"]
         );
 
         // Web search alone still preserves default full bypass flag.
