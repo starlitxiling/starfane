@@ -1249,6 +1249,9 @@ fn classify_cmdline(args: &str) -> Option<AgentKind> {
             if sbase == "claude.js" || script.contains("@anthropic-ai/claude-code") {
                 return Some(AgentKind::Claude);
             }
+            if sbase.starts_with("dsh-bridge") && sbase.ends_with(".mjs") {
+                return Some(AgentKind::Dsh);
+            }
         }
     }
 

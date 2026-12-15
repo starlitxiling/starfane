@@ -1925,6 +1925,58 @@ fn claude_placeholder_prompt_and_adaptive_settle_and_stuck_detection() {
         2,
         "当前接 Sharpa 时的两个注意项：需要改成4踏板"
     ));
+
+    // Cooked-mode DSH echoes submitted `❯ <prompt>` above the cursor while thinking/streaming:
+    // cursor on a subsequent blank or `[thought]` line must NOT be flagged as stuck.
+    let pre_dsh = "[deepseek-harness] session=dd133784 model=deepseek-flash (ready)\n❯ ";
+    let submitted_dsh =
+        "[deepseek-harness] session=dd133784 model=deepseek-flash (ready)\n❯ [图片: /tmp/a.png]你先看看这个会话\n\n[thought] 正在查看";
+    assert!(!is_paste_stuck_in_prompt(
+        AgentKind::Dsh,
+        pre_dsh,
+        submitted_dsh,
+        2,
+        "[图片: /tmp/a.png]你先看看这个会话"
+    ));
+    assert!(!is_paste_stuck_in_prompt(
+        AgentKind::Dsh,
+        pre_dsh,
+        submitted_dsh,
+        3,
+        "[图片: /tmp/a.png]你先看看这个会话"
+    ));
+    // Reproduces 40-row bottom-scroll case where Enter advances cursor onto trailing blank row
+    // `cursor_y >= lines.len()` after trailing newlines are stripped: must NOT clamp back up onto
+    // the already-submitted echoed `❯ <prompt>` line!
+    let bottom_scrolled_dsh =
+        "[deepseek-harness] session=dd133784 model=deepseek-flash (ready)\n❯ 你从mockaddress.com生成信息，然后注册google账号";
+    assert!(!is_paste_stuck_in_prompt(
+        AgentKind::Dsh,
+        pre_dsh,
+        bottom_scrolled_dsh,
+        2,
+        "你从mockaddress.com生成信息，然后注册google账号"
+    ));
+    // Same scenario with trailing blank row preserved (`lines[2] == ""`, `cursor_y == 2`).
+    let bottom_scrolled_with_blank =
+        "[deepseek-harness] session=dd133784 model=deepseek-flash (ready)\n❯ 你从mockaddress.com生成信息，然后注册google账号\n\n";
+    assert!(!is_paste_stuck_in_prompt(
+        AgentKind::Dsh,
+        pre_dsh,
+        bottom_scrolled_with_blank,
+        2,
+        "你从mockaddress.com生成信息，然后注册google账号"
+    ));
+    // Genuine unsubmitted paste sitting directly on the DSH cursor line IS still detected.
+    let stuck_dsh =
+        "[deepseek-harness] session=dd133784 model=deepseek-flash (ready)\n❯ [图片: /tmp/a.png]你先看看这个会话";
+    assert!(is_paste_stuck_in_prompt(
+        AgentKind::Dsh,
+        pre_dsh,
+        stuck_dsh,
+        1,
+        "[图片: /tmp/a.png]你先看看这个会话"
+    ));
 }
 
 #[test]

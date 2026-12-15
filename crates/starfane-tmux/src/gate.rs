@@ -1813,7 +1813,28 @@ fn extract_active_input_box_at_cursor(
     if lines.is_empty() {
         return None;
     }
+    if agent == AgentKind::Dsh && (cursor_y as usize) >= lines.len() {
+        // Cooked-mode DSH cursor advanced onto a trailing blank row below all non-empty lines
+        // (e.g. immediately after Enter scrolled the submitted `❯ <prompt>` up by 1 row).
+        // Never clamp `cursor_y` back up onto the already-submitted echoed prompt line!
+        return None;
+    }
     let cy = (cursor_y as usize).min(lines.len().saturating_sub(1));
+    if agent == AgentKind::Dsh {
+        let cur = lines[cy].trim();
+        // Cooked-mode DSH has no horizontal TUI dividers: once Enter is accepted, the cursor
+        // moves onto a blank line or streaming output (`[thought]`, `● tool`, etc.) while the
+        // submitted `❯ <prompt>` remains echoed above. Never walk past a blank/output line!
+        if cur.is_empty()
+            || cur.starts_with("[thought]")
+            || cur.starts_with("[deepseek-harness]")
+            || cur.starts_with("[error]")
+            || cur.starts_with('●')
+            || cur.starts_with('•')
+        {
+            return None;
+        }
+    }
     // Walk up from cursor_y (up to 24 lines for multi-line pastes) without crossing a TUI rule.
     let min_up = cy.saturating_sub(24);
     let mut prompt_idx: Option<usize> = None;
@@ -1823,6 +1844,9 @@ fn extract_active_input_box_at_cursor(
             break;
         }
         let trimmed = line.trim();
+        if agent == AgentKind::Dsh && i < cy && trimmed.is_empty() {
+            break;
+        }
         let lower = trimmed.to_ascii_lowercase();
         if is_tui_footer_hint(&lower, trimmed) {
             return None;
@@ -2002,9 +2026,16 @@ pub fn is_paste_stuck_in_prompt(
     if agent == AgentKind::Shell || post_screen.trim().is_empty() {
         return false;
     }
-    let Some(post_box) = extract_active_input_box_at_cursor(agent, post_screen, post_cursor_y)
-        .or_else(|| extract_prompt_box_from_screen(agent, post_screen))
-    else {
+    let Some(post_box) = (if agent == AgentKind::Dsh {
+        // DSH bridge (`starfane dsh-session` / `dsh-bridge.mjs`) is a cooked-mode line reader:
+        // once submitted, the echoed `❯ <prompt>` line stays in scrollback above the cursor while
+        // the active line at `post_cursor_y` is blank or streaming `[thought]`. Falling back to
+        // `extract_prompt_box_from_screen` would falsely match the submitted echo above.
+        extract_active_input_box_at_cursor(agent, post_screen, post_cursor_y)
+    } else {
+        extract_active_input_box_at_cursor(agent, post_screen, post_cursor_y)
+            .or_else(|| extract_prompt_box_from_screen(agent, post_screen))
+    }) else {
         return false;
     };
     let post_first = post_box.lines().next().unwrap_or("");
