@@ -1169,7 +1169,7 @@ export function cleanTerminalToMarkdown(raw, _agent) {
 
     const subBullet = l.match(/^(\s{4,})[•●▪]\s+(.*)$/);
     if (subBullet) {
-      out.push(`  - ${subBullet[2]}`);
+      out.push(`  - ${escapeDunderToolIds(subBullet[2])}`);
       lastKind = 'list';
       lastRawIndent = rawIndent;
       lastRawLen = rawLen;
@@ -1177,7 +1177,7 @@ export function cleanTerminalToMarkdown(raw, _agent) {
     }
     const topBullet = l.match(/^\s*[•●▪]\s+(.*)$/);
     if (topBullet) {
-      out.push(`- ${topBullet[1]}`);
+      out.push(`- ${escapeDunderToolIds(topBullet[1])}`);
       lastKind = 'list';
       lastRawIndent = rawIndent;
       lastRawLen = rawLen;
@@ -1224,7 +1224,7 @@ export function cleanTerminalToMarkdown(raw, _agent) {
       continue;
     }
     const usr = l.match(/^\s*([❯›])\s+(.+)$/);
-    if (usr && !/^Ask Codex to do anything$/i.test(usr[2].trim())) {
+    if (usr && !/^Ask Codex to do anything$/i.test(usr[2].trim()) && !/^[❯›>]+$/.test(usr[2].trim())) {
       if (isTuiMenuSelectionLine(lines, i, usr[2])) {
         out.push(`${usr[1]} ${usr[2].trim()}`);
       } else {
@@ -1236,6 +1236,9 @@ export function cleanTerminalToMarkdown(raw, _agent) {
     }
 
     const trimLine = l.trim();
+    if (/^[❯›>]+(?:\s+[❯›>]+)*$/.test(trimLine)) {
+      continue;
+    }
     const startsBlockSyntax = /^(?:[-*+]\s+|>\s?|#{1,4}\s+|\||```|---|\*\*\*|___|[▸○])/.test(trimLine);
     if (!startsBlockSyntax && out.length > 0) {
       const prevOut = out[out.length - 1];
@@ -1243,19 +1246,29 @@ export function cleanTerminalToMarkdown(raw, _agent) {
       const listCont = lastKind === 'list' && rawIndent >= Math.max(2, lastRawIndent);
       const proseCont = lastKind === 'prose' && rawIndent >= 2 && lastRawLen >= 52;
       if (urlCont || listCont || proseCont) {
-        out[out.length - 1] = joinTerminalWrappedLine(prevOut, trimLine);
+        out[out.length - 1] = joinTerminalWrappedLine(prevOut, escapeDunderToolIds(trimLine));
         lastRawLen = rawLen;
         continue;
       }
     }
 
     if (l.startsWith('  ') && !/^ {4}/.test(l)) l = l.slice(2);
-    out.push(l);
+    out.push(escapeDunderToolIds(l));
     lastKind = startsBlockSyntax ? 'other' : 'prose';
     lastRawIndent = rawIndent;
     lastRawLen = rawLen;
   }
   return out.join('\n').replace(/\n{3,}/g, '\n\n').trim();
+}
+
+function escapeDunderToolIds(line) {
+  if (!line || !line.includes('__')) return line;
+  return line
+    .split(/(`[^`]*`)/g)
+    .map((seg, idx) => (idx % 2 === 1
+      ? seg
+      : seg.replace(/(^|[^\w`/])([A-Za-z][A-Za-z0-9]*(?:__[A-Za-z0-9_]+)+)(?=[^\w`]|$)/g, '$1`$2`')))
+    .join('');
 }
 
 export function parseTerminalTurns(raw, agent) {
@@ -1278,7 +1291,12 @@ export function parseTerminalTurns(raw, agent) {
   for (let i = 0; i < lines.length; i++) {
     const l = lines[i];
     const pm = l.match(/^\s*[❯›]\s+(.+)$/);
-    if (pm && !/^Ask Codex to do anything$/i.test(pm[1].trim()) && !isTuiMenuSelectionLine(lines, i, pm[1])) {
+    if (
+      pm
+      && !/^Ask Codex to do anything$/i.test(pm[1].trim())
+      && !/^[❯›>]+(?:\s+[❯›>]+)*$/.test(pm[1].trim())
+      && !isTuiMenuSelectionLine(lines, i, pm[1])
+    ) {
       flushAsst();
       turns.push({ role: 'user', text: pm[1].trim() });
       prevNonEmpty = l.trim();

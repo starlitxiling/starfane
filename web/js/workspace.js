@@ -692,9 +692,11 @@ export function updateOutputClock(sessionId) {
 
 function telemetrySigOf(s) {
   const m = s?.metrics;
-  if (!m) return `${s?.session_id || ''}:none:${getLang()}`;
+  const dbMb = s?.agent === 'agy' && !s?.custom_agent ? Math.floor((S.agyDbSizes?.get(s?.session_id) || 0) / 1048576) : 0;
+  const dbBusy = UI.busy.has(`compact-db:${s?.session_id || ''}`) ? 1 : 0;
+  if (!m) return `${s?.session_id || ''}:none:${dbMb}:${dbBusy}:${getLang()}`;
   const turnCnt = m.recent_turn_count ?? m.recent_turns?.length ?? 0;
-  return `${s.session_id}:${m.source || ''}:${m.context_used_pct ?? ''}:${m.context_used_tokens ?? ''}:${m.context_window_tokens ?? ''}:${m.tps ?? ''}:${m.ttft_ms ?? ''}:${m.avg_ttft_ms ?? ''}:${turnCnt}:${m.recent_turns?.at(-1)?.ts_ms || 0}:${m.total_input_tokens ?? ''}:${m.total_output_tokens ?? ''}:${m.total_cache_read_tokens ?? ''}:${m.last_output_tokens ?? ''}:${m.last_duration_ms ?? ''}:${getLang()}`;
+  return `${s.session_id}:${m.source || ''}:${m.context_used_pct ?? ''}:${m.context_used_tokens ?? ''}:${m.context_window_tokens ?? ''}:${m.tps ?? ''}:${m.ttft_ms ?? ''}:${m.avg_ttft_ms ?? ''}:${turnCnt}:${m.recent_turns?.at(-1)?.ts_ms || 0}:${m.total_input_tokens ?? ''}:${m.total_output_tokens ?? ''}:${m.total_cache_read_tokens ?? ''}:${m.last_output_tokens ?? ''}:${m.last_duration_ms ?? ''}:${dbMb}:${dbBusy}:${getLang()}`;
 }
 
 export function patchTelemetryStrip(sessionId) {

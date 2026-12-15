@@ -17,7 +17,7 @@ import {
   toast,
   tomorrowAt9Ms,
 } from './dom.js';
-import { act, connectSSE, loadNotifiers, loadQuotaCache, loadUsage, muteNotifiersApi, pollHealth, reloadForUpdate, testNotifierApi } from './api.js';
+import { act, connectSSE, dismissDiskAlertApi, loadNotifiers, loadQuotaCache, loadUsage, muteNotifiersApi, pollHealth, reloadForUpdate, suspendSessionApi, testNotifierApi } from './api.js';
 import { openNetOverlayModal } from './net_overlay.js';
 import { openMobilePairModal, qrMiniIcon } from './pairing.js';
 import {
@@ -1213,4 +1213,71 @@ export function renderTop() {
       TOP.mutePopSlot.replaceChildren();
     }
   }
+}
+
+let lastDiskAlertSig = '';
+
+function fmtMiB(bytes) {
+  return `${((Number(bytes) || 0) / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+export function renderDiskAlertBar() {
+  const el = $('#disk-alert-bar');
+  if (!el) return;
+  const alerts = Array.isArray(S.diskAlerts) ? S.diskAlerts : [];
+  const busySig = [...UI.busy]
+    .filter((k) => k.startsWith('disk-dismiss:') || k.startsWith('suspend:'))
+    .sort()
+    .join(',');
+  const sig = `${getLang()}|${busySig}|${alerts.map((a) => `${a.id}:${a.file_size_bytes}:${a.estimated_write_bps}:${a.consecutive_rewrites}`).join('|')}`;
+  if (sig === lastDiskAlertSig) return;
+  lastDiskAlertSig = sig;
+  if (!alerts.length) {
+    el.classList.add('ws-hidden');
+    el.replaceChildren();
+    return;
+  }
+  el.classList.remove('ws-hidden');
+  el.replaceChildren(...alerts.map((a) => {
+    const sid = a.session_id || '';
+    const canSuspend = Boolean(sid && S.sessions.get(sid) && S.sessions.get(sid).state !== 'suspended' && S.sessions.get(sid).state !== 'ended');
+    const suspending = Boolean(sid && UI.busy.has(`suspend:${sid}`));
+    const dismissing = UI.busy.has(`disk-dismiss:${a.id}`);
+    return h('div', { class: 'disk-alert-row' },
+      h('div', { class: 'disk-alert-main' },
+        span('disk-alert-badge', L('AGY 磁盘写放大告警', 'AGY Disk-Burn Alert')),
+        span('disk-alert-host', a.host_display_name || a.host_id || 'local'),
+        h('span', { class: 'disk-alert-text' },
+          L('会话 ', 'Session '),
+          h('strong', {}, a.session_label || sid || 'AGY'),
+          L(' 的 ', ' '),
+          h('code', {}, a.file_name || 'task.log'),
+          L(
+            `（${fmtMiB(a.file_size_bytes)}，估算写速 ~${fmtMiB(a.estimated_write_bps)}/s）正在持续整文件覆写。`,
+            ` (${fmtMiB(a.file_size_bytes)}, ~${fmtMiB(a.estimated_write_bps)}/s) is rewriting in full repeatedly.`,
+          ),
+        ),
+      ),
+      h('div', { class: 'disk-alert-acts' },
+        sid && S.sessions.has(sid)
+          ? btn(L('定位会话', 'Open'), {
+            cls: 'sm',
+            onclick: () => APP.openSession(sid),
+          })
+          : null,
+        canSuspend
+          ? btn(suspending ? L('休眠中…', 'Suspending…') : L('休眠止损', 'Suspend'), {
+            cls: 'sm danger',
+            disabled: suspending,
+            onclick: () => suspendSessionApi(sid),
+          })
+          : null,
+        btn(dismissing ? L('处理中…', '…') : L('暂忽略 15m', 'Snooze 15m'), {
+          cls: 'sm ghost',
+          disabled: dismissing,
+          onclick: () => dismissDiskAlertApi(a.id),
+        }),
+      ),
+    );
+  }));
 }

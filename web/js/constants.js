@@ -271,12 +271,12 @@ export const FALLBACK_MODELS = {
     ],
   },
   dsh: {
-    default: 'deepseek-v4-pro',
+    default: 'deepseek-flash',
     default_effort: 'high',
     efforts: ['off', 'low', 'high', 'max'],
     models: [
+      { id: 'deepseek-flash', label: 'DeepSeek-V4.1-Flash (1214)', efforts: ['off', 'low', 'high', 'max'] },
       { id: 'deepseek-v4-pro', label: 'DeepSeek-V4-Pro', efforts: ['off', 'low', 'high', 'max'] },
-      { id: 'deepseek-flash', label: 'DeepSeek-V4.1-Flash', efforts: ['off', 'low', 'high', 'max'] },
       { id: 'deepseek-v4-flash', label: 'deepseek-v4-flash', efforts: ['off', 'low', 'high', 'max'] },
     ],
   },

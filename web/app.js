@@ -6,6 +6,7 @@ import {
   abortInactiveOutputLoads,
   broadcastSessionSeen,
   checkSseLeadership,
+  compactAgyDbApi,
   connectSSE,
   isSseLeader,
   loadAll,
@@ -74,7 +75,7 @@ import {
   systemTheme,
   workspaceHash,
 } from './js/store.js';
-import { renderTop, syncConnTitle } from './js/topbar.js';
+import { renderDiskAlertBar, renderTop, syncConnTitle } from './js/topbar.js';
 import { viewMemory } from './js/memory.js';
 import { viewInbox, viewPipelines, viewReviews } from './js/views.js';
 import { collectSessionLinkedDocs } from './js/linked_docs.js';
@@ -445,6 +446,7 @@ function rerender() {
       syncConnTitle();
     }
   }
+  renderDiskAlertBar();
   renderView();
   if (UI.drawer || lastDrawerMounted) {
     renderDrawer();
@@ -628,6 +630,7 @@ Object.assign(APP, {
   renderAttachBar,
   closeSlashMenu,
   ackSessionError,
+  compactAgyDb: compactAgyDbApi,
   ensureOverlayFieldVisible: ensureFocusedOverlayFieldVisible,
 });
 

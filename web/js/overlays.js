@@ -160,6 +160,7 @@ import {
   sessionAgentId,
   sessionDisplayGrouping,
   sessionLabel,
+  matchDshCatalogModel,
   sessionModelDisplay,
   short,
   sortedHosts,
@@ -563,7 +564,11 @@ export function openModelSwitchModal(sessionId) {
   const normModel = ag === 'agy' ? normalizeAgyModelIdClient(rawModel) : rawModel;
   const knownIds = new Set((mInfo.models || []).map((m) => m.id));
   const curBase = ag === 'agy' && !isOrch ? modelBaseOf(normModel, s.effort) : normModel;
-  if (curBase && knownIds.has(curBase)) {
+  const dshMatched = ag === 'dsh' && !s.custom_agent && curBase ? matchDshCatalogModel(mInfo, curBase) : null;
+  if (dshMatched?.id) {
+    UI.drafts.set('ms:modelSel', dshMatched.id);
+    UI.drafts.delete('ms:modelCustom');
+  } else if (curBase && knownIds.has(curBase)) {
     UI.drafts.set('ms:modelSel', curBase);
     UI.drafts.delete('ms:modelCustom');
   } else if (curBase) {
@@ -3376,6 +3381,7 @@ function createSpawnModalView() {
   const promptTa = attachModalAutoGrow(field('sp:prompt', { tag: 'textarea', rows: 3, class: 'inp modal-autogrow-ta' }));
   const promptBlock = h('div', null, promptLbl, promptTa);
   const codexHistorySlot = h('div', { class: 'ws-hidden stack-sm' });
+  const spawnErrSlot = h('div', { class: 'spawn-err-slot ws-hidden' });
 
   const headTitle = h('h3', null);
   const headTabs = h('div', { class: 'view-seg spawn-head-tabs', role: 'tablist' });
@@ -3383,7 +3389,7 @@ function createSpawnModalView() {
   const cancelBtnEl = btn(L('取消', 'Cancel'), { cls: 'ghost', onclick: closeModal });
   const submitBtnEl = h('button', { type: 'button', class: 'btn primary' });
 
-  const root = h('div', { class: 'modal-shell' },
+  const root = h('div', { class: 'modal-shell spawn-modal-shell' },
     h('div', { class: 'sheet-handle', 'aria-hidden': 'true' }),
     h('div', { class: 'modal-head' },
       h('div', { class: 'row', style: 'gap:10px;flex-wrap:wrap;min-width:0' }, headTitle, headTabs),
@@ -3400,6 +3406,7 @@ function createSpawnModalView() {
       tmuxSlot,
       promptBlock,
       codexHistorySlot),
+    spawnErrSlot,
     h('div', { class: 'modal-foot' }, cancelBtnEl, submitBtnEl));
 
   let latestCtx = buildSpawnModalContext();
@@ -3622,7 +3629,7 @@ function createSpawnModalView() {
       const msg = errText(e);
       UI.spawnErr = msg;
       UI.spawnMissingDir = null;
-      toast(msg, 'err');
+      if (UI.modal !== 'spawn') toast(msg, 'err');
       refreshSpawnModalInPlace();
       return undefined;
     } finally {
@@ -4089,11 +4096,6 @@ function createSpawnModalView() {
             onclick: () => create(true),
           }))
         : null;
-      const spawnErrBanner = UI.spawnErr
-        ? h('div', { class: 'callout err', style: 'margin-top:8px;padding:9px 12px;font-size:12.5px' },
-          h('span', { style: 'word-break:break-word' }, UI.spawnErr))
-        : null;
-
       const buildSessInputBlock = (lblText) => h('div', null,
         h('label', { class: 'lbl', title: L(`在 ${hostDisplayName(ctx.targetHost)} 上运行的 tmux 会话名`, `tmux session name on ${hostDisplayName(ctx.targetHost)}`) }, lblText),
         field('sp:session', { class: 'inp mono', list: sessDlId, placeholder: sessPlaceholder, autocomplete: 'off' }));
@@ -4236,21 +4238,18 @@ function createSpawnModalView() {
                 )),
               h('details', { class: 'sp-ws-adv' },
                 h('summary', null, L(`高级：指定 ${hostDisplayName(ctx.targetHost)} 镜像路径（通常留空自动生成）`, `Advanced: custom ${hostDisplayName(ctx.targetHost)} mirror path (leave blank to auto-derive)`)),
-                h('div', { style: 'margin-top:6px' }, dirInp)),
-              spawnErrBanner)
+                h('div', { style: 'margin-top:6px' }, dirInp)))
             : h('div', null,
               h('label', { class: 'lbl' }, dirLabel),
               dirInp,
               createDirChk,
-              missingDirBanner,
-              spawnErrBanner)));
+              missingDirBanner)));
       } else {
         workspaceSlot.replaceChildren(h('div', null,
           h('label', { class: 'lbl' }, dirLabel),
           dirInp,
           createDirChk,
-          missingDirBanner,
-          spawnErrBanner));
+          missingDirBanner));
       }
 
       // 6. Tmux Window & (when native mode) Session input row.
@@ -4306,6 +4305,20 @@ function createSpawnModalView() {
 
     agentBlock.classList.toggle('ws-hidden', isHistoryTab);
     modelEffortGrid.classList.toggle('ws-hidden', isHistoryTab);
+    const errTextVal = (!isHistoryTab && UI.spawnErr) ? UI.spawnErr : '';
+    if (sigs.spawnErr !== errTextVal) {
+      sigs.spawnErr = errTextVal;
+      if (errTextVal) {
+        spawnErrSlot.classList.remove('ws-hidden');
+        spawnErrSlot.replaceChildren(
+          h('div', { class: 'callout err', style: 'padding:9px 12px;font-size:12.5px' },
+            h('span', { style: 'word-break:break-word' }, errTextVal)),
+        );
+      } else {
+        spawnErrSlot.classList.add('ws-hidden');
+        spawnErrSlot.replaceChildren();
+      }
+    }
     if (isHistoryTab) speedSlot.classList.add('ws-hidden');
     else if (ctx.agent === 'codex' || ctx.agent === 'dsh' || (ctx.agent === 'agy' && ctx.isAgyOrch)) speedSlot.classList.remove('ws-hidden');
     workspaceSlot.classList.toggle('ws-hidden', isHistoryTab);
@@ -5625,7 +5638,10 @@ function modelSwitchModalBody() {
   let curSel = draft('ms:modelSel', mInfo.default || '');
   if (curSel === '__custom__') {
     const customId = draft('ms:modelCustom').trim();
-    const matched = customId && (mInfo.models || []).find((m) => String(m.id || '').toLowerCase() === customId.toLowerCase());
+    const matched = customId && (
+      (ag === 'dsh' && !s.custom_agent ? matchDshCatalogModel(mInfo, customId) : null)
+      || (mInfo.models || []).find((m) => String(m.id || '').toLowerCase() === customId.toLowerCase())
+    );
     if (matched) {
       curSel = matched.id;
       UI.drafts.set('ms:modelSel', matched.id);

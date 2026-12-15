@@ -1,7 +1,7 @@
 // starfane web console — DOM builders, formatters, and shared UI primitives
 import { AGENTS, TOAST_MS, isIndefiniteMute, levelLabel } from './constants.js';
 import { L, localeTag } from './i18n.js';
-import { UI, APP, customAgentSpec, sessionAgentId, stageName, stateText } from './store.js';
+import { S, UI, APP, customAgentSpec, sessionAgentId, stageName, stateText } from './store.js';
 
 export const $ = (s, r = document) => r.querySelector(s);
 
@@ -265,9 +265,17 @@ export function patchTelemetryStripEl(el, s) {
     });
     const tpsEl = h('span', { class: 'ws-tel-pill ws-hidden' });
     const ttftEl = h('span', { class: 'ws-tel-pill ws-hidden' });
-    refs = { emptyEl, ctxEl, ctxTextEl, ctxBarEl, ctxFillEl, usageBtn, tpsEl, ttftEl };
+    const dbBtn = h('button', {
+      type: 'button',
+      class: 'ws-tel-pill ws-tel-db ws-hidden',
+      onclick: () => {
+        const curSid = el.dataset.telSid;
+        if (curSid) APP.compactAgyDb(curSid);
+      },
+    });
+    refs = { emptyEl, ctxEl, ctxTextEl, ctxBarEl, ctxFillEl, usageBtn, tpsEl, ttftEl, dbBtn };
     el._telRefs = refs;
-    el.replaceChildren(emptyEl, ctxEl, usageBtn, tpsEl, ttftEl);
+    el.replaceChildren(emptyEl, ctxEl, usageBtn, tpsEl, ttftEl, dbBtn);
   }
 
   const m = s?.metrics;
@@ -275,11 +283,13 @@ export function patchTelemetryStripEl(el, s) {
   const tpsVal = tpsOf(m);
   const ttftVal = ttftOf(m);
   const totVal = sessionTotalTokens(m);
+  const dbBytes = s?.agent === 'agy' && !s?.custom_agent ? (S.agyDbSizes?.get(sid) || 0) : 0;
+  const showDbWarn = dbBytes >= 100 * 1024 * 1024;
   const tone = ctxTone(pctVal);
   const hasUsed = isFin(m?.context_used_tokens);
   const hasWin = isFin(m?.context_window_tokens) && m.context_window_tokens > 0;
   const hasCtx = pctVal != null || hasUsed;
-  const isEmpty = !hasCtx && tpsVal == null && ttftVal == null && totVal == null;
+  const isEmpty = !hasCtx && tpsVal == null && ttftVal == null && totVal == null && !showDbWarn;
 
   refs.emptyEl.classList.toggle('ws-hidden', !isEmpty);
   if (isEmpty) {
@@ -289,6 +299,7 @@ export function patchTelemetryStripEl(el, s) {
     refs.usageBtn.classList.add('ws-hidden');
     refs.tpsEl.classList.add('ws-hidden');
     refs.ttftEl.classList.add('ws-hidden');
+    refs.dbBtn.classList.add('ws-hidden');
     return el;
   }
 
@@ -381,6 +392,24 @@ export function patchTelemetryStripEl(el, s) {
     if (refs.ttftEl.textContent !== wantTtftText) refs.ttftEl.textContent = wantTtftText;
   } else {
     refs.ttftEl.classList.add('ws-hidden');
+  }
+
+  if (showDbWarn) {
+    const mb = (dbBytes / (1024 * 1024)).toFixed(0);
+    const isHigh = dbBytes >= 250 * 1024 * 1024;
+    const busyCompact = UI.busy.has(`compact-db:${sid}`);
+    const wantDbCls = `ws-tel-pill ws-tel-db${isHigh ? ' is-high' : ''}`;
+    if (refs.dbBtn.className !== wantDbCls) refs.dbBtn.className = wantDbCls;
+    refs.dbBtn.disabled = busyCompact;
+    const wantDbTxt = busyCompact ? L('压缩中…', 'Compacting…') : `DB ${mb} MB`;
+    if (refs.dbBtn.textContent !== wantDbTxt) refs.dbBtn.textContent = wantDbTxt;
+    const wantDbTip = L(
+      `AGY 会话数据库较大（${mb} MB，含 WAL），可能加剧 32 KB 页写放大。建议发送 /compact 或新开会话；空闲/休眠时点击此处可执行 agy conversations compact 安全压缩（保留备份）。`,
+      `Large AGY conversation DB (${mb} MB incl. WAL) increases 32 KB WAL write amplification. Use /compact or start a new session; click here when idle/suspended to run agy conversations compact (keeps backup).`,
+    );
+    if (refs.dbBtn.title !== wantDbTip) refs.dbBtn.title = wantDbTip;
+  } else {
+    refs.dbBtn.classList.add('ws-hidden');
   }
   return el;
 }

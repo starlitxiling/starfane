@@ -290,6 +290,17 @@ export async function syncStateSilent({ refreshActive = false } = {}) {
     const nextPipe = [...nextPipelines.values()].map((p) => `${p.id}:${p.status}:${p.updated_ms || 0}`).sort().join(',');
     const nextAttn = st.attention || [];
     const nextAttnSig = attentionDiffSig(nextAttn);
+    const nextDiskAlerts = Array.isArray(st.disk_alerts) ? st.disk_alerts : [];
+    const prevDiskSig = (S.diskAlerts || []).map((a) => `${a.id}:${a.file_size_bytes}:${a.updated_ms}`).join('|');
+    const nextDiskSig = nextDiskAlerts.map((a) => `${a.id}:${a.file_size_bytes}:${a.updated_ms}`).join('|');
+    const nextDbObj = st.agy_db_sizes && typeof st.agy_db_sizes === 'object' ? st.agy_db_sizes : {};
+    const prevDbSig = [...(S.agyDbSizes?.entries?.() || [])].map(([k, v]) => `${k}:${Math.floor(v / 1048576)}`).sort().join('|');
+    const nextDbSig = Object.entries(nextDbObj).map(([k, v]) => `${k}:${Math.floor((Number(v) || 0) / 1048576)}`).sort().join('|');
+    const diskChanged = prevDiskSig !== nextDiskSig || prevDbSig !== nextDbSig;
+    if (diskChanged) {
+      S.diskAlerts = nextDiskAlerts;
+      S.agyDbSizes = new Map(Object.entries(nextDbObj).map(([k, v]) => [k, Number(v) || 0]));
+    }
     const notifyChanged = applyNotifiersSnapshot(st);
     const prevTodayTok = S.todayUsage?.total_tokens ?? null;
     S.todayUsage = st.today_usage || null;
@@ -300,7 +311,7 @@ export async function syncStateSilent({ refreshActive = false } = {}) {
     if (st.memory_sync && typeof st.memory_sync === 'object') S.memorySync = st.memory_sync;
     const memChanged = prevMemCount !== S.memoryActiveCount || prevMemChangeMs !== (S.memorySync?.last_change_ms || 0);
     const quotaChanged = applyQuotaSnapshots(st.quota_snapshots);
-    const changed = prevSig !== nextSig || prevHostsSig !== nextHostsSig || prevPolSig !== nextPolSig || prevAutoSig !== nextAutoSig || prevDiscPolSig !== nextDiscPolSig || prevCustomSig !== nextCustomSig || prevPipe !== nextPipe || prevAttnSig !== nextAttnSig || notifyChanged || prevTodayTok !== nextTodayTok || memChanged || quotaChanged;
+    const changed = prevSig !== nextSig || prevHostsSig !== nextHostsSig || prevPolSig !== nextPolSig || prevAutoSig !== nextAutoSig || prevDiscPolSig !== nextDiscPolSig || prevCustomSig !== nextCustomSig || prevPipe !== nextPipe || prevAttnSig !== nextAttnSig || diskChanged || notifyChanged || prevTodayTok !== nextTodayTok || memChanged || quotaChanged;
     S.lastSeq = Math.max(S.lastSeq, st.event_seq || 0);
     if (st.terminal_font || st.has_user_term_font) applyTerminalFontConfig(st.terminal_font || '', !!st.has_user_term_font);
     if (changed) {
@@ -382,6 +393,11 @@ export function loadAll() {
       hydrateSessions(st.sessions || []);
       (st.pipelines || []).forEach(upsertPipeline);
       S.attention = st.attention || [];
+      S.diskAlerts = Array.isArray(st.disk_alerts) ? st.disk_alerts : [];
+      S.agyDbSizes = new Map(
+        Object.entries(st.agy_db_sizes && typeof st.agy_db_sizes === 'object' ? st.agy_db_sizes : {})
+          .map(([k, v]) => [k, Number(v) || 0]),
+      );
       S.todayUsage = st.today_usage || null;
       applyQuotaSnapshots(st.quota_snapshots);
       if (typeof st.memory_count === 'number') S.memoryActiveCount = st.memory_count;
@@ -2047,6 +2063,63 @@ export async function suspendSessionApi(sessionId, { allowFresh = false } = {}) 
   }
 }
 
+export async function dismissDiskAlertApi(alertId) {
+  const id = String(alertId || '').trim();
+  if (!id) return undefined;
+  const busyKey = `disk-dismiss:${id}`;
+  if (UI.busy.has(busyKey)) return undefined;
+  UI.busy.add(busyKey);
+  APP.schedule();
+  try {
+    const r = await api('POST', `/api/disk-alerts/${enc(id)}/dismiss`, {});
+    S.diskAlerts = (S.diskAlerts || []).filter((a) => a.id !== id);
+    toast(L('已暂忽略该磁盘写放大告警 15 分钟', 'Disk-burn alert snoozed for 15 minutes'), 'ok');
+    return r;
+  } catch (e) {
+    toast(L(`忽略告警失败：${errText(e)}`, `Failed to dismiss alert: ${errText(e)}`), 'err');
+    return undefined;
+  } finally {
+    UI.busy.delete(busyKey);
+    APP.schedule();
+  }
+}
+
+export async function compactAgyDbApi(sessionId) {
+  const sid = String(sessionId || '').trim();
+  if (!sid) return undefined;
+  const s = S.sessions.get(sid);
+  if (s && (s.state === 'working' || s.state === 'starting')) {
+    toast(L('会话正在运行，请先等待空闲或休眠后再压缩数据库（或直接发送 /compact）', 'Session is active — wait until idle or suspend before compacting DB (or send /compact)'), 'warn');
+    return undefined;
+  }
+  const busyKey = `compact-db:${sid}`;
+  if (UI.busy.has(busyKey)) return undefined;
+  UI.busy.add(busyKey);
+  APP.schedule();
+  try {
+    const r = await api('POST', `/api/sessions/${enc(sid)}/compact-db`, {});
+    if (typeof r?.after_bytes === 'number' && r.after_bytes > 0) {
+      S.agyDbSizes.set(sid, r.after_bytes);
+      APP.patchTelemetryStrip(sid);
+    }
+    const fmtMb = (b) => `${((Number(b) || 0) / (1024 * 1024)).toFixed(1)} MB`;
+    toast(
+      L(
+        `AGY 数据库已压缩：${fmtMb(r?.before_bytes)} → ${fmtMb(r?.after_bytes)}（已自动保留备份）`,
+        `AGY DB compacted: ${fmtMb(r?.before_bytes)} → ${fmtMb(r?.after_bytes)} (backup preserved)`,
+      ),
+      'ok',
+    );
+    return r;
+  } catch (e) {
+    toast(L(`压缩 AGY 数据库失败：${errText(e)}`, `Failed to compact AGY DB: ${errText(e)}`), 'err');
+    return undefined;
+  } finally {
+    UI.busy.delete(busyKey);
+    APP.schedule();
+  }
+}
+
 export async function resumeSessionApi(sessionId) {
   const sid = String(sessionId || '').trim();
   if (!sid) return undefined;
@@ -2829,6 +2902,14 @@ function handleEvent(type, d) {
       break;
     case 'pipeline': upsertPipeline(d.pipeline); break;
     case 'attention': S.attention = d.items || []; break;
+    case 'disk_alerts':
+      S.diskAlerts = Array.isArray(d.alerts) ? d.alerts : [];
+      if (d.agy_db_sizes && typeof d.agy_db_sizes === 'object') {
+        S.agyDbSizes = new Map(Object.entries(d.agy_db_sizes).map(([k, v]) => [k, Number(v) || 0]));
+        const curSid = currentSession()?.session_id;
+        if (curSid) APP.patchTelemetryStrip(curSid);
+      }
+      break;
     case 'notifiers': applyNotifiersSnapshot(d); break;
     case 'migration': {
       const job = d?.job;

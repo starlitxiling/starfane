@@ -208,6 +208,8 @@ export const S = {
   pipelines: new Map(),
   pipelinesRev: 0,
   attention: [],
+  diskAlerts: [],
+  agyDbSizes: new Map(),
   models: null,
   modelsByHost: new Map(),
   modelsFetchedAt: new Map(),
@@ -500,6 +502,7 @@ export const APP = {
   notifyOutputUpdated: () => {},
   updateOutputClock: () => {},
   patchTelemetryStrip: () => {},
+  compactAgyDb: async () => {},
   compactTranscript: () => {},
   collectUserPrompts: () => [],
   collectSessionLinkedDocs: () => ({ docs: [], sig: '' }),
@@ -1164,6 +1167,19 @@ export function canSwitchSessionModel(s) {
   return Boolean(s && !s.is_subagent && s.agent !== 'shell' && s.state !== 'ended');
 }
 
+export function matchDshCatalogModel(mInfo, rawModel) {
+  const q = String(rawModel || '').trim().toLowerCase();
+  if (!q || !mInfo || !Array.isArray(mInfo.models)) return null;
+  const stripBadge = (lbl) => String(lbl || '').replace(/\s+\([^)]+\)\s*$/, '').trim().toLowerCase();
+  const qBase = stripBadge(q);
+  return mInfo.models.find((m) => {
+    const id = String(m?.id || '').trim().toLowerCase();
+    const lbl = String(m?.label || '').trim().toLowerCase();
+    const baseLbl = stripBadge(lbl);
+    return id === q || lbl === q || (baseLbl && (baseLbl === q || baseLbl === qBase));
+  }) || null;
+}
+
 export function sessionModelDisplay(s) {
   if (!s) return { label: '', tooltip: '' };
   if (s.agent === 'agy' && !s.custom_agent && isAgyOrchestratorModel(s.model)) {
@@ -1182,7 +1198,12 @@ export function sessionModelDisplay(s) {
     const baseLbl = modelEffortLabel(s.model, s.effort) || `Orchestrator (${v})`;
     return { label: baseLbl, tooltip: baseLbl };
   }
-  let baseLbl = modelEffortLabel(s.model, s.effort);
+  let modelName = s.model;
+  if (s.agent === 'dsh' && !s.custom_agent && modelName) {
+    const matched = matchDshCatalogModel(modelsForAgent('dsh', hostOf(s)), modelName);
+    if (matched?.label) modelName = matched.label;
+  }
+  let baseLbl = modelEffortLabel(modelName, s.effort);
   if (s.agent === 'codex' && s.service_tier && s.service_tier !== 'default') {
     const tierTag = s.service_tier === 'ultrafast' ? 'Ultrafast' : 'Fast';
     baseLbl = baseLbl ? `${baseLbl} · ${tierTag}` : tierTag;
