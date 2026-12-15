@@ -737,6 +737,24 @@ pub mod attention {
     pub const FEISHU_UNREAD: &str = "feishu_unread";
 }
 
+/// Active AGY `LogProgress` disk-burn alert surfaced by Starfane's Disk-Burn Guard.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiskBurnAlert {
+    pub id: String,
+    pub host_id: String,
+    pub host_display_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<SessionId>,
+    pub session_label: String,
+    pub file_path: String,
+    pub file_name: String,
+    pub file_size_bytes: u64,
+    pub estimated_write_bps: u64,
+    pub consecutive_rewrites: u32,
+    pub first_seen_ms: u64,
+    pub updated_ms: u64,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct StateSnapshot {
     pub v: u32,
@@ -752,6 +770,12 @@ pub struct StateSnapshot {
     /// Active handoff statuses (`handoff_id -> {status, updated_ms}`) for peer sync.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub handoff_statuses: BTreeMap<HandoffId, HandoffStatusEntry>,
+    /// Active AGY `task-*.log` disk-burn alerts across local & SSH hosts.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub disk_alerts: Vec<DiskBurnAlert>,
+    /// Observed AGY conversation DB+WAL sizes in bytes keyed by session_id (in-memory only).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub agy_db_sizes: BTreeMap<SessionId, u64>,
 }
 
 /// Configured `[agents.<kind>]` host routing policy returned by `list_hosts`.

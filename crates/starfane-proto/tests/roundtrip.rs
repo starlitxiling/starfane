@@ -293,6 +293,8 @@ fn state_snapshot_and_sse_roundtrip() {
         }],
         event_seq: 9,
         handoff_statuses: BTreeMap::new(),
+        disk_alerts: Vec::new(),
+        agy_db_sizes: BTreeMap::new(),
     };
     let back: StateSnapshot = serde_json::from_str(&serde_json::to_string(&snap).unwrap()).unwrap();
     assert_eq!(back, snap);

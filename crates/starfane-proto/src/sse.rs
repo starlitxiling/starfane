@@ -2,7 +2,7 @@
 //!
 //! Frame: `id: <seq>\nevent: <type>\ndata: <json>\n\n`.
 
-use crate::api::{AttentionItem, DeliveryReport, DispatchTarget};
+use crate::api::{AttentionItem, DeliveryReport, DiskBurnAlert, DispatchTarget};
 use crate::event::NormalizedEvent;
 use crate::id::{ArtifactId, PipelineId, ReviewId, SessionId};
 use crate::memory::MemoryAutoSyncStatus;
@@ -83,6 +83,13 @@ pub enum DaemonEvent {
         active_count: usize,
         sync: MemoryAutoSyncStatus,
     },
+    DiskAlerts {
+        seq: u64,
+        #[serde(default)]
+        alerts: Vec<DiskBurnAlert>,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        agy_db_sizes: BTreeMap<SessionId, u64>,
+    },
 }
 
 impl DaemonEvent {
@@ -99,7 +106,8 @@ impl DaemonEvent {
             | DaemonEvent::Notifiers { seq, .. }
             | DaemonEvent::Output { seq, .. }
             | DaemonEvent::Migration { seq, .. }
-            | DaemonEvent::Memories { seq, .. } => *seq,
+            | DaemonEvent::Memories { seq, .. }
+            | DaemonEvent::DiskAlerts { seq, .. } => *seq,
         }
     }
 
@@ -118,6 +126,7 @@ impl DaemonEvent {
             DaemonEvent::Output { .. } => "output",
             DaemonEvent::Migration { .. } => "migration",
             DaemonEvent::Memories { .. } => "memories",
+            DaemonEvent::DiskAlerts { .. } => "disk_alerts",
         }
     }
 

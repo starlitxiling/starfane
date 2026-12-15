@@ -42,6 +42,15 @@ const AGY_TOOL_MATCHER: &str = "run_command|write_file|edit_file";
 const AGY_HOOK_GROUP_KEY: &str = "starfane";
 const COLLAB_BEGIN: &str = "<!-- starfane:collab:begin -->";
 const COLLAB_END: &str = "<!-- starfane:collab:end -->";
+const AGY_DISK_GUARD_BEGIN: &str = "<!-- starfane:agy-disk-guard:begin -->";
+const AGY_DISK_GUARD_END: &str = "<!-- starfane:agy-disk-guard:end -->";
+const STARFANE_AGY_DISK_GUARD_BLOCK: &str = "\
+<!-- starfane:agy-disk-guard:begin -->
+## AGY SSD Write-Amplification Guard (Auto-Managed by Starfane)
+- **Avoid `LogProgress` O(N²) disk burn**: Never let a background or daemon `run_command` task continuously stream large stdout/stderr (>1 MB) into `agy` task logs (`task-*.log` is rewritten in full on every update).
+  - For long-running or high-output commands (training loops, builds, full test suites, dev servers, `tail -f`, remote log streams), redirect output to a file (e.g. `cmd > /tmp/run.log 2>&1` and inspect with `tail -n 100`) or launch them in a dedicated `tmux` window instead of `run_command(IsDaemon=true)`.
+- **Avoid SQLite WAL bloat**: Keep long sessions bounded—use `/compact` or open a fresh session once a conversation grows large, and avoid repetitive short-lived `agy --print` polling loops.
+<!-- starfane:agy-disk-guard:end -->";
 const STARFANE_COLLAB_BLOCK: &str = "\
 <!-- starfane:collab:begin -->
 ## Starfane Cross-Agent Collaboration (Auto-Managed)
@@ -188,10 +197,21 @@ pub fn install_plan(
 
     if let Some(instr_path) = instructions_path(agent, home, &opts.scope) {
         let instr_before = read_optional_text(&instr_path)?;
-        let instr_after = Some(upsert_managed_block(
+        let mut next = upsert_managed_block_delimited(
             instr_before.as_deref(),
+            COLLAB_BEGIN,
+            COLLAB_END,
             STARFANE_COLLAB_BLOCK,
-        ));
+        );
+        if agent == AgentKind::Agy {
+            next = upsert_managed_block_delimited(
+                Some(&next),
+                AGY_DISK_GUARD_BEGIN,
+                AGY_DISK_GUARD_END,
+                STARFANE_AGY_DISK_GUARD_BLOCK,
+            );
+        }
+        let instr_after = Some(next);
         if instr_before != instr_after {
             file_changes.push(FileChange {
                 path: instr_path,
@@ -280,8 +300,46 @@ pub fn uninstall_plan(
 
     if let Some(instr_path) = instructions_path(agent, home, scope) {
         if let Some(instr_before) = read_optional_text(&instr_path)? {
-            let instr_after = remove_managed_block(&instr_before);
-            if Some(instr_before.as_str()) != instr_after.as_deref() {
+            let after_collab =
+                remove_managed_block_delimited(&instr_before, COLLAB_BEGIN, COLLAB_END);
+            let instr_after = if agent == AgentKind::Agy {
+                match after_collab {
+                    Some(ref s) => {
+                        let stripped = remove_managed_block_delimited(
+                            s,
+                            AGY_DISK_GUARD_BEGIN,
+                            AGY_DISK_GUARD_END,
+                        );
+                        if stripped.is_some() {
+                            stripped
+                        } else if s.contains(AGY_DISK_GUARD_BEGIN) {
+                            None
+                        } else {
+                            Some(s.clone())
+                        }
+                    }
+                    None => {
+                        if instr_before.contains(COLLAB_BEGIN) {
+                            None
+                        } else {
+                            remove_managed_block_delimited(
+                                &instr_before,
+                                AGY_DISK_GUARD_BEGIN,
+                                AGY_DISK_GUARD_END,
+                            )
+                        }
+                    }
+                }
+            } else {
+                after_collab
+            };
+            let changed = if instr_after.is_none() {
+                instr_before.contains(COLLAB_BEGIN)
+                    || (agent == AgentKind::Agy && instr_before.contains(AGY_DISK_GUARD_BEGIN))
+            } else {
+                Some(instr_before.as_str()) != instr_after.as_deref()
+            };
+            if changed {
                 file_changes.push(FileChange {
                     path: instr_path,
                     before: Some(instr_before),
@@ -518,12 +576,17 @@ fn read_optional_text(path: &Path) -> Result<Option<String>, AdapterError> {
         .map_err(|e| AdapterError::io(path.to_path_buf(), e))
 }
 
-fn upsert_managed_block(existing: Option<&str>, block: &str) -> String {
+fn upsert_managed_block_delimited(
+    existing: Option<&str>,
+    begin: &str,
+    end_marker: &str,
+    block: &str,
+) -> String {
     let trimmed_block = block.trim_end_matches('\n');
     if let Some(raw) = existing {
-        if let Some(start) = raw.find(COLLAB_BEGIN) {
-            if let Some(rel_end) = raw[start..].find(COLLAB_END) {
-                let end = start + rel_end + COLLAB_END.len();
+        if let Some(start) = raw.find(begin) {
+            if let Some(rel_end) = raw[start..].find(end_marker) {
+                let end = start + rel_end + end_marker.len();
                 let mut out = String::with_capacity(raw.len() + trimmed_block.len());
                 out.push_str(&raw[..start]);
                 out.push_str(trimmed_block);
@@ -547,10 +610,10 @@ fn upsert_managed_block(existing: Option<&str>, block: &str) -> String {
     format!("{trimmed_block}\n")
 }
 
-fn remove_managed_block(raw: &str) -> Option<String> {
-    let start = raw.find(COLLAB_BEGIN)?;
-    let rel_end = raw[start..].find(COLLAB_END)?;
-    let end = start + rel_end + COLLAB_END.len();
+fn remove_managed_block_delimited(raw: &str, begin: &str, end_marker: &str) -> Option<String> {
+    let start = raw.find(begin)?;
+    let rel_end = raw[start..].find(end_marker)?;
+    let end = start + rel_end + end_marker.len();
     let before = &raw[..start];
     let after_raw = &raw[end..];
     let after = after_raw
@@ -760,5 +823,70 @@ mod tests {
                 "STARFANE_COLLAB_BLOCK missing {required}"
             );
         }
+    }
+
+    #[test]
+    fn agy_install_adds_disk_guard_and_uninstall_preserves_user_rules() {
+        let dir = std::env::temp_dir().join(format!(
+            "starfane-install-guard-{}",
+            starfane_proto::id::new_id("T")
+        ));
+        let gem_dir = dir.join(".gemini");
+        std::fs::create_dir_all(&gem_dir).unwrap();
+        let agents_md = gem_dir.join("AGENTS.md");
+        std::fs::write(&agents_md, "# My Rules\nKeep it clean.\n").unwrap();
+
+        let opts = super::InstallOptions {
+            scope: super::Scope::User,
+            dry_run: true,
+            starfane_bin: std::path::PathBuf::from("/usr/local/bin/starfane"),
+            agy_permission_heuristic: false,
+            register_mcp: false,
+        };
+        let plan = super::install_plan(super::AgentKind::Agy, &dir, &opts).unwrap();
+        let md_change = plan
+            .file_changes
+            .iter()
+            .find(|c| c.path == agents_md)
+            .expect("AGENTS.md change");
+        let after = md_change.after.as_deref().unwrap();
+        assert!(after.contains("# My Rules"));
+        assert!(after.contains(super::COLLAB_BEGIN));
+        assert!(after.contains(super::AGY_DISK_GUARD_BEGIN));
+
+        // Non-AGY agents must NOT receive the AGY-specific disk guard.
+        let claude_plan = super::install_plan(super::AgentKind::Claude, &dir, &opts).unwrap();
+        let claude_md = claude_plan
+            .file_changes
+            .iter()
+            .find(|c| c.path.ends_with("CLAUDE.md"))
+            .unwrap();
+        assert!(!claude_md
+            .after
+            .as_deref()
+            .unwrap()
+            .contains(super::AGY_DISK_GUARD_BEGIN));
+
+        // Uninstall must strip both managed blocks while keeping user rules intact.
+        std::fs::write(&agents_md, after).unwrap();
+        let uplan = super::uninstall_plan(
+            super::AgentKind::Agy,
+            &dir,
+            &super::Scope::User,
+            std::path::Path::new("/usr/local/bin/starfane"),
+        )
+        .unwrap();
+        let uchange = uplan
+            .file_changes
+            .iter()
+            .find(|c| c.path == agents_md)
+            .expect("uninstall AGENTS.md change");
+        let restored = uchange.after.as_deref().unwrap();
+        assert!(restored.contains("# My Rules"));
+        assert!(restored.contains("Keep it clean."));
+        assert!(!restored.contains(super::COLLAB_BEGIN));
+        assert!(!restored.contains(super::AGY_DISK_GUARD_BEGIN));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
