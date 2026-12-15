@@ -47,6 +47,17 @@
 - **何时必须跑全量 `cargo test --workspace`**（可通过 `./scripts/remote-build.sh verify` 或 GitHub CI 执行）：
   - 修改了 `nodes.rs`、SSH 通道/熔断、tmux/zellij 探测、发现与同步链路、或 `crates/starfane-proto` / `crates/starfane-adapters` / `crates/starfane-tmux`；
   - 准备 `git push` 或发布新版本之前。
+- **仓库专属确定性模拟测试（DST）规范**：
+  - **必上 DST 白名单**（修改以下状态机与容错核心时，必须同步维护或新增 `Seed` 驱动 DST 用例与全局不变量断言）：
+    1. `crates/starfane-tmux/src/gate.rs`：人类活跃观测（`is_user_watching`）、交互确认弹窗识别与 7 闸注入安全门禁；
+    2. `crates/starfane-daemon/src/core/delivery.rs`：L0–L2 投递阶梯、同 pane 串行注入锁协调与 `IdlePokeTracker` 单飞指数退避状态机；
+    3. `crates/starfane-daemon/src/core/recovery.rs`：`401/429/5xx`/断流错误观察、`RecoveryTracker` 连续与 1h 滑窗配额熔断、指纹抑制与容量驱逐；
+    4. `crates/starfane-tmux/src/conduit.rs` & `crates/starfane-daemon/src/remote_mirror.rs`：双通道持久 SSH 帧协议解析、握手失败降级冷却与断点镜像状态流转。
+  - **禁上 DST 黑名单（防过度工程）**：`web/` 前端视图与样式、飞书/Slack/Discord 消息卡片排版（`lark.rs` / `im/`）、普通 HTTP/MCP CRUD 路由与静态配置读取（走常规单元/集成测试与无头浏览器截图验收）。
+  - **时钟/故障总线解耦与核心不变量**：
+    - 纯状态转移逻辑统一显式接收虚拟毫秒时钟 `now_ms: u64`（内部仅开 `pub(crate)` 或 `#[cfg(test)]` 观测钩子，严禁为测试扩充 `pub` API 或引入重型外部依赖），使用轻量确定性 PRNG（如 `SplitMix64`）驱动真实状态机代码；
+    - 强制断言四大不变量：**① 焦点安全**（`is_user_watching` 或门禁未过时零误注入，严格与生产门禁最终决策一致）；**② 单飞与配额保护**（同会话最多 1 个在途 poke/retry，受连续与 1h 滑窗上限约束，人工取消/熔断抑制记录绝不被容量驱逐洗白，在途注入期间单次 Hook 新错误不丢失）；**③ 内存有界**（跟踪条目与抑制环严格受上限约束，已 `Ended` 会话可被回收，满载限流须有可观测告警）；**④ 单 `Seed` 确定性重放**（失败必输出 `seed=<u64> step=<usize>` 与最近事件轨迹）。
+  - **磁盘保护执行约定**：DST 统一通过 `./scripts/remote-build.sh test -p starfane-daemon --lib` 在 `mac-xiling` 远端编译执行（单次 `<5s`），避免在本机堆积 `target/`。
 
 ## 3. 交付前不变约束
 
