@@ -365,6 +365,11 @@ pub fn router(core: Core) -> Router {
         .route("/api/discovery/policy", post(update_discovery_policy))
         .route("/api/sessions/{id}/focus", post(focus))
         .route("/api/sessions/{id}/suspend", post(suspend_session))
+        .route(
+            "/api/sessions/{id}/compact-db",
+            post(compact_agy_session_db),
+        )
+        .route("/api/disk-alerts/{id}/dismiss", post(dismiss_disk_alert))
         .route("/api/sessions/{id}/resume", post(resume_session))
         .route("/api/sessions/{id}/close", post(close_session))
         .route("/api/sessions/{id}/key", post(send_session_key))
@@ -1429,6 +1434,18 @@ async fn suspend_session(
         core.suspend_session(&SessionId(id), b.allow_fresh).await
     };
     respond(r.await)
+}
+
+async fn compact_agy_session_db(State(core): State<Core>, Path(id): Path<String>) -> Response {
+    respond(core.compact_agy_session_db(&SessionId(id)).await)
+}
+
+async fn dismiss_disk_alert(State(core): State<Core>, Path(id): Path<String>) -> Response {
+    let dismissed = core.dismiss_disk_alert(&id);
+    respond(Ok(serde_json::json!({
+        "id": id,
+        "dismissed": dismissed,
+    })))
 }
 
 async fn resume_session(State(core): State<Core>, Path(id): Path<String>) -> Response {

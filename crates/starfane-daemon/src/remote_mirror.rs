@@ -306,6 +306,25 @@ impl RemoteTranscriptMirror {
             ));
         }
 
+        // 4. DeepSeek Harness (DSH): `<remote_home>/.dsh/sessions/<slug>/<session_id>/session.v4.jsonl.zstd`
+        if let Some(rest) = rel.strip_prefix(".dsh/sessions/") {
+            let segs: Vec<&str> = rest.split('/').collect();
+            let valid = match segs.as_slice() {
+                [slug, session_id, file] => {
+                    is_safe_segment(slug)
+                        && is_safe_segment(session_id)
+                        && *file == "session.v4.jsonl.zstd"
+                }
+                _ => false,
+            };
+            if valid {
+                return Ok(());
+            }
+            return Err(format!(
+                "invalid DSH remote transcript path: {remote_path:?}"
+            ));
+        }
+
         Err(format!(
             "remote transcript path {remote_path:?} is outside allowed agent directories"
         ))
@@ -395,6 +414,11 @@ impl RemoteTranscriptMirror {
     ) -> Result<MirrorSyncResult, TmuxError> {
         Self::validate_remote_transcript_path(remote_home, remote_path)
             .map_err(TmuxError::InvalidRequest)?;
+        if is_zstd_remote_path(remote_path) {
+            return Err(TmuxError::Parse(
+                "zstd transcript archive requires full-file mirror sync".into(),
+            ));
+        }
         if delta_bytes.len() > MAX_INLINE_DELTA_BYTES {
             return Err(TmuxError::Parse(format!(
                 "inline delta ({} bytes) exceeds {} byte cap",
@@ -1174,6 +1198,8 @@ impl RemoteTranscriptMirror {
         latest_stat: Option<RemoteFileStat>,
         need_full_history: bool,
     ) -> Result<MirrorSyncResult, TmuxError> {
+        let is_zstd = is_zstd_remote_path(remote_path);
+        let need_full_history = need_full_history || is_zstd;
         let paths = self.cache_paths(host_id, agent, remote_path);
         let existing_meta =
             self.load_valid_meta_cached(&paths.local_path, &paths.meta_path, remote_path);
@@ -1184,6 +1210,7 @@ impl RemoteTranscriptMirror {
             if meta.remote_ino != 0
                 && stat.ino == meta.remote_ino
                 && stat.size == meta.synced_offset
+                && (!is_zstd || stat.mtime_s == meta.remote_mtime_s)
                 && (!need_full_history || meta.base_offset == 0)
             {
                 return Ok(MirrorSyncResult {
@@ -1197,7 +1224,7 @@ impl RemoteTranscriptMirror {
 
         // If we already have a valid tail-seeded mirror (`base_offset > 0`) and the caller now wants
         // full history (`need_full_history == true`), backfill prefix first if inode/size still match.
-        let mut current_meta = existing_meta;
+        let mut current_meta = if is_zstd { None } else { existing_meta };
         let mut any_changed = false;
         if need_full_history {
             if let Some(ref meta) = current_meta {
@@ -1285,11 +1312,11 @@ impl RemoteTranscriptMirror {
                     }
                 }
 
-                let (clean_slice, base_offset) = if hdr.offset > 0 {
+                let (clean_slice, base_offset) = if hdr.offset > 0 && !is_zstd {
                     // Cold-start tail window: discard leading partial JSONL bytes up to first `\n`.
                     align_tail_slice(&raw_bytes, hdr.offset)
                 } else {
-                    (raw_bytes.as_slice(), 0)
+                    (raw_bytes.as_slice(), hdr.offset)
                 };
                 let synced_offset = hdr.offset.saturating_add(hdr.raw_len);
                 atomic_write_private(&paths.local_path, clean_slice).map_err(|e| {
@@ -1505,6 +1532,8 @@ impl RemoteTranscriptMirror {
         latest_stat: Option<RemoteFileStat>,
         need_full_history: bool,
     ) -> Result<MirrorSyncResult, TmuxError> {
+        let is_zstd = is_zstd_remote_path(remote_path);
+        let need_full_history = need_full_history || is_zstd;
         let paths = self.cache_paths(host_id, agent, remote_path);
         let existing_meta = {
             let key_lock = self.lock_for(host_id, remote_path);
@@ -1516,6 +1545,7 @@ impl RemoteTranscriptMirror {
             if meta.remote_ino != 0
                 && stat.ino == meta.remote_ino
                 && stat.size == meta.synced_offset
+                && (!is_zstd || stat.mtime_s == meta.remote_mtime_s)
                 && (!need_full_history || meta.base_offset == 0)
             {
                 return Ok(MirrorSyncResult {
@@ -1527,7 +1557,7 @@ impl RemoteTranscriptMirror {
             }
         }
 
-        let mut current_meta = existing_meta;
+        let mut current_meta = if is_zstd { None } else { existing_meta };
         let mut any_changed = false;
         if need_full_history {
             if let Some(ref meta) = current_meta {
@@ -1619,10 +1649,10 @@ impl RemoteTranscriptMirror {
                     }
                 }
 
-                let (clean_slice, base_offset) = if hdr.offset > 0 {
+                let (clean_slice, base_offset) = if hdr.offset > 0 && !is_zstd {
                     align_tail_slice(&raw_bytes, hdr.offset)
                 } else {
-                    (raw_bytes.as_slice(), 0)
+                    (raw_bytes.as_slice(), hdr.offset)
                 };
                 let synced_offset = hdr.offset.saturating_add(hdr.raw_len);
                 atomic_write_private(&paths.local_path, clean_slice).map_err(|e| {
@@ -1897,13 +1927,22 @@ impl RemoteTranscriptMirror {
             }
         } else {
             let hash = fnv128_hex(remote_path.as_bytes());
+            let ext = if is_zstd_remote_path(remote_path) {
+                "jsonl.zstd"
+            } else {
+                "jsonl"
+            };
             CachePaths {
-                local_path: host_dir.join(format!("{hash}.jsonl")),
+                local_path: host_dir.join(format!("{hash}.{ext}")),
                 meta_path: host_dir.join(format!("{hash}.meta.json")),
                 dir: host_dir,
             }
         }
     }
+}
+
+fn is_zstd_remote_path(remote_path: &str) -> bool {
+    remote_path.ends_with(".zstd") || remote_path.ends_with(".zst")
 }
 
 struct CachePaths {
@@ -2961,6 +3000,23 @@ exit $RC
             "/home/ubuntu/.gemini/antigravity-cli/brain/conv-abc/transcript.jsonl"
         )
         .is_ok());
+
+        // Valid DSH (`session.v4.jsonl.zstd` under workspace slug)
+        assert!(RemoteTranscriptMirror::validate_remote_transcript_path(
+            home,
+            "/home/ubuntu/.dsh/sessions/--home-ubuntu-repo--/dd133784-5d76-4625-941c-246210102f46/session.v4.jsonl.zstd"
+        )
+        .is_ok());
+        assert!(RemoteTranscriptMirror::validate_remote_transcript_path(
+            home,
+            "/home/ubuntu/.dsh/sessions/dd133784/session.v4.jsonl.zstd"
+        )
+        .is_err());
+        assert!(RemoteTranscriptMirror::validate_remote_transcript_path(
+            home,
+            "/home/ubuntu/.dsh/sessions/--home-ubuntu-repo--/dd133784/other.jsonl"
+        )
+        .is_err());
 
         // Rejected: traversal, control chars, outside home, wrong dirs/files
         for bad in [

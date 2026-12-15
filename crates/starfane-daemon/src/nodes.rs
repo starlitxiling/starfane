@@ -897,6 +897,25 @@ pub trait NodeProvider: Send + Sync {
         })
     }
 
+    fn probe_agy_disk_health<'a>(
+        &'a self,
+        _conv_ids: &'a [String],
+    ) -> BoxFuture<'a, Result<crate::core::disk_guard::RemoteAgyDiskProbe, ApiError>> {
+        Box::pin(async { Ok(crate::core::disk_guard::RemoteAgyDiskProbe::default()) })
+    }
+
+    fn compact_agy_conversation<'a>(
+        &'a self,
+        _conv_id: &'a str,
+    ) -> BoxFuture<'a, Result<(u64, u64, String), ApiError>> {
+        Box::pin(async {
+            Err(ApiError::new(
+                ErrorCode::Unavailable,
+                "remote agy conversation compact unsupported on this node kind",
+            ))
+        })
+    }
+
     fn session_metrics<'a>(
         &'a self,
         _remote_session: &'a SessionId,
@@ -1572,7 +1591,7 @@ impl SshDiscoveryState {
             let Some(&agent) = self.pane_agent.get(pane) else {
                 continue;
             };
-            if agent.is_shell() {
+            if agent.is_shell() || res.path.ends_with(".zstd") || res.path.ends_with(".zst") {
                 continue;
             }
             let Some((ino, synced_off)) =
@@ -2669,6 +2688,7 @@ pub(crate) struct SshReconcileResult {
     pub(crate) live_pane_ids: HashSet<PaneId>,
     pub(crate) events: Vec<NormalizedEvent>,
     pub(crate) need_mirror: Vec<(PaneId, AgentKind, String, Option<RemoteFileStat>)>,
+    pub(crate) unmatched_dsh: Vec<(PaneId, String)>,
 }
 
 /// Reconcile a parsed `compound_discover_script_v2` snapshot against `SshDiscoveryState`
@@ -2965,6 +2985,7 @@ pub(crate) fn reconcile_ssh_discovery_inner(
     let mut newly_claimed_ids: HashSet<String> = HashSet::new();
     let mut unmatched_codex: Vec<&DiscoveredPane> = Vec::new();
     let mut unmatched_agy: Vec<&DiscoveredPane> = Vec::new();
+    let mut unmatched_dsh: Vec<(PaneId, String)> = Vec::new();
     let agy_root_id_set: HashSet<String> = state
         .agy_roots
         .iter()
@@ -3111,17 +3132,22 @@ pub(crate) fn reconcile_ssh_discovery_inner(
                 }
             }
             AgentKind::Dsh => {
-                if let Some(rid) = dp.codex_resume_id.as_deref() {
-                    newly_claimed_ids.insert(rid.to_string());
-                    let path = format!("{remote_home}/.dsh/sessions/{rid}/session.v4.jsonl.zstd");
-                    upsert_resolved_transcript(
-                        state,
-                        &dp.pane_id,
-                        path,
-                        Some(rid.to_string()),
-                        true,
-                        None,
-                    );
+                let dsh_rid = dp.codex_resume_id.clone().or_else(|| {
+                    state
+                        .tail_cache
+                        .get(&dp.pane_id)
+                        .and_then(|e| extract_dsh_banner_session_id(&e.tail))
+                });
+                if let Some(rid) = dsh_rid {
+                    if let Some(path) = remote_dsh_transcript_path(&remote_home, &dp.cwd, &rid) {
+                        newly_claimed_ids.insert(rid.clone());
+                        upsert_resolved_transcript(state, &dp.pane_id, path, Some(rid), true, None);
+                    }
+                } else if !state.resolved_by_pane.contains_key(&dp.pane_id)
+                    && !dp.suspended_waiter
+                    && !is_zellij_pane_id(dp.pane_id.as_str())
+                {
+                    unmatched_dsh.push((dp.pane_id.clone(), dp.cwd.clone()));
                 }
             }
             AgentKind::Shell => {}
@@ -3566,7 +3592,11 @@ pub(crate) fn reconcile_ssh_discovery_inner(
             } else {
                 "tmux".to_string()
             }),
-            resume_id: dp.codex_resume_id.clone(),
+            resume_id: dp.codex_resume_id.clone().or_else(|| {
+                (dp.agent == AgentKind::Dsh)
+                    .then(|| resolved.as_ref().and_then(|r| r.external_id.clone()))
+                    .flatten()
+            }),
             suspended_at_ms: dp.suspended_waiter.then_some(now_hub_ms),
             recovery: None,
             service_tier: spawned_meta.as_ref().and_then(|m| m.service_tier.clone()),
@@ -3648,7 +3678,70 @@ pub(crate) fn reconcile_ssh_discovery_inner(
         live_pane_ids: qualified_live_panes,
         events,
         need_mirror,
+        unmatched_dsh,
     }
+}
+
+pub(crate) fn extract_dsh_banner_session_id(text: &str) -> Option<String> {
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if !trimmed.contains("[deepseek-harness]") {
+            continue;
+        }
+        let Some(after) = trimmed.split("session=").nth(1) else {
+            continue;
+        };
+        let tok = after
+            .split_whitespace()
+            .next()
+            .unwrap_or("")
+            .trim_matches(|c: char| matches!(c, ',' | ';' | ')' | ']' | '"' | '\''));
+        if is_safe_dsh_session_id(tok) {
+            return Some(tok.to_string());
+        }
+    }
+    None
+}
+
+fn is_safe_dsh_session_id(tok: &str) -> bool {
+    !tok.is_empty()
+        && tok.len() <= 128
+        && tok
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+fn extract_dsh_session_id_from_path(path: &str) -> Option<String> {
+    let p = Path::new(path.trim());
+    if p.file_name().and_then(|n| n.to_str()) != Some("session.v4.jsonl.zstd") {
+        return None;
+    }
+    let sid = p.parent()?.file_name()?.to_str()?;
+    is_safe_dsh_session_id(sid).then(|| sid.to_string())
+}
+
+pub(crate) fn remote_dsh_transcript_path(
+    remote_home: &str,
+    cwd: &str,
+    session_id: &str,
+) -> Option<String> {
+    let home = remote_home.trim().trim_end_matches('/');
+    let sid = session_id.trim();
+    if home.is_empty()
+        || sid.is_empty()
+        || sid.contains('/')
+        || sid.contains("..")
+        || cwd.trim().is_empty()
+    {
+        return None;
+    }
+    let slug = crate::core::transcript::encode_dsh_workspace_dir(cwd);
+    if slug.is_empty() || slug.contains('/') || slug.contains("..") {
+        return None;
+    }
+    Some(format!(
+        "{home}/.dsh/sessions/{slug}/{sid}/session.v4.jsonl.zstd"
+    ))
 }
 
 fn upsert_resolved_transcript(
@@ -5212,6 +5305,32 @@ fi"#
         let dsh_fallback = if agent == AgentKind::Dsh {
             r#"if [ -z "$RESOLVED_BIN" ] && [ -x "/Applications/DeepSeek Harness.app/Contents/Resources/runtime/cli/bin/dsh" ]; then
   RESOLVED_BIN="/Applications/DeepSeek Harness.app/Contents/Resources/runtime/cli/bin/dsh"
+fi
+DSH_LAUNCHER=""
+DSH_BRIDGE_READY=0
+if command -v starfane >/dev/null 2>&1; then
+  DSH_LAUNCHER="starfane"
+else
+  _NODE_BIN=$(command -v node 2>/dev/null || true)
+  if [ -z "$_NODE_BIN" ] && [ -n "$RESOLVED_BIN" ]; then
+    _DSH_DIR=$(dirname "$RESOLVED_BIN")
+    for _cand in \
+      "$_DSH_DIR/../../primary-runtime/dependencies/node/bin/node" \
+      "/Applications/DeepSeek Harness.app/Contents/Resources/runtime/primary-runtime/dependencies/node/bin/node"; do
+      if [ -x "$_cand" ]; then
+        _NODE_BIN="$_cand"
+        break
+      fi
+    done
+  fi
+  if [ -z "$_NODE_BIN" ]; then
+    printf 'ERR:MISSING_BIN:node\n'
+    exit 0
+  fi
+  DSH_LAUNCHER="node:$_NODE_BIN"
+  if [ -f "$HOME/.cache/starfane/dsh-bridge-v2.mjs" ]; then
+    DSH_BRIDGE_READY=1
+  fi
 fi"#
         } else {
             ""
@@ -5260,6 +5379,8 @@ printf 'LEX_CWD=%s\n' "$LEX_CWD"
 printf 'CANON_CWD=%s\n' "$CANON_CWD"
 printf 'GIT_ROOT=%s\n' "$GIT_ROOT"
 printf 'RESOLVED_BIN=%s\n' "$RESOLVED_BIN"
+[ -n "${{DSH_LAUNCHER:-}}" ] && printf 'DSH_LAUNCHER=%s\n' "$DSH_LAUNCHER"
+[ "${{DSH_BRIDGE_READY:-0}}" = "1" ] && printf 'DSH_BRIDGE_READY=1\n'
 printf '\n{pf_win}\n'
 {tmux} list-windows -t "="{sess_q} -F '#{{window_name}}' 2>/dev/null || true
 printf '\n{pf_team}\n'
@@ -5281,6 +5402,109 @@ printf '\n{pf_cfg}\n'
             sess_q = sess_q,
             agent_cfg_cmd = agent_cfg_cmd,
         )
+    }
+
+    async fn stage_remote_dsh_bridge(&self, bridge_abs: &str) -> Result<(), ApiError> {
+        let dst_q = shell_single_quote(bridge_abs);
+        let script = format!(
+            "DST={dst_q}\nmkdir -p \"$(dirname \"$DST\")\" && TMP=\"${{DST}}.tmp.$$\" && cat > \"$TMP\" && chmod 755 \"$TMP\" && mv -f \"$TMP\" \"$DST\"\n",
+        );
+        let out = self
+            .conduit_pool
+            .exec_bytes(
+                ConduitLane::Interactive,
+                &script,
+                Some(DSH_BRIDGE_SCRIPT.as_bytes()),
+                self.transport.timeout(),
+            )
+            .await
+            .map_err(|e| {
+                ApiError::new(
+                    ErrorCode::Unavailable,
+                    format!("ssh stage dsh-bridge failed on {}: {e}", self.host_id),
+                )
+            })?
+            .into_utf8_lossy();
+        if !out.success {
+            return Err(ApiError::new(
+                ErrorCode::Unavailable,
+                format!(
+                    "ssh stage dsh-bridge failed on {}: {}",
+                    self.host_id,
+                    out.stderr.trim()
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    async fn maybe_rewrite_remote_dsh_waiter(
+        &self,
+        waiter_script: &str,
+    ) -> Result<String, ApiError> {
+        let probe = format!(
+            r#"{bootstrap}if command -v starfane >/dev/null 2>&1; then
+  printf 'LAUNCHER=starfane\n'
+else
+  _NODE_BIN=$(command -v node 2>/dev/null || true)
+  if [ -z "$_NODE_BIN" ] && [ -x "/Applications/DeepSeek Harness.app/Contents/Resources/runtime/primary-runtime/dependencies/node/bin/node" ]; then
+    _NODE_BIN="/Applications/DeepSeek Harness.app/Contents/Resources/runtime/primary-runtime/dependencies/node/bin/node"
+  fi
+  printf 'LAUNCHER=node:%s\nHOME=%s\nREADY=%s\n' "$_NODE_BIN" "$HOME" "$([ -f "$HOME/{rel}" ] && echo 1 || echo 0)"
+fi
+"#,
+            bootstrap = REMOTE_PATH_BOOTSTRAP,
+            rel = DSH_BRIDGE_REL_PATH,
+        );
+        let out = self
+            .conduit_pool
+            .exec_bytes(
+                ConduitLane::ControlFast,
+                &probe,
+                None,
+                self.transport.timeout(),
+            )
+            .await
+            .map_err(|e| {
+                ApiError::new(
+                    ErrorCode::Unavailable,
+                    format!("ssh dsh launcher probe failed on {}: {e}", self.host_id),
+                )
+            })?
+            .into_utf8_lossy();
+        if !out.success {
+            return Ok(waiter_script.to_string());
+        }
+        let mut launcher = String::new();
+        let mut rhome = String::new();
+        let mut ready = false;
+        for line in out.stdout.lines() {
+            if let Some(v) = line.strip_prefix("LAUNCHER=") {
+                launcher = v.trim().to_string();
+            } else if let Some(v) = line.strip_prefix("HOME=") {
+                rhome = v.trim().to_string();
+            } else if line.trim() == "READY=1" {
+                ready = true;
+            }
+        }
+        if let Some(node_bin) = launcher
+            .strip_prefix("node:")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if !rhome.is_empty() {
+                let bridge_abs = format!("{}/{}", rhome.trim_end_matches('/'), DSH_BRIDGE_REL_PATH);
+                if !ready {
+                    self.stage_remote_dsh_bridge(&bridge_abs).await?;
+                }
+                return Ok(rewrite_dsh_waiter_for_node_bridge(
+                    waiter_script,
+                    node_bin,
+                    &bridge_abs,
+                ));
+            }
+        }
+        Ok(waiter_script.to_string())
     }
 
     fn build_atomic_spawn_script(
@@ -5545,7 +5769,8 @@ if [ "$P_INMODE" = "1" ]; then
       ;;
   esac
 fi
-PRE=$({tmux} capture-pane -p -t "$PANE" </dev/null 2>/dev/null || true)
+PRE=$({tmux} capture-pane -p -t "$PANE" </dev/null 2>/dev/null; printf x)
+PRE=${{PRE%x}}
 {modal_block}
 BUF="sf_$$_$(date +%s)"
 if ! {tmux} load-buffer -b "$BUF" - ; then
@@ -5564,7 +5789,8 @@ if ! {tmux} send-keys -t "$PANE" C-m </dev/null ; then
 fi
 {post_sleep_cmd}
 POST_META=$({tmux} display-message -p -t "$PANE" "#{{pane_dead}}${{SF_TAB}}#{{pane_in_mode}}${{SF_TAB}}#{{cursor_y}}" </dev/null 2>/dev/null || printf 'MISSING')
-POST=$({tmux} capture-pane -p -t "$PANE" </dev/null 2>/dev/null || true)
+POST=$({tmux} capture-pane -p -t "$PANE" </dev/null 2>/dev/null; printf x)
+POST=${{POST%x}}
 printf 'STATUS:OK:%s:%s\nPOST_META:%s\n__SF_PRE__\n%s\n__SF_PRE_END__\n__SF_POST__\n%s\n__SF_POST_END__\n' "$EXITED_COPY" "$P_CMD" "$POST_META" "$PRE" "$POST"
 "##,
             bootstrap = REMOTE_PATH_BOOTSTRAP,
@@ -5592,7 +5818,8 @@ sleep {settle_sec} 2>/dev/null || true
 {tmux} send-keys -t "$PANE" C-m || {{ printf 'POST_META:MISSING\n'; exit 0; }}
 sleep {observe_sec} 2>/dev/null || true
 POST_META=$({tmux} display-message -p -t "$PANE" "#{{pane_dead}}${{SF_TAB}}#{{pane_in_mode}}${{SF_TAB}}#{{cursor_y}}" 2>/dev/null || printf 'MISSING')
-POST=$({tmux} capture-pane -p -t "$PANE" 2>/dev/null || true)
+POST=$({tmux} capture-pane -p -t "$PANE" 2>/dev/null; printf x)
+POST=${{POST%x}}
 printf 'POST_META:%s\n__SF_POST__\n%s\n__SF_POST_END__\n' "$POST_META" "$POST"
 "##,
             bootstrap = REMOTE_PATH_BOOTSTRAP,
@@ -5768,7 +5995,15 @@ printf 'POST_META:%s\n__SF_POST__\n%s\n__SF_POST_END__\n' "$POST_META" "$POST"
             Vec::new()
         };
 
-        let (mut sessions, live_pane_ids, events, need_mirror, remote_home, tail_map) = {
+        let (
+            mut sessions,
+            live_pane_ids,
+            events,
+            mut need_mirror,
+            unmatched_dsh,
+            remote_home,
+            tail_map,
+        ) = {
             let mut ds = self.discovery.lock().unwrap_or_else(|p| p.into_inner());
             let rec = reconcile_ssh_discovery_inner(
                 &mut ds,
@@ -5791,10 +6026,218 @@ printf 'POST_META:%s\n__SF_POST__\n%s\n__SF_POST_END__\n' "$POST_META" "$POST"
                 rec.live_pane_ids,
                 rec.events,
                 rec.need_mirror,
+                rec.unmatched_dsh,
                 rh,
                 tails,
             )
         };
+
+        // 1-shot lookup for unmatched remote DSH panes:
+        // 1. `@starfane_dsh_session` tmux pane option (survives >2000-line scrollback & restarts),
+        // 2. full tmux scrollback grep for `[deepseek-harness] session=<uuid>`,
+        // 3. unique-in-cwd newest `$HOME/.dsh/sessions/<slug>/*/session.v4.jsonl.zstd` fallback.
+        // Whenever (2) or (3) resolves an ID, we stamp `@starfane_dsh_session` onto the pane so
+        // future daemon restarts recover instantaneously via (1).
+        if !unmatched_dsh.is_empty() && !remote_home.is_empty() {
+            let valid_panes: Vec<(PaneId, String)> = unmatched_dsh
+                .into_iter()
+                .filter(|(p, _)| validate_tmux_pane_id(p).is_ok())
+                .collect();
+            if !valid_panes.is_empty() {
+                let mut dsh_cwd_counts: HashMap<String, usize> = HashMap::new();
+                for s in &sessions {
+                    if s.agent == AgentKind::Dsh
+                        && !matches!(s.state, SessionState::Ended | SessionState::Suspended)
+                    {
+                        if let Some(c) = s.cwd.as_deref() {
+                            *dsh_cwd_counts
+                                .entry(c.trim_end_matches('/').to_string())
+                                .or_insert(0) += 1;
+                        }
+                    }
+                }
+                let tmux_q = shell_single_quote(&self.tmux_bin);
+                let mut probe_script = String::from(REMOTE_PATH_BOOTSTRAP);
+                for (pane, cwd) in &valid_panes {
+                    let pq = shell_single_quote(pane.as_str());
+                    let unique = dsh_cwd_counts
+                        .get(cwd.trim_end_matches('/'))
+                        .copied()
+                        .unwrap_or(0)
+                        == 1;
+                    let slug = crate::core::transcript::encode_dsh_workspace_dir(cwd);
+                    let slug_q = shell_single_quote(&slug);
+                    let unique_flag = if unique
+                        && !slug.is_empty()
+                        && !slug.contains('/')
+                        && !slug.contains("..")
+                    {
+                        "1"
+                    } else {
+                        "0"
+                    };
+                    probe_script.push_str(&format!(
+                        "_opt=$({tmux_q} display-message -p -t {pq} '#{{@starfane_dsh_session}}' 2>/dev/null || true)\n\
+                         if [ -n \"$_opt\" ]; then\n\
+                           printf 'OPT\\t%s\\t%s\\n' {pq} \"$_opt\"\n\
+                         else\n\
+                           _ln=$({tmux_q} capture-pane -p -t {pq} -S - 2>/dev/null | grep -m1 '\\[deepseek-harness\\] session=' || true)\n\
+                           if [ -n \"$_ln\" ]; then\n\
+                             printf 'BANNER\\t%s\\t%s\\n' {pq} \"$_ln\"\n\
+                           elif [ {unique_flag} = 1 ] && [ -d \"$HOME/.dsh/sessions/\"{slug_q} ]; then\n\
+                             ls -1t \"$HOME/.dsh/sessions/\"{slug_q}/*/session.v4.jsonl.zstd 2>/dev/null | head -n 5 | while IFS= read -r _f; do\n\
+                               [ -f \"$_f\" ] && printf 'CAND\\t%s\\t%s\\n' {pq} \"$_f\"\n\
+                             done\n\
+                           fi\n\
+                         fi\n"
+                    ));
+                }
+                if let Ok(probe_out) = self
+                    .exec_conduit_idempotent(lane, &probe_script, None, Duration::from_secs(5))
+                    .await
+                {
+                    if probe_out.success() {
+                        let cwd_by_pane: HashMap<PaneId, String> =
+                            valid_panes.into_iter().collect();
+                        let existing_owners: HashSet<String> = {
+                            let ds = self.discovery.lock().unwrap_or_else(|p| p.into_inner());
+                            ds.resolved_by_pane
+                                .values()
+                                .filter_map(|r| r.external_id.clone())
+                                .collect()
+                        };
+                        let stdout = String::from_utf8_lossy(&probe_out.stdout);
+                        let mut resolved_map: HashMap<PaneId, (String, String, bool)> =
+                            HashMap::new();
+                        let mut cand_by_pane: HashMap<PaneId, Vec<String>> = HashMap::new();
+                        for line in stdout.lines() {
+                            let mut parts = line.splitn(3, '\t');
+                            let Some(kind) = parts.next() else {
+                                continue;
+                            };
+                            let Some(pane_raw) = parts.next() else {
+                                continue;
+                            };
+                            let Some(val) = parts.next() else {
+                                continue;
+                            };
+                            let pane = PaneId::new(pane_raw.trim());
+                            let Some(cwd) = cwd_by_pane.get(&pane) else {
+                                continue;
+                            };
+                            match kind {
+                                "OPT" => {
+                                    let rid = val.trim();
+                                    if is_safe_dsh_session_id(rid) {
+                                        if let Some(path) =
+                                            remote_dsh_transcript_path(&remote_home, cwd, rid)
+                                        {
+                                            resolved_map
+                                                .insert(pane, (rid.to_string(), path, false));
+                                        }
+                                    }
+                                }
+                                "BANNER" => {
+                                    if let Some(rid) = extract_dsh_banner_session_id(val) {
+                                        if let Some(path) =
+                                            remote_dsh_transcript_path(&remote_home, cwd, &rid)
+                                        {
+                                            resolved_map.insert(pane, (rid, path, true));
+                                        }
+                                    }
+                                }
+                                "CAND" => {
+                                    if let Some(rid) = extract_dsh_session_id_from_path(val) {
+                                        cand_by_pane.entry(pane).or_default().push(rid);
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                        let mut used_ids: HashSet<String> = existing_owners;
+                        for (rid, _, _) in resolved_map.values() {
+                            used_ids.insert(rid.clone());
+                        }
+                        for (pane, cands) in cand_by_pane {
+                            if resolved_map.contains_key(&pane) {
+                                continue;
+                            }
+                            let Some(cwd) = cwd_by_pane.get(&pane) else {
+                                continue;
+                            };
+                            if let Some(rid) = cands.into_iter().find(|id| !used_ids.contains(id)) {
+                                if let Some(path) =
+                                    remote_dsh_transcript_path(&remote_home, cwd, &rid)
+                                {
+                                    used_ids.insert(rid.clone());
+                                    resolved_map.insert(pane, (rid, path, true));
+                                }
+                            }
+                        }
+                        if !resolved_map.is_empty() {
+                            let mut to_stamp: Vec<(PaneId, String)> = Vec::new();
+                            {
+                                let mut ds =
+                                    self.discovery.lock().unwrap_or_else(|p| p.into_inner());
+                                for (pane, (rid, path, should_stamp)) in resolved_map {
+                                    if should_stamp {
+                                        to_stamp.push((pane.clone(), rid.clone()));
+                                    }
+                                    upsert_resolved_transcript(
+                                        &mut ds,
+                                        &pane,
+                                        path.clone(),
+                                        Some(rid.clone()),
+                                        true,
+                                        None,
+                                    );
+                                    let local_sid = legacy_session_id(&pane);
+                                    let qualified_sid =
+                                        qualify_host_session(&self.host_id, &local_sid);
+                                    let stat_opt = ds.latest_tr_stats.get(&path).copied();
+                                    ds.session_lookup.insert(
+                                        local_sid,
+                                        RemoteSessionLookup {
+                                            agent: AgentKind::Dsh,
+                                            remote_path: path.clone(),
+                                            latest_stat: stat_opt,
+                                            metrics: None,
+                                        },
+                                    );
+                                    if let Some(rec) =
+                                        sessions.iter_mut().find(|s| s.session_id == qualified_sid)
+                                    {
+                                        rec.transcript_path = Some(path.clone());
+                                        if rec.resume_id.is_none() {
+                                            rec.resume_id = Some(rid);
+                                        }
+                                    }
+                                    need_mirror.push((pane, AgentKind::Dsh, path, stat_opt));
+                                }
+                            }
+                            if !to_stamp.is_empty() {
+                                let mut stamp_script = String::from(REMOTE_PATH_BOOTSTRAP);
+                                for (pane, rid) in to_stamp {
+                                    stamp_script.push_str(&format!(
+                                        "{tmux_q} set-option -p -t {} @starfane_dsh_session {} 2>/dev/null || true\n",
+                                        shell_single_quote(pane.as_str()),
+                                        shell_single_quote(&rid),
+                                    ));
+                                }
+                                let _ = self
+                                    .exec_conduit_idempotent(
+                                        lane,
+                                        &stamp_script,
+                                        None,
+                                        Duration::from_secs(3),
+                                    )
+                                    .await;
+                            }
+                        }
+                    }
+                }
+            }
+        }
 
         let mut output_deltas: Vec<DaemonEvent> = Vec::new();
         let mut emitted_sids: HashSet<SessionId> = HashSet::new();
@@ -6385,10 +6828,14 @@ fi
                     continue;
                 }
                 let hot = ds.resolved_by_pane.get(p).map(|res| {
-                    let (ino, offset) = self
-                        .mirror
-                        .cached_sync_cursor(self.host_id.as_str(), agent, &res.path)
-                        .unwrap_or((0, 0));
+                    let (ino, offset) = if res.path.ends_with(".zstd") || res.path.ends_with(".zst")
+                    {
+                        (0, 0)
+                    } else {
+                        self.mirror
+                            .cached_sync_cursor(self.host_id.as_str(), agent, &res.path)
+                            .unwrap_or((0, 0))
+                    };
                     HotCursorSpec {
                         path: res.path.clone(),
                         ino,
@@ -6521,7 +6968,15 @@ fi
                 new_title != prev_title
                     || (new_title.is_some() && !ds.resolved_by_pane.contains_key(&t.pane))
             });
-            meta_changed || codex_title_changed
+            let dsh_newly_resolved = targets.iter().any(|t| {
+                t.agent == AgentKind::Dsh
+                    && !ds.resolved_by_pane.contains_key(&t.pane)
+                    && parsed
+                        .captured_tails
+                        .get(&t.pane)
+                        .is_some_and(|tail| extract_dsh_banner_session_id(tail).is_some())
+            });
+            meta_changed || codex_title_changed || dsh_newly_resolved
         };
         if need_full_fallback {
             return self
@@ -7719,9 +8174,58 @@ pub(crate) struct ParsedPreflight {
     pub(crate) canon_cwd: String,
     pub(crate) git_root: Option<String>,
     pub(crate) resolved_bin: String,
+    pub(crate) dsh_launcher: Option<String>,
+    pub(crate) dsh_bridge_ready: bool,
     pub(crate) existing_windows: Vec<String>,
     pub(crate) team_toml: Option<String>,
     pub(crate) agent_cfg: Option<String>,
+}
+
+const DSH_BRIDGE_SCRIPT: &str = include_str!("dsh_bridge.mjs");
+const DSH_BRIDGE_REL_PATH: &str = ".cache/starfane/dsh-bridge-v2.mjs";
+
+pub(crate) fn rewrite_dsh_argv_for_node_bridge(
+    argv: Vec<String>,
+    node_bin: &str,
+    bridge_abs_path: &str,
+) -> Vec<String> {
+    if argv.len() >= 2 && argv[1] == "dsh-session" {
+        let base = Path::new(&argv[0])
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or(&argv[0]);
+        if base.eq_ignore_ascii_case("starfane") {
+            let mut out = Vec::with_capacity(argv.len());
+            out.push(node_bin.to_string());
+            out.push(bridge_abs_path.to_string());
+            out.extend(argv.into_iter().skip(2));
+            return out;
+        }
+    }
+    argv
+}
+
+pub(crate) fn rewrite_dsh_waiter_for_node_bridge(
+    waiter_script: &str,
+    node_bin: &str,
+    bridge_abs_path: &str,
+) -> String {
+    let needle = " 'dsh-session'";
+    let Some(pos) = waiter_script.find(needle) else {
+        return waiter_script.to_string();
+    };
+    let prefix = &waiter_script[..pos];
+    let Some(exec_idx) = prefix.rfind("exec ") else {
+        return waiter_script.to_string();
+    };
+    let rest = &waiter_script[pos + needle.len()..];
+    format!(
+        "{}exec {} {}{}",
+        &waiter_script[..exec_idx],
+        shell_single_quote(node_bin),
+        shell_single_quote(bridge_abs_path),
+        rest
+    )
 }
 
 pub(crate) fn parse_spawn_preflight_output(
@@ -7770,6 +8274,8 @@ pub(crate) fn parse_spawn_preflight_output(
     let mut canon_cwd = String::new();
     let mut git_root = None;
     let mut resolved_bin = String::new();
+    let mut dsh_launcher: Option<String> = None;
+    let mut dsh_bridge_ready = false;
     for line in meta_sec.lines() {
         if let Some(v) = line.strip_prefix("REMOTE_HOME=") {
             remote_home = v.trim().to_string();
@@ -7784,6 +8290,13 @@ pub(crate) fn parse_spawn_preflight_output(
             }
         } else if let Some(v) = line.strip_prefix("RESOLVED_BIN=") {
             resolved_bin = v.trim().to_string();
+        } else if let Some(v) = line.strip_prefix("DSH_LAUNCHER=") {
+            let t = v.trim();
+            if !t.is_empty() {
+                dsh_launcher = Some(t.to_string());
+            }
+        } else if line.trim() == "DSH_BRIDGE_READY=1" {
+            dsh_bridge_ready = true;
         }
     }
     if lex_cwd.is_empty() || canon_cwd.is_empty() || resolved_bin.is_empty() {
@@ -7806,6 +8319,8 @@ pub(crate) fn parse_spawn_preflight_output(
         canon_cwd,
         git_root,
         resolved_bin,
+        dsh_launcher,
+        dsh_bridge_ready,
         existing_windows,
         team_toml,
         agent_cfg,
@@ -8639,7 +9154,7 @@ impl NodeProvider for SshMuxNodeProvider {
                 .filter(|s| !s.is_empty())
                 .map(|s| sanitize_line(s, 1000));
 
-            let argv = if let Some(p) = prompt_clean {
+            let mut argv = if let Some(p) = prompt_clean {
                 starfane_adapters::build_l4_spawn_cmd(&starfane_adapters::SpawnRequest {
                     agent: req.agent,
                     bin: PathBuf::from(&pf.resolved_bin),
@@ -8662,6 +9177,24 @@ impl NodeProvider for SshMuxNodeProvider {
                     &extra,
                 )
             };
+
+            if req.agent == AgentKind::Dsh {
+                if let Some(node_bin) = pf
+                    .dsh_launcher
+                    .as_deref()
+                    .and_then(|s| s.strip_prefix("node:"))
+                {
+                    let bridge_abs = format!(
+                        "{}/{}",
+                        pf.remote_home.trim_end_matches('/'),
+                        DSH_BRIDGE_REL_PATH
+                    );
+                    if !pf.dsh_bridge_ready {
+                        self.stage_remote_dsh_bridge(&bridge_abs).await?;
+                    }
+                    argv = rewrite_dsh_argv_for_node_bridge(argv, node_bin, &bridge_abs);
+                }
+            }
 
             let initial_effort = if req.agent == AgentKind::Agy
                 && effective_model
@@ -10132,6 +10665,15 @@ printf '%s\n' "$META"
                    elif command -v python3 >/dev/null 2>&1; then python3 -c 'import subprocess,sys; p=subprocess.run([sys.argv[1],\"models\"],stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,timeout=3); sys.stdout.buffer.write(p.stdout[:65536])' {agy_q} 2>/dev/null || true; \
                    fi; \
                  fi; \
+                 printf '\\n===SF_DSH_PROFILE===\\n'; \
+                 if [ -f \"$HOME/.dsh/profiles/desktop/cordis.patch.yml\" ]; then head -c 16384 \"$HOME/.dsh/profiles/desktop/cordis.patch.yml\"; \
+                 elif [ -f \"$HOME/.dsh/profiles/acp/cordis.patch.yml\" ]; then head -c 16384 \"$HOME/.dsh/profiles/acp/cordis.patch.yml\"; fi; \
+                 printf '\\n===SF_DSH_CRED===\\n'; \
+                 if [ -f \"$HOME/.dsh/.credentials.yaml\" ]; then head -c 16384 \"$HOME/.dsh/.credentials.yaml\"; fi; \
+                 printf '\\n===SF_DSH_MODELS===\\n'; \
+                 if [ ! -f \"$HOME/.dsh/.credentials.yaml\" ] && [ -n \"${{DEEPSEEK_API_KEY:-}}\" ] && command -v curl >/dev/null 2>&1; then \
+                   printf 'header = \"Authorization: Bearer %s\"\\nheader = \"Accept: application/json\"\\n' \"$DEEPSEEK_API_KEY\" | curl -sS -f --max-time 3 -K - 'https://api.deepseek.com/models' 2>/dev/null | head -c 65536 || true; \
+                 fi; \
                  printf '\\n===SF_CX_END===\\n'\n",
                 bootstrap = REMOTE_PATH_BOOTSTRAP,
             );
@@ -10154,20 +10696,37 @@ printf '%s\n' "$META"
                     format!("ssh model catalog failed (exit {:?})", out.code),
                 ));
             }
-            let (cfg_text, cache_text, agy_cfg, agy_models) =
-                parse_ssh_model_catalog_output(&out.stdout);
+            let parts = parse_ssh_model_catalog_output(&out.stdout);
             let mut cat = crate::core::models::builtin_model_catalog();
-            if cfg_text.is_some() || cache_text.is_some() {
+            if parts.cx_cfg.is_some() || parts.cx_cache.is_some() {
                 cat.codex = crate::core::models::build_codex_catalog_from_texts(
-                    cfg_text.as_deref(),
-                    cache_text.as_deref(),
+                    parts.cx_cfg.as_deref(),
+                    parts.cx_cache.as_deref(),
                     &[],
                 );
             }
-            if agy_cfg.is_some() || agy_models.is_some() {
+            if parts.agy_cfg.is_some() || parts.agy_models.is_some() {
                 cat.agy = crate::core::models::build_agy_catalog_from_texts(
-                    agy_models.as_deref(),
-                    agy_cfg.as_deref(),
+                    parts.agy_models.as_deref(),
+                    parts.agy_cfg.as_deref(),
+                    &[],
+                );
+            }
+            let dsh_models_json = if let Some(cred) = parts.dsh_cred {
+                tokio::task::spawn_blocking(move || {
+                    crate::core::models::fetch_dsh_models_listing_sync(Some(&cred), None)
+                })
+                .await
+                .ok()
+                .flatten()
+                .or(parts.dsh_models)
+            } else {
+                parts.dsh_models
+            };
+            if dsh_models_json.is_some() || parts.dsh_profile.is_some() {
+                cat.dsh = crate::core::models::build_dsh_catalog_from_texts(
+                    dsh_models_json.as_deref(),
+                    parts.dsh_profile.as_deref(),
                     &[],
                 );
             }
@@ -10561,6 +11120,163 @@ print(json.dumps(out))
         })
     }
 
+    fn probe_agy_disk_health<'a>(
+        &'a self,
+        conv_ids: &'a [String],
+    ) -> BoxFuture<'a, Result<crate::core::disk_guard::RemoteAgyDiskProbe, ApiError>> {
+        let valid_ids: Vec<String> = conv_ids
+            .iter()
+            .filter(|id| crate::core::disk_guard::is_valid_agy_conv_id(id))
+            .cloned()
+            .collect();
+        Box::pin(async move {
+            if valid_ids.is_empty() {
+                return Ok(crate::core::disk_guard::RemoteAgyDiskProbe::default());
+            }
+            let ids_q = valid_ids
+                .iter()
+                .map(|id| shell_single_quote(id))
+                .collect::<Vec<_>>()
+                .join(" ");
+            let min_bytes = crate::core::disk_guard::MIN_BURN_FILE_BYTES;
+            let script = format!(
+                r#"{bootstrap}CONV_ROOT="$HOME/.gemini/antigravity-cli/conversations"
+BRAIN_ROOT="$HOME/.gemini/antigravity-cli/brain"
+_stat_sz_mt() {{
+  if stat -f '%z %m' "$1" >/dev/null 2>&1; then
+    stat -f '%z %m' "$1"
+  else
+    stat -c '%s %Y' "$1" 2>/dev/null
+  fi
+}}
+for cid in {ids_q}; do
+  _db="$CONV_ROOT/${{cid}}.db"
+  if [ -f "$_db" ]; then
+    set -- $(_stat_sz_mt "$_db" 2>/dev/null || echo "0 0")
+    _tot="${{1:-0}}"
+    if [ -f "${{_db}}-wal" ]; then
+      set -- $(_stat_sz_mt "${{_db}}-wal" 2>/dev/null || echo "0 0")
+      _tot=$(( _tot + ${{1:-0}} ))
+    fi
+    printf 'DB\t%s\t%s\n' "$cid" "$_tot"
+  fi
+  _tdir="$BRAIN_ROOT/$cid/.system_generated/tasks"
+  if [ -d "$_tdir" ]; then
+    for _tf in "$_tdir"/task-*.log; do
+      [ -f "$_tf" ] || continue
+      set -- $(_stat_sz_mt "$_tf" 2>/dev/null || echo "0 0")
+      _sz="${{1:-0}}"
+      _mt="${{2:-0}}"
+      if [ "$_sz" -ge {min_bytes} ] 2>/dev/null; then
+        printf 'TASK\t%s\t%s\t%s\t%s\t%s\n' "$cid" "${{_tf##*/}}" "$_sz" "$_mt" "$_tf"
+      fi
+    done
+  fi
+done
+"#,
+                bootstrap = REMOTE_PATH_BOOTSTRAP,
+                ids_q = ids_q,
+                min_bytes = min_bytes,
+            );
+            let out = self
+                .conduit_pool
+                .exec_bytes(
+                    ConduitLane::Background,
+                    &script,
+                    None,
+                    Duration::from_secs(4),
+                )
+                .await
+                .map_err(|e| {
+                    ApiError::new(ErrorCode::Unavailable, format!("ssh agy disk probe: {e}"))
+                })?
+                .into_utf8_lossy();
+            if !out.success {
+                return Ok(crate::core::disk_guard::RemoteAgyDiskProbe::default());
+            }
+            Ok(crate::core::disk_guard::parse_remote_agy_disk_probe(
+                &out.stdout,
+            ))
+        })
+    }
+
+    fn compact_agy_conversation<'a>(
+        &'a self,
+        conv_id: &'a str,
+    ) -> BoxFuture<'a, Result<(u64, u64, String), ApiError>> {
+        let agy_bin_cfg = self.agent_bin(AgentKind::Agy).trim().to_string();
+        let cid = conv_id.trim().to_string();
+        Box::pin(async move {
+            if !crate::core::disk_guard::is_valid_agy_conv_id(&cid) {
+                return Err(ApiError::bad_request("invalid AGY conversation ID"));
+            }
+            let agy_bin = if agy_bin_cfg.is_empty() {
+                "agy".to_string()
+            } else {
+                agy_bin_cfg
+            };
+            let agy_q = shell_single_quote(&agy_bin);
+            let cid_q = shell_single_quote(&cid);
+            let script = format!(
+                r#"{bootstrap}set +e
+_db="$HOME/.gemini/antigravity-cli/conversations/{cid}.db"
+_stat_sz() {{
+  if [ ! -f "$1" ]; then echo 0; return; fi
+  stat -f '%z' "$1" 2>/dev/null || stat -c '%s' "$1" 2>/dev/null || echo 0
+}}
+_before=$(( $(_stat_sz "$_db") + $(_stat_sz "${{_db}}-wal") ))
+_out=$({agy_q} conversations compact --yes {cid_q} 2>&1)
+_rc=$?
+_after=$(( $(_stat_sz "$_db") + $(_stat_sz "${{_db}}-wal") ))
+printf 'BEFORE=%s\nAFTER=%s\nRC=%s\n===OUT===\n%s\n' "$_before" "$_after" "$_rc" "$_out"
+"#,
+                bootstrap = REMOTE_PATH_BOOTSTRAP,
+                cid = cid,
+                agy_q = agy_q,
+                cid_q = cid_q,
+            );
+            let out = self
+                .conduit_pool
+                .exec_bytes(
+                    ConduitLane::Interactive,
+                    &script,
+                    None,
+                    Duration::from_secs(30),
+                )
+                .await
+                .map_err(|e| {
+                    ApiError::new(ErrorCode::Unavailable, format!("ssh agy compact: {e}"))
+                })?
+                .into_utf8_lossy();
+            let (meta, body) = out
+                .stdout
+                .split_once("===OUT===\n")
+                .unwrap_or((&out.stdout, ""));
+            let mut before = 0u64;
+            let mut after = 0u64;
+            let mut rc = -1i32;
+            for line in meta.lines() {
+                if let Some(v) = line.strip_prefix("BEFORE=") {
+                    before = v.trim().parse().unwrap_or(0);
+                } else if let Some(v) = line.strip_prefix("AFTER=") {
+                    after = v.trim().parse().unwrap_or(0);
+                } else if let Some(v) = line.strip_prefix("RC=") {
+                    rc = v.trim().parse().unwrap_or(-1);
+                }
+            }
+            if rc != 0 {
+                return Err(ApiError::new(
+                    ErrorCode::Internal,
+                    format!(
+                        "remote agy conversations compact failed (exit {rc}): {}",
+                        body.trim()
+                    ),
+                ));
+            }
+            Ok((before, after, body.trim().to_string()))
+        })
+    }
+
     fn codex_list_turns<'a>(
         &'a self,
         thread_id: &'a str,
@@ -10667,6 +11383,11 @@ print(json.dumps(out))
                 .acquire_owned()
                 .await
                 .map_err(|_| ApiError::internal("ssh interactive semaphore closed"))?;
+            let effective_waiter = if waiter_script.contains(" 'dsh-session'") {
+                self.maybe_rewrite_remote_dsh_waiter(waiter_script).await?
+            } else {
+                waiter_script.to_string()
+            };
             let cwd_opt = cwd
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
@@ -10677,7 +11398,7 @@ print(json.dumps(out))
                 bootstrap = REMOTE_PATH_BOOTSTRAP,
                 tmux = self.tmux_cmd_prefix(),
                 pane = shell_single_quote(local_pane.as_str()),
-                waiter = shell_single_quote(waiter_script),
+                waiter = shell_single_quote(&effective_waiter),
             );
             let out = self
                 .conduit_pool
@@ -15655,12 +16376,16 @@ pub fn split_session_host(sid: &str, known_hosts: &HashSet<HostId>) -> Option<(H
     }
 }
 
-type SshModelCatalogParts = (
-    Option<String>,
-    Option<String>,
-    Option<String>,
-    Option<String>,
-);
+#[derive(Default)]
+struct SshModelCatalogParts {
+    cx_cfg: Option<String>,
+    cx_cache: Option<String>,
+    agy_cfg: Option<String>,
+    agy_models: Option<String>,
+    dsh_profile: Option<String>,
+    dsh_cred: Option<String>,
+    dsh_models: Option<String>,
+}
 
 fn parse_ssh_model_catalog_output(stdout: &str) -> SshModelCatalogParts {
     let extract = |start: &str, end: &str| -> Option<String> {
@@ -15672,11 +16397,20 @@ fn parse_ssh_model_catalog_output(stdout: &str) -> SshModelCatalogParts {
             .trim();
         (!body.is_empty()).then(|| body.to_string())
     };
-    let cx_cfg = extract("===SF_CX_CFG===\n", "===SF_CX_CACHE===");
-    let cx_cache = extract("===SF_CX_CACHE===\n", "===SF_AGY_CFG===");
-    let agy_cfg = extract("===SF_AGY_CFG===\n", "===SF_AGY_MODELS===");
-    let agy_models = extract("===SF_AGY_MODELS===\n", "===SF_CX_END===");
-    (cx_cfg, cx_cache, agy_cfg, agy_models)
+    let agy_models_end = if stdout.contains("===SF_DSH_PROFILE===") {
+        "===SF_DSH_PROFILE==="
+    } else {
+        "===SF_CX_END==="
+    };
+    SshModelCatalogParts {
+        cx_cfg: extract("===SF_CX_CFG===\n", "===SF_CX_CACHE==="),
+        cx_cache: extract("===SF_CX_CACHE===\n", "===SF_AGY_CFG==="),
+        agy_cfg: extract("===SF_AGY_CFG===\n", "===SF_AGY_MODELS==="),
+        agy_models: extract("===SF_AGY_MODELS===\n", agy_models_end),
+        dsh_profile: extract("===SF_DSH_PROFILE===\n", "===SF_DSH_CRED==="),
+        dsh_cred: extract("===SF_DSH_CRED===\n", "===SF_DSH_MODELS==="),
+        dsh_models: extract("===SF_DSH_MODELS===\n", "===SF_CX_END==="),
+    }
 }
 
 type SshCodexSlashEntries = Vec<(String, String)>;
@@ -19174,5 +19908,109 @@ exit 1
         assert_eq!(err404.code, ErrorCode::NotFound);
 
         server.await.unwrap();
+    }
+
+    #[test]
+    fn parses_ssh_model_catalog_output_including_dsh_sections() {
+        let out = "\
+===SF_CX_CFG===
+model = \"gpt-6.3-astra\"
+===SF_CX_CACHE===
+{\"models\":[]}
+===SF_AGY_CFG===
+{\"model\":\"Gemini 4 Neon (High)\"}
+===SF_AGY_MODELS===
+gemini-4-neon-high\tGemini 4 Neon (High)
+===SF_DSH_PROFILE===
+- id: agent-default-model
+  config:
+    model: deepseek-flash
+    reasoningEffort: high
+===SF_DSH_CRED===
+records:
+  deepseek-account-platform/default:
+    payload:
+      token: tok-demo
+===SF_DSH_MODELS===
+{\"data\":[{\"id\":\"deepseek-flash\",\"name\":\"DeepSeek-V4.1-Flash\"}]}
+===SF_CX_END===
+";
+        let parts = parse_ssh_model_catalog_output(out);
+        assert!(parts.cx_cfg.as_deref().unwrap().contains("gpt-6.3-astra"));
+        assert!(parts
+            .agy_models
+            .as_deref()
+            .unwrap()
+            .contains("gemini-4-neon-high"));
+        assert!(parts
+            .dsh_profile
+            .as_deref()
+            .unwrap()
+            .contains("deepseek-flash"));
+        assert!(parts.dsh_cred.as_deref().unwrap().contains("tok-demo"));
+        assert!(parts
+            .dsh_models
+            .as_deref()
+            .unwrap()
+            .contains("DeepSeek-V4.1-Flash"));
+    }
+
+    #[test]
+    fn rewrites_dsh_spawn_and_waiter_for_zero_install_node_bridge() {
+        let argv = vec![
+            "starfane".into(),
+            "dsh-session".into(),
+            "--bin".into(),
+            "/Applications/DeepSeek Harness.app/Contents/Resources/runtime/cli/bin/dsh".into(),
+            "--cwd".into(),
+            "/Users/xiling/Work/Einsia".into(),
+            "--model".into(),
+            "deepseek-flash".into(),
+        ];
+        let rewritten = rewrite_dsh_argv_for_node_bridge(
+            argv,
+            "/opt/homebrew/bin/node",
+            "/Users/xiling/.cache/starfane/dsh-bridge-v1.mjs",
+        );
+        assert_eq!(rewritten[0], "/opt/homebrew/bin/node");
+        assert_eq!(
+            rewritten[1],
+            "/Users/xiling/.cache/starfane/dsh-bridge-v1.mjs"
+        );
+        assert_eq!(rewritten[2], "--bin");
+        assert_eq!(rewritten[6], "--model");
+
+        let waiter = "printf 'hi'; while IFS= read -r k; do exec '/Users/wujie/.local/bin/starfane' 'dsh-session' '--bin' 'dsh' '--resume' 'abc'; done";
+        let rw_waiter = rewrite_dsh_waiter_for_node_bridge(
+            waiter,
+            "/opt/homebrew/bin/node",
+            "/Users/xiling/.cache/starfane/dsh-bridge-v1.mjs",
+        );
+        assert!(rw_waiter.contains("exec '/opt/homebrew/bin/node' '/Users/xiling/.cache/starfane/dsh-bridge-v1.mjs' '--bin' 'dsh' '--resume' 'abc'"));
+    }
+
+    #[test]
+    fn resolves_remote_dsh_banner_session_id_and_workspace_slug_path() {
+        let banner = "\
+[deepseek-harness] session=dd133784-5d76-4625-941c-246210102f46 model=deepseek-flash (ready)
+❯ ";
+        let sid = extract_dsh_banner_session_id(banner).expect("banner session id");
+        assert_eq!(sid, "dd133784-5d76-4625-941c-246210102f46");
+        let path = remote_dsh_transcript_path("/Users/xiling", "/Users/xiling/Work/Einsia", &sid)
+            .expect("dsh transcript path");
+        assert_eq!(
+            path,
+            "/Users/xiling/.dsh/sessions/--Users-xiling-Work-Einsia--/dd133784-5d76-4625-941c-246210102f46/session.v4.jsonl.zstd"
+        );
+        assert!(
+            RemoteTranscriptMirror::validate_remote_transcript_path("/Users/xiling", &path).is_ok()
+        );
+        assert_eq!(
+            extract_dsh_session_id_from_path(&path).as_deref(),
+            Some("dd133784-5d76-4625-941c-246210102f46")
+        );
+        assert!(
+            extract_dsh_banner_session_id("[deepseek-harness] session=../etc/passwd").is_none()
+        );
     }
 }

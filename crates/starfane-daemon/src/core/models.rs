@@ -14,7 +14,8 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-const EFFORT_ORDER: [&str; 7] = [
+const EFFORT_ORDER: [&str; 8] = [
+    "off",
     "low",
     "medium",
     "high",
@@ -76,7 +77,7 @@ pub fn builtin_model_catalog() -> ModelCatalog {
         claude: build_claude_catalog(None, &[]),
         codex: build_codex_catalog(None, &[]),
         agy: build_agy_catalog(None, "", &[]),
-        dsh: build_dsh_catalog(&[]),
+        dsh: build_dsh_catalog(None, &[]),
     }
 }
 
@@ -92,7 +93,7 @@ pub fn discover_model_catalog(agy_bin: &str) -> ModelCatalog {
     let claude = build_claude_catalog(home.as_deref(), &cc_models.claude);
     let codex = build_codex_catalog(home.as_deref(), &cc_models.codex);
     let agy = build_agy_catalog(home.as_deref(), agy_bin, &cc_models.agy);
-    let dsh = build_dsh_catalog(&cc_models.dsh);
+    let dsh = build_dsh_catalog(home.as_deref(), &cc_models.dsh);
 
     ModelCatalog {
         claude,
@@ -102,22 +103,15 @@ pub fn discover_model_catalog(agy_bin: &str) -> ModelCatalog {
     }
 }
 
-/// Fast mtime+length fingerprint of local agent model-catalog config/cache files so newly
-/// released models (e.g. updated `~/.codex/models_cache.json`) invalidate cache immediately.
-pub(crate) fn local_model_catalog_fingerprint(home: Option<&Path>) -> Vec<(u64, u64)> {
-    let Some(h) = home else {
-        return Vec::new();
-    };
-    const REL_PATHS: [&str; 5] = [
-        ".codex/models_cache.json",
-        ".codex/config.toml",
-        ".gemini/antigravity-cli/settings.json",
-        ".claude/settings.json",
-        ".dsh/config.json",
-    ];
-    REL_PATHS
-        .iter()
-        .map(|rel| match std::fs::metadata(h.join(rel)) {
+/// Fast mtime+length fingerprint of local agent model-catalog config/cache files (and the `agy`
+/// binary itself) so newly released models or CLI upgrades invalidate cache immediately while
+/// avoiding redundant `agy models` cold-start subprocess invocations.
+pub(crate) fn local_model_catalog_fingerprint(
+    home: Option<&Path>,
+    agy_bin: Option<&str>,
+) -> Vec<(u64, u64)> {
+    let meta_sig = |p: &Path| -> (u64, u64) {
+        match std::fs::metadata(p) {
             Ok(m) => {
                 let mtime_ns = m
                     .modified()
@@ -128,8 +122,27 @@ pub(crate) fn local_model_catalog_fingerprint(home: Option<&Path>) -> Vec<(u64, 
                 (mtime_ns, m.len())
             }
             Err(_) => (0, 0),
-        })
-        .collect()
+        }
+    };
+    let mut out = Vec::with_capacity(8);
+    if let Some(h) = home {
+        const REL_PATHS: [&str; 7] = [
+            ".codex/models_cache.json",
+            ".codex/config.toml",
+            ".gemini/antigravity-cli/settings.json",
+            ".claude/settings.json",
+            ".dsh/.credentials.yaml",
+            ".dsh/profiles/desktop/cordis.patch.yml",
+            ".dsh/profiles/acp/cordis.patch.yml",
+        ];
+        for rel in REL_PATHS {
+            out.push(meta_sig(&h.join(rel)));
+        }
+    }
+    if let Some(bin) = agy_bin.map(str::trim).filter(|s| !s.is_empty()) {
+        out.push(meta_sig(Path::new(bin)));
+    }
+    out
 }
 
 /// Merge model IDs observed in live/suspended Starfane sessions on the same host into `cat`
@@ -214,12 +227,11 @@ pub(crate) fn merge_observed_session_models(
                 }
             }
             starfane_proto::AgentKind::Dsh => {
-                if !cat
-                    .dsh
-                    .models
-                    .iter()
-                    .any(|m| m.id.eq_ignore_ascii_case(clean))
-                {
+                if !cat.dsh.models.iter().any(|m| {
+                    m.id.eq_ignore_ascii_case(clean)
+                        || m.label.eq_ignore_ascii_case(clean)
+                        || dsh_base_label(&m.label).eq_ignore_ascii_case(clean)
+                }) {
                     cat.dsh.models.push(ModelOption {
                         id: clean.to_string(),
                         label: clean.to_string(),
@@ -1142,27 +1154,332 @@ fn resolve_agy_default(models: &[ModelOption], settings_val: Option<&str>) -> (S
     (first, "high".to_string())
 }
 
-pub(crate) fn build_dsh_catalog(recent: &[String]) -> AgentModelCatalog {
-    let mut models = Vec::new();
+const DSH_MODELS_ENDPOINT: &str = "https://api.deepseek.com/models";
+const DSH_CLIENT_VERSION_HEADER: &str = "0.3.0-rc.2";
+
+fn dsh_base_label(label: &str) -> &str {
+    let trimmed = label.trim();
+    if let Some((head, tail)) = trimmed.rsplit_once(" (") {
+        if tail.ends_with(')') && !head.trim().is_empty() {
+            return head.trim();
+        }
+    }
+    trimmed
+}
+
+fn sanitize_dsh_curl_header_val(raw: &str) -> String {
+    raw.replace(['\r', '\n', '"', '\\'], "")
+}
+
+fn unquote_dsh_yaml_val(raw: &str) -> String {
+    let s = raw.trim();
+    if s.len() >= 2
+        && ((s.starts_with('"') && s.ends_with('"')) || (s.starts_with('\'') && s.ends_with('\'')))
+    {
+        s[1..s.len() - 1].trim().to_string()
+    } else {
+        s.to_string()
+    }
+}
+
+/// Parse default `model` and `reasoningEffort` from `~/.dsh/profiles/*/cordis.patch.yml`
+/// under the `id: agent-default-model` entry.
+pub(crate) fn parse_dsh_profile_defaults(yaml: &str) -> (Option<String>, Option<String>) {
+    let mut in_target = false;
+    let mut in_config = false;
+    let mut config_indent: Option<usize> = None;
+    let mut model: Option<String> = None;
+    let mut effort: Option<String> = None;
+
+    for raw_line in yaml.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let indent = raw_line.len() - raw_line.trim_start().len();
+
+        if trimmed.starts_with("- ") {
+            in_target = false;
+            in_config = false;
+            config_indent = None;
+            if let Some(rest) = trimmed.strip_prefix("- ") {
+                if let Some((k, v)) = rest.split_once(':') {
+                    if k.trim() == "id" && unquote_dsh_yaml_val(v) == "agent-default-model" {
+                        in_target = true;
+                    }
+                }
+            }
+            continue;
+        }
+        if !in_target {
+            continue;
+        }
+        if let Some(ci) = config_indent {
+            if indent <= ci {
+                in_config = false;
+                config_indent = None;
+            }
+        }
+        if !in_config {
+            if trimmed == "config:" {
+                in_config = true;
+                config_indent = Some(indent);
+            }
+            continue;
+        }
+        if let Some((k, v)) = trimmed.split_once(':') {
+            let val = unquote_dsh_yaml_val(v);
+            if val.is_empty() {
+                continue;
+            }
+            match k.trim() {
+                "model" => model = Some(val),
+                "reasoningEffort" | "reasoning_effort" => effort = Some(val.to_ascii_lowercase()),
+                _ => {}
+            }
+        }
+    }
+    (model, effort)
+}
+
+/// Parse DeepSeek's live `GET https://api.deepseek.com/models` JSON response into `ModelOption`s,
+/// preserving official display names, harness badges (e.g. `DeepSeek-V4.1-Flash (1214)`), and
+/// per-model reasoning effort levels (always including `off` since DSH ACP allows disabling thinking).
+pub(crate) fn parse_dsh_models_json(json_text: &str) -> Vec<ModelOption> {
+    let Ok(val) = serde_json::from_str::<Value>(json_text) else {
+        return Vec::new();
+    };
+    let Some(items) = val.get("data").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
     let mut seen = HashSet::new();
-    for (id, label) in [
-        ("deepseek-v4-pro", "DeepSeek-V4-Pro"),
-        ("deepseek-flash", "DeepSeek-V4.1-Flash"),
-        ("deepseek-v4-flash", "deepseek-v4-flash"),
-    ] {
-        push_unique_model(&mut models, &mut seen, id, label, &DSH_EFFORTS);
+    for item in items {
+        let Some(id) = item
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        if !seen.insert(id.to_ascii_lowercase()) {
+            continue;
+        }
+        let base_name = item
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(id);
+        let badge = item
+            .get("client_metadata")
+            .and_then(|v| v.get("deepseek-harness"))
+            .and_then(|v| v.get("badge"))
+            .and_then(|v| v.get("text"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let label = match badge {
+            Some(b) if !base_name.contains(b) => format!("{base_name} ({b})"),
+            _ => base_name.to_string(),
+        };
+
+        let mut efforts: Vec<String> = Vec::new();
+        let mut default_effort: Option<String> = None;
+        if let Some(eff_obj) = item.get("effort").and_then(Value::as_object) {
+            if let Some(levels) = eff_obj.get("supported_levels").and_then(Value::as_array) {
+                efforts.push("off".to_string());
+                for lv in levels {
+                    if let Some(s) = lv
+                        .as_str()
+                        .map(|x| x.trim().to_ascii_lowercase())
+                        .filter(|x| !x.is_empty())
+                    {
+                        efforts.push(s);
+                    }
+                }
+                sort_efforts_canonical(&mut efforts);
+            }
+            default_effort = eff_obj
+                .get("default_level")
+                .and_then(Value::as_str)
+                .map(|x| x.trim().to_ascii_lowercase())
+                .filter(|x| !x.is_empty());
+        }
+        if efforts.is_empty() {
+            efforts = str_vec(&DSH_EFFORTS);
+        }
+
+        out.push(ModelOption {
+            id: id.to_string(),
+            label,
+            efforts,
+            speed_tiers: Vec::new(),
+            default_effort,
+        });
     }
-    for m in recent {
-        push_unique_model(&mut models, &mut seen, m, m, &DSH_EFFORTS);
+    out
+}
+
+/// Read-only HTTP fetch of DeepSeek's live `/models` listing using `~/.dsh/.credentials.yaml`
+/// account token (`x-dsh-auth-token`) or fallback `DEEPSEEK_API_KEY` (`Authorization: Bearer`).
+/// Passes auth headers via `curl -K -` stdin so tokens never appear in argv.
+pub(crate) fn fetch_dsh_models_listing_sync(
+    credentials_yaml: Option<&str>,
+    api_key: Option<&str>,
+) -> Option<String> {
+    use std::io::Write;
+    use std::process::Stdio;
+
+    let mut cfg = String::new();
+    if let Some(grant) = credentials_yaml.and_then(crate::core::quota::parse_dsh_credentials_yaml) {
+        let tok = sanitize_dsh_curl_header_val(&grant.token);
+        if tok.is_empty() {
+            return None;
+        }
+        cfg.push_str(&format!("header = \"x-dsh-auth-token: {tok}\"\n"));
+        cfg.push_str("header = \"x-client-platform: web\"\n");
+        cfg.push_str(&format!(
+            "header = \"x-client-version: {DSH_CLIENT_VERSION_HEADER}\"\n"
+        ));
+    } else if let Some(key) = api_key.map(str::trim).filter(|s| !s.is_empty()) {
+        let clean = sanitize_dsh_curl_header_val(key);
+        if clean.is_empty() {
+            return None;
+        }
+        cfg.push_str(&format!("header = \"Authorization: Bearer {clean}\"\n"));
+    } else {
+        return None;
     }
+    cfg.push_str("header = \"Accept: application/json\"\n");
+
+    let mut child = Command::new("curl")
+        .args([
+            "-sS",
+            "-f",
+            "--max-time",
+            "3",
+            "-K",
+            "-",
+            DSH_MODELS_ENDPOINT,
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(cfg.as_bytes());
+    }
+    let out = child.wait_with_output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8(out.stdout).ok()?;
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+pub(crate) fn build_dsh_catalog_from_texts(
+    models_json: Option<&str>,
+    profile_yaml: Option<&str>,
+    recent: &[String],
+) -> AgentModelCatalog {
+    let mut models = models_json.map(parse_dsh_models_json).unwrap_or_default();
+    let has_live = !models.is_empty();
+    let mut seen: HashSet<String> = models.iter().map(|m| m.id.to_ascii_lowercase()).collect();
+
+    if !has_live {
+        for (id, label) in [
+            ("deepseek-flash", "DeepSeek-V4.1-Flash (1214)"),
+            ("deepseek-v4-pro", "DeepSeek-V4-Pro"),
+            ("deepseek-v4-flash", "deepseek-v4-flash"),
+        ] {
+            push_unique_model(&mut models, &mut seen, id, label, &DSH_EFFORTS);
+        }
+    }
+
+    for raw in recent {
+        let clean = raw.trim();
+        if clean.is_empty() {
+            continue;
+        }
+        if models.iter().any(|m| {
+            m.id.eq_ignore_ascii_case(clean)
+                || m.label.eq_ignore_ascii_case(clean)
+                || dsh_base_label(&m.label).eq_ignore_ascii_case(clean)
+        }) {
+            continue;
+        }
+        push_unique_model(&mut models, &mut seen, clean, clean, &DSH_EFFORTS);
+    }
+
+    let (prof_model, prof_effort) = profile_yaml
+        .map(parse_dsh_profile_defaults)
+        .unwrap_or((None, None));
+
+    let default = prof_model
+        .and_then(|pm| {
+            models
+                .iter()
+                .find(|m| {
+                    m.id.eq_ignore_ascii_case(&pm)
+                        || dsh_base_label(&m.label).eq_ignore_ascii_case(&pm)
+                })
+                .map(|m| m.id.clone())
+        })
+        .or_else(|| models.first().map(|m| m.id.clone()))
+        .unwrap_or_else(|| "deepseek-flash".to_string());
+
+    let mut all_efforts: Vec<String> = models
+        .iter()
+        .flat_map(|m| m.efforts.iter().cloned())
+        .collect();
+    if all_efforts.is_empty() {
+        all_efforts = str_vec(&DSH_EFFORTS);
+    } else {
+        sort_efforts_canonical(&mut all_efforts);
+    }
+
+    let default_model_effort = models
+        .iter()
+        .find(|m| m.id == default)
+        .and_then(|m| m.default_effort.as_deref());
+    let allowed_refs: Vec<&str> = all_efforts.iter().map(String::as_str).collect();
+    let default_effort = normalize_effort_choice(
+        prof_effort.as_deref().or(default_model_effort),
+        &allowed_refs,
+        "high",
+    );
+
     AgentModelCatalog {
-        default: "deepseek-v4-pro".to_string(),
-        default_effort: "high".to_string(),
+        default,
+        default_effort,
         default_speed_tier: None,
         default_orchestrator: None,
-        efforts: str_vec(&DSH_EFFORTS),
+        efforts: all_efforts,
         models,
     }
+}
+
+pub(crate) fn build_dsh_catalog(home: Option<&Path>, recent: &[String]) -> AgentModelCatalog {
+    let Some(h) = home else {
+        return build_dsh_catalog_from_texts(None, None, recent);
+    };
+    let profile_yaml = std::fs::read_to_string(h.join(".dsh/profiles/desktop/cordis.patch.yml"))
+        .ok()
+        .or_else(|| std::fs::read_to_string(h.join(".dsh/profiles/acp/cordis.patch.yml")).ok());
+    let cred_yaml = std::fs::read_to_string(h.join(".dsh/.credentials.yaml")).ok();
+    let api_key = std::env::var("DEEPSEEK_API_KEY")
+        .ok()
+        .filter(|s| !s.trim().is_empty());
+    let live_json = fetch_dsh_models_listing_sync(cred_yaml.as_deref(), api_key.as_deref());
+    build_dsh_catalog_from_texts(live_json.as_deref(), profile_yaml.as_deref(), recent)
 }
 
 #[cfg(test)]
@@ -1379,10 +1696,74 @@ gpt-oss-120b-medium\tGPT-OSS 120B (Medium)
             starfane_proto::id::new_id("T")
         ));
         std::fs::create_dir_all(home.join(".codex")).unwrap();
-        let fp1 = local_model_catalog_fingerprint(Some(&home));
+        let fp1 = local_model_catalog_fingerprint(Some(&home), None);
         std::fs::write(home.join(".codex/models_cache.json"), "{\"models\":[]}").unwrap();
-        let fp2 = local_model_catalog_fingerprint(Some(&home));
+        let fp2 = local_model_catalog_fingerprint(Some(&home), None);
         assert_ne!(fp1, fp2);
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn parses_live_dsh_models_json_and_profile_defaults_without_duplicating_labels() {
+        let sample_json = r#"{
+          "object": "list",
+          "data": [
+            {
+              "id": "deepseek-flash",
+              "name": "DeepSeek-V4.1-Flash",
+              "effort": { "supported_levels": ["low", "high", "max"], "default_level": "high" },
+              "client_metadata": { "deepseek-harness": { "badge": { "text": "1214", "tone": "info" } } }
+            },
+            {
+              "id": "deepseek-v4-pro",
+              "name": "DeepSeek-V4-Pro",
+              "effort": { "supported_levels": ["low", "high", "max"], "default_level": "high" }
+            },
+            {
+              "id": "deepseek-v4.2-ultra",
+              "name": "DeepSeek-V4.2-Ultra",
+              "effort": { "supported_levels": ["low", "medium", "high", "max"], "default_level": "max" }
+            }
+          ]
+        }"#;
+        let profile_yaml = r#"
+- id: agent-default-model
+  name: "@deepseek-ai/dsh-agent-default-model"
+  config:
+    provider: deepseek-account
+    model: deepseek-v4-pro
+    reasoningEffort: max
+- id: ui-chat
+  config:
+    model: unrelated-should-be-ignored
+"#;
+        let dsh_cat = build_dsh_catalog_from_texts(
+            Some(sample_json),
+            Some(profile_yaml),
+            &["DeepSeek-V4.1-Flash".to_string()],
+        );
+        assert_eq!(dsh_cat.default, "deepseek-v4-pro");
+        assert_eq!(dsh_cat.default_effort, "max");
+        assert_eq!(dsh_cat.models.len(), 3, "{:?}", dsh_cat.models);
+        assert_eq!(dsh_cat.models[0].id, "deepseek-flash");
+        assert_eq!(dsh_cat.models[0].label, "DeepSeek-V4.1-Flash (1214)");
+        assert_eq!(dsh_cat.models[0].efforts, vec!["off", "low", "high", "max"]);
+        assert_eq!(dsh_cat.models[2].id, "deepseek-v4.2-ultra");
+        assert_eq!(
+            dsh_cat.models[2].efforts,
+            vec!["off", "low", "medium", "high", "max"]
+        );
+
+        let mut full = builtin_model_catalog();
+        full.dsh = dsh_cat;
+        merge_observed_session_models(
+            &mut full,
+            &[
+                (starfane_proto::AgentKind::Dsh, "DeepSeek-V4.1-Flash".into()),
+                (starfane_proto::AgentKind::Dsh, "deepseek-v4.3-exp".into()),
+            ],
+        );
+        assert_eq!(full.dsh.models.len(), 4, "{:?}", full.dsh.models);
+        assert!(full.dsh.models.iter().any(|m| m.id == "deepseek-v4.3-exp"));
     }
 }

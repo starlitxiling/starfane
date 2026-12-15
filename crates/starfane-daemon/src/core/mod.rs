@@ -5,6 +5,7 @@ pub use backup::{AllHostsBackupReport, HostBackupOutcome, HostBackupStatus};
 pub mod codex_history;
 mod delivery;
 pub(crate) mod discover;
+pub mod disk_guard;
 mod engine;
 pub mod git_diff;
 pub mod hosts_admin;
@@ -248,6 +249,7 @@ pub(crate) struct Inner {
     pub(crate) pairing: pairing::PairingService,
     pub(crate) ports_cache: Mutex<ports::PortsCache>,
     pub(crate) capture_cache: Mutex<CaptureCache>,
+    pub(crate) disk_guard: Mutex<disk_guard::DiskGuardState>,
     pub(crate) event_batch_tx: OnceLock<mpsc::UnboundedSender<EventBatchMsg>>,
 }
 
@@ -307,6 +309,10 @@ struct StateApiData<'a> {
     uptime_ms: u64,
     auto_spawned_ids: Vec<String>,
     discovery_policy: DiscoveryPolicyView,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    disk_alerts: Vec<DiskBurnAlert>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    agy_db_sizes: BTreeMap<SessionId, u64>,
 }
 
 pub(crate) fn session_state_zh(state: SessionState) -> &'static str {
@@ -781,6 +787,7 @@ impl Core {
                 pairing: pairing::PairingService::new(),
                 ports_cache: Mutex::new(ports::PortsCache::default()),
                 capture_cache: Mutex::new(CaptureCache::default()),
+                disk_guard: Mutex::new(disk_guard::DiskGuardState::default()),
                 event_batch_tx: OnceLock::new(),
             }),
         })
@@ -1664,9 +1671,13 @@ impl Core {
         };
 
         if resolved_host == LOCAL_HOST_ID {
-            const LOCAL_MODEL_TTL: Duration = Duration::from_secs(300);
+            // 15-min TTL + instant mtime fingerprint invalidation (incl. agy binary mtime)
+            // reduces unnecessary `agy models` cold-start subprocess writes; `?refresh=1` still bypasses.
+            const LOCAL_MODEL_TTL: Duration = Duration::from_secs(900);
             let home_env = self.effective_home_dir();
-            let cur_fp = models::local_model_catalog_fingerprint(home_env.as_deref());
+            let agy_bin = self.inner.cfg.agent_bin(AgentKind::Agy);
+            let cur_fp =
+                models::local_model_catalog_fingerprint(home_env.as_deref(), Some(&agy_bin));
             if !force_refresh {
                 if let Some((ts, cached_fp, cached_cat)) = lock(&self.inner.model_catalog).as_ref()
                 {
@@ -1677,7 +1688,6 @@ impl Core {
                     }
                 }
             }
-            let agy_bin = self.inner.cfg.agent_bin(AgentKind::Agy);
             let cat = tokio::task::spawn_blocking(move || models::discover_model_catalog(&agy_bin))
                 .await
                 .map_err(|e| ApiError::internal(e.to_string()))?;
@@ -1687,7 +1697,7 @@ impl Core {
             return Ok(merged);
         }
 
-        const REMOTE_MODEL_TTL: Duration = Duration::from_secs(120);
+        const REMOTE_MODEL_TTL: Duration = Duration::from_secs(300);
         if !force_refresh {
             if let Some((ts, cached)) = lock(&self.inner.remote_model_catalogs).get(&resolved_host)
             {
@@ -3304,7 +3314,8 @@ impl Core {
             | DaemonEvent::Review { .. }
             | DaemonEvent::Notifiers { .. }
             | DaemonEvent::Migration { .. }
-            | DaemonEvent::Memories { .. } => {}
+            | DaemonEvent::Memories { .. }
+            | DaemonEvent::DiskAlerts { .. } => {}
         }
     }
 
@@ -3456,6 +3467,15 @@ impl Core {
                 if let Some(prev) = st.sessions.get(&s.session_id) {
                     if prev.resume_id.is_some() && s.resume_id.is_none() {
                         s.resume_id = prev.resume_id.clone();
+                    }
+                    if s.agent == AgentKind::Dsh
+                        && s.transcript_path.is_none()
+                        && prev.agent == AgentKind::Dsh
+                        && prev.transcript_path.is_some()
+                        && prev.cwd == s.cwd
+                        && prev.pane == s.pane
+                    {
+                        s.transcript_path = prev.transcript_path.clone();
                     }
                     if s.service_tier.is_none()
                         && s.agent == AgentKind::Codex
@@ -4083,6 +4103,7 @@ impl Core {
         };
 
         let term_font = self.inner.cfg.web.terminal_font.trim();
+        let (disk_alerts, agy_db_sizes) = self.disk_alerts_snapshot();
         StateApiData {
             v: PROTO_VERSION,
             version: VERSION,
@@ -4111,6 +4132,8 @@ impl Core {
             uptime_ms: now_ms.saturating_sub(self.started_ms()),
             auto_spawned_ids,
             discovery_policy,
+            disk_alerts,
+            agy_db_sizes,
         }
     }
 
@@ -4308,6 +4331,7 @@ impl Core {
 
     pub fn snapshot(&self) -> StateSnapshot {
         let st = lock(&self.inner.state);
+        let (disk_alerts, agy_db_sizes) = self.disk_alerts_snapshot();
         StateSnapshot {
             v: PROTO_VERSION,
             version: VERSION.to_string(),
@@ -4317,6 +4341,8 @@ impl Core {
             attention: compute_attention(&st),
             event_seq: self.inner.seq.load(Ordering::SeqCst),
             handoff_statuses: Self::collect_handoff_statuses_from_state(&st),
+            disk_alerts,
+            agy_db_sizes,
         }
     }
 
@@ -6560,6 +6586,7 @@ pub(crate) async fn run_with_config_path(
                 });
             }
             c.sync_discovered_panes().await;
+            c.sweep_agy_disk_guard().await;
             let mut tick = tokio::time::interval(DISCOVER_INTERVAL);
             tick.tick().await; // skip immediate tick (already scanned above)
             loop {
@@ -6570,6 +6597,7 @@ pub(crate) async fn run_with_config_path(
                         c.sweep_pending_idle_inbox().await;
                         c.sweep_idle_auto_suspend().await;
                         c.sweep_transient_error_recovery().await;
+                        c.sweep_agy_disk_guard().await;
                     }
                 }
             }
@@ -6873,6 +6901,7 @@ pub(crate) fn build_core_with_mock_provider<P: NodeProvider + 'static>(
             pairing: pairing::PairingService::new(),
             ports_cache: Mutex::new(ports::PortsCache::default()),
             capture_cache: Mutex::new(CaptureCache::default()),
+            disk_guard: Mutex::new(disk_guard::DiskGuardState::default()),
             event_batch_tx: OnceLock::new(),
         }),
     }
@@ -7311,6 +7340,7 @@ mod push_tests {
                 pairing: pairing::PairingService::new(),
                 ports_cache: Mutex::new(ports::PortsCache::default()),
                 capture_cache: Mutex::new(CaptureCache::default()),
+                disk_guard: Mutex::new(disk_guard::DiskGuardState::default()),
                 event_batch_tx: OnceLock::new(),
             }),
         };
@@ -7827,6 +7857,7 @@ mod push_tests {
                 pairing: pairing::PairingService::new(),
                 ports_cache: Mutex::new(ports::PortsCache::default()),
                 capture_cache: Mutex::new(CaptureCache::default()),
+                disk_guard: Mutex::new(disk_guard::DiskGuardState::default()),
                 event_batch_tx: OnceLock::new(),
             }),
         };
@@ -8184,6 +8215,7 @@ mod push_tests {
                 pairing: pairing::PairingService::new(),
                 ports_cache: Mutex::new(ports::PortsCache::default()),
                 capture_cache: Mutex::new(CaptureCache::default()),
+                disk_guard: Mutex::new(disk_guard::DiskGuardState::default()),
                 event_batch_tx: OnceLock::new(),
             }),
         };

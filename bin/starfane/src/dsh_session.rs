@@ -788,6 +788,29 @@ async fn run_dsh_session_async(args: DshSessionArgs) -> i32 {
     };
     emit_dsh_event(&emit_ctx, "SessionStart", None, None, None, None);
 
+    // Stamp the DSH session ID onto the enclosing tmux pane option (`@starfane_dsh_session`)
+    // so Starfane can recover `session.v4.jsonl.zstd` even after scrollback exceeds 2000 lines
+    // and across daemon restarts.
+    if let Ok(pane) = std::env::var("TMUX_PANE") {
+        let pane = pane.trim();
+        if pane.starts_with('%') && pane.len() >= 2 && pane[1..].bytes().all(|b| b.is_ascii_digit())
+        {
+            let _ = std::process::Command::new("tmux")
+                .args([
+                    "set-option",
+                    "-p",
+                    "-t",
+                    pane,
+                    "@starfane_dsh_session",
+                    &session_id,
+                ])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
+    }
+
     let effort_lbl = current_effort_name(&config_options).unwrap_or_else(|| "default".into());
     let model_lbl = emit_ctx.model.as_deref().unwrap_or("default");
     println!(

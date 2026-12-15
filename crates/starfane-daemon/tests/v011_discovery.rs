@@ -1433,10 +1433,27 @@ async fn v0111_new_tmux_window_and_rename_emit_live_sse_session_and_appear_in_st
     let pane_file = script_dir.join("panes.txt");
     let fake_tmux = script_dir.join("fake-tmux.sh");
 
+    let pane_cwd = script_dir.to_string_lossy().into_owned();
     let mk_row = |id: &str, sess: &str, win_idx: &str, win_name: &str, cmd: &str| {
         [
-            id, sess, "@1", win_idx, "0", "99999", cmd, "/tmp", "1", "1", "1", "0", "0", "0", "0",
-            "0", "0", win_name,
+            id,
+            sess,
+            "@1",
+            win_idx,
+            "0",
+            "99999",
+            cmd,
+            pane_cwd.as_str(),
+            "1",
+            "1",
+            "1",
+            "0",
+            "0",
+            "0",
+            "0",
+            "0",
+            "0",
+            win_name,
         ]
         .join("\x1f")
     };
@@ -1467,6 +1484,7 @@ exit 0
     std::fs::set_permissions(&fake_tmux, std::fs::Permissions::from_mode(0o755)).unwrap();
 
     let env = make_env(&fake_tmux.to_string_lossy(), None);
+    env.core.set_home_dir_override(Some(script_dir.clone()));
     env.core.sync_discovered_panes().await;
     assert_eq!(env.core.snapshot().sessions.len(), 1);
 
