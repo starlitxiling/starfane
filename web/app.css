@@ -2753,7 +2753,7 @@ dialog.modal.agent-upg-modal{width:min(980px,95vw);max-width:95vw;padding:0;over
 .ag-upg-table-wrap{overflow-x:auto;border:1px solid var(--border);border-radius:var(--r-md);background:var(--surface)}
 .ag-upg-table{width:100%;border-collapse:collapse;font-size:12.5px}
 .ag-upg-table th{padding:10px 12px;text-align:left;background:var(--bg-subtle);border-bottom:1px solid var(--border);font-weight:600;color:var(--ink-2);white-space:nowrap}
-.ag-upg-th-host{min-width:150px}
+.ag-upg-th-host{min-width:182px}
 .ag-upg-th-agent{display:flex;align-items:center;gap:6px}
 .ag-upg-up{font-size:11px;font-weight:500}
 .ag-upg-table td{padding:10px 12px;border-bottom:1px solid var(--border-subtle);vertical-align:top}
@@ -2762,7 +2762,8 @@ dialog.modal.agent-upg-modal{width:min(980px,95vw);max-width:95vw;padding:0;over
 .ag-upg-host-name{display:flex;align-items:flex-start;gap:6px;font-size:13px;color:var(--ink);line-height:1.35}
 .ag-upg-host-name .dot{margin-top:6px}
 .ag-upg-host-name strong{white-space:nowrap}
-.ag-upg-host-meta{font-size:11px;margin-top:3px;word-break:break-word}
+.ag-upg-host-meta{font-size:11px;margin-top:3px;white-space:nowrap}
+.ag-upg-host-err{font-size:11px;margin-top:3px;color:var(--red);max-width:220px;overflow-wrap:anywhere}
 .ag-upg-cell{min-width:170px}
 .ag-upg-cell.has-update{background:rgba(47,95,208,0.035)}
 .ag-upg-cell-top{display:flex;align-items:center;gap:5px;flex-wrap:wrap}

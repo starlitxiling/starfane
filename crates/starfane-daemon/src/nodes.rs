@@ -11265,8 +11265,7 @@ done
             }
             let script = crate::core::agent_upgrade::build_agent_probe_script(&overrides);
             let out = self
-                .conduit_pool
-                .exec_bytes(
+                .exec_conduit_idempotent(
                     ConduitLane::Background,
                     &script,
                     None,
@@ -11309,7 +11308,20 @@ done
                 let cb = self.circuit.lock().unwrap_or_else(|p| p.into_inner());
                 cb.fast_fail_if_offline(&self.host_id, id::now_ms())?;
             }
-            let mut args = self.transport.build_ssh_base_args();
+            // Isolate long-running upgrades from the shared ControlMaster mux (OpenSSH uses
+            // first-match-wins for `-o` flags) so background conduit socket recycles cannot drop
+            // an in-progress download with exit 255.
+            let mut args = vec![
+                "-o".to_string(),
+                "ControlMaster=no".to_string(),
+                "-o".to_string(),
+                "ControlPath=none".to_string(),
+                "-o".to_string(),
+                "ServerAliveInterval=15".to_string(),
+                "-o".to_string(),
+                "ServerAliveCountMax=8".to_string(),
+            ];
+            args.extend(self.transport.build_ssh_base_args());
             args.push(self.transport.target().to_string());
             args.push("--".to_string());
             args.push("/bin/sh -s".to_string());

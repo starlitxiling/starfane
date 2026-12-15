@@ -843,19 +843,27 @@ if [ -z "${{HTTPS_PROXY:-}}${{https_proxy:-}}${{ALL_PROXY:-}}${{all_proxy:-}}" ]
   for _rc in "$HOME/.zprofile" "$HOME/.profile" "$HOME/.bashrc" "$HOME/.zshrc"; do
     [ -r "$_rc" ] || continue
     while IFS= read -r _pl; do
-      _kv=$(printf '%s' "$_pl" | sed -E 's/^[[:space:]]*export[[:space:]]+//')
-      _k=$(printf '%s' "$_kv" | cut -d= -f1)
-      _v=$(printf '%s' "$_kv" | cut -d= -f2- | tr -d "'\"" )
-      case "$_k" in
-        HTTP_PROXY|HTTPS_PROXY|ALL_PROXY|NO_PROXY|http_proxy|https_proxy|all_proxy|no_proxy)
-          case "$_v" in
-            *'$'*|*'`'*|*';'*|*'&'*|*'|'*) ;;
-            *) export "$_k=$_v" ;;
-          esac
-          ;;
-      esac
+      _rest=$(printf '%s' "$_pl" | sed -E 's/^[[:space:]]*export[[:space:]]+//; s/[[:space:]]+#.*$//')
+      set -f
+      for _tok in $_rest; do
+        case "$_tok" in
+          *=*)
+            _k=${{_tok%%=*}}
+            _v=$(printf '%s' "${{_tok#*=}}" | tr -d "'\"" )
+            case "$_k" in
+              HTTP_PROXY|HTTPS_PROXY|ALL_PROXY|NO_PROXY|http_proxy|https_proxy|all_proxy|no_proxy)
+                case "$_v" in
+                  ""|*'$'*|*'`'*|*';'*|*'&'*|*'|'*|*'<'*|*'>'*) ;;
+                  *) export "$_k=$_v" ;;
+                esac
+                ;;
+            esac
+            ;;
+        esac
+      done
+      set +f
     done <<__SF_RC_EOF__
-$(grep -E '^[[:space:]]*export[[:space:]]+(HTTP_PROXY|HTTPS_PROXY|ALL_PROXY|NO_PROXY|http_proxy|https_proxy|all_proxy|no_proxy)=' "$_rc" 2>/dev/null | head -n 10 || true)
+$(grep -E '^[[:space:]]*export[[:space:]]+[^#]*(HTTP_PROXY|HTTPS_PROXY|ALL_PROXY|NO_PROXY|http_proxy|https_proxy|all_proxy|no_proxy)=' "$_rc" 2>/dev/null | head -n 10 || true)
 __SF_RC_EOF__
   done
 fi
@@ -1458,6 +1466,30 @@ foreach ($sp in $specs) {{
     Ok(parse_agent_probe_output(&String::from_utf8_lossy(
         &out_bytes,
     )))
+}
+
+fn verify_post_upgrade_version(
+    agent: AgentKind,
+    from_version: Option<&str>,
+    to_version: Option<&str>,
+    expected_target: Option<&str>,
+    shadow_paths: &[String],
+) -> Result<(), String> {
+    if let (Some(from_v), Some(to_v), Some(target_v)) = (from_version, to_version, expected_target)
+    {
+        if from_v == to_v && is_newer_version(to_v, target_v) {
+            let shadow_hint = if shadow_paths.is_empty() {
+                String::new()
+            } else {
+                format!("；检测到 PATH 多副本冲突：{}", shadow_paths.join(", "))
+            };
+            return Err(format!(
+                "升级命令退出 0，但 {} 版本仍停留在 {to_v}（预期升级至 {target_v}）{shadow_hint}",
+                agent.as_str()
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn pick_higher_version(a: Option<&str>, b: Option<&str>) -> Option<String> {
@@ -2081,6 +2113,8 @@ impl Core {
         let force_working = req.force_while_working;
         let bin_path_bg = raw_entry.binary_path.clone();
         let source_bg = install_source.clone();
+        let from_ver_bg = raw_entry.version.clone();
+        let expected_target_bg = upstream_target_ver.map(str::to_string);
 
         tokio::spawn(async move {
             // Move `key_guard` into the background task so it protects the entire execution and
@@ -2201,6 +2235,7 @@ impl Core {
                             let entry = new_probe.entries.get(&agent);
                             let bin_ok = entry.and_then(|e| e.binary_path.as_deref()).is_some();
                             let ver_opt = entry.and_then(|e| e.version.clone());
+                            let shadows = entry.map(|e| e.shadow_paths.as_slice()).unwrap_or(&[]);
                             if !bin_ok || ver_opt.is_none() {
                                 exec_res = Err(format!(
                                     "升级命令返回 0，但复查目标 {} 失败（binary_ok={bin_ok}, version={ver_opt:?}）",
@@ -2209,7 +2244,18 @@ impl Core {
                                 post_hooks_ok = Some(false);
                                 post_hooks_summary = Some("升级后 CLI 复查失败".to_string());
                             } else {
-                                to_version = ver_opt;
+                                to_version = ver_opt.clone();
+                                if let Err(msg) = verify_post_upgrade_version(
+                                    agent,
+                                    from_ver_bg.as_deref(),
+                                    ver_opt.as_deref(),
+                                    expected_target_bg.as_deref(),
+                                    shadows,
+                                ) {
+                                    exec_res = Err(msg);
+                                    post_hooks_ok = Some(false);
+                                    post_hooks_summary = Some("升级后版本未变化".to_string());
+                                }
                             }
                         }
                         Err(err) => {
@@ -2994,6 +3040,95 @@ AGENT\tdsh\t/Users/w/Applications/DeepSeek Harness.app/Contents/Resources/runtim
             SessionState::Working
         );
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn post_upgrade_version_check_rejects_unchanged_stale_version_with_shadow_hint() {
+        let err = verify_post_upgrade_version(
+            AgentKind::Codex,
+            Some("0.170.0"),
+            Some("0.170.0"),
+            Some("0.177.4"),
+            &["/opt/homebrew/bin/codex".to_string()],
+        )
+        .unwrap_err();
+        assert!(err.contains("0.170.0"));
+        assert!(err.contains("0.177.4"));
+        assert!(err.contains("/opt/homebrew/bin/codex"));
+
+        // Upgraded to target -> ok.
+        verify_post_upgrade_version(
+            AgentKind::Codex,
+            Some("0.170.0"),
+            Some("0.177.4"),
+            Some("0.177.4"),
+            &[],
+        )
+        .unwrap();
+
+        // No known upstream target (e.g. `agy update` on latest) -> unchanged version is ok.
+        verify_post_upgrade_version(AgentKind::Agy, Some("1.5.31"), Some("1.5.31"), None, &[])
+            .unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn proxy_prelude_splits_multi_assignment_export_lines_and_strips_comments() {
+        let dir = std::env::temp_dir().join(format!(
+            "starfane-proxy-prelude-{}",
+            starfane_proto::id::new_id("T")
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join(".zshrc"),
+            "export https_proxy=http://127.0.0.1:7890 http_proxy=http://127.0.0.1:7890 all_proxy=\"socks5://127.0.0.1:7890\" NO_PROXY='localhost,*.local' # clash\n",
+        )
+        .unwrap();
+        let fake_cli = dir.join("fake-claude");
+        std::fs::write(
+            &fake_cli,
+            "#!/bin/sh\nprintf 'HTTPS=%s|HTTP=%s|ALL=%s|NO=%s\\n' \"$https_proxy\" \"$http_proxy\" \"$all_proxy\" \"$NO_PROXY\"\n",
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&fake_cli).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&fake_cli, perms).unwrap();
+        }
+        let (script, _) = build_agent_upgrade_script(
+            AgentKind::Claude,
+            "native",
+            Some(fake_cli.to_str().unwrap()),
+            Some(fake_cli.to_str().unwrap()),
+            Some("darwin-arm64"),
+            None,
+        )
+        .unwrap();
+        let out = std::process::Command::new("/bin/sh")
+            .args(["-c", &script])
+            .env("HOME", &dir)
+            .env_remove("HTTP_PROXY")
+            .env_remove("HTTPS_PROXY")
+            .env_remove("ALL_PROXY")
+            .env_remove("NO_PROXY")
+            .env_remove("http_proxy")
+            .env_remove("https_proxy")
+            .env_remove("all_proxy")
+            .env_remove("no_proxy")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "script failed: {stdout}\n{stderr}");
+        assert!(
+            stdout.contains(
+                "HTTPS=http://127.0.0.1:7890|HTTP=http://127.0.0.1:7890|ALL=socks5://127.0.0.1:7890|NO=localhost,*.local"
+            ),
+            "unexpected proxy values: {stdout}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

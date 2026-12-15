@@ -272,8 +272,10 @@ async function triggerUpgrade(hostId, agent) {
     scheduleJobPoll();
   } catch (e) {
     UPG_STATE.error = errText(e);
-    toast(UPG_STATE.error, 'err');
+    if (!UPG_STATE.open) toast(UPG_STATE.error, 'err');
     renderAgentUpgradeModal();
+    const bodyEl = document.querySelector(`#${MODAL_ID} .ag-upg-body`);
+    if (bodyEl) bodyEl.scrollTop = 0;
   }
 }
 
@@ -507,8 +509,8 @@ function renderAgentUpgradeModal() {
                   h('strong', null, host.display_name || host.host_id)),
                 h('div', { class: 'ag-upg-host-meta mono muted' },
                   host.host_id,
-                  host.platform ? ` · ${host.platform}` : '',
-                  host.error ? ` · ${host.error}` : '')),
+                  host.platform ? ` · ${host.platform}` : ''),
+                host.error ? h('div', { class: 'ag-upg-host-err' }, host.error) : null),
               ...AGENTS.map((ag) => renderAgentCell(host, byAgent.get(ag))));
           }))));
 
