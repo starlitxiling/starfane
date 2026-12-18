@@ -19,7 +19,6 @@ import { L, setLang } from './i18n.js';
 import {
   APP,
   COMPACT_TRANSCRIPT_THRESHOLD,
-  OPTIMISTIC_EXPIRE_MS,
   S,
   UI,
   addOptimisticTurn,
@@ -316,11 +315,18 @@ export async function syncStateSilent({ refreshActive = false } = {}) {
     if (st.terminal_font || st.has_user_term_font) applyTerminalFontConfig(st.terminal_font || '', !!st.has_user_term_font);
     if (changed) {
       const stateChangedAt = Date.now();
+      const stateChangedIds = [];
       for (const [id, s] of nextSessions.entries()) {
         const old = S.sessions.get(id);
-        if (old && old.state !== s.state) sessionStateChangedAt.set(id, stateChangedAt);
+        if (old && old.state !== s.state) {
+          sessionStateChangedAt.set(id, stateChangedAt);
+          stateChangedIds.push(id);
+        }
       }
       S.sessions = nextSessions;
+      for (const id of stateChangedIds) {
+        if (hasOptimisticTurn(id)) reconcileOptimisticTurns(id);
+      }
       bumpSessionsRev();
       pruneStaleSessionCaches();
       S.pipelines = nextPipelines;
@@ -2859,6 +2865,10 @@ function handleEvent(type, d) {
         }
       }
       upsertSession(ns);
+      if (sid && prev && prev.state !== ns.state && hasOptimisticTurn(sid)) {
+        reconcileOptimisticTurns(sid);
+        if (sid === currentSession()?.session_id) APP.notifyOutputUpdated(sid);
+      }
       pickDefaultSession();
       const activeSid = currentSession()?.session_id;
       if (sid && sid === activeSid && ns.state !== 'ended' && !document.hidden) {
@@ -4249,25 +4259,16 @@ export async function sendInputApi(sessionId, rawText) {
   if (!sid || !text) return null;
 
   const s = S.sessions.get(sid);
-  const useOptimistic = Boolean(s && s.agent !== 'shell' && UI.outputMode === 'reading');
+  const curTr = S.transcripts.get(sid);
+  const useOptimistic = Boolean(s && s.agent !== 'shell' && !curTr?.unsupported && UI.outputMode === 'reading');
   let optNonce = null;
-  let optEntry = null;
   if (useOptimistic) {
-    const curTr = S.transcripts.get(sid);
-    const anchorTotal = (curTr?.state === 'ok' && curTr.source === 'transcript')
-      ? Math.max(curTr.totalMessages || 0, (Number.isFinite(curTr.startSeq) ? curTr.startSeq : 0) + (curTr.messages?.length || 0))
-      : 0;
-    optNonce = `opt-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
-    optEntry = addOptimisticTurn(sid, {
-      nonce: optNonce,
+    const optEntry = addOptimisticTurn(sid, {
       text,
-      created_ms: Date.now(),
-      anchor_total: anchorTotal,
-      status: 'sending',
       rawBefore: text,
       attachments: [],
-      _expireTimer: 0,
     });
+    optNonce = optEntry?.nonce || null;
     APP.notifyOutputUpdated(sid);
   }
 
@@ -4287,11 +4288,6 @@ export async function sendInputApi(sessionId, rawText) {
     }
     if (useOptimistic && optNonce) {
       updateOptimisticTurnStatus(sid, optNonce, 'sent');
-      if (optEntry && hasOptimisticTurn(sid, optNonce)) {
-        optEntry._expireTimer = setTimeout(() => {
-          if (removeOptimisticTurn(sid, optNonce)) APP.notifyOutputUpdated(sid);
-        }, OPTIMISTIC_EXPIRE_MS);
-      }
       reconcileOptimisticTurns(sid, S.transcripts.get(sid));
       APP.notifyOutputUpdated(sid);
     }

@@ -543,8 +543,17 @@ export const MAX_CACHED_TRANSCRIPTS = 12;
 export const MAX_CACHED_PREVIEWS = 12;
 export const MAX_CACHED_LIVE_TAILS = 24;
 export const COMPACT_TRANSCRIPT_THRESHOLD = 120;
-export const OPTIMISTIC_EXPIRE_MS = 45000;
+const OPTIMISTIC_EXPIRE_MS = 45000;
+const OPTIMISTIC_SLASH_IDLE_EXPIRE_MS = 6000;
+const OPTIMISTIC_RESEND_HINT_MS = 15000;
+const LONG_PASTE_CHAR_THRESHOLD = 2400;
+const LONG_PASTE_LINE_THRESHOLD = 40;
 const HEAVY_PREVIEW_CHAR_LIMIT = 512 * 1024;
+const TRUNC_MARKER_RE = /(?:\.{3}|…)?\s*(?:<\s*truncated\b[^>]*>|…\(truncated\))\s*(?:\.{3}|…)?/i;
+const TRUNC_MARKER_SPLIT_RE = /(?:\.{3}|…)?\s*(?:<\s*truncated\b[^>]*>|…\(truncated\))\s*(?:\.{3}|…)?/gi;
+const PASTE_FILE_POINTER_RE = /(?:^|[\s:：\\/])paste-[a-z0-9_-]+\.md\b/i;
+const DISALLOWED_CTRL_RE = /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/;
+const LEADING_SLASH_CMD_RE = /^\s*\/[a-z0-9_:-]+(?:\s|$)/i;
 
 export function setLiveTailEntry(sessionId, text, updatedMs = Date.now()) {
   if (!sessionId || typeof text !== 'string') return;
@@ -565,56 +574,363 @@ export function normalizeTurnText(str) {
   return String(str || '').replace(/\r\n?/g, '\n').replace(/\s+/g, ' ').trim();
 }
 
-function isSyntheticUserPrompt(norm) {
-  return (
-    norm.startsWith('[后台任务')
-    || norm.startsWith('[Swarm 通知]')
-    || /^\[来自 [^\]]+ 消息\]/.test(norm)
-    || norm.startsWith('Task id "')
+export function isSystemWakePrompt(msgOrText) {
+  let raw;
+  if (typeof msgOrText === 'string') {
+    raw = msgOrText;
+  } else {
+    if (!msgOrText || msgOrText.role !== 'user') return false;
+    raw = msgOrText.text;
+  }
+  const preview = String(raw || '').replace(/\s+/g, ' ').trim();
+  if (!preview) return false;
+  if (/^(?:\/[a-z0-9_-]+\s+)?starfane:\s*/i.test(preview)) {
+    return /\b(?:read_inbox|ack_handoff|submit_review|submit_triage|submit_falsifier_verdict|report_milestone)\b/i.test(preview)
+      || /(?:^|\s)(?:新消息（M-|来自\s+\S+\s+的交接（H-|请验收\b|待证伪\b|任务\s+\S+|Stage\s+\S+:)/.test(preview)
+      || /^starfane:\s*【[^】]+】/.test(preview);
+  }
+  return preview.startsWith('[后台任务')
+    || preview.startsWith('[Swarm 通知]')
+    || /^\[来自 [^\]]+ 消息\]/.test(preview)
+    || /^Task id "[a-z0-9_-]+(?:\/task-[0-9]+)?"/i.test(preview)
+    || preview.startsWith('Task id "');
+}
+
+function isSlashCommandText(raw) {
+  return LEADING_SLASH_CMD_RE.test(String(raw || ''));
+}
+
+function isTrailingPendingToolsMessage(msg) {
+  return Boolean(
+    msg
+    && msg.role === 'assistant'
+    && !String(msg.text || '').trim()
+    && !msg.kind
+    && Array.isArray(msg.tools)
+    && msg.tools.length > 0,
   );
 }
 
-function stripAttachTokens(norm) {
-  return norm.replace(/\[(?:图片|Image|粘贴|Paste)\s+#\d+\]/g, ' ').replace(/\s+/g, ' ').trim();
+/**
+ * Compute the committed transcript count excluding any ephemeral trailing synthetic
+ * `pending_tools` assistant card (`role === 'assistant', text === '', tools.length > 0`),
+ * which backend parsers drop and replace in-place when a queued user prompt is ingested.
+ */
+function computeTranscriptCommittedBounds(tr) {
+  if (!tr || tr.state !== 'ok' || tr.source !== 'transcript') {
+    return { committedTotal: 0, pessimisticFloor: 0, maxTsMs: 0 };
+  }
+  const msgs = Array.isArray(tr.messages) ? tr.messages : [];
+  const startSeq = Number.isFinite(tr.startSeq) ? tr.startSeq : 0;
+  const endSeq = startSeq + msgs.length;
+  const latestTotal = Number.isFinite(tr.latestTotalMessages) ? tr.latestTotalMessages : 0;
+  const reportedTotal = Math.max(Number.isFinite(tr.totalMessages) ? tr.totalMessages : 0, endSeq);
+  let maxTsMs = 0;
+  for (let i = 0; i < msgs.length; i++) {
+    const ts = msgs[i]?.ts_ms;
+    if (typeof ts === 'number' && Number.isFinite(ts) && ts > maxTsMs) maxTsMs = ts;
+  }
+  const hasLoadedTail = msgs.length > 0 && endSeq >= Math.max(reportedTotal, latestTotal);
+  if (hasLoadedTail) {
+    const trailingPending = isTrailingPendingToolsMessage(msgs[msgs.length - 1]) ? 1 : 0;
+    const committed = Math.max(0, reportedTotal - trailingPending);
+    return { committedTotal: committed, pessimisticFloor: committed, maxTsMs };
+  }
+  const ceiling = Math.max(reportedTotal, latestTotal);
+  const committedLoaded = (msgs.length > 0 && endSeq === reportedTotal && isTrailingPendingToolsMessage(msgs[msgs.length - 1]))
+    ? Math.max(0, endSeq - 1)
+    : endSeq;
+  const anchor = ceiling > committedLoaded ? Math.max(committedLoaded, ceiling - 1) : committedLoaded;
+  return { committedTotal: anchor, pessimisticFloor: ceiling, maxTsMs };
 }
 
-function optimisticMatchesMessage(item, msg, absSeq) {
-  if (!item || !msg || msg.role !== 'user') return false;
-  if (absSeq < (Number.isFinite(item.anchor_total) ? item.anchor_total : 0)) return false;
-  const mNorm = normalizeTurnText(msg.text);
-  if (isSyntheticUserPrompt(mNorm)) return false;
-  const itemNorm = normalizeTurnText(item.text);
-  if (itemNorm) {
-    if (mNorm === itemNorm) return true;
-    if (mNorm.includes(itemNorm) || itemNorm.includes(mNorm)) return true;
-    const plain = stripAttachTokens(itemNorm);
-    if (plain.length >= 4 && mNorm.includes(plain)) return true;
+function stripAttachTokens(norm) {
+  return norm.replace(/\[(?:图片|Image|粘贴|Paste)\s+#\d+\]/gi, ' ').replace(/\s+/g, ' ').trim();
+}
+
+function isImageAttachment(a) {
+  return Boolean(a && (a.kind === 'image' || (!String(a.content || '').trim() && a.path)));
+}
+
+function attachmentBasename(a) {
+  const raw = String(a?.filename || a?.path || '').trim();
+  if (!raw) return '';
+  const parts = raw.split(/[\\/]/);
+  return parts[parts.length - 1] || '';
+}
+
+function canonicalizeImageRefs(str) {
+  return String(str || '')
+    .replace(/\[(?:图片|Image):\s*[^\]]+\]/gi, ' [图片] ')
+    .replace(/\[(?:图片|Image)\s+#\d+\]/gi, ' [图片] ');
+}
+
+function expandOptimisticInlineRaw(rawText, atts) {
+  const normRaw = String(rawText || '').replace(/\r\n?/g, '\n');
+  if (!Array.isArray(atts) || !atts.length) return normRaw.trim();
+  const tokenEntries = [];
+  for (let i = 0; i < atts.length; i++) {
+    const tok = String(atts[i]?.token || '').trim();
+    if (tok && normRaw.includes(tok) && !tokenEntries.some((e) => e.tok === tok)) {
+      tokenEntries.push({ tok, idx: i });
+    }
   }
-  const atts = Array.isArray(item.attachments) ? item.attachments : [];
-  if (atts.length) {
-    for (let i = 0; i < atts.length; i++) {
-      const a = atts[i];
-      if (a.path && mNorm.includes(String(a.path).trim())) return true;
-      if (a.content) {
-        const snippet = normalizeTurnText(a.content).slice(0, 32);
-        if (snippet.length >= 8 && mNorm.includes(snippet)) return true;
+  if (!tokenEntries.length) return normRaw.trim();
+  const anchored = new Array(atts.length).fill(false);
+  let expanded = '';
+  let cursor = 0;
+  while (cursor < normRaw.length) {
+    const slice = normRaw.slice(cursor);
+    let best = null;
+    for (let k = 0; k < tokenEntries.length; k++) {
+      const { tok, idx } = tokenEntries[k];
+      const pos = slice.indexOf(tok);
+      if (pos >= 0 && (!best || pos < best.pos || (pos === best.pos && tok.length > best.len))) {
+        best = { pos, len: tok.length, idx };
       }
     }
-    const plain = stripAttachTokens(itemNorm);
-    if (!plain && mNorm) return true;
+    if (!best) {
+      expanded += slice;
+      break;
+    }
+    expanded += slice.slice(0, best.pos);
+    anchored[best.idx] = true;
+    cursor += best.pos + best.len;
+    const att = atts[best.idx];
+    if (isImageAttachment(att)) {
+      expanded += '[图片]';
+    } else {
+      const body = String(att?.content || '').replace(/\r\n?/g, '\n');
+      expanded += body ? ` ${body} ` : '';
+    }
   }
-  if (item.status === 'sent' && typeof msg.ts_ms === 'number' && Number.isFinite(msg.ts_ms) && msg.ts_ms >= (item.created_ms || 0) - 5000) {
+  let assembled = expanded.trim();
+  for (let i = 0; i < atts.length; i++) {
+    if (anchored[i]) continue;
+    const att = atts[i];
+    if (isImageAttachment(att)) {
+      assembled = assembled ? `${assembled}\n[图片]` : '[图片]';
+    } else {
+      const body = String(att?.content || '').replace(/\r\n?/g, '\n').trim();
+      if (body) assembled = assembled ? `${assembled}\n\n${body}` : body;
+    }
+  }
+  return assembled;
+}
+
+function itemMaySpillToPasteFile(rawText, atts, expandedRaw) {
+  if (Array.isArray(atts) && atts.some((a) => a && !isImageAttachment(a) && String(a.content || '').trim())) {
     return true;
+  }
+  const candidate = String(expandedRaw || rawText || '').replace(/\r\n?/g, '\n').trim();
+  if (!candidate) return false;
+  let extraPathChars = 0;
+  if (Array.isArray(atts)) {
+    for (let i = 0; i < atts.length; i++) {
+      if (isImageAttachment(atts[i])) extraPathChars += String(atts[i]?.path || '').length + 12;
+    }
+  }
+  return ([...candidate].length + extraPathChars) > LONG_PASTE_CHAR_THRESHOLD
+    || candidate.split('\n').length > LONG_PASTE_LINE_THRESHOLD
+    || DISALLOWED_CTRL_RE.test(candidate);
+}
+
+function segmentsAppearInOrder(target, segments) {
+  if (!target || !segments.length) return false;
+  if (!target.startsWith(segments[0])) return false;
+  let cursor = segments[0].length;
+  for (let i = 1; i < segments.length; i++) {
+    const pos = target.indexOf(segments[i], cursor);
+    if (pos < 0) return false;
+    cursor = pos + segments[i].length;
+  }
+  return true;
+}
+
+function matchesTruncatedTranscript(rawMsgNorm, itemNorm, itemCanonical) {
+  if (!TRUNC_MARKER_RE.test(rawMsgNorm)) return false;
+  const rawSegments = rawMsgNorm.split(TRUNC_MARKER_SPLIT_RE).map((s) => s.trim()).filter(Boolean);
+  const totalLen = rawSegments.reduce((sum, s) => sum + s.length, 0);
+  if (!rawSegments.length || totalLen < 4) return false;
+  if (segmentsAppearInOrder(itemNorm, rawSegments)) return true;
+  const canonSegments = rawSegments
+    .map((s) => normalizeTurnText(canonicalizeImageRefs(s)))
+    .filter(Boolean);
+  return canonSegments.length > 0 && segmentsAppearInOrder(itemCanonical, canonSegments);
+}
+
+function optimisticMatchesContent(item, msg) {
+  if (!item || !msg || msg.role !== 'user') return false;
+  if (isSystemWakePrompt(msg)) return false;
+  const rawMsgNorm = normalizeTurnText(msg.text);
+  if (!rawMsgNorm) return false;
+
+  const itemRaw = String(item.text || '');
+  const itemNorm = normalizeTurnText(itemRaw);
+  const atts = Array.isArray(item.attachments) ? item.attachments : [];
+  const imageAtts = atts.filter(isImageAttachment);
+  const textAtts = atts.filter((a) => a && !isImageAttachment(a) && String(a.content || '').trim());
+
+  if (itemNorm && rawMsgNorm === itemNorm) return true;
+
+  const expandedRaw = expandOptimisticInlineRaw(itemRaw, atts);
+  const itemCanonical = normalizeTurnText(canonicalizeImageRefs(expandedRaw));
+  const msgCanonical = normalizeTurnText(canonicalizeImageRefs(rawMsgNorm));
+  if (itemCanonical && msgCanonical === itemCanonical) return true;
+
+  if (matchesTruncatedTranscript(rawMsgNorm, itemNorm, itemCanonical)) {
+    return true;
+  }
+
+  const mNorm = rawMsgNorm;
+
+  if (itemMaySpillToPasteFile(itemRaw, atts, expandedRaw) && PASTE_FILE_POINTER_RE.test(rawMsgNorm)) {
+    return true;
+  }
+
+  const plain = stripAttachTokens(itemNorm);
+  if (imageAtts.length > 0) {
+    for (let i = 0; i < imageAtts.length; i++) {
+      const imgPath = String(imageAtts[i]?.path || '').trim();
+      if (imgPath && rawMsgNorm.includes(imgPath)) return true;
+      const baseName = attachmentBasename(imageAtts[i]);
+      if (baseName && rawMsgNorm.includes(baseName)) return true;
+    }
+    if (!plain) {
+      if (mNorm === '[图片]' || mNorm.startsWith('请查看这张图片：') || mNorm.startsWith('请查看以下图片：')) {
+        return true;
+      }
+    } else if (mNorm === plain || mNorm.startsWith(`${plain}（附图片：`)) {
+      return true;
+    }
+  }
+
+  if (textAtts.length > 0) {
+    for (let i = 0; i < textAtts.length; i++) {
+      const bodyNorm = normalizeTurnText(textAtts[i]?.content);
+      if (!bodyNorm) continue;
+      if (mNorm === bodyNorm) return true;
+      const snippet = bodyNorm.slice(0, 32);
+      if (snippet.length >= 8 && mNorm.includes(snippet)) return true;
+    }
+    if (plain.length >= 2 && mNorm.startsWith(`${plain}（附粘贴内容`)) return true;
+  }
+
+  if (itemCanonical.length >= 12 && msgCanonical.includes(itemCanonical)) return true;
+  if (msgCanonical.length >= 12 && itemCanonical.includes(msgCanonical)) return true;
+  if (atts.length > 0 && plain.length >= 4 && mNorm.includes(plain)) return true;
+
+  return false;
+}
+
+function optimisticMatchesTranscriptMessage(item, msg, absSeq, committedTotal) {
+  if (!optimisticMatchesContent(item, msg)) return false;
+  const anchor = Number.isFinite(item.anchor_total) ? item.anchor_total : 0;
+  const pessimisticFloor = Number.isFinite(item.anchor_pessimistic_floor) ? item.anchor_pessimistic_floor : anchor;
+  if (absSeq >= pessimisticFloor) return true;
+  if (absSeq >= anchor) {
+    const ts = msg?.ts_ms;
+    if (typeof ts !== 'number' || !Number.isFinite(ts)) return true;
+    return ts >= (item.created_ms || 0) - 5000;
+  }
+  if (committedTotal < anchor && typeof msg?.ts_ms === 'number' && Number.isFinite(msg.ts_ms)) {
+    const maxPreTs = Number.isFinite(item.anchor_max_ts) ? item.anchor_max_ts : 0;
+    if (msg.ts_ms > maxPreTs && msg.ts_ms >= (item.created_ms || 0) - 2000) {
+      return true;
+    }
   }
   return false;
 }
 
+function optimisticMatchesTerminalMessage(item, tr, msg, idx) {
+  if (!tr.pvHash || (item.anchor_pv_hash && tr.pvHash === item.anchor_pv_hash)) return false;
+  if (!optimisticMatchesContent(item, msg)) return false;
+  const termAnchor = Number.isFinite(item.anchor_term_total) ? item.anchor_term_total : 0;
+  const total = tr.messages.length;
+  if (total > termAnchor) return idx >= termAnchor;
+  if (idx < Math.max(0, total - 2)) return false;
+  const prevTrailingUser = String(item.anchor_term_trailing_user || '');
+  if (!prevTrailingUser) return true;
+  const curNorm = normalizeTurnText(msg.text);
+  if (curNorm !== prevTrailingUser) return true;
+  return idx >= 1 && tr.messages[idx - 1]?.role === 'user' && normalizeTurnText(tr.messages[idx - 1]?.text) === curNorm;
+}
+
+function optimisticIdleExpireMs(item) {
+  return isSlashCommandText(item?.text) ? OPTIMISTIC_SLASH_IDLE_EXPIRE_MS : OPTIMISTIC_EXPIRE_MS;
+}
+
+function armOptimisticExpiryTimer(sid, item) {
+  if (!sid || !item || !item.nonce) return;
+  if (item._expireTimer) {
+    clearTimeout(item._expireTimer);
+    item._expireTimer = 0;
+  }
+  const expireMs = optimisticIdleExpireMs(item);
+  const isSlash = isSlashCommandText(item.text);
+  const firstStepMs = isSlash ? expireMs : Math.min(OPTIMISTIC_RESEND_HINT_MS, expireMs);
+  const scheduleCheck = (delayMs) => {
+    if (!hasOptimisticTurn(sid, item.nonce)) return;
+    const timer = setTimeout(() => {
+      item._expireTimer = 0;
+      if (!hasOptimisticTurn(sid, item.nonce)) return;
+      if (S.sessions.get(sid)?.state === 'working') {
+        item.idle_since_ms = 0;
+        scheduleCheck(firstStepMs);
+        return;
+      }
+      const now = Date.now();
+      if (!item.idle_since_ms) item.idle_since_ms = now;
+      const idleElapsed = now - item.idle_since_ms;
+      if (idleElapsed >= expireMs) {
+        if (removeOptimisticTurn(sid, item.nonce)) APP.notifyOutputUpdated(sid);
+        return;
+      }
+      APP.notifyOutputUpdated(sid);
+      const nextWait = (!isSlash && idleElapsed < OPTIMISTIC_RESEND_HINT_MS)
+        ? Math.max(1000, OPTIMISTIC_RESEND_HINT_MS - idleElapsed)
+        : Math.max(1000, expireMs - idleElapsed);
+      scheduleCheck(nextWait);
+    }, delayMs);
+    timer?.unref?.();
+    item._expireTimer = timer;
+  };
+  scheduleCheck(firstStepMs);
+}
+
 export function addOptimisticTurn(sid, entry) {
-  if (!sid || !entry || !entry.nonce) return null;
+  if (!sid || !entry) return null;
+  const now = Number.isFinite(entry.created_ms) ? entry.created_ms : Date.now();
+  const nonce = entry.nonce || `opt-${now.toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
+  const s = S.sessions.get(sid);
+  const isWorking = s?.state === 'working';
+  const curTr = S.transcripts.get(sid);
+  const bounds = computeTranscriptCommittedBounds(curTr);
+  const explicitAnchor = Number.isFinite(entry.anchor_total);
+  const normalized = {
+    ...entry,
+    nonce,
+    text: String(entry.text ?? ''),
+    created_ms: now,
+    sent_while_working: entry.sent_while_working !== undefined ? Boolean(entry.sent_while_working) : isWorking,
+    idle_since_ms: entry.idle_since_ms !== undefined ? entry.idle_since_ms : (isWorking ? 0 : now),
+    anchor_total: explicitAnchor ? entry.anchor_total : bounds.committedTotal,
+    anchor_pessimistic_floor: Number.isFinite(entry.anchor_pessimistic_floor)
+      ? entry.anchor_pessimistic_floor
+      : (explicitAnchor ? entry.anchor_total : bounds.pessimisticFloor),
+    anchor_max_ts: Number.isFinite(entry.anchor_max_ts) ? entry.anchor_max_ts : bounds.maxTsMs,
+    status: entry.status || 'sending',
+    attachments: Array.isArray(entry.attachments) ? entry.attachments : [],
+    _expireTimer: entry._expireTimer || 0,
+  };
+  if (curTr?.autoPollPaused) {
+    compactTranscriptEntry(sid);
+    APP.loadTranscript(sid, { silent: true });
+  }
   const list = UI.optimisticTurns.get(sid) || [];
-  list.push(entry);
+  list.push(normalized);
   UI.optimisticTurns.set(sid, list);
-  return entry;
+  return normalized;
 }
 
 export function updateOptimisticTurnStatus(sid, nonce, status) {
@@ -622,9 +938,17 @@ export function updateOptimisticTurnStatus(sid, nonce, status) {
   const list = UI.optimisticTurns.get(sid);
   if (!list || !list.length) return false;
   const item = list.find((x) => x.nonce === nonce);
-  if (!item || item.status === status) return false;
+  if (!item) return false;
+  const changed = item.status !== status;
   item.status = status;
-  return true;
+  if (status === 'sent') {
+    item.idle_since_ms = S.sessions.get(sid)?.state === 'working' ? 0 : Date.now();
+    armOptimisticExpiryTimer(sid, item);
+  } else if (item._expireTimer) {
+    clearTimeout(item._expireTimer);
+    item._expireTimer = 0;
+  }
+  return changed;
 }
 
 export function removeOptimisticTurn(sid, nonce) {
@@ -654,11 +978,15 @@ export function reconcileOptimisticTurns(sid, tr = S.transcripts.get(sid)) {
   if (!list || !list.length) return false;
   const now = Date.now();
   const isWorking = S.sessions.get(sid)?.state === 'working';
-  const hasMsgs = tr?.state === 'ok' && tr.source === 'transcript' && Array.isArray(tr.messages) && tr.messages.length > 0;
-  const startSeq = hasMsgs && Number.isFinite(tr.startSeq) ? tr.startSeq : 0;
+  const isTranscript = tr?.state === 'ok' && tr.source === 'transcript' && Array.isArray(tr.messages) && tr.messages.length > 0;
+  const isTerminal = !isTranscript && tr?.state === 'ok' && tr.source === 'terminal' && Array.isArray(tr.messages) && tr.messages.length > 0;
+  const hasMsgs = isTranscript || isTerminal;
+  const startSeq = isTranscript && Number.isFinite(tr.startSeq) ? tr.startSeq : 0;
+  const committedTotal = isTranscript ? computeTranscriptCommittedBounds(tr).committedTotal : 0;
   const consumedSeqs = new Set();
   const kept = [];
   let changed = false;
+
   for (let i = 0; i < list.length; i++) {
     const item = list[i];
     if (item.status === 'sending') {
@@ -667,6 +995,7 @@ export function reconcileOptimisticTurns(sid, tr = S.transcripts.get(sid)) {
       kept.push(item);
       continue;
     }
+    const expireMs = optimisticIdleExpireMs(item);
     if (item.status === 'sent') {
       if (isWorking) {
         if (item.idle_since_ms) {
@@ -678,27 +1007,64 @@ export function reconcileOptimisticTurns(sid, tr = S.transcripts.get(sid)) {
           item.idle_since_ms = now;
           changed = true;
         }
-        if ((now - item.idle_since_ms) >= OPTIMISTIC_EXPIRE_MS) {
+        if ((now - item.idle_since_ms) >= expireMs) {
           if (item._expireTimer) { clearTimeout(item._expireTimer); item._expireTimer = 0; }
           changed = true;
           continue;
         }
       }
     }
-    let matched = false;
+    let matchedSeq = -1;
     if (hasMsgs) {
       for (let j = 0; j < tr.messages.length; j++) {
         const absSeq = startSeq + j;
         if (consumedSeqs.has(absSeq)) continue;
-        if (optimisticMatchesMessage(item, tr.messages[j], absSeq)) {
+        const ok = isTranscript
+          ? optimisticMatchesTranscriptMessage(item, tr.messages[j], absSeq, committedTotal)
+          : optimisticMatchesTerminalMessage(item, tr, tr.messages[j], j);
+        if (ok) {
           consumedSeqs.add(absSeq);
-          matched = true;
+          matchedSeq = absSeq;
           break;
         }
       }
+      if (matchedSeq < 0 && isTranscript && item.status === 'sent' && !item.sent_while_working && isSlashCommandText(item.text)) {
+        const anchor = Number.isFinite(item.anchor_total) ? item.anchor_total : 0;
+        for (let j = 0; j < tr.messages.length; j++) {
+          const absSeq = startSeq + j;
+          if (absSeq < anchor) continue;
+          const m = tr.messages[j];
+          if (isTrailingPendingToolsMessage(m) || isSystemWakePrompt(m)) continue;
+          if (typeof m?.ts_ms === 'number' && Number.isFinite(m.ts_ms) && m.ts_ms >= (item.created_ms || 0) - 1000) {
+            matchedSeq = absSeq;
+            break;
+          }
+        }
+      }
     }
-    if (matched) {
+    if (matchedSeq >= 0) {
       if (item._expireTimer) { clearTimeout(item._expireTimer); item._expireTimer = 0; }
+      if (isTranscript) {
+        const nextFloor = matchedSeq + 1;
+        for (let k = i + 1; k < list.length; k++) {
+          const later = list[k];
+          if (later) {
+            later.anchor_total = Math.max(Number.isFinite(later.anchor_total) ? later.anchor_total : 0, nextFloor);
+            later.anchor_pessimistic_floor = Math.max(
+              Number.isFinite(later.anchor_pessimistic_floor) ? later.anchor_pessimistic_floor : 0,
+              nextFloor,
+            );
+          }
+        }
+      } else if (isTerminal) {
+        const nextTermFloor = matchedSeq + 1;
+        for (let k = i + 1; k < list.length; k++) {
+          const later = list[k];
+          if (later) {
+            later.anchor_term_total = Math.max(Number.isFinite(later.anchor_term_total) ? later.anchor_term_total : 0, nextTermFloor);
+          }
+        }
+      }
       changed = true;
       continue;
     }
@@ -1734,8 +2100,16 @@ export function pruneStaleSessionCaches(force = false) {
       removed++;
     }
   }
-  for (const sid of UI.optimisticTurns.keys()) {
+  for (const [sid, list] of UI.optimisticTurns.entries()) {
     if (sid !== keepSid && !S.sessions.has(sid)) {
+      if (Array.isArray(list)) {
+        for (let i = 0; i < list.length; i++) {
+          if (list[i]?._expireTimer) {
+            clearTimeout(list[i]._expireTimer);
+            list[i]._expireTimer = 0;
+          }
+        }
+      }
       UI.optimisticTurns.delete(sid);
       removed++;
     }

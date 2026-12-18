@@ -109,7 +109,6 @@ import {
 } from './overlays.js';
 import {
   APP,
-  OPTIMISTIC_EXPIRE_MS,
   S,
   UI,
   addOptimisticTurn,
@@ -137,8 +136,10 @@ import {
   hostStatusLabel,
   isAutoSpawnedSession,
   isRemoteHost,
+  isSystemWakePrompt,
   modelEffortLabel,
   muxKindOf,
+  normalizeTurnText,
   paneDisplayId,
   pickDefaultSession,
   pvKeyOf,
@@ -1345,20 +1346,6 @@ function buildRawOlderBar(pane, pv) {
       })));
 }
 
-function isSystemWakePrompt(m) {
-  if (!m || m.role !== 'user') return false;
-  const preview = String(m.text || '').replace(/\s+/g, ' ').trim();
-  if (/^(?:\/[a-z0-9_-]+\s+)?starfane:\s*/i.test(preview)) {
-    return /\b(?:read_inbox|ack_handoff|submit_review|submit_triage|submit_falsifier_verdict|report_milestone)\b/i.test(preview)
-      || /(?:^|\s)(?:新消息（M-|来自\s+\S+\s+的交接（H-|请验收\b|待证伪\b|任务\s+\S+|Stage\s+\S+:)/.test(preview)
-      || /^starfane:\s*【[^】]+】/.test(preview);
-  }
-  return preview.startsWith('[后台任务')
-    || preview.startsWith('[Swarm 通知]')
-    || /^\[来自 [^\]]+ 消息\]/.test(preview)
-    || /^Task id "[a-z0-9_-]+(?:\/task-[0-9]+)?"/i.test(preview);
-}
-
 function buildHistoryBar(s, tr) {
   if (!tr || tr.state !== 'ok' || tr.source !== 'transcript') return null;
   const msgs = Array.isArray(tr.messages) ? tr.messages : [];
@@ -1875,7 +1862,8 @@ function optimisticSigOf(sid, lang) {
   const isWorking = S.sessions.get(sid)?.state === 'working';
   const now = Date.now();
   return `${lang}:${isWorking ? 1 : 0}:${list.map((o) => {
-    const showResend = o.status === 'sent' && !isWorking && Boolean(o.idle_since_ms) && (now - o.idle_since_ms) >= 15000;
+    const isSlash = /^\s*\/[a-z0-9_:-]+(?:\s|$)/i.test(o.text || '');
+    const showResend = !isSlash && o.status === 'sent' && !isWorking && Boolean(o.idle_since_ms) && (now - o.idle_since_ms) >= 15000;
     return `${o.nonce}:${o.status}:${o.sent_while_working ? 1 : 0}:${showResend ? 1 : 0}`;
   }).join(',')}`;
 }
@@ -1912,7 +1900,8 @@ function renderOptimisticCard(sid, entry) {
     : (isWorking && entry.sent_while_working
       ? L('已发往终端 · 等待当前轮处理', 'Sent to terminal · Waiting for turn')
       : L('已送达 · 思考中…', 'Delivered · Thinking…'));
-  const showResend = !isSending && !isWorking && Boolean(entry.idle_since_ms) && (Date.now() - entry.idle_since_ms) >= 15000;
+  const isSlash = /^\s*\/[a-z0-9_:-]+(?:\s|$)/i.test(entry.text || '');
+  const showResend = !isSlash && !isSending && !isWorking && Boolean(entry.idle_since_ms) && (Date.now() - entry.idle_since_ms) >= 15000;
   const atts = Array.isArray(entry.attachments) ? entry.attachments : [];
   return h('article', {
     class: `msg-card user is-optimistic is-opt-${entry.status}`,
@@ -2268,6 +2257,21 @@ function computeNonTranscriptSig(s, mode, pane, curPvMode, pv, tr, glyphSig, err
   return `read:pv:${pane}:${curPvMode}:${pv.hash}:${staleSig}:${glyphSig}:${errSig}:${UI.busy.has(`pvmore:${pane}`) ? 1 : 0}:${optSig}:${lang}`;
 }
 
+function reconcileFallbackTerminalOptimistic(s, tr, pv) {
+  if (!s || (tr?.state === 'ok' && tr.source === 'transcript')) return false;
+  if (!pv?.text?.trim() || !hasOptimisticTurn(s.session_id)) return false;
+  const turns = parseTerminalTurnsCached(pv.text, pv.hash, s.agent);
+  if (!turns.length) return false;
+  return reconcileOptimisticTurns(s.session_id, {
+    state: 'ok',
+    source: 'terminal',
+    pvHash: pv.hash,
+    startSeq: 0,
+    totalMessages: turns.length,
+    messages: turns,
+  });
+}
+
 export function buildOutputBody(s) {
   const mode = s.agent === 'shell' ? 'raw' : UI.outputMode;
   const pane = s.pane;
@@ -2275,6 +2279,7 @@ export function buildOutputBody(s) {
   const pvKey = pane ? pvKeyOf(pane, curPvMode) : null;
   const pv = pvKey ? S.previews.get(pvKey) : null;
   const tr = S.transcripts.get(s.session_id);
+  if (mode === 'reading') reconcileFallbackTerminalOptimistic(s, tr, pv);
   const glyphSig = `${UI.termGlyphMode}:${effectiveGlyphMode()}:${UI.termWrap ? 1 : 0}`;
   const lang = getLang();
   const hid = hostOf(s);
@@ -2487,6 +2492,7 @@ function syncOutputViewport(vp, s) {
   const hid = hostOf(s);
   const hStatus = isRemoteHost(hid) ? (S.hosts.get(hid)?.status || 'online') : 'online';
   const baseErrSig = `${s.state}:${hashStr(s.last_error || '')}:${recoverySigOf(s)}:${UI.busy.has(`ack:${s.session_id}`) ? 1 : 0}:${hStatus}:${UI.busy.has(`probe-host:${hid}`) ? 1 : 0}:${lang}`;
+  if (mode === 'reading') reconcileFallbackTerminalOptimistic(s, tr, pv);
   const optSig = mode === 'reading' ? optimisticSigOf(s.session_id, lang) : '';
   if (vp.dataset.sid && vp.dataset.sid !== s.session_id) {
     APP.closeFileLinkPopover?.();
@@ -4288,27 +4294,32 @@ export function createWorkspaceShell() {
     closeFileSuggestMenu();
     UI.mobileComposerToolsOpen = false;
 
-    const useOptimistic = s.agent !== 'shell' && UI.outputMode === 'reading' && UI.composerMode === 'direct';
+    const curTr = S.transcripts.get(sid);
+    const useOptimistic = s.agent !== 'shell' && !curTr?.unsupported && UI.outputMode === 'reading' && UI.composerMode === 'direct';
     let optNonce = null;
-    let optEntry = null;
     if (useOptimistic) {
-      const curTr = S.transcripts.get(sid);
-      const anchorTotal = (curTr?.state === 'ok' && curTr.source === 'transcript')
-        ? Math.max(curTr.totalMessages || 0, (Number.isFinite(curTr.startSeq) ? curTr.startSeq : 0) + (curTr.messages?.length || 0))
-        : 0;
-      optNonce = `opt-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
-      optEntry = addOptimisticTurn(sid, {
-        nonce: optNonce,
+      let anchorPvHash = '';
+      let anchorTermTotal = 0;
+      let anchorTermTrailingUser = '';
+      if ((!curTr || curTr.source !== 'transcript') && s.pane) {
+        const pv = S.previews.get(pvKeyOf(s.pane, pvModeOf(s.pane)));
+        if (pv?.text?.trim()) {
+          anchorPvHash = pv.hash || '';
+          const termTurns = parseTerminalTurnsCached(pv.text, pv.hash, s.agent);
+          anchorTermTotal = termTurns.length;
+          const lastTerm = termTurns[termTurns.length - 1];
+          if (lastTerm?.role === 'user') anchorTermTrailingUser = normalizeTurnText(lastTerm.text);
+        }
+      }
+      const optEntry = addOptimisticTurn(sid, {
         text,
-        created_ms: Date.now(),
-        sent_while_working: s.state === 'working',
-        idle_since_ms: s.state === 'working' ? 0 : Date.now(),
-        anchor_total: anchorTotal,
-        status: 'sending',
         rawBefore,
         attachments: attsSnapshot,
-        _expireTimer: 0,
+        anchor_pv_hash: anchorPvHash,
+        anchor_term_total: anchorTermTotal,
+        anchor_term_trailing_user: anchorTermTrailingUser,
       });
+      optNonce = optEntry?.nonce || null;
       composerDeliveryIssues.delete(sid);
       renderDeliveryAlert(s);
       // Clear composer & sent attachments immediately in the same frame; rawBefore + attsSnapshot stay safe in memory.
@@ -4407,32 +4418,6 @@ export function createWorkspaceShell() {
       composerDeliveryIssues.delete(sid);
       if (useOptimistic && optNonce) {
         updateOptimisticTurnStatus(sid, optNonce, 'sent');
-        if (optEntry && hasOptimisticTurn(sid, optNonce)) {
-          optEntry.idle_since_ms = S.sessions.get(sid)?.state === 'working' ? 0 : Date.now();
-          const armOptCheck = (delayMs) => {
-            if (!hasOptimisticTurn(sid, optNonce)) return;
-            optEntry._expireTimer = setTimeout(() => {
-              if (!hasOptimisticTurn(sid, optNonce)) return;
-              if (S.sessions.get(sid)?.state === 'working') {
-                optEntry.idle_since_ms = 0;
-                armOptCheck(15000);
-                return;
-              }
-              if (!optEntry.idle_since_ms) optEntry.idle_since_ms = Date.now();
-              const idleElapsed = Date.now() - optEntry.idle_since_ms;
-              if (idleElapsed >= OPTIMISTIC_EXPIRE_MS) {
-                if (removeOptimisticTurn(sid, optNonce)) notifyOutputUpdated(sid);
-                return;
-              }
-              notifyOutputUpdated(sid);
-              const nextWait = idleElapsed < 15000
-                ? Math.max(1000, 15000 - idleElapsed)
-                : Math.max(1000, OPTIMISTIC_EXPIRE_MS - idleElapsed);
-              armOptCheck(nextWait);
-            }, delayMs);
-          };
-          armOptCheck(15000);
-        }
         reconcileOptimisticTurns(sid, S.transcripts.get(sid));
         notifyOutputUpdated(sid);
       } else {

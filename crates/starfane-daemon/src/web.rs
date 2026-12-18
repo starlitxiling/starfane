@@ -4320,6 +4320,28 @@ mod tests {
     }
 
     #[test]
+    fn web_optimistic_reconciliation_suite() {
+        let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/web_optimistic.test.mjs");
+        assert!(
+            script.is_file(),
+            "missing JS test suite: {}",
+            script.display()
+        );
+        let out = std::process::Command::new("node")
+            .arg("--test")
+            .arg(&script)
+            .output()
+            .expect("node binary must be available to run web_optimistic.test.mjs");
+        assert!(
+            out.status.success(),
+            "web_optimistic.test.mjs failed:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr),
+        );
+    }
+
+    #[test]
     fn easytier_tailscale_and_loopback_peer_ip_gate() {
         let parse = |s: &str| s.parse::<IpAddr>().unwrap();
         let et_only = crate::config::WebConfig {
