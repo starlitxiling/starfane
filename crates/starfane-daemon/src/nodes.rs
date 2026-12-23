@@ -1025,6 +1025,51 @@ pub trait NodeProvider: Send + Sync {
         })
     }
 
+    fn takeover_suspended_dsh<'a>(
+        &'a self,
+        cwd: Option<&'a str>,
+        window_name: Option<&'a str>,
+        resume_argv: &'a [String],
+    ) -> BoxFuture<'a, Result<PaneId, ApiError>> {
+        let _ = (cwd, window_name, resume_argv);
+        Box::pin(async {
+            Err(ApiError::bad_request(
+                "remote host does not support resuming paneless DSH desktop sessions",
+            ))
+        })
+    }
+
+    fn respawn_session_in_place<'a>(
+        &'a self,
+        local_pane: &'a PaneId,
+        cwd: Option<&'a str>,
+        agent: AgentKind,
+        argv: &'a [String],
+    ) -> BoxFuture<'a, Result<(), ApiError>> {
+        let _ = (local_pane, cwd, agent, argv);
+        Box::pin(async {
+            Err(ApiError::bad_request(
+                "remote host does not support in-place session respawn",
+            ))
+        })
+    }
+
+    fn spawn_resumed_window<'a>(
+        &'a self,
+        tmux_session: &'a str,
+        window_name: &'a str,
+        cwd: Option<&'a str>,
+        agent: AgentKind,
+        resume_argv: &'a [String],
+    ) -> BoxFuture<'a, Result<(PaneId, String, String), ApiError>> {
+        let _ = (tmux_session, window_name, cwd, agent, resume_argv);
+        Box::pin(async {
+            Err(ApiError::bad_request(
+                "remote host does not support spawning resumed windows",
+            ))
+        })
+    }
+
     fn codex_list_turns<'a>(
         &'a self,
         thread_id: &'a str,
@@ -1471,6 +1516,8 @@ struct RemoteAgyChildRow {
     agent_name: String,
     status: String,
     killed: i64,
+    last_modified_time: String,
+    not_fully_idle: i64,
 }
 
 #[derive(Debug, Default)]
@@ -1506,10 +1553,27 @@ pub(crate) struct SshDiscoveryState {
     pub(crate) latest_tr_stats: HashMap<String, RemoteFileStat>,
     /// Latest complete session snapshot for fast targeted `sync_dirty_panes` patching.
     pub(crate) last_sessions: Vec<SessionRecord>,
+    /// Fingerprinted metadata cache for remote `$HOME/.dsh/sessions/*/*/session.v4.jsonl.zstd`.
+    pub(crate) dsh_desktop_cache: RemoteDshDesktopCache,
     /// Last emitted transcript watermark per qualified session id (for `DaemonEvent::Output` deltas).
     pub(crate) last_emitted_watermarks: HashMap<SessionId, TranscriptWatermark>,
     /// Last emitted live-tail content hash per local pane id (for `DaemonEvent::Output` `live_tail` updates).
     pub(crate) last_emitted_tail_hash: HashMap<PaneId, u64>,
+}
+
+type RemoteDshDesktopCache = HashMap<
+    String,
+    (
+        RemoteFileStat,
+        Option<crate::core::discover::DshDesktopMeta>,
+    ),
+>;
+
+struct ResolvedRemoteDshArchive {
+    dsh_sid: String,
+    remote_path: String,
+    stat_opt: Option<RemoteFileStat>,
+    meta: crate::core::discover::DshDesktopMeta,
 }
 
 fn pane_numeric_id(pane: &PaneId) -> u64 {
@@ -1777,6 +1841,7 @@ pub struct ParsedSshDiscoveryV2 {
     codex_db_sig: Option<String>,
     codex_threads: Option<Vec<RemoteCodexThreadRow>>,
     codex_rollouts: Vec<RemoteCodexRolloutCandidate>,
+    pub dsh_zstd_paths: Vec<String>,
     pub tr_stats: HashMap<String, RemoteFileStat>,
     pub hot_deltas: HashMap<String, InlineHotDelta>,
     pub zellij_sessions: Vec<ParsedZellijSessionData>,
@@ -2360,6 +2425,14 @@ fn parse_resolve_section(sec: &str, out: &mut ParsedSshDiscoveryV2) {
                                 agent_name: parts[2].trim().to_string(),
                                 status: parts[3].trim().to_string(),
                                 killed: parts[4].trim().parse::<i64>().unwrap_or(0),
+                                last_modified_time: parts
+                                    .get(5)
+                                    .map(|s| s.trim().to_string())
+                                    .unwrap_or_default(),
+                                not_fully_idle: parts
+                                    .get(6)
+                                    .and_then(|s| s.trim().parse::<i64>().ok())
+                                    .unwrap_or(0),
                             });
                         }
                     }
@@ -2433,6 +2506,14 @@ fn parse_resolve_section(sec: &str, out: &mut ParsedSshDiscoveryV2) {
                     });
                 }
             }
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("DSH_ZSTD ") {
+            let p = rest.trim();
+            if !p.is_empty() && !out.dsh_zstd_paths.iter().any(|x| x == p) {
+                out.dsh_zstd_paths.push(p.to_string());
+            }
+            i += 1;
             continue;
         }
         i += 1;
@@ -2688,6 +2769,18 @@ fn apply_ssh_pane_tail_watch(
     let mut ev = None;
     if entry.stable_ticks >= LEGACY_STABLE_TICKS {
         if entry.state == SessionState::Working {
+            if agent == AgentKind::Dsh
+                && starfane_tmux::check_tail_idle_for_recovery_continue(AgentKind::Dsh, tail)
+                    .is_err()
+            {
+                return (
+                    entry.state,
+                    entry.state_since_ms,
+                    entry.last_event_ms,
+                    entry.last_error.clone(),
+                    None,
+                );
+            }
             entry.state = SessionState::Idle;
             entry.state_since_ms = now_ms;
             entry.last_event_ms = now_ms;
@@ -3394,13 +3487,16 @@ pub(crate) fn reconcile_ssh_discovery_inner(
             .get(&dp.pane_id)
             .map(|e| e.tail.as_str())
             .map(str::to_string);
-        let (st_model, st_effort) = if dp.agent == AgentKind::Codex {
-            tail_opt
+        let (st_model, st_effort) = match dp.agent {
+            AgentKind::Codex => tail_opt
                 .as_deref()
                 .map(parse_codex_status_line_model_effort)
-                .unwrap_or((None, None))
-        } else {
-            (None, None)
+                .unwrap_or((None, None)),
+            AgentKind::Agy => tail_opt
+                .as_deref()
+                .map(crate::core::metrics::parse_agy_status_line_model_effort)
+                .unwrap_or((None, None)),
+            _ => (None, None),
         };
 
         // Model & effort precedence: verified transcript > CLI args > spawn metadata > Codex status bar > AGY model suffix.
@@ -3510,10 +3606,17 @@ pub(crate) fn reconcile_ssh_discovery_inner(
                         "{}/.gemini/antigravity-cli/brain/{cid}/.system_generated/logs/transcript.jsonl",
                         remote_home.trim_end_matches('/')
                     );
+                    const AGY_SUBAGENT_IDLE_ENDED_MS: u64 = 10 * 60 * 1_000;
                     let child_state = if child.killed != 0 {
                         SessionState::Ended
                     } else if child.status.contains("RUNNING") {
                         SessionState::Working
+                    } else if child.not_fully_idle == 0
+                        && parse_iso8601_ms(&child.last_modified_time).is_some_and(|m| {
+                            remote_now_ms.saturating_sub(m) >= AGY_SUBAGENT_IDLE_ENDED_MS
+                        })
+                    {
+                        SessionState::Ended
                     } else {
                         SessionState::Idle
                     };
@@ -3570,6 +3673,8 @@ pub(crate) fn reconcile_ssh_discovery_inner(
                         recovery: None,
                         service_tier: None,
                         agy_orchestrator: None,
+                        rollover_from: None,
+                        rollover_to: None,
                     });
                 }
             }
@@ -3652,6 +3757,8 @@ pub(crate) fn reconcile_ssh_discovery_inner(
             agy_orchestrator: spawned_meta
                 .as_ref()
                 .and_then(|m| m.agy_orchestrator.clone()),
+            rollover_from: None,
+            rollover_to: None,
         });
     }
 
@@ -3714,6 +3821,8 @@ pub(crate) fn reconcile_ssh_discovery_inner(
             recovery: None,
             service_tier: meta.service_tier.clone(),
             agy_orchestrator: meta.agy_orchestrator.clone(),
+            rollover_from: None,
+            rollover_to: None,
         });
     }
 
@@ -4870,7 +4979,12 @@ if [ -f "$_agy_db" ] && [ ! -L "$_agy_db" ]; then
     _agy_sql="SELECT conversation_id, REPLACE(REPLACE(COALESCE(workspace_uris,''),char(10),' '),char(13),' '), COALESCE(status,''), COALESCE(last_modified_time,''), COALESCE(last_user_input_time,''), COALESCE(step_count,0) FROM conversation_summaries WHERE nesting_depth = 0 AND COALESCE(killed,0) = 0 ORDER BY last_modified_time DESC LIMIT 120;"
     _agy_roots=$(sqlite3 -readonly -separator "$SF_US" "$_agy_db" "$_agy_sql" 2>/dev/null || sqlite3 -separator "$SF_US" "file:${{_agy_db}}?immutable=1" "$_agy_sql" 2>/dev/null || true)
     printf 'AGY_DB_ROOTS_BEGIN\n%s\nAGY_DB_ROOTS_END\n' "$_agy_roots"
-    _agy_csql="SELECT conversation_id, COALESCE(parent_conversation_id,''), REPLACE(REPLACE(COALESCE(agent_name,''),char(10),' '),char(13),' '), COALESCE(status,''), COALESCE(killed,0) FROM conversation_summaries WHERE nesting_depth >= 1 AND parent_conversation_id != '' ORDER BY last_modified_time DESC LIMIT 500;"
+    _agy_cols=$(sqlite3 -readonly "$_agy_db" "PRAGMA table_info(conversation_summaries);" 2>/dev/null || sqlite3 "file:${{_agy_db}}?immutable=1" "PRAGMA table_info(conversation_summaries);" 2>/dev/null || true)
+    _agy_nfi_expr="0"
+    case "$_agy_cols" in
+      *"|not_fully_idle|"*) _agy_nfi_expr="COALESCE(not_fully_idle,0)" ;;
+    esac
+    _agy_csql="SELECT conversation_id, COALESCE(parent_conversation_id,''), REPLACE(REPLACE(COALESCE(agent_name,''),char(10),' '),char(13),' '), COALESCE(status,''), COALESCE(killed,0), COALESCE(last_modified_time,''), ${{_agy_nfi_expr}} FROM conversation_summaries WHERE nesting_depth >= 1 AND parent_conversation_id != '' ORDER BY last_modified_time DESC LIMIT 500;"
     _agy_kids=$(sqlite3 -readonly -separator "$SF_US" "$_agy_db" "$_agy_csql" 2>/dev/null || sqlite3 -separator "$SF_US" "file:${{_agy_db}}?immutable=1" "$_agy_csql" 2>/dev/null || true)
     printf 'AGY_DB_CHILDREN_BEGIN\n%s\nAGY_DB_CHILDREN_END\n' "$_agy_kids"
     _rcnt=0
@@ -4950,6 +5064,20 @@ __SF_CX_F_EOF__
     done <<__SF_CX_D_EOF__
 $_day_dirs
 __SF_CX_D_EOF__
+  fi
+fi
+
+# 4. DeepSeek Harness (DSH): recent $HOME/.dsh/sessions/*/*/session.v4.jsonl.zstd
+if [ -d "$HOME/.dsh/sessions" ]; then
+  _dsh_files=$(ls -1t "$HOME"/.dsh/sessions/*/*/session.v4.jsonl.zstd 2>/dev/null | head -n 40 || true)
+  if [ -n "$_dsh_files" ]; then
+    while IFS= read -r _df; do
+      [ -f "$_df" ] && [ ! -L "$_df" ] || continue
+      printf 'DSH_ZSTD %s\n' "$_df"
+      sf_add_tr_stat "$_df"
+    done <<__SF_DSH_F_EOF__
+$_dsh_files
+__SF_DSH_F_EOF__
   fi
 fi
 
@@ -5351,38 +5479,41 @@ fi"#
             }
             AgentKind::Claude | AgentKind::Dsh | AgentKind::Shell => "true",
         };
+        let dsh_bridge_rel = dsh_bridge_rel_path();
         let dsh_fallback = if agent == AgentKind::Dsh {
-            r#"if [ -z "$RESOLVED_BIN" ] && [ -x "/Applications/DeepSeek Harness.app/Contents/Resources/runtime/cli/bin/dsh" ]; then
+            format!(
+                r#"if [ -z "$RESOLVED_BIN" ] && [ -x "/Applications/DeepSeek Harness.app/Contents/Resources/runtime/cli/bin/dsh" ]; then
   RESOLVED_BIN="/Applications/DeepSeek Harness.app/Contents/Resources/runtime/cli/bin/dsh"
 fi
 DSH_LAUNCHER=""
 DSH_BRIDGE_READY=0
-if command -v starfane >/dev/null 2>&1; then
-  DSH_LAUNCHER="starfane"
-else
-  _NODE_BIN=$(command -v node 2>/dev/null || true)
-  if [ -z "$_NODE_BIN" ] && [ -n "$RESOLVED_BIN" ]; then
-    _DSH_DIR=$(dirname "$RESOLVED_BIN")
-    for _cand in \
-      "$_DSH_DIR/../../primary-runtime/dependencies/node/bin/node" \
-      "/Applications/DeepSeek Harness.app/Contents/Resources/runtime/primary-runtime/dependencies/node/bin/node"; do
-      if [ -x "$_cand" ]; then
-        _NODE_BIN="$_cand"
-        break
-      fi
-    done
-  fi
-  if [ -z "$_NODE_BIN" ]; then
-    printf 'ERR:MISSING_BIN:node\n'
-    exit 0
-  fi
+_NODE_BIN=$(command -v node 2>/dev/null || true)
+if [ -z "$_NODE_BIN" ] && [ -n "$RESOLVED_BIN" ]; then
+  _DSH_DIR=$(dirname "$RESOLVED_BIN")
+  for _cand in \
+    "$_DSH_DIR/../../primary-runtime/dependencies/node/bin/node" \
+    "/Applications/DeepSeek Harness.app/Contents/Resources/runtime/primary-runtime/dependencies/node/bin/node"; do
+    if [ -x "$_cand" ]; then
+      _NODE_BIN="$_cand"
+      break
+    fi
+  done
+fi
+if [ -n "$_NODE_BIN" ]; then
   DSH_LAUNCHER="node:$_NODE_BIN"
-  if [ -f "$HOME/.cache/starfane/dsh-bridge-v2.mjs" ]; then
+  if [ -f "$HOME/{bridge_rel}" ]; then
     DSH_BRIDGE_READY=1
   fi
-fi"#
+elif command -v starfane >/dev/null 2>&1; then
+  DSH_LAUNCHER="starfane"
+else
+  printf 'ERR:MISSING_BIN:node\n'
+  exit 0
+fi"#,
+                bridge_rel = dsh_bridge_rel,
+            )
         } else {
-            ""
+            String::new()
         };
         format!(
             r#"{bootstrap}
@@ -5491,19 +5622,20 @@ printf '\n{pf_cfg}\n'
         &self,
         waiter_script: &str,
     ) -> Result<String, ApiError> {
+        let rel = dsh_bridge_rel_path();
         let probe = format!(
-            r#"{bootstrap}if command -v starfane >/dev/null 2>&1; then
-  printf 'LAUNCHER=starfane\n'
-else
-  _NODE_BIN=$(command -v node 2>/dev/null || true)
-  if [ -z "$_NODE_BIN" ] && [ -x "/Applications/DeepSeek Harness.app/Contents/Resources/runtime/primary-runtime/dependencies/node/bin/node" ]; then
-    _NODE_BIN="/Applications/DeepSeek Harness.app/Contents/Resources/runtime/primary-runtime/dependencies/node/bin/node"
-  fi
+            r#"{bootstrap}_NODE_BIN=$(command -v node 2>/dev/null || true)
+if [ -z "$_NODE_BIN" ] && [ -x "/Applications/DeepSeek Harness.app/Contents/Resources/runtime/primary-runtime/dependencies/node/bin/node" ]; then
+  _NODE_BIN="/Applications/DeepSeek Harness.app/Contents/Resources/runtime/primary-runtime/dependencies/node/bin/node"
+fi
+if [ -n "$_NODE_BIN" ]; then
   printf 'LAUNCHER=node:%s\nHOME=%s\nREADY=%s\n' "$_NODE_BIN" "$HOME" "$([ -f "$HOME/{rel}" ] && echo 1 || echo 0)"
+elif command -v starfane >/dev/null 2>&1; then
+  printf 'LAUNCHER=starfane\n'
 fi
 "#,
             bootstrap = REMOTE_PATH_BOOTSTRAP,
-            rel = DSH_BRIDGE_REL_PATH,
+            rel = rel,
         );
         let out = self
             .conduit_pool
@@ -5542,7 +5674,7 @@ fi
             .filter(|s| !s.is_empty())
         {
             if !rhome.is_empty() {
-                let bridge_abs = format!("{}/{}", rhome.trim_end_matches('/'), DSH_BRIDGE_REL_PATH);
+                let bridge_abs = format!("{}/{}", rhome.trim_end_matches('/'), rel);
                 if !ready {
                     self.stage_remote_dsh_bridge(&bridge_abs).await?;
                 }
@@ -6018,6 +6150,7 @@ printf 'POST_META:%s\n__SF_POST__\n%s\n__SF_POST_END__\n' "$POST_META" "$POST"
         };
         let hot_deltas = std::mem::take(&mut parsed.hot_deltas);
         let avail_agents = std::mem::take(&mut parsed.available_agents);
+        let dsh_zstd_paths = std::mem::take(&mut parsed.dsh_zstd_paths);
 
         self.circuit
             .lock()
@@ -6461,11 +6594,7 @@ printf 'POST_META:%s\n__SF_POST__\n%s\n__SF_POST_END__\n' "$POST_META" "$POST"
                     let valid_model = tr_model
                         .as_deref()
                         .map(str::trim)
-                        .filter(|s| {
-                            !s.is_empty()
-                                && *s != "<synthetic>"
-                                && !(agent == AgentKind::Agy && *s == "gemini-flash-worker-agy")
-                        })
+                        .filter(|s| crate::core::metrics::is_usable_transcript_model(agent, s))
                         .map(str::to_string);
                     let valid_effort = tr_effort.or_else(|| {
                         (agent == AgentKind::Agy)
@@ -6534,6 +6663,236 @@ printf 'POST_META:%s\n__SF_POST__\n%s\n__SF_POST_END__\n' "$POST_META" "$POST"
                         emitted_sids.insert(qualified_sid);
                         output_deltas.push(ev);
                     }
+                }
+            }
+        }
+
+        // Step 1b: Mirror recent remote `$HOME/.dsh/sessions/*/*/session.v4.jsonl.zstd` archives
+        // (including Desktop sessions and dead/closed tmux panes), surface unclaimed archives as
+        // resumable `Suspended` sessions, and expose their full mirrored `.zstd` for exact per-day
+        // token accounting under `remote:<host>:dsh:<session_id>`.
+        if !dsh_zstd_paths.is_empty() && !remote_home.is_empty() {
+            const MAX_DSH_ZSTD_PULLS_PER_TICK: usize = 8;
+            let mut claimed_dsh_ids: HashSet<String> = HashSet::new();
+            let mut claimed_dsh_paths: HashSet<String> = HashSet::new();
+            for s in &sessions {
+                if s.agent == AgentKind::Dsh && s.state != SessionState::Ended {
+                    if let Some(ref rid) = s.resume_id {
+                        claimed_dsh_ids.insert(rid.clone());
+                    }
+                    if let Some(ref tp) = s.transcript_path {
+                        claimed_dsh_paths.insert(tp.clone());
+                        if let Some(rid) = extract_dsh_session_id_from_path(tp) {
+                            claimed_dsh_ids.insert(rid);
+                        }
+                    }
+                }
+            }
+
+            let stats_snapshot: HashMap<String, RemoteFileStat> = {
+                let ds = self.discovery.lock().unwrap_or_else(|p| p.into_inner());
+                dsh_zstd_paths
+                    .iter()
+                    .filter_map(|p| ds.latest_tr_stats.get(p).copied().map(|st| (p.clone(), st)))
+                    .collect()
+            };
+
+            let mut pulls_this_tick = 0usize;
+            let mut seen_zstd_paths: HashSet<String> = HashSet::new();
+            let mut unclaimed_candidates: Vec<(String, String, Option<RemoteFileStat>)> =
+                Vec::new();
+            for remote_path in dsh_zstd_paths {
+                if RemoteTranscriptMirror::validate_remote_transcript_path(
+                    &remote_home,
+                    &remote_path,
+                )
+                .is_err()
+                {
+                    continue;
+                }
+                let Some(dsh_sid) = extract_dsh_session_id_from_path(&remote_path)
+                    .filter(|id| is_safe_dsh_session_id(id))
+                else {
+                    continue;
+                };
+                seen_zstd_paths.insert(remote_path.clone());
+                if claimed_dsh_ids.contains(&dsh_sid) || claimed_dsh_paths.contains(&remote_path) {
+                    continue;
+                }
+                let stat_opt = stats_snapshot.get(&remote_path).copied();
+                let mirror_fresh = self
+                    .mirror
+                    .full_mirror_file_info(self.host_id.as_str(), AgentKind::Dsh, &remote_path)
+                    .is_some()
+                    && match stat_opt {
+                        Some(st) => {
+                            self.mirror.cached_remote_stat(
+                                self.host_id.as_str(),
+                                AgentKind::Dsh,
+                                &remote_path,
+                            ) == Some(st)
+                        }
+                        None => true,
+                    };
+                if !mirror_fresh && pulls_this_tick < MAX_DSH_ZSTD_PULLS_PER_TICK {
+                    pulls_this_tick += 1;
+                    if let Err(e) = self
+                        .mirror
+                        .sync_telemetry_conduit(
+                            &self.conduit_pool,
+                            lane,
+                            &self.transcript_index,
+                            self.host_id.as_str(),
+                            &remote_home,
+                            AgentKind::Dsh,
+                            &remote_path,
+                            stat_opt,
+                            now_hub,
+                        )
+                        .await
+                    {
+                        log::debug!(
+                            "ssh {} remote dsh archive mirror failed for {}: {e}",
+                            self.host_id,
+                            remote_path
+                        );
+                    }
+                }
+                unclaimed_candidates.push((dsh_sid, remote_path, stat_opt));
+            }
+
+            let mut resolved_archives: Vec<ResolvedRemoteDshArchive> = Vec::new();
+            for (dsh_sid, remote_path, stat_opt) in unclaimed_candidates {
+                let Some((local_mirror, _, mtime_ns_u128)) = self.mirror.full_mirror_file_info(
+                    self.host_id.as_str(),
+                    AgentKind::Dsh,
+                    &remote_path,
+                ) else {
+                    continue;
+                };
+                let effective_stat = stat_opt.or_else(|| {
+                    self.mirror.cached_remote_stat(
+                        self.host_id.as_str(),
+                        AgentKind::Dsh,
+                        &remote_path,
+                    )
+                });
+                let cached_meta = if let Some(st) = effective_stat {
+                    let ds = self.discovery.lock().unwrap_or_else(|p| p.into_inner());
+                    ds.dsh_desktop_cache
+                        .get(&remote_path)
+                        .and_then(|(prev_st, meta_opt)| (*prev_st == st).then(|| meta_opt.clone()))
+                } else {
+                    None
+                };
+                let meta_opt = match cached_meta {
+                    Some(hit) => hit,
+                    None => {
+                        let mtime_ns_u64 = mtime_ns_u128.min(u128::from(u64::MAX)) as u64;
+                        let parsed_meta = tokio::task::spawn_blocking(move || {
+                            crate::core::discover::parse_dsh_desktop_meta(
+                                &local_mirror,
+                                mtime_ns_u64,
+                                now_hub,
+                            )
+                        })
+                        .await
+                        .ok()
+                        .flatten();
+                        if let Some(st) = effective_stat {
+                            let mut ds = self.discovery.lock().unwrap_or_else(|p| p.into_inner());
+                            ds.dsh_desktop_cache
+                                .insert(remote_path.clone(), (st, parsed_meta.clone()));
+                        }
+                        parsed_meta
+                    }
+                };
+                if let Some(meta) = meta_opt {
+                    resolved_archives.push(ResolvedRemoteDshArchive {
+                        dsh_sid,
+                        remote_path,
+                        stat_opt: effective_stat,
+                        meta,
+                    });
+                }
+            }
+
+            {
+                let mut ds = self.discovery.lock().unwrap_or_else(|p| p.into_inner());
+                ds.dsh_desktop_cache
+                    .retain(|path, _| seen_zstd_paths.contains(path));
+                for ResolvedRemoteDshArchive {
+                    dsh_sid,
+                    remote_path,
+                    stat_opt,
+                    meta,
+                } in resolved_archives
+                {
+                    let local_sid = SessionId::new(&dsh_sid);
+                    let qualified_sid = qualify_host_session(&self.host_id, &local_sid);
+                    if sessions.iter().any(|s| s.session_id == qualified_sid) {
+                        continue;
+                    }
+                    ds.session_lookup.insert(
+                        local_sid,
+                        RemoteSessionLookup {
+                            agent: AgentKind::Dsh,
+                            remote_path: remote_path.clone(),
+                            latest_stat: stat_opt,
+                            metrics: meta.metrics.clone(),
+                        },
+                    );
+                    let short: String = dsh_sid
+                        .strip_prefix("session-")
+                        .unwrap_or(&dsh_sid)
+                        .chars()
+                        .take(8)
+                        .collect();
+                    let default_lbl = format!("dsh-{short}");
+                    let ts_ms = if meta.updated_ms > 0 {
+                        meta.updated_ms.max(meta.created_ms)
+                    } else {
+                        now_hub
+                    };
+                    sessions.push(SessionRecord {
+                        session_id: qualified_sid,
+                        agent: AgentKind::Dsh,
+                        custom_agent: None,
+                        pane: None,
+                        pane_resolution: PaneResolution::Unknown,
+                        cwd: meta.cwd,
+                        git_root: None,
+                        model: meta.model,
+                        effort: meta.effort,
+                        state: SessionState::Suspended,
+                        state_since_ms: ts_ms,
+                        last_event_id: None,
+                        last_event_ms: ts_ms,
+                        last_message: meta.last_message,
+                        last_error: None,
+                        parent_session_id: None,
+                        is_subagent: false,
+                        subagent_count: 0,
+                        active_subagents: 0,
+                        stage: None,
+                        unread_inbox: 0,
+                        confidence: Confidence::Heuristic,
+                        tmux_target: None,
+                        tmux_label: Some(meta.title.unwrap_or(default_lbl)),
+                        discovered_only: true,
+                        transcript_path: Some(remote_path),
+                        metrics: meta.metrics,
+                        host_id: Some(self.host_id.clone()),
+                        host_display_name: Some(display_name.to_string()),
+                        mux_kind: None,
+                        resume_id: Some(dsh_sid),
+                        suspended_at_ms: None,
+                        recovery: None,
+                        service_tier: None,
+                        agy_orchestrator: None,
+                        rollover_from: None,
+                        rollover_to: None,
+                    });
                 }
             }
         }
@@ -7253,10 +7612,16 @@ fi
                                 .and_then(|r| r.metrics.clone());
                             rec.metrics = merge_metrics(tr_m, Some(st_m));
                         }
-                        if agent == AgentKind::Codex
+                        if matches!(agent, AgentKind::Codex | AgentKind::Agy)
                             && (rec.model.is_none() || rec.effort.is_none())
                         {
-                            let (st_model, st_effort) = parse_codex_status_line_model_effort(tail);
+                            let (st_model, st_effort) = match agent {
+                                AgentKind::Codex => parse_codex_status_line_model_effort(tail),
+                                AgentKind::Agy => {
+                                    crate::core::metrics::parse_agy_status_line_model_effort(tail)
+                                }
+                                _ => (None, None),
+                            };
                             if rec.model.is_none() {
                                 rec.model = st_model;
                             }
@@ -7283,11 +7648,7 @@ fi
                 let valid_model = tr_model
                     .as_deref()
                     .map(str::trim)
-                    .filter(|s| {
-                        !s.is_empty()
-                            && *s != "<synthetic>"
-                            && !(agent == AgentKind::Agy && *s == "gemini-flash-worker-agy")
-                    })
+                    .filter(|s| crate::core::metrics::is_usable_transcript_model(agent, s))
                     .map(str::to_string);
                 let valid_effort = tr_effort.or_else(|| {
                     (agent == AgentKind::Agy)
@@ -8211,6 +8572,8 @@ pub fn parse_ssh_compound_output(
             recovery: None,
             service_tier: None,
             agy_orchestrator: None,
+            rollover_from: None,
+            rollover_to: None,
         });
     }
     Ok(sessions)
@@ -8230,8 +8593,225 @@ pub(crate) struct ParsedPreflight {
     pub(crate) agent_cfg: Option<String>,
 }
 
-const DSH_BRIDGE_SCRIPT: &str = include_str!("dsh_bridge.mjs");
-const DSH_BRIDGE_REL_PATH: &str = ".cache/starfane/dsh-bridge-v2.mjs";
+pub(crate) const DSH_BRIDGE_SCRIPT: &str = include_str!("dsh_bridge.mjs");
+
+pub(crate) fn dsh_bridge_rel_path() -> String {
+    format!(
+        ".cache/starfane/dsh-bridge-{:016x}.mjs",
+        fnv1a_64(DSH_BRIDGE_SCRIPT.as_bytes())
+    )
+}
+
+pub(crate) fn build_remote_dsh_probe_script(dsh_bin_cfg: &str, rel: &str) -> String {
+    let dsh_bin_q = shell_single_quote(if dsh_bin_cfg.trim().is_empty() {
+        "dsh"
+    } else {
+        dsh_bin_cfg.trim()
+    });
+    format!(
+        r#"{bootstrap}_DSH_BIN=$(command -v {dsh_bin_q} 2>/dev/null || true)
+if [ -z "$_DSH_BIN" ] && [ -x "/Applications/DeepSeek Harness.app/Contents/Resources/runtime/cli/bin/dsh" ]; then
+  _DSH_BIN="/Applications/DeepSeek Harness.app/Contents/Resources/runtime/cli/bin/dsh"
+fi
+_NODE_BIN=$(command -v node 2>/dev/null || true)
+if [ -z "$_NODE_BIN" ] && [ -n "$_DSH_BIN" ]; then
+  _DSH_DIR=$(dirname "$_DSH_BIN")
+  for _cand in \
+    "$_DSH_DIR/../../primary-runtime/dependencies/node/bin/node" \
+    "/Applications/DeepSeek Harness.app/Contents/Resources/runtime/primary-runtime/dependencies/node/bin/node"; do
+    if [ -x "$_cand" ]; then
+      _NODE_BIN="$_cand"
+      break
+    fi
+  done
+fi
+printf 'DSH_BIN=%s\nNODE_BIN=%s\nHOME=%s\nREADY=%s\n' "$_DSH_BIN" "$_NODE_BIN" "$HOME" "$([ -f "$HOME/{rel}" ] && echo 1 || echo 0)"
+"#,
+        bootstrap = REMOTE_PATH_BOOTSTRAP,
+        dsh_bin_q = dsh_bin_q,
+        rel = rel,
+    )
+}
+
+pub(crate) fn parse_remote_dsh_probe_output(stdout: &str) -> (String, String, String, bool) {
+    let mut dsh_bin = String::new();
+    let mut node_bin = String::new();
+    let mut rhome = String::new();
+    let mut ready = false;
+    for line in stdout.lines() {
+        if let Some(v) = line.strip_prefix("DSH_BIN=") {
+            dsh_bin = v.trim().to_string();
+        } else if let Some(v) = line.strip_prefix("NODE_BIN=") {
+            node_bin = v.trim().to_string();
+        } else if let Some(v) = line.strip_prefix("HOME=") {
+            rhome = v.trim().to_string();
+        } else if line.trim() == "READY=1" {
+            ready = true;
+        }
+    }
+    (dsh_bin, node_bin, rhome, ready)
+}
+
+pub(crate) fn build_remote_respawn_pane_script(
+    tmux_cmd: &str,
+    local_pane: &PaneId,
+    cwd: Option<&str>,
+    argv: &[String],
+) -> String {
+    let pane_q = shell_single_quote(local_pane.as_str());
+    let cwd_q = shell_single_quote(cwd.unwrap_or(""));
+    let argv_q = argv
+        .iter()
+        .map(|a| shell_single_quote(a))
+        .collect::<Vec<_>>()
+        .join(" ");
+    format!(
+        r##"{bootstrap}
+REMOTE_NOW_S=$(date +%s)
+_ms=$((REMOTE_NOW_S * 1000))
+SF_TAB=$(printf '\t')
+RAW_CWD={cwd_q}
+case "$RAW_CWD" in
+  "~") DIR="$HOME" ;;
+  "~/"*) DIR="$HOME/${{RAW_CWD#~/}}" ;;
+  *) DIR="$RAW_CWD" ;;
+esac
+[ -n "$DIR" ] && [ -d "$DIR" ] || DIR="$HOME"
+{tmux} respawn-pane -k -t {pane_q} -c "$DIR" -e STARFANE_SPAWNED_AT_MS="$_ms" -- {argv_q} || exit $?
+_meta=$({tmux} display-message -p -t {pane_q} "#{{session_name}}:#{{window_index}}.#{{pane_index}}${{SF_TAB}}#{{session_name}}-#{{window_name}}" 2>/dev/null || true)
+printf 'SPAWN_MS=%s\n' "$_ms"
+printf 'PANE_META=%s\n' "$_meta"
+"##,
+        bootstrap = REMOTE_PATH_BOOTSTRAP,
+        cwd_q = cwd_q,
+        tmux = tmux_cmd,
+        pane_q = pane_q,
+        argv_q = argv_q,
+    )
+}
+
+pub(crate) fn build_remote_spawn_resumed_window_script(
+    tmux_cmd: &str,
+    tmux_session: &str,
+    window_name: &str,
+    cwd: Option<&str>,
+    argv: &[String],
+) -> String {
+    let sess = tmux_session.trim();
+    let sess = if sess.is_empty() {
+        starfane_tmux::DEFAULT_DETACHED_SESSION
+    } else {
+        sess
+    };
+    let win = window_name.trim();
+    let win = if win.is_empty() || win.chars().any(char::is_control) {
+        "resumed"
+    } else {
+        win
+    };
+    let sess_q = shell_single_quote(sess);
+    let win_q = shell_single_quote(win);
+    let cwd_q = shell_single_quote(cwd.unwrap_or(""));
+    let argv_q = argv
+        .iter()
+        .map(|a| shell_single_quote(a))
+        .collect::<Vec<_>>()
+        .join(" ");
+    format!(
+        r##"{bootstrap}
+REMOTE_NOW_S=$(date +%s)
+_ms=$((REMOTE_NOW_S * 1000))
+SF_TAB=$(printf '\t')
+FMT="#{{pane_id}}${{SF_TAB}}#{{session_name}}:#{{window_index}}.#{{pane_index}}${{SF_TAB}}#{{session_name}}-#{{window_name}}"
+SESS={sess_q}
+BASE_WIN={win_q}
+RAW_CWD={cwd_q}
+case "$RAW_CWD" in
+  "~") DIR="$HOME" ;;
+  "~/"*) DIR="$HOME/${{RAW_CWD#~/}}" ;;
+  *) DIR="$RAW_CWD" ;;
+esac
+[ -n "$DIR" ] && [ -d "$DIR" ] || DIR="$HOME"
+WIN="$BASE_WIN"
+if {tmux} has-session -t "=$SESS" 2>/dev/null; then
+  _existing=$({tmux} list-windows -t "=$SESS" -F '#{{window_name}}' 2>/dev/null || true)
+  _n=2
+  while printf '%s\n' "$_existing" | grep -Fxq -- "$WIN"; do
+    WIN="${{BASE_WIN}}-${{_n}}"
+    _n=$((_n + 1))
+    [ "$_n" -gt 50 ] && break
+  done
+  OUT=$({tmux} new-window -d -P -F "$FMT" -n "$WIN" -c "$DIR" -e "STARFANE_SPAWNED_AT_MS=$_ms" -t "=$SESS:" -- {argv_q} 2>&1) || {{ printf '%s\n' "$OUT" >&2; exit 11; }}
+else
+  OUT=$({tmux} new-session -d -x 140 -y 40 -P -F "$FMT" -s "$SESS" -n "$WIN" -c "$DIR" -e "STARFANE_SPAWNED_AT_MS=$_ms" -- {argv_q} 2>&1)
+  _rc=$?
+  if [ "$_rc" -ne 0 ]; then
+    case "$OUT" in
+      *"duplicate session"*)
+        OUT=$({tmux} new-window -d -P -F "$FMT" -n "$WIN" -c "$DIR" -e "STARFANE_SPAWNED_AT_MS=$_ms" -t "=$SESS:" -- {argv_q} 2>&1) || {{ printf '%s\n' "$OUT" >&2; exit 11; }}
+        ;;
+      *)
+        printf '%s\n' "$OUT" >&2
+        exit 12
+        ;;
+    esac
+  fi
+fi
+PANE_ID=$(printf '%s' "$OUT" | cut -d "$SF_TAB" -f 1)
+if _rmeta=$({tmux} display-message -p -t "$PANE_ID" "#{{session_attached}}:#{{window_panes}}:#{{pane_width}}" 2>/dev/null); then
+  case "$_rmeta" in
+    0:1:*)
+      _pw="${{_rmeta##*:}}"
+      [ "${{_pw:-0}}" -gt 0 ] && [ "$_pw" -le 80 ] && {tmux} resize-window -t "$PANE_ID" -x 140 -y 40 2>/dev/null || true
+      ;;
+  esac
+fi
+{tmux} set-option -p -t "$PANE_ID" remain-on-exit failed 2>/dev/null || true
+printf 'SPAWN_MS=%s\n' "$_ms"
+printf 'SPAWN_OUT=%s\n' "$OUT"
+"##,
+        bootstrap = REMOTE_PATH_BOOTSTRAP,
+        sess_q = sess_q,
+        win_q = win_q,
+        cwd_q = cwd_q,
+        tmux = tmux_cmd,
+        argv_q = argv_q,
+    )
+}
+
+pub(crate) fn parse_remote_spawn_out(
+    stdout: &str,
+    fallback_ms: u64,
+) -> Result<(u64, PaneId, String, String), ApiError> {
+    let mut remote_spawn_ms = fallback_ms;
+    let mut spawn_line = None;
+    for line in stdout.lines() {
+        if let Some(v) = line.strip_prefix("SPAWN_MS=") {
+            if let Ok(ms) = v.trim().parse::<u64>() {
+                if ms > 0 {
+                    remote_spawn_ms = ms;
+                }
+            }
+        } else if let Some(v) = line.strip_prefix("SPAWN_OUT=") {
+            spawn_line = Some(v.trim_end_matches(['\r', '\n']).to_string());
+        }
+    }
+    let raw_out = spawn_line.ok_or_else(|| ApiError::internal("spawn missing SPAWN_OUT line"))?;
+    let cols = starfane_tmux::split_tmux_fields(&raw_out);
+    if cols.len() < 3 {
+        return Err(ApiError::internal(format!(
+            "unexpected spawn output: {raw_out:?}"
+        )));
+    }
+    let local_pane = PaneId::new(cols[0].trim());
+    validate_tmux_pane_id(&local_pane)?;
+    Ok((
+        remote_spawn_ms,
+        local_pane,
+        cols[1].trim().to_string(),
+        cols[2].trim().to_string(),
+    ))
+}
 
 pub(crate) fn rewrite_dsh_argv_for_node_bridge(
     argv: Vec<String>,
@@ -9233,11 +9813,9 @@ impl NodeProvider for SshMuxNodeProvider {
                     .as_deref()
                     .and_then(|s| s.strip_prefix("node:"))
                 {
-                    let bridge_abs = format!(
-                        "{}/{}",
-                        pf.remote_home.trim_end_matches('/'),
-                        DSH_BRIDGE_REL_PATH
-                    );
+                    let bridge_rel = dsh_bridge_rel_path();
+                    let bridge_abs =
+                        format!("{}/{}", pf.remote_home.trim_end_matches('/'), bridge_rel);
                     if !pf.dsh_bridge_ready {
                         self.stage_remote_dsh_bridge(&bridge_abs).await?;
                     }
@@ -9423,6 +10001,8 @@ impl NodeProvider for SshMuxNodeProvider {
                 recovery: None,
                 service_tier: effective_tier,
                 agy_orchestrator: effective_orch,
+                rollover_from: None,
+                rollover_to: None,
             };
             let response = serde_json::json!({
                 "session_id": qualified_sid,
@@ -10705,18 +11285,51 @@ printf '%s\n' "$META"
                  if [ -f \"$HOME/.codex/config.toml\" ]; then head -c 65536 \"$HOME/.codex/config.toml\"; fi; \
                  printf '\\n===SF_CX_CACHE===\\n'; \
                  if [ -f \"$HOME/.codex/models_cache.json\" ]; then head -c 524288 \"$HOME/.codex/models_cache.json\"; fi; \
+                 printf '\\n===SF_CX_CATALOG===\\n'; \
+                 if [ -f \"$HOME/.codex/config.toml\" ]; then \
+                   _cxc=$(LC_ALL=C awk ' \
+                     BEGIN {{ sq = sprintf(\"%c\", 39) }} \
+                     /^[ \\t]*\\[/ {{ in_sec = 1 }} \
+                     !in_sec && /^[ \\t]*model_catalog_json[ \\t]*=/ {{ \
+                       line = $0; sub(/^[ \\t]*model_catalog_json[ \\t]*=[ \\t]*/, \"\", line); \
+                       c1 = substr(line, 1, 1); \
+                       if (c1 == \"\\\"\" || c1 == sq) {{ \
+                         rest = substr(line, 2); idx = index(rest, c1); \
+                         if (idx > 0) print substr(rest, 1, idx - 1); \
+                       }} \
+                       exit \
+                     }}' \"$HOME/.codex/config.toml\" 2>/dev/null || true); \
+                   case \"$_cxc\" in \
+                     \"\") ;; \
+                     \"~/\"*) _cxc=\"$HOME/${{_cxc#\"~/\"}}\" ;; \
+                     /*) ;; \
+                     *) _cxc=\"$HOME/.codex/$_cxc\" ;; \
+                   esac; \
+                   case \"/$_cxc/\" in \
+                     */../*) _cxc=\"\" ;; \
+                   esac; \
+                   case \"$_cxc\" in \
+                     \"$HOME/\"*) ;; \
+                     *) _cxc=\"\" ;; \
+                   esac; \
+                   if [ -n \"$_cxc\" ] && [ -f \"$_cxc\" ]; then head -c 524288 \"$_cxc\" 2>/dev/null || true; fi; \
+                 fi; \
                  printf '\\n===SF_AGY_CFG===\\n'; \
                  if [ -f \"$HOME/.gemini/antigravity-cli/settings.json\" ]; then head -c 65536 \"$HOME/.gemini/antigravity-cli/settings.json\"; fi; \
                  printf '\\n===SF_AGY_MODELS===\\n'; \
                  if command -v {agy_q} >/dev/null 2>&1 || [ -x {agy_q} ]; then \
-                   if command -v timeout >/dev/null 2>&1; then timeout 3 {agy_q} models 2>/dev/null | head -c 65536 || true; \
-                   elif command -v gtimeout >/dev/null 2>&1; then gtimeout 3 {agy_q} models 2>/dev/null | head -c 65536 || true; \
-                   elif command -v python3 >/dev/null 2>&1; then python3 -c 'import subprocess,sys; p=subprocess.run([sys.argv[1],\"models\"],stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,timeout=3); sys.stdout.buffer.write(p.stdout[:65536])' {agy_q} 2>/dev/null || true; \
+                   if command -v timeout >/dev/null 2>&1; then timeout 12 {agy_q} models 2>/dev/null | head -c 65536 || true; \
+                   elif command -v gtimeout >/dev/null 2>&1; then gtimeout 12 {agy_q} models 2>/dev/null | head -c 65536 || true; \
+                   elif command -v python3 >/dev/null 2>&1; then python3 -c 'import subprocess,sys; p=subprocess.run([sys.argv[1],\"models\"],stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,timeout=12); sys.stdout.buffer.write(p.stdout[:65536])' {agy_q} 2>/dev/null || true; \
                    fi; \
                  fi; \
                  printf '\\n===SF_DSH_PROFILE===\\n'; \
-                 if [ -f \"$HOME/.dsh/profiles/desktop/cordis.patch.yml\" ]; then head -c 16384 \"$HOME/.dsh/profiles/desktop/cordis.patch.yml\"; \
-                 elif [ -f \"$HOME/.dsh/profiles/acp/cordis.patch.yml\" ]; then head -c 16384 \"$HOME/.dsh/profiles/acp/cordis.patch.yml\"; fi; \
+                 _dsh_has_acp=0; \
+                 if [ -f \"$HOME/.dsh/profiles/acp/cordis.patch.yml\" ]; then head -c 32768 \"$HOME/.dsh/profiles/acp/cordis.patch.yml\"; _dsh_has_acp=1; fi; \
+                 if [ -f \"$HOME/.dsh/profiles/desktop/cordis.patch.yml\" ]; then \
+                   if [ \"$_dsh_has_acp\" = \"1\" ]; then printf '\\n---\\n'; fi; \
+                   head -c 32768 \"$HOME/.dsh/profiles/desktop/cordis.patch.yml\"; \
+                 fi; \
                  printf '\\n===SF_DSH_CRED===\\n'; \
                  if [ -f \"$HOME/.dsh/.credentials.yaml\" ]; then head -c 16384 \"$HOME/.dsh/.credentials.yaml\"; fi; \
                  printf '\\n===SF_DSH_MODELS===\\n'; \
@@ -10727,12 +11340,11 @@ printf '%s\n' "$META"
                 bootstrap = REMOTE_PATH_BOOTSTRAP,
             );
             let out = self
-                .conduit_pool
-                .exec_bytes(
+                .exec_conduit_idempotent(
                     ConduitLane::Background,
                     &script,
                     None,
-                    Duration::from_secs(8),
+                    Duration::from_secs(16),
                 )
                 .await
                 .map_err(|e| {
@@ -10747,10 +11359,11 @@ printf '%s\n' "$META"
             }
             let parts = parse_ssh_model_catalog_output(&out.stdout);
             let mut cat = crate::core::models::builtin_model_catalog();
-            if parts.cx_cfg.is_some() || parts.cx_cache.is_some() {
-                cat.codex = crate::core::models::build_codex_catalog_from_texts(
+            if parts.cx_cfg.is_some() || parts.cx_cache.is_some() || parts.cx_catalog.is_some() {
+                cat.codex = crate::core::models::build_codex_catalog_from_texts_with_custom_catalog(
                     parts.cx_cfg.as_deref(),
                     parts.cx_cache.as_deref(),
+                    parts.cx_catalog.as_deref(),
                     &[],
                 );
             }
@@ -11096,6 +11709,8 @@ print(json.dumps(out))
                 recovery: None,
                 service_tier: req_tier,
                 agy_orchestrator: None,
+                rollover_from: None,
+                rollover_to: None,
             };
             Ok(RemoteResumeCodexOutcome {
                 session: Some(rec),
@@ -11703,6 +12318,427 @@ printf 'BEFORE=%s\nAFTER=%s\nRC=%s\n===OUT===\n%s\n' "$_before" "$_after" "$_rc"
         })
     }
 
+    fn takeover_suspended_dsh<'a>(
+        &'a self,
+        cwd: Option<&'a str>,
+        window_name: Option<&'a str>,
+        resume_argv: &'a [String],
+    ) -> BoxFuture<'a, Result<PaneId, ApiError>> {
+        let cwd_owned = cwd.map(str::to_string);
+        let win_owned = window_name
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.chars().any(char::is_control))
+            .unwrap_or("dsh-takeover")
+            .to_string();
+        let argv_owned = resume_argv.to_vec();
+        let dsh_bin_cfg = self.agent_bin(AgentKind::Dsh).trim().to_string();
+        Box::pin(async move {
+            let _permit = self
+                .interactive_sem
+                .clone()
+                .acquire_owned()
+                .await
+                .map_err(|_| ApiError::internal("ssh interactive semaphore closed"))?;
+            let rel = dsh_bridge_rel_path();
+            let dsh_bin_q = shell_single_quote(if dsh_bin_cfg.is_empty() {
+                "dsh"
+            } else {
+                dsh_bin_cfg.as_str()
+            });
+            let probe = format!(
+                r#"{bootstrap}_DSH_BIN=$(command -v {dsh_bin_q} 2>/dev/null || true)
+if [ -z "$_DSH_BIN" ] && [ -x "/Applications/DeepSeek Harness.app/Contents/Resources/runtime/cli/bin/dsh" ]; then
+  _DSH_BIN="/Applications/DeepSeek Harness.app/Contents/Resources/runtime/cli/bin/dsh"
+fi
+_NODE_BIN=$(command -v node 2>/dev/null || true)
+if [ -z "$_NODE_BIN" ] && [ -n "$_DSH_BIN" ]; then
+  _DSH_DIR=$(dirname "$_DSH_BIN")
+  for _cand in \
+    "$_DSH_DIR/../../primary-runtime/dependencies/node/bin/node" \
+    "/Applications/DeepSeek Harness.app/Contents/Resources/runtime/primary-runtime/dependencies/node/bin/node"; do
+    if [ -x "$_cand" ]; then
+      _NODE_BIN="$_cand"
+      break
+    fi
+  done
+fi
+printf 'DSH_BIN=%s\nNODE_BIN=%s\nHOME=%s\nREADY=%s\n' "$_DSH_BIN" "$_NODE_BIN" "$HOME" "$([ -f "$HOME/{rel}" ] && echo 1 || echo 0)"
+"#,
+                bootstrap = REMOTE_PATH_BOOTSTRAP,
+                dsh_bin_q = dsh_bin_q,
+                rel = rel,
+            );
+            let pf_out = self
+                .exec_conduit_idempotent(
+                    ConduitLane::Interactive,
+                    &probe,
+                    None,
+                    self.transport.timeout(),
+                )
+                .await
+                .map_err(|e| ApiError::new(ErrorCode::Unavailable, format!("ssh dsh probe: {e}")))?
+                .into_utf8_lossy();
+            let mut dsh_bin = String::new();
+            let mut node_bin = String::new();
+            let mut rhome = String::new();
+            let mut ready = false;
+            for line in pf_out.stdout.lines() {
+                if let Some(v) = line.strip_prefix("DSH_BIN=") {
+                    dsh_bin = v.trim().to_string();
+                } else if let Some(v) = line.strip_prefix("NODE_BIN=") {
+                    node_bin = v.trim().to_string();
+                } else if let Some(v) = line.strip_prefix("HOME=") {
+                    rhome = v.trim().to_string();
+                } else if line.trim() == "READY=1" {
+                    ready = true;
+                }
+            }
+            if dsh_bin.is_empty() {
+                return Err(ApiError::new(
+                    ErrorCode::Unavailable,
+                    format!("dsh binary not found on remote host {}", self.host_id),
+                ));
+            }
+            let mut argv = argv_owned;
+            if !argv.iter().any(|a| a == "--bin") && argv.len() >= 2 && argv[1] == "dsh-session" {
+                argv.insert(2, "--bin".into());
+                argv.insert(3, dsh_bin);
+            }
+            if !node_bin.is_empty() && !rhome.is_empty() {
+                let bridge_abs = format!("{}/{}", rhome.trim_end_matches('/'), rel);
+                if !ready {
+                    self.stage_remote_dsh_bridge(&bridge_abs).await?;
+                }
+                argv = rewrite_dsh_argv_for_node_bridge(argv, &node_bin, &bridge_abs);
+            }
+            let quoted_cmd = argv
+                .iter()
+                .map(|a| shell_single_quote(a))
+                .collect::<Vec<_>>()
+                .join(" ");
+            let cwd_q = shell_single_quote(cwd_owned.as_deref().unwrap_or(""));
+            let sess_q = shell_single_quote(starfane_tmux::DEFAULT_DETACHED_SESSION);
+            let win_q = shell_single_quote(&win_owned);
+            let tmux = self.tmux_cmd_prefix();
+            let spawn_ms = id::now_ms();
+            let script = format!(
+                "{bootstrap}DIR={cwd_q}\n[ -n \"$DIR\" ] && [ -d \"$DIR\" ] || DIR=\"$HOME\"\n\
+                 if ! {tmux} has-session -t {sess_q} 2>/dev/null; then\n\
+                   {tmux} new-session -d -s {sess_q} -n {win_q} -c \"$DIR\" -e STARFANE_SPAWNED_AT_MS={spawn_ms} -P -F '#{{pane_id}}' -- /bin/sh -lc {cmd_q}\n\
+                 else\n\
+                   {tmux} new-window -t {sess_q} -n {win_q} -c \"$DIR\" -e STARFANE_SPAWNED_AT_MS={spawn_ms} -P -F '#{{pane_id}}' -- /bin/sh -lc {cmd_q}\n\
+                 fi\n",
+                bootstrap = REMOTE_PATH_BOOTSTRAP,
+                cmd_q = shell_single_quote(&quoted_cmd),
+            );
+            let out = self
+                .conduit_pool
+                .exec_bytes(
+                    ConduitLane::Interactive,
+                    &script,
+                    None,
+                    self.transport.timeout(),
+                )
+                .await
+                .map_err(|e| {
+                    ApiError::new(ErrorCode::Unavailable, format!("ssh dsh takeover: {e}"))
+                })?
+                .into_utf8_lossy();
+            if !out.success {
+                return Err(ApiError::new(
+                    ErrorCode::Unavailable,
+                    format!("ssh dsh takeover failed: {}", out.stderr.trim()),
+                ));
+            }
+            let raw_pane = out
+                .stdout
+                .lines()
+                .rev()
+                .find(|l| !l.trim().is_empty())
+                .unwrap_or("")
+                .trim();
+            if !raw_pane.starts_with('%') {
+                return Err(ApiError::new(
+                    ErrorCode::Unavailable,
+                    format!("ssh dsh takeover returned unexpected pane output: {raw_pane:?}"),
+                ));
+            }
+            let pane_id = PaneId::new(raw_pane);
+            self.discovery
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clear_pane_cache(&pane_id);
+            Ok(pane_id)
+        })
+    }
+
+    fn respawn_session_in_place<'a>(
+        &'a self,
+        local_pane: &'a PaneId,
+        cwd: Option<&'a str>,
+        agent: AgentKind,
+        argv: &'a [String],
+    ) -> BoxFuture<'a, Result<(), ApiError>> {
+        let cwd_owned = cwd.map(str::to_string);
+        let argv_owned = argv.to_vec();
+        let dsh_bin_cfg = self.agent_bin(AgentKind::Dsh).trim().to_string();
+        Box::pin(async move {
+            validate_tmux_pane_id(local_pane)?;
+            if argv_owned.is_empty() {
+                return Err(ApiError::bad_request(
+                    "respawn_session_in_place requires non-empty argv",
+                ));
+            }
+            let _permit = self
+                .interactive_sem
+                .clone()
+                .acquire_owned()
+                .await
+                .map_err(|_| ApiError::internal("ssh interactive semaphore closed"))?;
+            let mut argv = argv_owned;
+            if agent == AgentKind::Dsh {
+                let rel = dsh_bridge_rel_path();
+                let probe = build_remote_dsh_probe_script(&dsh_bin_cfg, &rel);
+                let pf_out = self
+                    .exec_conduit_idempotent(
+                        ConduitLane::Interactive,
+                        &probe,
+                        None,
+                        self.transport.timeout(),
+                    )
+                    .await
+                    .map_err(|e| {
+                        ApiError::new(ErrorCode::Unavailable, format!("ssh dsh probe: {e}"))
+                    })?
+                    .into_utf8_lossy();
+                let (dsh_bin, node_bin, rhome, ready) =
+                    parse_remote_dsh_probe_output(&pf_out.stdout);
+                if dsh_bin.is_empty() {
+                    return Err(ApiError::new(
+                        ErrorCode::Unavailable,
+                        format!("dsh binary not found on remote host {}", self.host_id),
+                    ));
+                }
+                if !argv.iter().any(|a| a == "--bin") && argv.len() >= 2 && argv[1] == "dsh-session"
+                {
+                    argv.insert(2, "--bin".into());
+                    argv.insert(3, dsh_bin);
+                }
+                if !node_bin.is_empty() && !rhome.is_empty() {
+                    let bridge_abs = format!("{}/{}", rhome.trim_end_matches('/'), rel);
+                    if !ready {
+                        self.stage_remote_dsh_bridge(&bridge_abs).await?;
+                    }
+                    argv = rewrite_dsh_argv_for_node_bridge(argv, &node_bin, &bridge_abs);
+                }
+            }
+            let tmux = self.tmux_cmd_prefix();
+            let script =
+                build_remote_respawn_pane_script(&tmux, local_pane, cwd_owned.as_deref(), &argv);
+            let out = self
+                .conduit_pool
+                .exec_bytes(
+                    ConduitLane::Interactive,
+                    &script,
+                    None,
+                    self.transport.timeout(),
+                )
+                .await
+                .map_err(|e| {
+                    ApiError::new(ErrorCode::Unavailable, format!("ssh respawn-pane: {e}"))
+                })?
+                .into_utf8_lossy();
+            if !out.success {
+                return Err(ApiError::new(
+                    ErrorCode::Unavailable,
+                    format!("ssh respawn-pane failed: {}", out.stderr.trim()),
+                ));
+            }
+            let now_hub = id::now_ms();
+            let mut remote_spawn_ms = now_hub;
+            let mut meta_target = String::new();
+            let mut meta_label = String::new();
+            for line in out.stdout.lines() {
+                if let Some(v) = line.strip_prefix("SPAWN_MS=") {
+                    if let Ok(ms) = v.trim().parse::<u64>() {
+                        if ms > 0 {
+                            remote_spawn_ms = ms;
+                        }
+                    }
+                } else if let Some(v) = line.strip_prefix("PANE_META=") {
+                    let cols = starfane_tmux::split_tmux_fields(v.trim_end_matches(['\r', '\n']));
+                    if let Some(t) = cols.first() {
+                        meta_target = t.trim().to_string();
+                    }
+                    if let Some(l) = cols.get(1) {
+                        meta_label = l.trim().to_string();
+                    }
+                }
+            }
+            let mut ds = self.discovery.lock().unwrap_or_else(|p| p.into_inner());
+            let prev = ds.spawned_panes.get(local_pane).cloned();
+            let git_root = prev.as_ref().and_then(|m| m.git_root.clone());
+            let fallback_cwd = prev.as_ref().map(|m| m.cwd.clone()).unwrap_or_default();
+            if meta_target.is_empty() {
+                meta_target = prev
+                    .as_ref()
+                    .map(|m| m.tmux_target.clone())
+                    .unwrap_or_default();
+            }
+            if meta_label.is_empty() {
+                meta_label = prev
+                    .as_ref()
+                    .map(|m| m.tmux_label.clone())
+                    .unwrap_or_default();
+            }
+            ds.clear_pane_cache(local_pane);
+            ds.pane_first_seen_remote_ms
+                .insert(local_pane.clone(), remote_spawn_ms);
+            ds.pane_birth_remote_ms
+                .insert(local_pane.clone(), remote_spawn_ms);
+            ds.pane_agent.insert(local_pane.clone(), agent);
+            ds.spawned_panes.insert(
+                local_pane.clone(),
+                SshSpawnedPaneMeta {
+                    remote_spawned_at_ms: remote_spawn_ms,
+                    hub_spawned_at_ms: now_hub,
+                    agent,
+                    cwd: cwd_owned.unwrap_or(fallback_cwd),
+                    git_root,
+                    tmux_target: meta_target,
+                    tmux_label: meta_label,
+                    model: None,
+                    effort: None,
+                    service_tier: None,
+                    agy_orchestrator: None,
+                },
+            );
+            Ok(())
+        })
+    }
+
+    fn spawn_resumed_window<'a>(
+        &'a self,
+        tmux_session: &'a str,
+        window_name: &'a str,
+        cwd: Option<&'a str>,
+        agent: AgentKind,
+        resume_argv: &'a [String],
+    ) -> BoxFuture<'a, Result<(PaneId, String, String), ApiError>> {
+        let sess_owned = tmux_session.to_string();
+        let win_owned = window_name.to_string();
+        let cwd_owned = cwd.map(str::to_string);
+        let argv_owned = resume_argv.to_vec();
+        let dsh_bin_cfg = self.agent_bin(AgentKind::Dsh).trim().to_string();
+        Box::pin(async move {
+            if argv_owned.is_empty() {
+                return Err(ApiError::bad_request(
+                    "spawn_resumed_window requires non-empty resume_argv",
+                ));
+            }
+            let _permit = self
+                .interactive_sem
+                .clone()
+                .acquire_owned()
+                .await
+                .map_err(|_| ApiError::internal("ssh interactive semaphore closed"))?;
+            let mut argv = argv_owned;
+            if agent == AgentKind::Dsh {
+                let rel = dsh_bridge_rel_path();
+                let probe = build_remote_dsh_probe_script(&dsh_bin_cfg, &rel);
+                let pf_out = self
+                    .exec_conduit_idempotent(
+                        ConduitLane::Interactive,
+                        &probe,
+                        None,
+                        self.transport.timeout(),
+                    )
+                    .await
+                    .map_err(|e| {
+                        ApiError::new(ErrorCode::Unavailable, format!("ssh dsh probe: {e}"))
+                    })?
+                    .into_utf8_lossy();
+                let (dsh_bin, node_bin, rhome, ready) =
+                    parse_remote_dsh_probe_output(&pf_out.stdout);
+                if dsh_bin.is_empty() {
+                    return Err(ApiError::new(
+                        ErrorCode::Unavailable,
+                        format!("dsh binary not found on remote host {}", self.host_id),
+                    ));
+                }
+                if !argv.iter().any(|a| a == "--bin") && argv.len() >= 2 && argv[1] == "dsh-session"
+                {
+                    argv.insert(2, "--bin".into());
+                    argv.insert(3, dsh_bin);
+                }
+                if !node_bin.is_empty() && !rhome.is_empty() {
+                    let bridge_abs = format!("{}/{}", rhome.trim_end_matches('/'), rel);
+                    if !ready {
+                        self.stage_remote_dsh_bridge(&bridge_abs).await?;
+                    }
+                    argv = rewrite_dsh_argv_for_node_bridge(argv, &node_bin, &bridge_abs);
+                }
+            }
+            let tmux = self.tmux_cmd_prefix();
+            let script = build_remote_spawn_resumed_window_script(
+                &tmux,
+                &sess_owned,
+                &win_owned,
+                cwd_owned.as_deref(),
+                &argv,
+            );
+            let out = self
+                .conduit_pool
+                .exec_bytes(
+                    ConduitLane::Interactive,
+                    &script,
+                    None,
+                    self.transport.timeout(),
+                )
+                .await
+                .map_err(|e| {
+                    ApiError::new(
+                        ErrorCode::Unavailable,
+                        format!("ssh spawn_resumed_window: {e}"),
+                    )
+                })?
+                .into_utf8_lossy();
+            if !out.success {
+                return Err(ApiError::new(
+                    ErrorCode::Unavailable,
+                    format!("ssh spawn_resumed_window failed: {}", out.stderr.trim()),
+                ));
+            }
+            let now_hub = id::now_ms();
+            let (remote_spawn_ms, pane_id, tmux_target, tmux_label) =
+                parse_remote_spawn_out(&out.stdout, now_hub)?;
+            let mut ds = self.discovery.lock().unwrap_or_else(|p| p.into_inner());
+            ds.clear_pane_cache(&pane_id);
+            ds.pane_first_seen_remote_ms
+                .insert(pane_id.clone(), remote_spawn_ms);
+            ds.pane_birth_remote_ms
+                .insert(pane_id.clone(), remote_spawn_ms);
+            ds.pane_agent.insert(pane_id.clone(), agent);
+            ds.spawned_panes.insert(
+                pane_id.clone(),
+                SshSpawnedPaneMeta {
+                    remote_spawned_at_ms: remote_spawn_ms,
+                    hub_spawned_at_ms: now_hub,
+                    agent,
+                    cwd: cwd_owned.unwrap_or_default(),
+                    git_root: None,
+                    tmux_target: tmux_target.clone(),
+                    tmux_label: tmux_label.clone(),
+                    model: None,
+                    effort: None,
+                    service_tier: None,
+                    agy_orchestrator: None,
+                },
+            );
+            Ok((pane_id, tmux_target, tmux_label))
+        })
+    }
+
     fn send_key<'a>(
         &'a self,
         remote_session: &'a SessionId,
@@ -11983,26 +13019,19 @@ printf 'STATUS:OK\n'
         agent: AgentKind,
     ) -> BoxFuture<'a, Result<crate::core::quota::AgentQuotaReport, ApiError>> {
         Box::pin(async move {
-            use crate::core::quota::{
-                error_report, extract_delimited_section, fetch_dsh_account_with_grant,
-                finalize_agy_usage_output, finalize_codex_quota_output, finalize_dsh_api_key_quota,
-                not_configured_report, not_implemented_report, parse_dsh_credentials_yaml,
-                AGY_PRINT_TIMEOUT_ARG, CODEX_QUOTA_RPC_REQUESTS,
-            };
+            use crate::core::quota::{error_report, not_implemented_report};
 
             let host = self.host_id.as_str();
-            if !matches!(agent, AgentKind::Agy | AgentKind::Codex | AgentKind::Dsh) {
+            let raw_bin = self.agent_bin(agent).trim().to_string();
+            let Some((script, timeout, bin_label)) = build_remote_quota_script(agent, &raw_bin)
+            else {
                 return Ok(not_implemented_report(agent, host));
-            }
-            let err_source = match agent {
-                AgentKind::Codex => "ssh_codex_app_server",
-                AgentKind::Dsh => "ssh_dsh_account",
-                _ => "ssh_agy_cli",
             };
+            let err_source = remote_quota_err_source("ssh", agent);
             {
                 let cb = self.circuit.lock().unwrap_or_else(|p| p.into_inner());
                 if let Err(err) = cb.fast_fail_if_offline(&self.host_id, id::now_ms()) {
-                    return Ok(error_report(agent, host, err_source, err.message, None));
+                    return Ok(error_report(agent, host, &err_source, err.message, None));
                 }
             }
 
@@ -12014,411 +13043,9 @@ printf 'STATUS:OK\n'
                 .await
                 .map_err(|_| ApiError::internal("ssh semaphore closed"))?;
 
-            if agent == AgentKind::Codex {
-                let raw_bin = self.agent_bin(AgentKind::Codex).trim();
-                let bin = if raw_bin.is_empty() { "codex" } else { raw_bin };
-                let bin_q = shell_single_quote(bin);
-                let rpc_q = shell_single_quote(CODEX_QUOTA_RPC_REQUESTS);
-                let rpc_py = serde_json::to_string(CODEX_QUOTA_RPC_REQUESTS).unwrap_or_default();
-                let script = format!(
-                    concat!(
-                        "_sfq=$(mktemp -d \"${{TMPDIR:-/tmp}}/sfq.XXXXXX\") || exit 1\n",
-                        "trap 'rm -rf \"$_sfq\"' EXIT INT TERM\n",
-                        "cat <<'__SFQ_EOF__' > \"$_sfq/run.sh\"\n",
-                        "set +e\n",
-                        "{bootstrap}",
-                        "_bin=\"${{_SFQ_BIN:-codex}}\"\n",
-                        "if [ ! -x \"$_bin\" ] && ! command -v \"$_bin\" >/dev/null 2>&1; then\n",
-                        "  printf '__SF_QUOTA_NOT_FOUND__\\n%s\\n' \"$_bin\"\n",
-                        "  exit 0\n",
-                        "fi\n",
-                        "if command -v python3 >/dev/null 2>&1; then\n",
-                        "  python3 - \"$_bin\" \"$_SFQ_DIR\" <<'__SFPY_EOF__'\n",
-                        "import json, os, select, subprocess, sys, time\n",
-                        "cbin, d = sys.argv[1], sys.argv[2]\n",
-                        "req = {rpc_py}\n",
-                        "p = subprocess.Popen([cbin, 'app-server', '--stdio'], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, bufsize=1)\n",
-                        "p.stdin.write(req)\n",
-                        "p.stdin.flush()\n",
-                        "seen, lines, usage_dl = set(), [], None\n",
-                        "dl = time.time() + 11.0\n",
-                        "while time.time() < dl and not (2 in seen and 3 in seen and 4 in seen):\n",
-                        "    if usage_dl is not None and time.time() >= usage_dl:\n",
-                        "        break\n",
-                        "    r, _, _ = select.select([p.stdout], [], [], 0.15)\n",
-                        "    if not r:\n",
-                        "        if p.poll() is not None:\n",
-                        "            break\n",
-                        "        continue\n",
-                        "    ln = p.stdout.readline()\n",
-                        "    if not ln:\n",
-                        "        break\n",
-                        "    st = ln.strip()\n",
-                        "    if st:\n",
-                        "        lines.append(st)\n",
-                        "        try:\n",
-                        "            o = json.loads(st)\n",
-                        "            if 'id' in o:\n",
-                        "                seen.add(o['id'])\n",
-                        "                if o['id'] == 1 and 'error' in o:\n",
-                        "                    break\n",
-                        "                if 2 in seen and 3 in seen and usage_dl is None:\n",
-                        "                    usage_dl = time.time() + 0.6\n",
-                        "        except Exception:\n",
-                        "            pass\n",
-                        "try:\n",
-                        "    p.terminate()\n",
-                        "    _, err = p.communicate(timeout=2)\n",
-                        "except Exception:\n",
-                        "    p.kill()\n",
-                        "    _, err = p.communicate()\n",
-                        "open(os.path.join(d, 'c.out'), 'w').write('\\n'.join(lines))\n",
-                        "open(os.path.join(d, 'c.err'), 'w').write(err or '')\n",
-                        "open(os.path.join(d, 'c.rc'), 'w').write(str(p.returncode if p.returncode is not None else 0))\n",
-                        "if time.time() >= dl and 3 not in seen:\n",
-                        "    print('__SF_QUOTA_TIMEOUT__')\n",
-                        "__SFPY_EOF__\n",
-                        "else\n",
-                        "  (printf '%s' {rpc_q}; sleep 4) | \"$_bin\" app-server --stdio >\"$_SFQ_DIR/c.out\" 2>\"$_SFQ_DIR/c.err\"\n",
-                        "  printf '%s' \"$?\" >\"$_SFQ_DIR/c.rc\"\n",
-                        "fi\n",
-                        "printf '__SF_QUOTA_EXIT_BEGIN__\\n'\n",
-                        "cat \"$_SFQ_DIR/c.rc\" 2>/dev/null || true\n",
-                        "printf '\\n__SF_QUOTA_EXIT_END__\\n__SF_QUOTA_CODEX_BEGIN__\\n'\n",
-                        "cat \"$_SFQ_DIR/c.out\" 2>/dev/null || true\n",
-                        "printf '\\n__SF_QUOTA_CODEX_END__\\n__SF_QUOTA_STDERR_BEGIN__\\n'\n",
-                        "cat \"$_SFQ_DIR/c.err\" 2>/dev/null || true\n",
-                        "printf '\\n__SF_QUOTA_STDERR_END__\\n'\n",
-                        "__SFQ_EOF__\n",
-                        "export _SFQ_DIR=\"$_sfq\"\n",
-                        "export _SFQ_BIN={bin_q}\n",
-                        "if command -v zsh >/dev/null 2>&1; then\n",
-                        "  zsh -lic 'sh \"$_SFQ_DIR/run.sh\"' </dev/null 2>/dev/null\n",
-                        "elif command -v bash >/dev/null 2>&1; then\n",
-                        "  bash -lc 'sh \"$_SFQ_DIR/run.sh\"' </dev/null 2>/dev/null\n",
-                        "else\n",
-                        "  sh \"$_sfq/run.sh\" </dev/null\n",
-                        "fi\n",
-                    ),
-                    bootstrap = REMOTE_PATH_BOOTSTRAP,
-                    rpc_py = rpc_py,
-                    rpc_q = rpc_q,
-                    bin_q = bin_q,
-                );
-
-                let transport = self.transport.clone();
-                let raw_res = tokio::task::spawn_blocking(move || {
-                    transport.run_shell_bytes(&script, None, Duration::from_secs(20))
-                })
-                .await
-                .map_err(|e| ApiError::internal(format!("ssh codex quota join: {e}")))?;
-                let elapsed_ms = started.elapsed().as_millis() as u64;
-                let out = match raw_res {
-                    Ok(o) => o.into_utf8_lossy(),
-                    Err(e) => {
-                        let msg = format!("ssh {host} codex 额度查询失败：{e}");
-                        self.circuit
-                            .lock()
-                            .unwrap_or_else(|p| p.into_inner())
-                            .record_failure(id::now_ms(), msg.clone());
-                        return Ok(error_report(
-                            agent,
-                            host,
-                            "ssh_codex_app_server",
-                            msg,
-                            Some(elapsed_ms),
-                        ));
-                    }
-                };
-                if out.code == Some(255) {
-                    let msg = format!(
-                        "ssh {host} codex 额度查询连接中断（exit 255）：{}",
-                        out.stderr.trim()
-                    );
-                    self.circuit
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .record_failure(id::now_ms(), msg.clone());
-                    return Ok(error_report(
-                        agent,
-                        host,
-                        "ssh_codex_app_server",
-                        msg,
-                        Some(elapsed_ms),
-                    ));
-                }
-                self.circuit
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .record_success();
-
-                if out.stdout.contains("__SF_QUOTA_NOT_FOUND__") {
-                    return Ok(not_configured_report(
-                        agent,
-                        host,
-                        "ssh_codex_app_server",
-                        format!("远程主机 {host} 未找到 codex 可执行文件（{bin}）"),
-                        Some(elapsed_ms),
-                    ));
-                }
-                if out.stdout.contains("__SF_QUOTA_TIMEOUT__") {
-                    return Ok(error_report(
-                        agent,
-                        host,
-                        "ssh_codex_app_server",
-                        format!("远程主机 {host} 查询 `codex app-server` 额度超时（>11s）"),
-                        Some(elapsed_ms),
-                    ));
-                }
-                let codex_stdout = extract_delimited_section(
-                    &out.stdout,
-                    "__SF_QUOTA_CODEX_BEGIN__",
-                    "__SF_QUOTA_CODEX_END__",
-                )
-                .unwrap_or(&out.stdout);
-                let codex_stderr = extract_delimited_section(
-                    &out.stdout,
-                    "__SF_QUOTA_STDERR_BEGIN__",
-                    "__SF_QUOTA_STDERR_END__",
-                )
-                .unwrap_or("");
-                let codex_exit = extract_delimited_section(
-                    &out.stdout,
-                    "__SF_QUOTA_EXIT_BEGIN__",
-                    "__SF_QUOTA_EXIT_END__",
-                )
-                .and_then(|s| s.trim().parse::<i32>().ok());
-                return Ok(finalize_codex_quota_output(
-                    codex_stdout,
-                    codex_stderr,
-                    codex_exit,
-                    host,
-                    "ssh_codex_app_server",
-                    elapsed_ms,
-                ));
-            }
-
-            if agent == AgentKind::Dsh {
-                let script = format!(
-                    concat!(
-                        "set +e\n",
-                        "{bootstrap}",
-                        "CRED=\"$HOME/.dsh/.credentials.yaml\"\n",
-                        "if [ -f \"$CRED\" ]; then\n",
-                        "  printf '__SF_DSH_MODE__:cred\\n'\n",
-                        "  printf '__SF_DSH_CRED_BEGIN__\\n'\n",
-                        "  head -c 16384 \"$CRED\" 2>/dev/null\n",
-                        "  printf '\\n__SF_DSH_CRED_END__\\n'\n",
-                        "elif [ -n \"${{DEEPSEEK_API_KEY:-}}\" ]; then\n",
-                        "  printf '__SF_DSH_MODE__:api_key\\n'\n",
-                        "  _out=$(curl -sS --max-time 8 -w '\\n__SF_HTTP_CODE__:%{{http_code}}' -H \"Authorization: Bearer $DEEPSEEK_API_KEY\" -H 'Accept: application/json' 'https://api.deepseek.com/user/balance' 2>/dev/null)\n",
-                        "  printf '__SF_DSH_BAL_BEGIN__\\n%s\\n__SF_DSH_BAL_END__\\n' \"$_out\"\n",
-                        "else\n",
-                        "  printf '__SF_DSH_NOT_CONFIGURED__\\n'\n",
-                        "fi\n",
-                    ),
-                    bootstrap = REMOTE_PATH_BOOTSTRAP,
-                );
-                let transport = self.transport.clone();
-                let raw_res = tokio::task::spawn_blocking(move || {
-                    transport.run_shell_bytes(&script, None, Duration::from_secs(18))
-                })
-                .await
-                .map_err(|e| ApiError::internal(format!("ssh dsh quota join: {e}")))?;
-                let elapsed_ms = started.elapsed().as_millis() as u64;
-                let out = match raw_res {
-                    Ok(o) => o.into_utf8_lossy(),
-                    Err(e) => {
-                        let msg = format!("ssh {host} dsh 额度查询失败：{e}");
-                        self.circuit
-                            .lock()
-                            .unwrap_or_else(|p| p.into_inner())
-                            .record_failure(id::now_ms(), msg.clone());
-                        return Ok(error_report(
-                            agent,
-                            host,
-                            "ssh_dsh_account",
-                            msg,
-                            Some(elapsed_ms),
-                        ));
-                    }
-                };
-                if out.code == Some(255) {
-                    let msg = format!("ssh {host} 连接断开（exit=255）：{}", out.stderr.trim());
-                    self.circuit
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .record_failure(id::now_ms(), msg.clone());
-                    return Ok(error_report(
-                        agent,
-                        host,
-                        "ssh_dsh_account",
-                        msg,
-                        Some(elapsed_ms),
-                    ));
-                }
-                self.circuit
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .record_success();
-                if out.stdout.contains("__SF_DSH_NOT_CONFIGURED__") {
-                    return Ok(not_configured_report(
-                        agent,
-                        host,
-                        "ssh_dsh_account",
-                        format!("远程主机 {host} 未检测到 ~/.dsh/.credentials.yaml 登录凭证或 DEEPSEEK_API_KEY"),
-                        Some(elapsed_ms),
-                    ));
-                }
-                if out.stdout.contains("__SF_DSH_MODE__:api_key") {
-                    let raw = extract_delimited_section(
-                        &out.stdout,
-                        "__SF_DSH_BAL_BEGIN__",
-                        "__SF_DSH_BAL_END__",
-                    )
-                    .unwrap_or("");
-                    let (body, code) = if let Some((b, c)) = raw.rsplit_once("\n__SF_HTTP_CODE__:")
-                    {
-                        (b, c.trim().parse::<u16>().ok())
-                    } else {
-                        (raw, None)
-                    };
-                    return Ok(finalize_dsh_api_key_quota(
-                        body,
-                        code,
-                        host,
-                        "ssh_dsh_api_key",
-                        elapsed_ms,
-                    ));
-                }
-                if let Some(yaml) = extract_delimited_section(
-                    &out.stdout,
-                    "__SF_DSH_CRED_BEGIN__",
-                    "__SF_DSH_CRED_END__",
-                ) {
-                    if let Some(grant) = parse_dsh_credentials_yaml(yaml) {
-                        return Ok(fetch_dsh_account_with_grant(
-                            &grant,
-                            host,
-                            "ssh_dsh_account",
-                            elapsed_ms,
-                        )
-                        .await);
-                    }
-                }
-                return Ok(not_configured_report(
-                    agent,
-                    host,
-                    "ssh_dsh_account",
-                    format!("远程主机 {host} 未找到可用的 DeepSeek 平台授权凭证"),
-                    Some(elapsed_ms),
-                ));
-            }
-
-            let raw_bin = self.agent_bin(AgentKind::Agy).trim();
-            let bin = if raw_bin.is_empty() { "agy" } else { raw_bin };
-            let bin_q = shell_single_quote(bin);
-            let timeout_q = shell_single_quote(AGY_PRINT_TIMEOUT_ARG);
-            let script = format!(
-                concat!(
-                    "_sfq=$(mktemp -d \"${{TMPDIR:-/tmp}}/sfq.XXXXXX\") || exit 1\n",
-                    "trap 'rm -rf \"$_sfq\"' EXIT INT TERM\n",
-                    "cat <<'__SFQ_EOF__' > \"$_sfq/run.sh\"\n",
-                    "set +e\n",
-                    "{bootstrap}",
-                    "_bin=\"${{_SFQ_BIN:-agy}}\"\n",
-                    "if [ ! -x \"$_bin\" ] && ! command -v \"$_bin\" >/dev/null 2>&1; then\n",
-                    "  printf '__SF_QUOTA_NOT_FOUND__\\n%s\\n' \"$_bin\"\n",
-                    "  exit 0\n",
-                    "fi\n",
-                    "timeout_arg={timeout_q}\n",
-                    "rm -f \"$_SFQ_DIR/u.rc\" \"$_SFQ_DIR/c.rc\"\n",
-                    "(\n",
-                    "  \"$_bin\" usage --json </dev/null >\"$_SFQ_DIR/u.out\" 2>\"$_SFQ_DIR/u.err\"\n",
-                    "  _urc=$?\n",
-                    "  if [ \"$_urc\" -ne 0 ] && grep -qiE 'unknown|subcommand|unrecognized' \"$_SFQ_DIR/u.err\" 2>/dev/null; then\n",
-                    "    \"$_bin\" --output-format json --print-timeout \"$timeout_arg\" -p /usage </dev/null >\"$_SFQ_DIR/u.out\" 2>\"$_SFQ_DIR/u.err\"\n",
-                    "    _urc=$?\n",
-                    "  fi\n",
-                    "  exit \"$_urc\"\n",
-                    ") &\n",
-                    "p_u=$!\n",
-                    "\"$_bin\" --output-format json --print-timeout \"$timeout_arg\" -p /credits </dev/null >\"$_SFQ_DIR/c.out\" 2>\"$_SFQ_DIR/c.err\" &\n",
-                    "p_c=$!\n",
-                    "u_done=0\n",
-                    "c_done=0\n",
-                    "i=0\n",
-                    "while [ \"$i\" -lt 125 ]; do\n",
-                    "  if grep -qiE 'authentication required|waiting for authentication|please visit the url to log in' \"$_SFQ_DIR/u.out\" \"$_SFQ_DIR/u.err\" \"$_SFQ_DIR/c.out\" \"$_SFQ_DIR/c.err\" 2>/dev/null; then\n",
-                    "    kill \"$p_u\" \"$p_c\" 2>/dev/null || true\n",
-                    "    wait \"$p_u\" 2>/dev/null || true\n",
-                    "    wait \"$p_c\" 2>/dev/null || true\n",
-                    "    printf '__SF_QUOTA_AUTH_REQUIRED__\\n'\n",
-                    "    exit 0\n",
-                    "  fi\n",
-                    "  if [ \"$u_done\" -eq 0 ] && ! kill -0 \"$p_u\" 2>/dev/null; then\n",
-                    "    wait \"$p_u\" 2>/dev/null\n",
-                    "    printf '%s' \"$?\" >\"$_SFQ_DIR/u.rc\"\n",
-                    "    u_done=1\n",
-                    "  fi\n",
-                    "  if [ \"$c_done\" -eq 0 ] && ! kill -0 \"$p_c\" 2>/dev/null; then\n",
-                    "    wait \"$p_c\" 2>/dev/null\n",
-                    "    printf '%s' \"$?\" >\"$_SFQ_DIR/c.rc\"\n",
-                    "    c_done=1\n",
-                    "  fi\n",
-                    "  if [ \"$u_done\" -eq 1 ] && [ \"$c_done\" -eq 1 ]; then\n",
-                    "    if grep -qiE 'authentication required|waiting for authentication|please visit the url to log in' \"$_SFQ_DIR/u.out\" \"$_SFQ_DIR/u.err\" 2>/dev/null; then\n",
-                    "      printf '__SF_QUOTA_AUTH_REQUIRED__\\n'\n",
-                    "      exit 0\n",
-                    "    fi\n",
-                    "    break\n",
-                    "  fi\n",
-                    "  sleep 0.15 2>/dev/null || sleep 1\n",
-                    "  i=$((i + 1))\n",
-                    "done\n",
-                    "if [ \"$u_done\" -eq 0 ] || [ \"$c_done\" -eq 0 ]; then\n",
-                    "  kill \"$p_u\" \"$p_c\" 2>/dev/null || true\n",
-                    "  wait \"$p_u\" 2>/dev/null || true\n",
-                    "  wait \"$p_c\" 2>/dev/null || true\n",
-                    "  if grep -qiE 'authentication required|waiting for authentication|please visit the url to log in' \"$_SFQ_DIR/u.out\" \"$_SFQ_DIR/u.err\" \"$_SFQ_DIR/c.out\" \"$_SFQ_DIR/c.err\" 2>/dev/null; then\n",
-                    "    printf '__SF_QUOTA_AUTH_REQUIRED__\\n'\n",
-                    "    exit 0\n",
-                    "  fi\n",
-                    "  if [ \"$u_done\" -eq 0 ]; then\n",
-                    "    printf '__SF_QUOTA_TIMEOUT__\\n'\n",
-                    "    exit 0\n",
-                    "  fi\n",
-                    "fi\n",
-                    "printf '__SF_QUOTA_EXIT_BEGIN__\\n'\n",
-                    "cat \"$_SFQ_DIR/u.rc\" 2>/dev/null || true\n",
-                    "printf '\\n__SF_QUOTA_EXIT_END__\\n__SF_QUOTA_USAGE_BEGIN__\\n'\n",
-                    "cat \"$_SFQ_DIR/u.out\" 2>/dev/null || true\n",
-                    "printf '\\n__SF_QUOTA_USAGE_END__\\n__SF_QUOTA_STDERR_BEGIN__\\n'\n",
-                    "cat \"$_SFQ_DIR/u.err\" 2>/dev/null || true\n",
-                    "printf '\\n__SF_QUOTA_STDERR_END__\\n__SF_QUOTA_CREDITS_EXIT_BEGIN__\\n'\n",
-                    "cat \"$_SFQ_DIR/c.rc\" 2>/dev/null || true\n",
-                    "printf '\\n__SF_QUOTA_CREDITS_EXIT_END__\\n__SF_QUOTA_CREDITS_BEGIN__\\n'\n",
-                    "cat \"$_SFQ_DIR/c.out\" 2>/dev/null || true\n",
-                    "printf '\\n__SF_QUOTA_CREDITS_END__\\n'\n",
-                    "__SFQ_EOF__\n",
-                    "export _SFQ_DIR=\"$_sfq\"\n",
-                    "export _SFQ_BIN={bin_q}\n",
-                    "if command -v zsh >/dev/null 2>&1; then\n",
-                    "  zsh -lic 'sh \"$_SFQ_DIR/run.sh\"' </dev/null 2>/dev/null\n",
-                    "elif command -v bash >/dev/null 2>&1; then\n",
-                    "  bash -lc 'sh \"$_SFQ_DIR/run.sh\"' </dev/null 2>/dev/null\n",
-                    "else\n",
-                    "  sh \"$_sfq/run.sh\" </dev/null\n",
-                    "fi\n",
-                ),
-                bootstrap = REMOTE_PATH_BOOTSTRAP,
-                timeout_q = timeout_q,
-                bin_q = bin_q,
-            );
-
             let transport = self.transport.clone();
             let raw_res = tokio::task::spawn_blocking(move || {
-                transport.run_shell_bytes(&script, None, Duration::from_secs(28))
+                transport.run_shell_bytes(&script, None, timeout)
             })
             .await
             .map_err(|e| ApiError::internal(format!("ssh quota join: {e}")))?;
@@ -12427,7 +13054,7 @@ printf 'STATUS:OK\n'
             let out = match raw_res {
                 Ok(o) => o.into_utf8_lossy(),
                 Err(e) => {
-                    let msg = format!("ssh {host} 额度查询失败：{e}");
+                    let msg = format!("ssh {host} {} 额度查询失败：{e}", agent.as_str());
                     self.circuit
                         .lock()
                         .unwrap_or_else(|p| p.into_inner())
@@ -12435,16 +13062,16 @@ printf 'STATUS:OK\n'
                     return Ok(error_report(
                         agent,
                         host,
-                        "ssh_agy_cli",
+                        &err_source,
                         msg,
                         Some(elapsed_ms),
                     ));
                 }
             };
-
             if out.code == Some(255) {
                 let msg = format!(
-                    "ssh {host} 额度查询连接中断（exit 255）：{}",
+                    "ssh {host} {} 额度查询连接中断（exit 255）：{}",
+                    agent.as_str(),
                     out.stderr.trim()
                 );
                 self.circuit
@@ -12454,7 +13081,7 @@ printf 'STATUS:OK\n'
                 return Ok(error_report(
                     agent,
                     host,
-                    "ssh_agy_cli",
+                    &err_source,
                     msg,
                     Some(elapsed_ms),
                 ));
@@ -12464,94 +13091,10 @@ printf 'STATUS:OK\n'
                 .unwrap_or_else(|p| p.into_inner())
                 .record_success();
 
-            if out.stdout.contains("__SF_QUOTA_NOT_FOUND__") {
-                return Ok(not_configured_report(
-                    agent,
-                    host,
-                    "ssh_agy_cli",
-                    format!("远程主机 {host} 未找到 agy 可执行文件（{bin}）"),
-                    Some(elapsed_ms),
-                ));
-            }
-            if out.stdout.contains("__SF_QUOTA_AUTH_REQUIRED__") {
-                return Ok(not_configured_report(
-                    agent,
-                    host,
-                    "ssh_agy_cli",
-                    format!("远程主机 {host} 上的 agy 尚未登录 Google 账号（或登录已过期），请在该主机终端执行 agy 完成登录后重试"),
-                    Some(elapsed_ms),
-                ));
-            }
-            if out.stdout.contains("__SF_QUOTA_TIMEOUT__") {
-                return Ok(error_report(
-                    agent,
-                    host,
-                    "ssh_agy_cli",
-                    format!("远程主机 {host} 查询 `agy -p /usage` 超时（>19s）"),
-                    Some(elapsed_ms),
-                ));
-            }
-
-            let Some(usage_stdout) = extract_delimited_section(
-                &out.stdout,
-                "__SF_QUOTA_USAGE_BEGIN__",
-                "__SF_QUOTA_USAGE_END__",
-            ) else {
-                let err_preview = if out.stderr.trim().is_empty() {
-                    out.stdout.trim()
-                } else {
-                    out.stderr.trim()
-                };
-                return Ok(error_report(
-                    agent,
-                    host,
-                    "ssh_agy_cli",
-                    format!(
-                        "远程主机 {host} 查询 agy 额度输出异常（exit={:?}）：{}",
-                        out.code, err_preview
-                    ),
-                    Some(elapsed_ms),
-                ));
-            };
-
-            let usage_exit = extract_delimited_section(
-                &out.stdout,
-                "__SF_QUOTA_EXIT_BEGIN__",
-                "__SF_QUOTA_EXIT_END__",
+            Ok(
+                parse_remote_quota_script_output(agent, &bin_label, host, "ssh", &out, elapsed_ms)
+                    .await,
             )
-            .and_then(|s| s.trim().parse::<i32>().ok());
-            let usage_stderr = extract_delimited_section(
-                &out.stdout,
-                "__SF_QUOTA_STDERR_BEGIN__",
-                "__SF_QUOTA_STDERR_END__",
-            )
-            .unwrap_or("");
-            let credits_exit = extract_delimited_section(
-                &out.stdout,
-                "__SF_QUOTA_CREDITS_EXIT_BEGIN__",
-                "__SF_QUOTA_CREDITS_EXIT_END__",
-            )
-            .and_then(|s| s.trim().parse::<i32>().ok());
-            let credits_stdout = if credits_exit == Some(0) {
-                extract_delimited_section(
-                    &out.stdout,
-                    "__SF_QUOTA_CREDITS_BEGIN__",
-                    "__SF_QUOTA_CREDITS_END__",
-                )
-            } else {
-                None
-            };
-
-            let mut rep = finalize_agy_usage_output(
-                usage_stdout,
-                credits_stdout,
-                usage_stderr,
-                usage_exit,
-                host,
-                elapsed_ms,
-            );
-            rep.source = "ssh_agy_cli".to_string();
-            Ok(rep)
         })
     }
 
@@ -15068,6 +15611,8 @@ impl NodeProvider for PeerDaemonNodeProvider {
                             .then(|| req.agy_orchestrator.clone())
                             .flatten()
                     }),
+                rollover_from: None,
+                rollover_to: None,
             };
             Ok(RemoteSpawnOutcome {
                 session,
@@ -16691,6 +17236,7 @@ pub fn split_session_host(sid: &str, known_hosts: &HashSet<HostId>) -> Option<(H
 struct SshModelCatalogParts {
     cx_cfg: Option<String>,
     cx_cache: Option<String>,
+    cx_catalog: Option<String>,
     agy_cfg: Option<String>,
     agy_models: Option<String>,
     dsh_profile: Option<String>,
@@ -16708,6 +17254,11 @@ fn parse_ssh_model_catalog_output(stdout: &str) -> SshModelCatalogParts {
             .trim();
         (!body.is_empty()).then(|| body.to_string())
     };
+    let cx_cache_end = if stdout.contains("===SF_CX_CATALOG===") {
+        "===SF_CX_CATALOG==="
+    } else {
+        "===SF_AGY_CFG==="
+    };
     let agy_models_end = if stdout.contains("===SF_DSH_PROFILE===") {
         "===SF_DSH_PROFILE==="
     } else {
@@ -16715,12 +17266,448 @@ fn parse_ssh_model_catalog_output(stdout: &str) -> SshModelCatalogParts {
     };
     SshModelCatalogParts {
         cx_cfg: extract("===SF_CX_CFG===\n", "===SF_CX_CACHE==="),
-        cx_cache: extract("===SF_CX_CACHE===\n", "===SF_AGY_CFG==="),
+        cx_cache: extract("===SF_CX_CACHE===\n", cx_cache_end),
+        cx_catalog: extract("===SF_CX_CATALOG===\n", "===SF_AGY_CFG==="),
         agy_cfg: extract("===SF_AGY_CFG===\n", "===SF_AGY_MODELS==="),
         agy_models: extract("===SF_AGY_MODELS===\n", agy_models_end),
         dsh_profile: extract("===SF_DSH_PROFILE===\n", "===SF_DSH_CRED==="),
         dsh_cred: extract("===SF_DSH_CRED===\n", "===SF_DSH_MODELS==="),
         dsh_models: extract("===SF_DSH_MODELS===\n", "===SF_CX_END==="),
+    }
+}
+
+pub(crate) fn remote_quota_err_source(transport_tag: &str, agent: AgentKind) -> String {
+    match agent {
+        AgentKind::Codex => format!("{transport_tag}_codex_app_server"),
+        AgentKind::Dsh => format!("{transport_tag}_dsh_account"),
+        _ => format!("{transport_tag}_agy_cli"),
+    }
+}
+
+pub(crate) fn build_remote_quota_script(
+    agent: AgentKind,
+    raw_agent_bin: &str,
+) -> Option<(String, Duration, String)> {
+    use crate::core::quota::{AGY_PRINT_TIMEOUT_ARG, CODEX_QUOTA_RPC_REQUESTS};
+
+    match agent {
+        AgentKind::Codex => {
+            let trimmed = raw_agent_bin.trim();
+            let bin = if trimmed.is_empty() { "codex" } else { trimmed };
+            let bin_q = shell_single_quote(bin);
+            let rpc_q = shell_single_quote(CODEX_QUOTA_RPC_REQUESTS);
+            let rpc_py = serde_json::to_string(CODEX_QUOTA_RPC_REQUESTS).unwrap_or_default();
+            let script = format!(
+                concat!(
+                    "_sfq=$(mktemp -d \"${{TMPDIR:-/tmp}}/sfq.XXXXXX\") || exit 1\n",
+                    "trap 'rm -rf \"$_sfq\"' EXIT INT TERM\n",
+                    "cat <<'__SFQ_EOF__' > \"$_sfq/run.sh\"\n",
+                    "set +e\n",
+                    "{bootstrap}",
+                    "_bin=\"${{_SFQ_BIN:-codex}}\"\n",
+                    "if [ ! -x \"$_bin\" ] && ! command -v \"$_bin\" >/dev/null 2>&1; then\n",
+                    "  printf '__SF_QUOTA_NOT_FOUND__\\n%s\\n' \"$_bin\"\n",
+                    "  exit 0\n",
+                    "fi\n",
+                    "if command -v python3 >/dev/null 2>&1; then\n",
+                    "  python3 - \"$_bin\" \"$_SFQ_DIR\" <<'__SFPY_EOF__'\n",
+                    "import json, os, select, subprocess, sys, time\n",
+                    "cbin, d = sys.argv[1], sys.argv[2]\n",
+                    "req = {rpc_py}\n",
+                    "p = subprocess.Popen([cbin, 'app-server', '--stdio'], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, bufsize=1)\n",
+                    "p.stdin.write(req)\n",
+                    "p.stdin.flush()\n",
+                    "seen, lines, usage_dl = set(), [], None\n",
+                    "dl = time.time() + 11.0\n",
+                    "while time.time() < dl and not (2 in seen and 3 in seen and 4 in seen):\n",
+                    "    if usage_dl is not None and time.time() >= usage_dl:\n",
+                    "        break\n",
+                    "    r, _, _ = select.select([p.stdout], [], [], 0.15)\n",
+                    "    if not r:\n",
+                    "        if p.poll() is not None:\n",
+                    "            break\n",
+                    "        continue\n",
+                    "    ln = p.stdout.readline()\n",
+                    "    if not ln:\n",
+                    "        break\n",
+                    "    st = ln.strip()\n",
+                    "    if st:\n",
+                    "        lines.append(st)\n",
+                    "        try:\n",
+                    "            o = json.loads(st)\n",
+                    "            if 'id' in o:\n",
+                    "                seen.add(o['id'])\n",
+                    "                if o['id'] == 1 and 'error' in o:\n",
+                    "                    break\n",
+                    "                if 2 in seen and 3 in seen and usage_dl is None:\n",
+                    "                    usage_dl = time.time() + 0.6\n",
+                    "        except Exception:\n",
+                    "            pass\n",
+                    "try:\n",
+                    "    p.terminate()\n",
+                    "    _, err = p.communicate(timeout=2)\n",
+                    "except Exception:\n",
+                    "    p.kill()\n",
+                    "    _, err = p.communicate()\n",
+                    "open(os.path.join(d, 'c.out'), 'w').write('\\n'.join(lines))\n",
+                    "open(os.path.join(d, 'c.err'), 'w').write(err or '')\n",
+                    "open(os.path.join(d, 'c.rc'), 'w').write(str(p.returncode if p.returncode is not None else 0))\n",
+                    "if time.time() >= dl and 3 not in seen:\n",
+                    "    print('__SF_QUOTA_TIMEOUT__')\n",
+                    "__SFPY_EOF__\n",
+                    "else\n",
+                    "  (printf '%s' {rpc_q}; sleep 4) | \"$_bin\" app-server --stdio >\"$_SFQ_DIR/c.out\" 2>\"$_SFQ_DIR/c.err\"\n",
+                    "  printf '%s' \"$?\" >\"$_SFQ_DIR/c.rc\"\n",
+                    "fi\n",
+                    "printf '__SF_QUOTA_EXIT_BEGIN__\\n'\n",
+                    "cat \"$_SFQ_DIR/c.rc\" 2>/dev/null || true\n",
+                    "printf '\\n__SF_QUOTA_EXIT_END__\\n__SF_QUOTA_CODEX_BEGIN__\\n'\n",
+                    "cat \"$_SFQ_DIR/c.out\" 2>/dev/null || true\n",
+                    "printf '\\n__SF_QUOTA_CODEX_END__\\n__SF_QUOTA_STDERR_BEGIN__\\n'\n",
+                    "cat \"$_SFQ_DIR/c.err\" 2>/dev/null || true\n",
+                    "printf '\\n__SF_QUOTA_STDERR_END__\\n'\n",
+                    "__SFQ_EOF__\n",
+                    "export _SFQ_DIR=\"$_sfq\"\n",
+                    "export _SFQ_BIN={bin_q}\n",
+                    "if command -v zsh >/dev/null 2>&1; then\n",
+                    "  zsh -lic 'sh \"$_SFQ_DIR/run.sh\"' </dev/null 2>/dev/null\n",
+                    "elif command -v bash >/dev/null 2>&1; then\n",
+                    "  bash -lc 'sh \"$_SFQ_DIR/run.sh\"' </dev/null 2>/dev/null\n",
+                    "else\n",
+                    "  sh \"$_sfq/run.sh\" </dev/null\n",
+                    "fi\n",
+                ),
+                bootstrap = REMOTE_PATH_BOOTSTRAP,
+                rpc_py = rpc_py,
+                rpc_q = rpc_q,
+                bin_q = bin_q,
+            );
+            Some((script, Duration::from_secs(20), bin.to_string()))
+        }
+        AgentKind::Dsh => {
+            let script = format!(
+                concat!(
+                    "set +e\n",
+                    "{bootstrap}",
+                    "CRED=\"$HOME/.dsh/.credentials.yaml\"\n",
+                    "if [ -f \"$CRED\" ]; then\n",
+                    "  printf '__SF_DSH_MODE__:cred\\n'\n",
+                    "  printf '__SF_DSH_CRED_BEGIN__\\n'\n",
+                    "  head -c 16384 \"$CRED\" 2>/dev/null\n",
+                    "  printf '\\n__SF_DSH_CRED_END__\\n'\n",
+                    "elif [ -n \"${{DEEPSEEK_API_KEY:-}}\" ]; then\n",
+                    "  printf '__SF_DSH_MODE__:api_key\\n'\n",
+                    "  _out=$(curl -sS --max-time 8 -w '\\n__SF_HTTP_CODE__:%{{http_code}}' -H \"Authorization: Bearer $DEEPSEEK_API_KEY\" -H 'Accept: application/json' 'https://api.deepseek.com/user/balance' 2>/dev/null)\n",
+                    "  printf '__SF_DSH_BAL_BEGIN__\\n%s\\n__SF_DSH_BAL_END__\\n' \"$_out\"\n",
+                    "else\n",
+                    "  printf '__SF_DSH_NOT_CONFIGURED__\\n'\n",
+                    "fi\n",
+                ),
+                bootstrap = REMOTE_PATH_BOOTSTRAP,
+            );
+            Some((script, Duration::from_secs(18), "dsh".to_string()))
+        }
+        AgentKind::Agy => {
+            let trimmed = raw_agent_bin.trim();
+            let bin = if trimmed.is_empty() { "agy" } else { trimmed };
+            let bin_q = shell_single_quote(bin);
+            let timeout_q = shell_single_quote(AGY_PRINT_TIMEOUT_ARG);
+            let script = format!(
+                concat!(
+                    "_sfq=$(mktemp -d \"${{TMPDIR:-/tmp}}/sfq.XXXXXX\") || exit 1\n",
+                    "trap 'rm -rf \"$_sfq\"' EXIT INT TERM\n",
+                    "cat <<'__SFQ_EOF__' > \"$_sfq/run.sh\"\n",
+                    "set +e\n",
+                    "{bootstrap}",
+                    "_bin=\"${{_SFQ_BIN:-agy}}\"\n",
+                    "if [ ! -x \"$_bin\" ] && ! command -v \"$_bin\" >/dev/null 2>&1; then\n",
+                    "  printf '__SF_QUOTA_NOT_FOUND__\\n%s\\n' \"$_bin\"\n",
+                    "  exit 0\n",
+                    "fi\n",
+                    "timeout_arg={timeout_q}\n",
+                    "rm -f \"$_SFQ_DIR/u.rc\" \"$_SFQ_DIR/c.rc\"\n",
+                    "(\n",
+                    "  \"$_bin\" usage --json </dev/null >\"$_SFQ_DIR/u.out\" 2>\"$_SFQ_DIR/u.err\"\n",
+                    "  _urc=$?\n",
+                    "  if [ \"$_urc\" -ne 0 ] && grep -qiE 'unknown|subcommand|unrecognized' \"$_SFQ_DIR/u.err\" 2>/dev/null; then\n",
+                    "    \"$_bin\" --output-format json --print-timeout \"$timeout_arg\" -p /usage </dev/null >\"$_SFQ_DIR/u.out\" 2>\"$_SFQ_DIR/u.err\"\n",
+                    "    _urc=$?\n",
+                    "  fi\n",
+                    "  exit \"$_urc\"\n",
+                    ") &\n",
+                    "p_u=$!\n",
+                    "\"$_bin\" --output-format json --print-timeout \"$timeout_arg\" -p /credits </dev/null >\"$_SFQ_DIR/c.out\" 2>\"$_SFQ_DIR/c.err\" &\n",
+                    "p_c=$!\n",
+                    "u_done=0\n",
+                    "c_done=0\n",
+                    "i=0\n",
+                    "while [ \"$i\" -lt 125 ]; do\n",
+                    "  if grep -qiE 'authentication required|waiting for authentication|please visit the url to log in' \"$_SFQ_DIR/u.out\" \"$_SFQ_DIR/u.err\" \"$_SFQ_DIR/c.out\" \"$_SFQ_DIR/c.err\" 2>/dev/null; then\n",
+                    "    kill \"$p_u\" \"$p_c\" 2>/dev/null || true\n",
+                    "    wait \"$p_u\" 2>/dev/null || true\n",
+                    "    wait \"$p_c\" 2>/dev/null || true\n",
+                    "    printf '__SF_QUOTA_AUTH_REQUIRED__\\n'\n",
+                    "    exit 0\n",
+                    "  fi\n",
+                    "  if [ \"$u_done\" -eq 0 ] && ! kill -0 \"$p_u\" 2>/dev/null; then\n",
+                    "    wait \"$p_u\" 2>/dev/null\n",
+                    "    printf '%s' \"$?\" >\"$_SFQ_DIR/u.rc\"\n",
+                    "    u_done=1\n",
+                    "  fi\n",
+                    "  if [ \"$c_done\" -eq 0 ] && ! kill -0 \"$p_c\" 2>/dev/null; then\n",
+                    "    wait \"$p_c\" 2>/dev/null\n",
+                    "    printf '%s' \"$?\" >\"$_SFQ_DIR/c.rc\"\n",
+                    "    c_done=1\n",
+                    "  fi\n",
+                    "  if [ \"$u_done\" -eq 1 ] && [ \"$c_done\" -eq 1 ]; then\n",
+                    "    if grep -qiE 'authentication required|waiting for authentication|please visit the url to log in' \"$_SFQ_DIR/u.out\" \"$_SFQ_DIR/u.err\" 2>/dev/null; then\n",
+                    "      printf '__SF_QUOTA_AUTH_REQUIRED__\\n'\n",
+                    "      exit 0\n",
+                    "    fi\n",
+                    "    break\n",
+                    "  fi\n",
+                    "  sleep 0.15 2>/dev/null || sleep 1\n",
+                    "  i=$((i + 1))\n",
+                    "done\n",
+                    "if [ \"$u_done\" -eq 0 ] || [ \"$c_done\" -eq 0 ]; then\n",
+                    "  kill \"$p_u\" \"$p_c\" 2>/dev/null || true\n",
+                    "  wait \"$p_u\" 2>/dev/null || true\n",
+                    "  wait \"$p_c\" 2>/dev/null || true\n",
+                    "  if grep -qiE 'authentication required|waiting for authentication|please visit the url to log in' \"$_SFQ_DIR/u.out\" \"$_SFQ_DIR/u.err\" \"$_SFQ_DIR/c.out\" \"$_SFQ_DIR/c.err\" 2>/dev/null; then\n",
+                    "    printf '__SF_QUOTA_AUTH_REQUIRED__\\n'\n",
+                    "    exit 0\n",
+                    "  fi\n",
+                    "  if [ \"$u_done\" -eq 0 ]; then\n",
+                    "    printf '__SF_QUOTA_TIMEOUT__\\n'\n",
+                    "    exit 0\n",
+                    "  fi\n",
+                    "fi\n",
+                    "printf '__SF_QUOTA_EXIT_BEGIN__\\n'\n",
+                    "cat \"$_SFQ_DIR/u.rc\" 2>/dev/null || true\n",
+                    "printf '\\n__SF_QUOTA_EXIT_END__\\n__SF_QUOTA_USAGE_BEGIN__\\n'\n",
+                    "cat \"$_SFQ_DIR/u.out\" 2>/dev/null || true\n",
+                    "printf '\\n__SF_QUOTA_USAGE_END__\\n__SF_QUOTA_STDERR_BEGIN__\\n'\n",
+                    "cat \"$_SFQ_DIR/u.err\" 2>/dev/null || true\n",
+                    "printf '\\n__SF_QUOTA_STDERR_END__\\n__SF_QUOTA_CREDITS_EXIT_BEGIN__\\n'\n",
+                    "cat \"$_SFQ_DIR/c.rc\" 2>/dev/null || true\n",
+                    "printf '\\n__SF_QUOTA_CREDITS_EXIT_END__\\n__SF_QUOTA_CREDITS_BEGIN__\\n'\n",
+                    "cat \"$_SFQ_DIR/c.out\" 2>/dev/null || true\n",
+                    "printf '\\n__SF_QUOTA_CREDITS_END__\\n'\n",
+                    "__SFQ_EOF__\n",
+                    "export _SFQ_DIR=\"$_sfq\"\n",
+                    "export _SFQ_BIN={bin_q}\n",
+                    "if command -v zsh >/dev/null 2>&1; then\n",
+                    "  zsh -lic 'sh \"$_SFQ_DIR/run.sh\"' </dev/null 2>/dev/null\n",
+                    "elif command -v bash >/dev/null 2>&1; then\n",
+                    "  bash -lc 'sh \"$_SFQ_DIR/run.sh\"' </dev/null 2>/dev/null\n",
+                    "else\n",
+                    "  sh \"$_sfq/run.sh\" </dev/null\n",
+                    "fi\n",
+                ),
+                bootstrap = REMOTE_PATH_BOOTSTRAP,
+                timeout_q = timeout_q,
+                bin_q = bin_q,
+            );
+            Some((script, Duration::from_secs(28), bin.to_string()))
+        }
+        _ => None,
+    }
+}
+
+pub(crate) async fn parse_remote_quota_script_output(
+    agent: AgentKind,
+    bin_label: &str,
+    host: &str,
+    transport_tag: &str,
+    out: &starfane_tmux::ExecOutput,
+    elapsed_ms: u64,
+) -> crate::core::quota::AgentQuotaReport {
+    use crate::core::quota::{
+        error_report, extract_delimited_section, fetch_dsh_account_with_grant,
+        finalize_agy_usage_output, finalize_codex_quota_output, finalize_dsh_api_key_quota,
+        not_configured_report, not_implemented_report, parse_dsh_credentials_yaml,
+    };
+
+    match agent {
+        AgentKind::Codex => {
+            let src = format!("{transport_tag}_codex_app_server");
+            if out.stdout.contains("__SF_QUOTA_NOT_FOUND__") {
+                return not_configured_report(
+                    agent,
+                    host,
+                    &src,
+                    format!("远程主机 {host} 未找到 codex 可执行文件（{bin_label}）"),
+                    Some(elapsed_ms),
+                );
+            }
+            if out.stdout.contains("__SF_QUOTA_TIMEOUT__") {
+                return error_report(
+                    agent,
+                    host,
+                    &src,
+                    format!("远程主机 {host} 查询 `codex app-server` 额度超时（>11s）"),
+                    Some(elapsed_ms),
+                );
+            }
+            let codex_stdout = extract_delimited_section(
+                &out.stdout,
+                "__SF_QUOTA_CODEX_BEGIN__",
+                "__SF_QUOTA_CODEX_END__",
+            )
+            .unwrap_or(&out.stdout);
+            let codex_stderr = extract_delimited_section(
+                &out.stdout,
+                "__SF_QUOTA_STDERR_BEGIN__",
+                "__SF_QUOTA_STDERR_END__",
+            )
+            .unwrap_or("");
+            let codex_exit = extract_delimited_section(
+                &out.stdout,
+                "__SF_QUOTA_EXIT_BEGIN__",
+                "__SF_QUOTA_EXIT_END__",
+            )
+            .and_then(|s| s.trim().parse::<i32>().ok());
+            finalize_codex_quota_output(
+                codex_stdout,
+                codex_stderr,
+                codex_exit,
+                host,
+                &src,
+                elapsed_ms,
+            )
+        }
+        AgentKind::Dsh => {
+            let src = format!("{transport_tag}_dsh_account");
+            let api_src = format!("{transport_tag}_dsh_api_key");
+            if out.stdout.contains("__SF_DSH_NOT_CONFIGURED__") {
+                return not_configured_report(
+                    agent,
+                    host,
+                    &src,
+                    format!("远程主机 {host} 未检测到 ~/.dsh/.credentials.yaml 登录凭证或 DEEPSEEK_API_KEY"),
+                    Some(elapsed_ms),
+                );
+            }
+            if out.stdout.contains("__SF_DSH_MODE__:api_key") {
+                let raw = extract_delimited_section(
+                    &out.stdout,
+                    "__SF_DSH_BAL_BEGIN__",
+                    "__SF_DSH_BAL_END__",
+                )
+                .unwrap_or("");
+                let (body, code) = if let Some((b, c)) = raw.rsplit_once("\n__SF_HTTP_CODE__:") {
+                    (b, c.trim().parse::<u16>().ok())
+                } else {
+                    (raw, None)
+                };
+                return finalize_dsh_api_key_quota(body, code, host, &api_src, elapsed_ms);
+            }
+            if let Some(yaml) = extract_delimited_section(
+                &out.stdout,
+                "__SF_DSH_CRED_BEGIN__",
+                "__SF_DSH_CRED_END__",
+            ) {
+                if let Some(grant) = parse_dsh_credentials_yaml(yaml) {
+                    return fetch_dsh_account_with_grant(&grant, host, &src, elapsed_ms).await;
+                }
+            }
+            not_configured_report(
+                agent,
+                host,
+                &src,
+                format!("远程主机 {host} 未找到可用的 DeepSeek 平台授权凭证"),
+                Some(elapsed_ms),
+            )
+        }
+        AgentKind::Agy => {
+            let src = format!("{transport_tag}_agy_cli");
+            if out.stdout.contains("__SF_QUOTA_NOT_FOUND__") {
+                return not_configured_report(
+                    agent,
+                    host,
+                    &src,
+                    format!("远程主机 {host} 未找到 agy 可执行文件（{bin_label}）"),
+                    Some(elapsed_ms),
+                );
+            }
+            if out.stdout.contains("__SF_QUOTA_AUTH_REQUIRED__") {
+                return not_configured_report(
+                    agent,
+                    host,
+                    &src,
+                    format!("远程主机 {host} 上的 agy 尚未登录 Google 账号（或登录已过期），请在该主机终端执行 agy 完成登录后重试"),
+                    Some(elapsed_ms),
+                );
+            }
+            if out.stdout.contains("__SF_QUOTA_TIMEOUT__") {
+                return error_report(
+                    agent,
+                    host,
+                    &src,
+                    format!("远程主机 {host} 查询 `agy -p /usage` 超时（>19s）"),
+                    Some(elapsed_ms),
+                );
+            }
+            let Some(usage_stdout) = extract_delimited_section(
+                &out.stdout,
+                "__SF_QUOTA_USAGE_BEGIN__",
+                "__SF_QUOTA_USAGE_END__",
+            ) else {
+                let err_preview = if out.stderr.trim().is_empty() {
+                    out.stdout.trim()
+                } else {
+                    out.stderr.trim()
+                };
+                return error_report(
+                    agent,
+                    host,
+                    &src,
+                    format!(
+                        "远程主机 {host} 查询 agy 额度输出异常（exit={:?}）：{}",
+                        out.code, err_preview
+                    ),
+                    Some(elapsed_ms),
+                );
+            };
+            let usage_exit = extract_delimited_section(
+                &out.stdout,
+                "__SF_QUOTA_EXIT_BEGIN__",
+                "__SF_QUOTA_EXIT_END__",
+            )
+            .and_then(|s| s.trim().parse::<i32>().ok());
+            let usage_stderr = extract_delimited_section(
+                &out.stdout,
+                "__SF_QUOTA_STDERR_BEGIN__",
+                "__SF_QUOTA_STDERR_END__",
+            )
+            .unwrap_or("");
+            let credits_exit = extract_delimited_section(
+                &out.stdout,
+                "__SF_QUOTA_CREDITS_EXIT_BEGIN__",
+                "__SF_QUOTA_CREDITS_EXIT_END__",
+            )
+            .and_then(|s| s.trim().parse::<i32>().ok());
+            let credits_stdout = if credits_exit == Some(0) {
+                extract_delimited_section(
+                    &out.stdout,
+                    "__SF_QUOTA_CREDITS_BEGIN__",
+                    "__SF_QUOTA_CREDITS_END__",
+                )
+            } else {
+                None
+            };
+            let mut rep = finalize_agy_usage_output(
+                usage_stdout,
+                credits_stdout,
+                usage_stderr,
+                usage_exit,
+                host,
+                elapsed_ms,
+            );
+            rep.source = src;
+            rep
+        }
+        _ => not_implemented_report(agent, host),
     }
 }
 
@@ -18493,6 +19480,8 @@ EOF
                     recovery: None,
                     service_tier: None,
                     agy_orchestrator: None,
+                    rollover_from: None,
+                    rollover_to: None,
                 },
             };
             let frames = format!(
@@ -20143,6 +21132,8 @@ exit 1
             recovery: None,
             service_tier: None,
             agy_orchestrator: None,
+            rollover_from: None,
+            rollover_to: None,
         };
 
         let files_res = provider
@@ -20323,5 +21314,64 @@ records:
         assert!(
             extract_dsh_banner_session_id("[deepseek-harness] session=../etc/passwd").is_none()
         );
+    }
+
+    #[test]
+    fn ssh_model_catalog_parses_custom_codex_catalog_and_concatenated_dsh_profiles() {
+        let out = "\
+===SF_CX_CFG===
+model = \"gpt-6.3-astra\"
+model_catalog_json = \"cc-switch-model-catalog.json\"
+===SF_CX_CACHE===
+{\"models\":[{\"slug\":\"gpt-6.3-astra\",\"supported_reasoning_levels\":[{\"effort\":\"none\"}]}]}
+===SF_CX_CATALOG===
+{\"models\":[{\"slug\":\"gpt-6.3-astra\",\"display_name\":\"GPT-6.3-Astra\",\"supported_reasoning_levels\":[{\"effort\":\"low\"},{\"effort\":\"high\"}]}]}
+===SF_AGY_CFG===
+{\"model\":\"Gemini Helium (High)\"}
+===SF_AGY_MODELS===
+gemini-helium-high\tGemini Helium (High)
+===SF_DSH_PROFILE===
+plugins:
+  - id: agent-default-model
+    config:
+      provider: sbtunnel
+      model: deepseek-v4.1-flash-1214
+---
+plugins:
+  - id: llm-pi-ai
+    config:
+      providers:
+        sbtunnel:
+          models:
+            - id: kimi-k3.1-pro
+===SF_DSH_CRED===
+===SF_DSH_MODELS===
+===SF_CX_END===
+";
+        let parts = parse_ssh_model_catalog_output(out);
+        assert!(parts
+            .cx_cache
+            .as_deref()
+            .unwrap()
+            .contains("supported_reasoning_levels"));
+        assert!(parts
+            .cx_catalog
+            .as_deref()
+            .unwrap()
+            .contains("GPT-6.3-Astra"));
+        assert!(parts
+            .agy_models
+            .as_deref()
+            .unwrap()
+            .contains("gemini-helium-high"));
+        let dsh_prof = parts.dsh_profile.as_deref().unwrap();
+        assert!(dsh_prof.contains("deepseek-v4.1-flash-1214"));
+        assert!(dsh_prof.contains("\n---\n"));
+        assert!(dsh_prof.contains("kimi-k3.1-pro"));
+
+        let bridge_rel = dsh_bridge_rel_path();
+        assert!(bridge_rel.starts_with(".cache/starfane/dsh-bridge-"));
+        assert!(bridge_rel.ends_with(".mjs"));
+        assert_ne!(bridge_rel, ".cache/starfane/dsh-bridge-v2.mjs");
     }
 }

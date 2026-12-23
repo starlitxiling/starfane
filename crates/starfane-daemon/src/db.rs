@@ -36,6 +36,7 @@ const META_STATE_GLOBAL_MUTE_UNTIL: &str = "state.global_mute_until_ms";
 const META_STATE_P2P_FALLBACK: &str = "state.feishu_p2p_fallback";
 const META_USAGE_INIT: &str = "usage_initialized";
 const META_USAGE_TZ_OFFSET: &str = "usage.tz_offset";
+const META_USAGE_DSH_SCHEMA_V2: &str = "usage_dsh_schema_v2";
 
 const AUDIT_MAX_ROWS: i64 = 50_000;
 const DAY_MS: u64 = 86_400_000;
@@ -1457,7 +1458,17 @@ impl SqliteDb {
     // ------------------------------------------------------------------
 
     pub(crate) fn load_usage(&self) -> io::Result<Option<UsageLedgerData>> {
-        let conn = self.conn.lock().unwrap_or_else(|p| p.into_inner());
+        let mut conn = self.conn.lock().unwrap_or_else(|p| p.into_inner());
+        if meta_get_conn(&conn, META_USAGE_DSH_SCHEMA_V2)?.is_none() {
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(map_sql_err("begin usage_dsh_schema_v2 migration tx"))?;
+            tx.execute("DELETE FROM usage_sources WHERE agent = 'dsh'", [])
+                .map_err(map_sql_err("delete legacy dsh usage_sources"))?;
+            meta_set_tx(&tx, META_USAGE_DSH_SCHEMA_V2, "1")?;
+            tx.commit()
+                .map_err(map_sql_err("commit usage_dsh_schema_v2 migration"))?;
+        }
         if meta_get_conn(&conn, META_USAGE_INIT)?.is_none() {
             return Ok(None);
         }
@@ -3489,6 +3500,8 @@ mod tests {
             recovery: None,
             service_tier: None,
             agy_orchestrator: None,
+            rollover_from: None,
+            rollover_to: None,
         }
     }
 
@@ -4113,6 +4126,99 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM events", [], |r| r.get(0))
             .unwrap();
         assert_eq!(count, 2);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_usage_migrates_dsh_schema_v2_once_preserving_other_agents() {
+        let dir = temp_dir("usage_dsh_v2_migration");
+        let db_path = dir.join("starfane.db");
+        let db = SqliteDb::open(&db_path).unwrap();
+
+        let mk_entry = |agent: AgentKind, sid: &str, inp: u64, cr: u64| {
+            let mut daily = BTreeMap::new();
+            daily.insert(
+                "2026-12-15".to_string(),
+                crate::core::metrics::DailyTokenCounts {
+                    input_tokens: inp,
+                    output_tokens: 1_000,
+                    cache_read_tokens: cr,
+                },
+            );
+            UsageSourceEntry {
+                agent,
+                session_id: sid.to_string(),
+                label: Some(sid.to_string()),
+                model: None,
+                file_len: 1024,
+                mtime_ns: 999,
+                last_active_ms: 1_765_800_000_000,
+                daily,
+            }
+        };
+
+        let mut sources = HashMap::new();
+        sources.insert(
+            "dsh-buggy-v1".to_string(),
+            mk_entry(AgentKind::Dsh, "dsh-1", 10_000, 5_000_000),
+        );
+        sources.insert(
+            "codex-ok".to_string(),
+            mk_entry(AgentKind::Codex, "cx-1", 500_000, 400_000),
+        );
+        sources.insert(
+            "agy-ok".to_string(),
+            mk_entry(AgentKind::Agy, "agy-1", 300_000, 200_000),
+        );
+        db.save_usage_full(
+            &UsageLedgerData {
+                v: 1,
+                tz_offset: "+08:00".into(),
+                sources,
+            },
+            "1",
+        )
+        .unwrap();
+
+        // Simulate a pre-v2 database by clearing the v2 migration marker if not set.
+        assert_eq!(db.meta_get("usage_dsh_schema_v2").unwrap(), None);
+
+        // First `load_usage()` wipes ONLY `agent = 'dsh'` (cascading `usage_daily`) and sets marker.
+        let loaded1 = db.load_usage().unwrap().expect("usage initialized");
+        assert!(!loaded1.sources.contains_key("dsh-buggy-v1"));
+        assert!(loaded1.sources.contains_key("codex-ok"));
+        assert!(loaded1.sources.contains_key("agy-ok"));
+        assert_eq!(
+            db.meta_get("usage_dsh_schema_v2").unwrap().as_deref(),
+            Some("1")
+        );
+        let orphan_daily: i64 = db
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM usage_daily WHERE source_key = 'dsh-buggy-v1'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(orphan_daily, 0);
+
+        // Re-inserting accurate v2 DSH usage must NOT be deleted on subsequent `load_usage()`.
+        db.flush_usage_delta(
+            None,
+            &[(
+                "dsh-clean-v2".to_string(),
+                mk_entry(AgentKind::Dsh, "dsh-1", 5_010_000, 5_000_000),
+            )],
+            &[],
+        )
+        .unwrap();
+        let loaded2 = db.load_usage().unwrap().expect("usage initialized");
+        assert!(loaded2.sources.contains_key("dsh-clean-v2"));
+        assert!(loaded2.sources.contains_key("codex-ok"));
+        assert!(loaded2.sources.contains_key("agy-ok"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

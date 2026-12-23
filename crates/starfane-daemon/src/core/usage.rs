@@ -871,15 +871,26 @@ impl Core {
         let legacy_bare = format!("remote:{raw_sid}");
         let legacy_typed = format!("remote:{host}:{ag}:{raw_sid}");
 
+        let host_prefix = format!("{host}:");
         let stable_ext = canonical_external_session_id(session)
             .or_else(|| session.resume_id.clone())
-            .map(|s| s.trim().to_string())
-            .filter(|s| {
-                !s.is_empty() && !s.starts_with("tmux-") && !s.starts_with(&format!("{host}:tmux-"))
-            });
+            .map(|s| {
+                let t = s.trim();
+                t.strip_prefix(&host_prefix).unwrap_or(t).to_string()
+            })
+            .filter(|s| !s.is_empty() && !s.starts_with("tmux-"));
         if let Some(ext) = stable_ext {
             let primary = format!("remote:{host}:{ag}:{ext}");
-            return (primary, vec![legacy_bare, legacy_typed]);
+            let mut legacy = vec![legacy_bare, legacy_typed];
+            if let Some(tp) = session
+                .transcript_path
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                legacy.push(format!("remote:{host}:{ag}:path:{tp}"));
+            }
+            return (primary, legacy);
         }
         if let Some(tp) = session
             .transcript_path
@@ -1543,6 +1554,8 @@ mod tests {
                 recovery: None,
                 service_tier: None,
                 agy_orchestrator: None,
+                rollover_from: None,
+                rollover_to: None,
             }
         };
 
@@ -1694,6 +1707,36 @@ mod tests {
         assert!(delta
             .deleted_keys
             .contains(&"remote:mac-xiling:tmux-%99".to_string()));
+
+        // 5. Remote DSH Desktop, resumed remote DSH (`discovered_only = false`), and dead-pane DSH
+        //    all converge on the exact same stable key `remote:<host>:dsh:<session_id>`.
+        let dsh_tp =
+            "/Users/xiling/.dsh/sessions/--Users-xiling-Work--/dd133784-5d76-4625-941c-246210102f46/session.v4.jsonl.zstd";
+        let dsh_pane_sess = mk_remote(
+            "mac-xiling:tmux-%56",
+            AgentKind::Dsh,
+            Some("dd133784-5d76-4625-941c-246210102f46"),
+            Some(dsh_tp),
+        );
+        let mut dsh_suspended = mk_remote(
+            "mac-xiling:dd133784-5d76-4625-941c-246210102f46",
+            AgentKind::Dsh,
+            Some("dd133784-5d76-4625-941c-246210102f46"),
+            Some(dsh_tp),
+        );
+        dsh_suspended.pane = None;
+        let mut dsh_resumed = dsh_suspended.clone();
+        dsh_resumed.discovered_only = false;
+
+        let (k_pane, _) = Core::stable_remote_usage_source_key(&dsh_pane_sess);
+        let (k_susp, _) = Core::stable_remote_usage_source_key(&dsh_suspended);
+        let (k_res, _) = Core::stable_remote_usage_source_key(&dsh_resumed);
+        assert_eq!(
+            k_pane,
+            "remote:mac-xiling:dsh:dd133784-5d76-4625-941c-246210102f46"
+        );
+        assert_eq!(k_susp, k_pane);
+        assert_eq!(k_res, k_pane);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

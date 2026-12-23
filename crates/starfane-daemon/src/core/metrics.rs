@@ -187,6 +187,16 @@ pub(crate) fn cached_transcript_telemetry(
 
 /// Extract normalized AGY thinking effort from an AGY model identifier (e.g.
 /// `"gemini-4-neon-high"` -> `"high"`, `"gemini-4-neon-xhigh"` -> `"xhigh"`,
+pub(crate) fn is_usable_transcript_model(agent: AgentKind, s: &str) -> bool {
+    if s.is_empty() || s == "<synthetic>" || s.starts_with("MODEL_PLACEHOLDER") {
+        return false;
+    }
+    if agent == AgentKind::Agy && s == "gemini-flash-worker-agy" {
+        return false;
+    }
+    true
+}
+
 /// `"Orchestrator"` -> `"fixed"`).
 pub(crate) fn extract_agy_effort_from_model(model: &str) -> Option<String> {
     let trimmed = model.trim();
@@ -984,9 +994,12 @@ pub(crate) fn infer_context_window(
         AgentKind::Codex => codex_default_window,
         AgentKind::Agy => {
             if m.starts_with("gemini-4-")
+                || m.starts_with("gemini-helium")
+                || m.starts_with("gemini-3.")
                 || m.contains("gemini-4-neon")
                 || m.contains("gemini-4-carbon")
                 || m.contains("gemini-4-argon")
+                || m.contains("gemini-helium")
                 || m.contains("orchestrator")
                 || m.contains("gemini-flash-worker")
             {
@@ -1005,7 +1018,7 @@ pub(crate) fn infer_context_window(
                 None
             }
         }
-        AgentKind::Dsh => Some(128_000),
+        AgentKind::Dsh => Some(256_000),
         AgentKind::Shell => None,
     }
 }
@@ -1646,13 +1659,18 @@ fn normalize_agy_status_model_name(raw: &str) -> Option<String> {
     }
     let lower = t.to_ascii_lowercase();
     let mapped = match lower.as_str() {
-        "gemini 4 neon" => "gemini-4-neon",
-        "gemini 4 hydrogen" => "gemini-4-hydrogen",
-        "gemini 4 carbon" => "gemini-4-carbon",
-        "gemini 4 argon" => "gemini-4-argon",
+        "gemini neon" | "gemini 4 neon" => "gemini-4-neon",
+        "gemini hydrogen" | "gemini 4 hydrogen" => "gemini-4-hydrogen",
+        "gemini helium" | "gemini 4 helium" => "gemini-helium",
+        "gemini carbon" | "gemini 4 carbon" => "gemini-4-carbon",
+        "gemini argon" | "gemini 4 argon" => "gemini-4-argon",
         "gemini 3.8 flash" => "gemini-3.8-flash",
+        "gemini 3.7 flash" => "gemini-3.7-flash",
+        "gemini 3.6 flash" => "gemini-3.6-flash",
+        "gemini 3.1 pro" => "gemini-3.1-pro",
         "claude opus 5.5" => "claude-opus-5-5",
-        "claude sonnet 5.5" => "claude-sonnet-5-5",
+        "claude sonnet 5.5" => "claude-sonnet-5.5",
+        "gpt-oss 120b" => "gpt-oss-120b",
         "orchestrator (neon)" => "gemini-pro-orchestrator-neon",
         "orchestrator (carbon)" => "gemini-pro-orchestrator",
         "orchestrator (argon)" => "gemini-pro-orchestrator-argon",
@@ -1713,19 +1731,23 @@ pub fn parse_agy_status_line_model_effort(tail: &str) -> (Option<String>, Option
             continue;
         }
         if segs[0].eq_ignore_ascii_case("Orchestrator") {
-            let eff = segs.last().and_then(|s| normalize_agy_effort_token(s));
-            let model_seg = if segs.len() >= 2 {
-                let candidate = segs[1];
-                if eff.is_some() && segs.len() == 2 {
-                    None
-                } else {
-                    Some(
-                        normalize_agy_status_model_name(candidate)
-                            .unwrap_or_else(|| candidate.to_string()),
-                    )
-                }
+            let eff_at_1 = segs.get(1).and_then(|s| normalize_agy_effort_token(s));
+            let eff_at_2 = segs.get(2).and_then(|s| normalize_agy_effort_token(s));
+            let (model_seg, eff) = if let Some(e1) = eff_at_1 {
+                (None, Some(e1))
             } else {
-                None
+                let m = segs.get(1).and_then(|candidate| {
+                    let low = candidate.to_ascii_lowercase();
+                    if low.contains("subagent") || low.starts_with('/') || low.contains("task") {
+                        None
+                    } else {
+                        Some(
+                            normalize_agy_status_model_name(candidate)
+                                .unwrap_or_else(|| candidate.to_string()),
+                        )
+                    }
+                });
+                (m, eff_at_2)
             };
             let display = match model_seg {
                 Some(m) => format!("Orchestrator · {m}"),
@@ -1932,6 +1954,11 @@ pub struct AgyConvRow {
     pub step_count: i64,
 }
 
+/// Idle AGY subagent conversations older than this (with `not_fully_idle == 0` and no live
+/// `presence/<id>.lock` flock) are classified as `Ended` so exited subagents do not remain
+/// stuck as zombie `Idle` entries indefinitely.
+const AGY_IDLE_CHILD_EXPIRE_MS: u64 = 10 * 60_000;
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct AgyChildRow {
     pub conversation_id: String,
@@ -1943,6 +1970,10 @@ pub struct AgyChildRow {
     pub status: String,
     #[serde(default)]
     pub killed: i64,
+    #[serde(default)]
+    pub last_modified_time: String,
+    #[serde(default)]
+    pub not_fully_idle: i64,
 }
 
 #[derive(Debug, Clone)]
@@ -2002,7 +2033,7 @@ impl AgyConvCache {
             };
             iter.flatten().collect()
         };
-        let child_sql = "SELECT conversation_id, COALESCE(parent_conversation_id, '') AS parent_conversation_id, COALESCE(agent_name, '') AS agent_name, COALESCE(status, '') AS status, COALESCE(killed, 0) AS killed FROM conversation_summaries WHERE nesting_depth >= 1 AND parent_conversation_id != '' ORDER BY last_modified_time DESC LIMIT 500;";
+        let child_sql = "SELECT conversation_id, COALESCE(parent_conversation_id, '') AS parent_conversation_id, COALESCE(agent_name, '') AS agent_name, COALESCE(status, '') AS status, COALESCE(killed, 0) AS killed, COALESCE(last_modified_time, '') AS last_modified_time, COALESCE(not_fully_idle, 0) AS not_fully_idle FROM conversation_summaries WHERE nesting_depth >= 1 AND parent_conversation_id != '' ORDER BY last_modified_time DESC LIMIT 500;";
         let children: Vec<AgyChildRow> = conn
             .prepare(child_sql)
             .ok()
@@ -2014,6 +2045,8 @@ impl AgyConvCache {
                         agent_name: r.get::<_, String>(2).unwrap_or_default(),
                         status: r.get::<_, String>(3).unwrap_or_default(),
                         killed: r.get::<_, i64>(4).unwrap_or(0),
+                        last_modified_time: r.get::<_, String>(5).unwrap_or_default(),
+                        not_fully_idle: r.get::<_, i64>(6).unwrap_or(0),
                     })
                 })
                 .ok()
@@ -2075,6 +2108,15 @@ impl AgyConvCache {
         home: Option<&Path>,
         parent_id: &str,
     ) -> Vec<AgyDiscoveredChild> {
+        self.children_of_in_at(home, parent_id, starfane_proto::id::now_ms())
+    }
+
+    pub(crate) fn children_of_in_at(
+        &self,
+        home: Option<&Path>,
+        parent_id: &str,
+        now_ms: u64,
+    ) -> Vec<AgyDiscoveredChild> {
         let Some(home) = home else {
             return Vec::new();
         };
@@ -2102,13 +2144,7 @@ impl AgyConvCache {
             if !tr.is_file() {
                 continue;
             }
-            let state = if c.killed != 0 {
-                starfane_proto::SessionState::Ended
-            } else if c.status.contains("RUNNING") {
-                starfane_proto::SessionState::Working
-            } else {
-                starfane_proto::SessionState::Idle
-            };
+            let state = resolve_agy_child_state(c, home, &tr, now_ms);
             let agent_name = {
                 let n = c.agent_name.trim();
                 (!n.is_empty()).then(|| n.to_string())
@@ -2122,6 +2158,68 @@ impl AgyConvCache {
         }
         out
     }
+}
+
+pub(crate) fn has_live_agy_presence_lock(home: &Path, conv_id: &str) -> bool {
+    let cid = conv_id.trim();
+    if cid.is_empty() || cid.contains('/') || cid.contains("..") {
+        return false;
+    }
+    let lock_path = home
+        .join(".gemini/antigravity-cli/presence")
+        .join(format!("{cid}.lock"));
+    let file = match std::fs::File::open(&lock_path) {
+        Ok(f) => f,
+        Err(_) => return false,
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::AsRawFd;
+        let fd = file.as_raw_fd();
+        // SAFETY: `fd` is owned and live for the duration of `file`.
+        let rc = unsafe { libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) };
+        if rc == 0 {
+            // SAFETY: immediately release probe lock before closing.
+            unsafe {
+                libc::flock(fd, libc::LOCK_UN);
+            }
+            false
+        } else {
+            let err = std::io::Error::last_os_error().raw_os_error();
+            matches!(err, Some(code) if code == libc::EWOULDBLOCK || code == libc::EAGAIN)
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        drop(file);
+        lock_path.exists()
+    }
+}
+
+fn resolve_agy_child_state(
+    c: &AgyChildRow,
+    home: &Path,
+    transcript_path: &Path,
+    now_ms: u64,
+) -> starfane_proto::SessionState {
+    if c.killed != 0 {
+        return starfane_proto::SessionState::Ended;
+    }
+    if c.status.contains("RUNNING") {
+        return starfane_proto::SessionState::Working;
+    }
+    if c.not_fully_idle == 0 {
+        let last_mod_ms =
+            parse_iso8601_ms(&c.last_modified_time).or_else(|| file_mtime_ms(transcript_path));
+        if let Some(mod_ms) = last_mod_ms {
+            if now_ms.saturating_sub(mod_ms) >= AGY_IDLE_CHILD_EXPIRE_MS
+                && !has_live_agy_presence_lock(home, c.conversation_id.trim())
+            {
+                return starfane_proto::SessionState::Ended;
+            }
+        }
+    }
+    starfane_proto::SessionState::Idle
 }
 
 fn resolve_root_ancestor<'a>(
@@ -2883,12 +2981,16 @@ struct AgyFold {
 #[derive(Debug, Clone, Default)]
 struct DshFold {
     latest_ctx: Option<u64>,
+    latest_max_tokens: Option<u64>,
     latest_model: Option<String>,
     latest_effort: Option<String>,
     total_in: u64,
     total_out: u64,
     total_cache_read: u64,
     buckets: BTreeMap<u64, DailyTokenCounts>,
+    last_tps: Option<(f32, u64, u64)>,
+    recent_turns: Vec<TurnMetricSample>,
+    pending_step_start_ts: Option<u64>,
     latest_event_ts: Option<u64>,
 }
 
@@ -2941,32 +3043,55 @@ impl TelemetryFold {
         let f = &mut self.dsh;
         let kind = obj.get("type").and_then(Value::as_str).unwrap_or("");
         let ts_ms = obj
-            .get("createdAt")
+            .get("time")
+            .or_else(|| obj.get("createdAt"))
             .or_else(|| obj.get("ts"))
             .or_else(|| obj.get("timestamp"))
             .and_then(Value::as_u64);
         if let Some(t) = ts_ms {
             f.latest_event_ts = Some(f.latest_event_ts.map_or(t, |cur| cur.max(t)));
         }
-        if kind == "model/selection" {
-            if let Some(m) = obj
-                .pointer("/data/selection/model")
-                .or_else(|| obj.pointer("/data/model"))
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                f.latest_model = Some(m.to_string());
+        match kind {
+            "step/start" => {
+                if let Some(t) = ts_ms {
+                    f.pending_step_start_ts = Some(t);
+                }
             }
-            if let Some(e) = obj
-                .pointer("/data/selection/reasoningEffort")
-                .or_else(|| obj.pointer("/data/reasoningEffort"))
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                f.latest_effort = Some(e.to_ascii_lowercase());
+            "user/message" | "turn/start" | "turn/end" => {
+                f.pending_step_start_ts = None;
             }
+            _ => {}
+        }
+        if let Some(max_tok) = obj
+            .pointer("/data/header/config/maxTokens")
+            .and_then(Value::as_u64)
+            .filter(|&v| v >= 1_024)
+        {
+            f.latest_max_tokens = Some(max_tok);
+        }
+        if let Some(m) = obj
+            .pointer("/data/selection/model")
+            .or_else(|| obj.pointer("/data/model"))
+            .or_else(|| obj.pointer("/data/header/config/model"))
+            .or_else(|| obj.pointer("/data/message/source/model"))
+            .or_else(|| obj.pointer("/data/message/model"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != "<synthetic>")
+        {
+            f.latest_model = Some(m.to_string());
+        }
+        if let Some(e) = obj
+            .pointer("/data/selection/reasoningEffort")
+            .or_else(|| obj.pointer("/data/reasoningEffort"))
+            .or_else(|| obj.pointer("/data/header/config/reasoningEffort"))
+            .or_else(|| obj.pointer("/data/selection/effort"))
+            .or_else(|| obj.pointer("/data/effort"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            f.latest_effort = Some(e.to_ascii_lowercase());
         }
         if let Some(u) = obj.pointer("/data/usage") {
             let inp = u
@@ -2986,19 +3111,43 @@ impl TelemetryFold {
                 .or_else(|| u.get("cache_read_tokens"))
                 .and_then(Value::as_u64)
                 .unwrap_or(0);
-            if inp > 0 {
-                f.latest_ctx = Some(inp.saturating_add(cache_r));
-                f.total_in = f.total_in.saturating_add(inp);
+            let cache_w = u
+                .get("cacheWriteTokens")
+                .or_else(|| u.get("cache_write_tokens"))
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let ctx = inp.saturating_add(cache_r).saturating_add(cache_w);
+            if ctx > 0 {
+                f.latest_ctx = Some(ctx);
+                f.total_in = f.total_in.saturating_add(ctx);
             }
             if out > 0 {
                 f.total_out = f.total_out.saturating_add(out);
+                if let (Some(start_ts), Some(end_ts)) = (f.pending_step_start_ts.take(), ts_ms) {
+                    let dur = end_ts.saturating_sub(start_ts);
+                    if let Some(tps) =
+                        compute_tps_checked(out, dur, MIN_STREAM_TPS_OUTPUT_TOKENS, 500)
+                    {
+                        f.last_tps = Some((tps, out, dur));
+                        push_turn_sample(
+                            &mut f.recent_turns,
+                            TurnMetricSample {
+                                ts_ms: end_ts,
+                                ttft_ms: None,
+                                tps: Some(tps),
+                                output_tokens: Some(out),
+                                duration_ms: Some(dur),
+                            },
+                        );
+                    }
+                }
             }
             if cache_r > 0 {
                 f.total_cache_read = f.total_cache_read.saturating_add(cache_r);
             }
-            if inp > 0 || out > 0 || cache_r > 0 {
-                if let Some(latest_ts) = f.latest_event_ts {
-                    add_quarter_hour_tokens(&mut f.buckets, latest_ts, inp, out, cache_r);
+            if ctx > 0 || out > 0 || cache_r > 0 {
+                if let Some(t) = ts_ms.or(f.latest_event_ts) {
+                    add_quarter_hour_tokens(&mut f.buckets, t, ctx, out, cache_r);
                 }
             }
         }
@@ -3409,7 +3558,12 @@ impl TelemetryFold {
                 .get("model")
                 .and_then(Value::as_str)
                 .map(str::trim)
-                .filter(|s| !s.is_empty())
+                .filter(|s| {
+                    !s.is_empty()
+                        && *s != "<synthetic>"
+                        && *s != "gemini-flash-worker-agy"
+                        && !s.starts_with("MODEL_PLACEHOLDER")
+                })
             {
                 f.latest_model = Some(m.to_string());
             }
@@ -3469,38 +3623,45 @@ impl TelemetryFold {
             }
             AgentKind::Dsh => {
                 let f = &self.dsh;
-                let metrics =
-                    (f.total_in > 0 || f.total_out > 0 || f.latest_ctx.is_some()).then(|| {
-                        let ctx_window = infer_context_window(
+                let metrics = (f.total_in > 0
+                    || f.total_out > 0
+                    || f.latest_ctx.is_some()
+                    || f.last_tps.is_some())
+                .then(|| {
+                    let ctx_window = f.latest_max_tokens.or_else(|| {
+                        infer_context_window(
                             AgentKind::Dsh,
                             f.latest_model.as_deref(),
                             f.latest_ctx,
                             None,
-                        );
-                        let ctx_pct = match (f.latest_ctx, ctx_window) {
-                            (Some(u), Some(w)) => pct_1dp(u, w),
-                            _ => None,
-                        };
-                        SessionMetrics {
-                            context_used_tokens: f.latest_ctx,
-                            context_window_tokens: ctx_window,
-                            context_used_pct: ctx_pct,
-                            tps: None,
-                            ttft_ms: None,
-                            avg_ttft_ms: None,
-                            last_output_tokens: None,
-                            last_duration_ms: None,
-                            total_input_tokens: (f.total_in > 0).then_some(f.total_in),
-                            total_output_tokens: (f.total_out > 0).then_some(f.total_out),
-                            total_cache_read_tokens: (f.total_cache_read > 0)
-                                .then_some(f.total_cache_read),
-                            recent_turns: Vec::new(),
-                            recent_turn_count: 0,
-                            valid_ttft_turn_count: 0,
-                            source: "transcript".into(),
-                            updated_ms: f.latest_event_ts.unwrap_or(now_ms),
-                        }
+                        )
                     });
+                    let ctx_pct = match (f.latest_ctx, ctx_window) {
+                        (Some(u), Some(w)) => pct_1dp(u, w),
+                        _ => None,
+                    };
+                    let mut out = SessionMetrics {
+                        context_used_tokens: f.latest_ctx,
+                        context_window_tokens: ctx_window,
+                        context_used_pct: ctx_pct,
+                        tps: f.last_tps.map(|x| x.0),
+                        ttft_ms: None,
+                        avg_ttft_ms: None,
+                        last_output_tokens: f.last_tps.map(|x| x.1),
+                        last_duration_ms: f.last_tps.map(|x| x.2),
+                        total_input_tokens: (f.total_in > 0).then_some(f.total_in),
+                        total_output_tokens: (f.total_out > 0).then_some(f.total_out),
+                        total_cache_read_tokens: (f.total_cache_read > 0)
+                            .then_some(f.total_cache_read),
+                        recent_turns: f.recent_turns.clone(),
+                        recent_turn_count: 0,
+                        valid_ttft_turn_count: 0,
+                        source: "transcript".into(),
+                        updated_ms: f.latest_event_ts.unwrap_or(now_ms),
+                    };
+                    out.populate_turn_counts();
+                    out
+                });
                 (metrics, f.latest_model.clone(), f.latest_effort.clone())
             }
             AgentKind::Shell => (None, None, None),
@@ -3775,6 +3936,22 @@ impl TelemetryFold {
                         counts.output_tokens,
                         counts.cache_read_tokens,
                     );
+                }
+                if by_day.is_empty()
+                    && (self.dsh.total_in > 0
+                        || self.dsh.total_out > 0
+                        || self.dsh.total_cache_read > 0)
+                {
+                    if let Some(ts) = self.dsh.latest_event_ts.or(fallback_ts_ms) {
+                        by_day
+                            .entry(epoch_ms_to_ymd(ts, tz_offset_ms))
+                            .or_default()
+                            .add_counts(
+                                self.dsh.total_in,
+                                self.dsh.total_out,
+                                self.dsh.total_cache_read,
+                            );
+                    }
                 }
             }
             AgentKind::Shell => {}
@@ -4466,6 +4643,11 @@ pub fn parse_agy_child_rows_delimited(text: &str, sep: char) -> Vec<AgyChildRow>
             status: cols.get(3).map(|s| s.trim()).unwrap_or("").to_string(),
             killed: cols
                 .get(4)
+                .and_then(|s| s.trim().parse::<i64>().ok())
+                .unwrap_or(0),
+            last_modified_time: cols.get(5).map(|s| s.trim()).unwrap_or("").to_string(),
+            not_fully_idle: cols
+                .get(6)
                 .and_then(|s| s.trim().parse::<i64>().ok())
                 .unwrap_or(0),
         });
@@ -5584,6 +5766,38 @@ mod tests {
             (Some("Orchestrator (Neon)".into()), Some("fixed".into()))
         );
         assert_eq!(
+            parse_agy_status_line_model_effort(
+                "auto · Gemini Carbon · high · 3 subagents · /agents"
+            ),
+            (Some("gemini-4-carbon-high".into()), Some("high".into()))
+        );
+        assert_eq!(
+            parse_agy_status_line_model_effort("? for shortcuts    Gemini Helium · high"),
+            (Some("gemini-helium-high".into()), Some("high".into()))
+        );
+        assert_eq!(
+            parse_agy_status_line_model_effort(
+                "Press up to edit queued messages   auto · Orchestrator · Gemini Neon · xhigh · 4 subagents · /agents"
+            ),
+            (
+                Some("Orchestrator · gemini-4-neon".into()),
+                Some("xhigh".into())
+            )
+        );
+        assert_eq!(
+            infer_context_window(
+                AgentKind::Agy,
+                Some("gemini-helium-high"),
+                Some(80_000),
+                None
+            ),
+            Some(512_000)
+        );
+        assert_eq!(
+            infer_context_window(AgentKind::Dsh, Some("deepseek-chat"), Some(80_000), None),
+            Some(256_000)
+        );
+        assert_eq!(
             parse_agy_status_line_model_effort("● Swarm(Foo)  Done · 482 posts · alt+s board"),
             (None, None)
         );
@@ -6328,6 +6542,8 @@ n/Users/demo/.gemini/antigravity-cli/presence/11111111-2222-3333-4444-5555555555
                     agent_name: "research".into(),
                     status: "RUNNING".into(),
                     killed: 0,
+                    last_modified_time: String::new(),
+                    not_fully_idle: 0,
                 },
                 AgyChildRow {
                     conversation_id: "helper-2".into(),
@@ -6335,6 +6551,8 @@ n/Users/demo/.gemini/antigravity-cli/presence/11111111-2222-3333-4444-5555555555
                     agent_name: "deep-helper".into(),
                     status: "RUNNING".into(),
                     killed: 0,
+                    last_modified_time: String::new(),
+                    not_fully_idle: 0,
                 },
             ],
             ..Default::default()
@@ -6344,6 +6562,138 @@ n/Users/demo/.gemini/antigravity-cli/presence/11111111-2222-3333-4444-5555555555
         let kids = cache.children_of_in(Some(&home), "root-0");
         let ids: Vec<&str> = kids.iter().map(|k| k.conversation_id.as_str()).collect();
         assert_eq!(ids, vec!["worker-1", "helper-2"]);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn agy_conv_cache_expires_idle_subagents_after_10m_unless_active_or_locked() {
+        let home = std::env::temp_dir().join(format!(
+            "starfane-agy-expire-{}",
+            starfane_proto::id::new_id("T")
+        ));
+        let presence = home.join(".gemini/antigravity-cli/presence");
+        std::fs::create_dir_all(&presence).unwrap();
+        let all_ids = [
+            "recent-idle",
+            "old-idle-unlocked",
+            "old-idle-locked",
+            "old-not-fully-idle",
+            "old-fallback-mtime",
+        ];
+        for cid in all_ids {
+            let dir = home
+                .join(".gemini/antigravity-cli/brain")
+                .join(cid)
+                .join(".system_generated/logs");
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("transcript.jsonl"), "{}\n").unwrap();
+        }
+        // Stale unlocked 0-byte lock file must NOT prevent expiration.
+        std::fs::write(presence.join("old-idle-unlocked.lock"), b"").unwrap();
+        let live_lock_path = presence.join("old-idle-locked.lock");
+        std::fs::write(&live_lock_path, b"").unwrap();
+        #[cfg(unix)]
+        let _held_lock = {
+            use std::os::unix::io::AsRawFd;
+            let f = std::fs::File::open(&live_lock_path).unwrap();
+            let rc = unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+            assert_eq!(rc, 0);
+            f
+        };
+
+        let now_ms = parse_iso8601_ms("2026-12-23T12:00:00Z").unwrap();
+        let cache = AgyConvCache {
+            children: vec![
+                AgyChildRow {
+                    conversation_id: "recent-idle".into(),
+                    parent_conversation_id: "root-0".into(),
+                    agent_name: "w1".into(),
+                    status: "CASCADE_RUN_STATUS_IDLE".into(),
+                    killed: 0,
+                    last_modified_time: "2026-12-23T11:55:00Z".into(),
+                    not_fully_idle: 0,
+                },
+                AgyChildRow {
+                    conversation_id: "old-idle-unlocked".into(),
+                    parent_conversation_id: "root-0".into(),
+                    agent_name: "w2".into(),
+                    status: "CASCADE_RUN_STATUS_IDLE".into(),
+                    killed: 0,
+                    last_modified_time: "2026-12-23T11:49:00Z".into(),
+                    not_fully_idle: 0,
+                },
+                AgyChildRow {
+                    conversation_id: "old-idle-locked".into(),
+                    parent_conversation_id: "root-0".into(),
+                    agent_name: "w3".into(),
+                    status: "CASCADE_RUN_STATUS_IDLE".into(),
+                    killed: 0,
+                    last_modified_time: "2026-12-23T11:30:00Z".into(),
+                    not_fully_idle: 0,
+                },
+                AgyChildRow {
+                    conversation_id: "old-not-fully-idle".into(),
+                    parent_conversation_id: "root-0".into(),
+                    agent_name: "w4".into(),
+                    status: "CASCADE_RUN_STATUS_IDLE".into(),
+                    killed: 0,
+                    last_modified_time: "2026-12-23T11:30:00Z".into(),
+                    not_fully_idle: 1,
+                },
+                AgyChildRow {
+                    conversation_id: "old-fallback-mtime".into(),
+                    parent_conversation_id: "root-0".into(),
+                    agent_name: "w5".into(),
+                    status: "CASCADE_RUN_STATUS_IDLE".into(),
+                    killed: 0,
+                    last_modified_time: String::new(),
+                    not_fully_idle: 0,
+                },
+            ],
+            ..Default::default()
+        };
+
+        let kids = cache.children_of_in_at(Some(&home), "root-0", now_ms);
+        let state_of = |id: &str| {
+            kids.iter()
+                .find(|k| k.conversation_id == id)
+                .map(|k| k.state)
+                .unwrap()
+        };
+        assert_eq!(state_of("recent-idle"), starfane_proto::SessionState::Idle);
+        assert_eq!(
+            state_of("old-idle-unlocked"),
+            starfane_proto::SessionState::Ended
+        );
+        assert_eq!(
+            state_of("old-idle-locked"),
+            starfane_proto::SessionState::Idle
+        );
+        assert_eq!(
+            state_of("old-not-fully-idle"),
+            starfane_proto::SessionState::Idle
+        );
+        // transcript.jsonl was just created at real wall clock (far after 2026-12-23 or checked via fallback).
+        // Explicitly test fallback mtime expiration using current transcript file mtime + 11 min.
+        let tr_path = home
+            .join(".gemini/antigravity-cli/brain/old-fallback-mtime/.system_generated/logs/transcript.jsonl");
+        let tr_mtime = file_mtime_ms(&tr_path).unwrap();
+        let future_kids = cache.children_of_in_at(Some(&home), "root-0", tr_mtime + 11 * 60_000);
+        let fallback_state = future_kids
+            .iter()
+            .find(|k| k.conversation_id == "old-fallback-mtime")
+            .unwrap()
+            .state;
+        assert_eq!(fallback_state, starfane_proto::SessionState::Ended);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::io::AsRawFd;
+            unsafe {
+                libc::flock(_held_lock.as_raw_fd(), libc::LOCK_UN);
+            }
+            drop(_held_lock);
+        }
         let _ = std::fs::remove_dir_all(&home);
     }
 
@@ -6378,5 +6728,100 @@ n/Users/demo/.gemini/antigravity-cli/presence/11111111-2222-3333-4444-5555555555
         let day = &daily["2026-11-25"];
         assert_eq!(day.input_tokens, exp_in);
         assert_eq!(day.output_tokens, exp_out);
+    }
+
+    #[test]
+    fn dsh_fold_accounts_cache_read_write_in_input_tokens_and_splits_multi_day_events_by_time() {
+        // 2026-12-15T08:00:00Z = 1_797_321_600_000
+        // 2026-12-21T10:00:00Z = 1_797_847_200_000
+        let jsonl = [
+            serde_json::json!({
+                "type": "session",
+                "id": "dd133784-5d76-4625-941c-246210102f46",
+                "createdAt": 1_797_321_600_000u64
+            }),
+            serde_json::json!({
+                "type": "request/header",
+                "time": 1_797_321_601_000u64,
+                "data": {
+                    "header": {
+                        "config": {
+                            "model": "deepseek-v4.1-flash-1214",
+                            "reasoningEffort": "high",
+                            "maxTokens": 256_000
+                        }
+                    }
+                }
+            }),
+            serde_json::json!({
+                "type": "step/start",
+                "time": 1_797_321_602_000u64
+            }),
+            serde_json::json!({
+                "type": "assistant/message",
+                "time": 1_797_321_606_000u64,
+                "data": {
+                    "message": {"source": {"model": "deepseek-v4.1-flash-1214"}},
+                    "usage": {
+                        "inputTokens": 4_000,
+                        "cacheReadTokens": 120_000,
+                        "cacheWriteTokens": 14_080,
+                        "outputTokens": 400
+                    }
+                }
+            }),
+            serde_json::json!({
+                "type": "step/start",
+                "time": 1_797_847_200_000u64
+            }),
+            serde_json::json!({
+                "type": "assistant/message",
+                "time": 1_797_847_205_000u64,
+                "data": {
+                    "usage": {
+                        "inputTokens": 0,
+                        "cacheReadTokens": 200_000,
+                        "cacheWriteTokens": 0,
+                        "outputTokens": 500
+                    }
+                }
+            }),
+        ]
+        .iter()
+        .map(Value::to_string)
+        .collect::<Vec<_>>()
+        .join("\n");
+
+        let mut fold = TelemetryFold::new(AgentKind::Dsh);
+        fold.feed_text(&jsonl);
+        let (m_opt, model, effort) = fold.snapshot(1_797_847_300_000);
+        let m = m_opt.expect("dsh metrics");
+        assert_eq!(model.as_deref(), Some("deepseek-v4.1-flash-1214"));
+        assert_eq!(effort.as_deref(), Some("high"));
+        assert_eq!(m.context_window_tokens, Some(256_000));
+        assert_eq!(m.context_used_tokens, Some(200_000));
+        let exp_day1_in = 4_000 + 120_000 + 14_080;
+        let exp_day2_in = 200_000;
+        assert_eq!(m.total_input_tokens, Some(exp_day1_in + exp_day2_in));
+        assert_eq!(m.total_cache_read_tokens, Some(120_000 + 200_000));
+        assert_eq!(m.total_output_tokens, Some(900));
+        assert!(m.total_cache_read_tokens.unwrap() <= m.total_input_tokens.unwrap());
+        assert_eq!(m.tps, Some(100.0));
+        assert_eq!(m.last_output_tokens, Some(500));
+        assert_eq!(m.last_duration_ms, Some(5_000));
+
+        let daily = fold.daily_usage(0, None);
+        assert_eq!(daily.len(), 2);
+        let d1 = &daily["2026-12-15"];
+        assert_eq!(d1.input_tokens, exp_day1_in);
+        assert_eq!(d1.cache_read_tokens, 120_000);
+        assert_eq!(d1.output_tokens, 400);
+        assert!(d1.cache_read_tokens <= d1.input_tokens);
+
+        let d2 = &daily["2026-12-21"];
+        assert_eq!(d2.input_tokens, exp_day2_in);
+        assert_eq!(d2.cache_read_tokens, 200_000);
+        assert_eq!(d2.output_tokens, 500);
+        assert!(d2.cache_read_tokens <= d2.input_tokens);
     }
 }

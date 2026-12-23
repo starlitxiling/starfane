@@ -383,8 +383,25 @@ pub(crate) struct TranscriptIndex {
     agy_full: Option<AgyFullIndex>,
     linked_docs: LinkedDocsFold,
     cached_watermark: Option<((u64, u64, u128), TranscriptWatermark)>,
+    zstd_lines_indexed: usize,
+    zstd_prefix_hash: u64,
     #[cfg(test)]
     delta_bytes_scanned: u64,
+    #[cfg(test)]
+    zstd_lines_parsed_last_sync: usize,
+}
+
+const ZSTD_FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+const ZSTD_FNV_PRIME: u64 = 0x0100_0000_01b3;
+
+#[inline]
+fn zstd_fnv_update_line(mut hash: u64, line: &str) -> u64 {
+    for &b in line.as_bytes() {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(ZSTD_FNV_PRIME);
+    }
+    hash ^= u64::from(b'\n');
+    hash.wrapping_mul(ZSTD_FNV_PRIME)
 }
 
 pub(crate) enum BoundedLine {
@@ -526,9 +543,81 @@ impl TranscriptIndex {
             agy_full: None,
             linked_docs: LinkedDocsFold::default(),
             cached_watermark: None,
+            zstd_lines_indexed: 0,
+            zstd_prefix_hash: ZSTD_FNV_OFFSET,
             #[cfg(test)]
             delta_bytes_scanned: 0,
+            #[cfg(test)]
+            zstd_lines_parsed_last_sync: 0,
         }
+    }
+
+    fn apply_zstd_text(&mut self, text: &str, dev: u64, ino: u64, mtime_ns: u128, file_len: u64) {
+        let prev_lines = self.zstd_lines_indexed;
+        let prev_hash = self.zstd_prefix_hash;
+        let prefix_matched = if prev_lines > 0 {
+            let mut h = ZSTD_FNV_OFFSET;
+            let mut seen = 0usize;
+            for line in text.lines() {
+                if seen < prev_lines {
+                    h = zstd_fnv_update_line(h, line);
+                    seen += 1;
+                } else {
+                    break;
+                }
+            }
+            seen == prev_lines && h == prev_hash
+        } else {
+            false
+        };
+        if !prefix_matched {
+            *self = Self::new(self.agent, dev, ino);
+        }
+        let skip_lines = if prefix_matched { prev_lines } else { 0 };
+        let mut next_indexed = skip_lines;
+        let mut next_hash = if prefix_matched {
+            prev_hash
+        } else {
+            ZSTD_FNV_OFFSET
+        };
+        let mut hit_partial = false;
+        let mut parsed_new = 0usize;
+        for (idx, line) in text.lines().enumerate() {
+            if idx < skip_lines {
+                continue;
+            }
+            let trimmed = line.trim();
+            if !trimmed.starts_with('{') {
+                if !hit_partial {
+                    next_hash = zstd_fnv_update_line(next_hash, line);
+                    next_indexed = idx + 1;
+                }
+                continue;
+            }
+            if let Ok(obj) = serde_json::from_str::<Value>(trimmed) {
+                self.telemetry.feed_obj(&obj);
+                self.feed_turn_obj(&obj);
+                parsed_new += 1;
+                if !hit_partial {
+                    next_hash = zstd_fnv_update_line(next_hash, line);
+                    next_indexed = idx + 1;
+                }
+            } else {
+                hit_partial = true;
+            }
+        }
+        #[cfg(test)]
+        {
+            self.zstd_lines_parsed_last_sync = parsed_new;
+        }
+        if !prefix_matched || parsed_new > 0 {
+            self.cached_watermark = None;
+        }
+        self.zstd_lines_indexed = next_indexed;
+        self.zstd_prefix_hash = next_hash;
+        self.scanned_offset = file_len;
+        self.mtime_ns = mtime_ns;
+        self.file_len = file_len;
     }
 
     /// Incrementally scan only newly appended bytes of `path` in O(delta), updating both
@@ -554,20 +643,7 @@ impl TranscriptIndex {
             let Some(text) = decompress_zstd_text(path) else {
                 return false;
             };
-            *self = Self::new(self.agent, dev, ino);
-            for line in text.lines() {
-                let trimmed = line.trim();
-                if !trimmed.starts_with('{') {
-                    continue;
-                }
-                if let Ok(obj) = serde_json::from_str::<Value>(trimmed) {
-                    self.telemetry.feed_obj(&obj);
-                    self.feed_turn_obj(&obj);
-                }
-            }
-            self.scanned_offset = file_len;
-            self.mtime_ns = mtime_ns;
-            self.file_len = file_len;
+            self.apply_zstd_text(&text, dev, ino, mtime_ns, file_len);
             return true;
         }
         let Ok(mut file) = File::open(path) else {
@@ -1103,7 +1179,10 @@ impl TranscriptIndex {
                     .and_then(Value::as_str)
                     .map(str::trim)
                     .filter(|s| {
-                        !s.is_empty() && *s != "<synthetic>" && *s != "gemini-flash-worker-agy"
+                        !s.is_empty()
+                            && *s != "<synthetic>"
+                            && *s != "gemini-flash-worker-agy"
+                            && !s.starts_with("MODEL_PLACEHOLDER")
                     })
                 {
                     self.current_model = Some(m.to_string());
@@ -1270,28 +1349,34 @@ impl TranscriptIndex {
     fn feed_dsh_turn(&mut self, obj: &Value) {
         let kind = obj.get("type").and_then(Value::as_str).unwrap_or("");
         let ts_ms = obj
-            .get("ts")
+            .get("time")
+            .or_else(|| obj.get("ts"))
             .or_else(|| obj.get("timestamp"))
             .or_else(|| obj.get("createdAt"))
             .and_then(Value::as_u64);
         if let Some(m) = obj
             .pointer("/data/selection/model")
             .or_else(|| obj.pointer("/data/model"))
+            .or_else(|| obj.pointer("/data/header/config/model"))
+            .or_else(|| obj.pointer("/data/message/source/model"))
             .or_else(|| obj.pointer("/data/message/model"))
             .and_then(Value::as_str)
             .map(str::trim)
-            .filter(|s| !s.is_empty())
+            .filter(|s| !s.is_empty() && *s != "<synthetic>")
         {
             self.current_model = Some(m.to_string());
         }
         if let Some(e) = obj
-            .pointer("/data/selection/effort")
+            .pointer("/data/selection/reasoningEffort")
+            .or_else(|| obj.pointer("/data/reasoningEffort"))
+            .or_else(|| obj.pointer("/data/header/config/reasoningEffort"))
+            .or_else(|| obj.pointer("/data/selection/effort"))
             .or_else(|| obj.pointer("/data/effort"))
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            self.current_effort = Some(e.to_string());
+            self.current_effort = Some(e.to_ascii_lowercase());
         }
         match kind {
             "user/message" => {
@@ -1301,7 +1386,7 @@ impl TranscriptIndex {
                     .pointer("/data/message/content")
                     .or_else(|| obj.pointer("/data/content"));
                 if let Some(val) = content {
-                    if let Some(clean) = extract_claude_user_text(val) {
+                    if let Some(clean) = extract_dsh_user_text(val) {
                         self.push_std_turn(TranscriptMessage {
                             role: TranscriptRole::User,
                             text: truncate_utf8(&clean, MAX_MESSAGE_BYTES),
@@ -1315,6 +1400,9 @@ impl TranscriptIndex {
                     }
                 }
             }
+            "turn/start" | "turn/end" => {
+                self.pending_tools.clear();
+            }
             "tool/call" => {
                 if let Some(name) = obj
                     .pointer("/data/name")
@@ -1322,11 +1410,24 @@ impl TranscriptIndex {
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                 {
+                    // In DSH v4 JSONL, `assistant/message` (`content` with `type: "tool-call"`)
+                    // is emitted BEFORE `tool/call`. Attach/dedup onto that intermediate step
+                    // rather than leaking step N's tools onto step N+1!
+                    if let Some(last) = self.turns.last_mut() {
+                        if last.msg.role == TranscriptRole::Assistant
+                            && last.msg.kind == Some(TranscriptMessageKind::Intermediate)
+                        {
+                            push_unique(&mut last.msg.tools, name);
+                            return;
+                        }
+                    }
                     push_unique(&mut self.pending_tools, name);
                 }
             }
             "assistant/message" => {
                 let mut texts = Vec::new();
+                let mut reasonings = Vec::new();
+                let mut own_tools: Vec<String> = Vec::new();
                 if let Some(blocks) = obj
                     .pointer("/data/message/content")
                     .or_else(|| obj.pointer("/data/content"))
@@ -1334,28 +1435,70 @@ impl TranscriptIndex {
                 {
                     for b in blocks {
                         let bt = b.get("type").and_then(Value::as_str).unwrap_or("");
-                        if bt == "text" {
-                            if let Some(t) = b
-                                .get("text")
-                                .and_then(Value::as_str)
-                                .map(str::trim)
-                                .filter(|s| !s.is_empty())
-                            {
-                                texts.push(t);
+                        match bt {
+                            "text" => {
+                                if let Some(t) = b
+                                    .get("text")
+                                    .and_then(Value::as_str)
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                {
+                                    texts.push(t);
+                                }
                             }
+                            "reasoning" | "thinking" => {
+                                if let Some(t) = b
+                                    .get("text")
+                                    .or_else(|| b.get("thinking"))
+                                    .and_then(Value::as_str)
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                {
+                                    reasonings.push(t);
+                                }
+                            }
+                            "tool-call" | "tool_call" | "tool_use" => {
+                                if let Some(name) = b
+                                    .get("name")
+                                    .or_else(|| b.get("toolName"))
+                                    .and_then(Value::as_str)
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                {
+                                    push_unique(&mut own_tools, name);
+                                }
+                            }
+                            _ => {}
                         }
                     }
                 }
-                let attached = std::mem::take(&mut self.pending_tools);
-                if !texts.is_empty() || !attached.is_empty() {
-                    let msg_text = texts.join("\n\n");
-                    let has_text = !msg_text.is_empty();
+                let has_tool_calls = !own_tools.is_empty();
+                let mut attached = std::mem::take(&mut self.pending_tools);
+                for name in own_tools {
+                    push_unique(&mut attached, &name);
+                }
+                let msg_text = if !texts.is_empty() {
+                    texts.join("\n\n")
+                } else if !reasonings.is_empty() {
+                    reasonings.join("\n\n")
+                } else {
+                    String::new()
+                };
+                if !msg_text.is_empty() || !attached.is_empty() {
+                    let turn_kind =
+                        if has_tool_calls || (texts.is_empty() && !reasonings.is_empty()) {
+                            Some(TranscriptMessageKind::Intermediate)
+                        } else if !msg_text.is_empty() {
+                            Some(TranscriptMessageKind::Final)
+                        } else {
+                            None
+                        };
                     self.push_std_turn(TranscriptMessage {
                         role: TranscriptRole::Assistant,
                         text: truncate_utf8(&msg_text, MAX_MESSAGE_BYTES),
                         ts_ms,
                         tools: attached,
-                        kind: has_text.then_some(TranscriptMessageKind::Final),
+                        kind: turn_kind,
                         delegation: None,
                         model: self.current_model.clone(),
                         effort: self.current_effort.clone(),
@@ -3181,6 +3324,45 @@ pub(crate) fn parse_transcript_for_agent(
 // Claude Code helpers
 // ---------------------------------------------------------------------------
 
+fn extract_dsh_user_text(content: &Value) -> Option<String> {
+    match content {
+        Value::String(s) => clean_user_text(s),
+        Value::Array(blocks) => {
+            let mut parts: Vec<String> = Vec::new();
+            for b in blocks {
+                let btype = b.get("type").and_then(Value::as_str).unwrap_or("");
+                match btype {
+                    "text" => {
+                        if let Some(t) = b.get("text").and_then(Value::as_str) {
+                            if let Some(clean) = clean_user_text(t) {
+                                parts.push(clean);
+                            }
+                        }
+                    }
+                    "image" | "input_image" => {
+                        let img_name = b
+                            .pointer("/attachment/name")
+                            .or_else(|| b.pointer("/attachment/fileName"))
+                            .or_else(|| b.pointer("/attachment/path"))
+                            .or_else(|| b.get("name"))
+                            .or_else(|| b.get("path"))
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty());
+                        match img_name {
+                            Some(name) => parts.push(format!("[图片: {name}]")),
+                            None => parts.push("[图片]".to_string()),
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            (!parts.is_empty()).then(|| parts.join("\n\n"))
+        }
+        _ => None,
+    }
+}
+
 fn extract_claude_user_text(content: &Value) -> Option<String> {
     match content {
         Value::String(s) => clean_user_text(s),
@@ -3976,6 +4158,8 @@ not valid json at all
             recovery: None,
             service_tier: None,
             agy_orchestrator: None,
+            rollover_from: None,
+            rollover_to: None,
         };
         assert_eq!(resolve_transcript_path_in(&home, &cl_rec), Some(cl_sub));
 
@@ -4303,6 +4487,8 @@ not valid json at all
             recovery: None,
             service_tier: None,
             agy_orchestrator: None,
+            rollover_from: None,
+            rollover_to: None,
         };
 
         let partial = load_session_transcript(&rec, 2);
@@ -6191,5 +6377,174 @@ not valid json at all
         assert_eq!(delta.appended_messages[0].text, "hello-2");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dsh_v4_transcript_parses_time_effort_images_and_intermediate_tool_steps_without_off_by_one()
+    {
+        let events = [
+            serde_json::json!({
+                "type": "session",
+                "id": "session-beed761a",
+                "cwd": "/Users/wujie/Work/workflow",
+                "createdAt": 1_766_000_000_000u64
+            }),
+            serde_json::json!({
+                "type": "request/header",
+                "time": 1_766_100_001_000u64,
+                "data": {
+                    "header": {
+                        "config": {
+                            "model": "deepseek-v4.1-flash-1214",
+                            "reasoningEffort": "High",
+                            "maxTokens": 256000
+                        }
+                    }
+                }
+            }),
+            serde_json::json!({
+                "type": "user/message",
+                "time": 1_766_100_002_000u64,
+                "data": {
+                    "message": {
+                        "content": [
+                            {"type": "image", "attachment": {"name": "screenshot1.jpg"}},
+                            {"type": "text", "text": "帮我看下这个报错"}
+                        ]
+                    }
+                }
+            }),
+            // Step 1: reasoning + tool-call (written BEFORE tool/call in v4 JSONL)
+            serde_json::json!({
+                "type": "assistant/message",
+                "time": 1_766_100_005_000u64,
+                "data": {
+                    "message": {
+                        "source": {"model": "deepseek-v4.1-flash-1214"},
+                        "content": [
+                            {"type": "reasoning", "text": "先用 bash 检查一下配置文件"},
+                            {"type": "tool-call", "name": "bash", "id": "call_1"}
+                        ]
+                    }
+                }
+            }),
+            serde_json::json!({
+                "type": "tool/call",
+                "time": 1_766_100_005_100u64,
+                "data": {"name": "bash"}
+            }),
+            // Step 2: text + tool-call (`read_file`), must NOT inherit Step 1's `bash`!
+            serde_json::json!({
+                "type": "assistant/message",
+                "time": 1_766_100_008_000u64,
+                "data": {
+                    "message": {
+                        "content": [
+                            {"type": "text", "text": "继续读取源码确认"},
+                            {"type": "tool-call", "name": "read_file", "id": "call_2"}
+                        ]
+                    }
+                }
+            }),
+            serde_json::json!({
+                "type": "tool/call",
+                "time": 1_766_100_008_100u64,
+                "data": {"name": "read_file"}
+            }),
+            // Step 3: pure final answer after /effort switch, must have empty tools and `Final` kind!
+            serde_json::json!({
+                "type": "model/selection",
+                "time": 1_766_100_009_000u64,
+                "data": {
+                    "selection": {
+                        "model": "kimi-k3.1-pro",
+                        "reasoningEffort": "medium"
+                    }
+                }
+            }),
+            serde_json::json!({
+                "type": "assistant/message",
+                "time": 1_766_100_012_000u64,
+                "data": {
+                    "message": {
+                        "content": [
+                            {"type": "text", "text": "根因已定位并修复完成。"}
+                        ]
+                    }
+                }
+            }),
+            serde_json::json!({
+                "type": "turn/end",
+                "time": 1_766_100_012_100u64
+            }),
+        ];
+
+        let mut idx = TranscriptIndex::new(AgentKind::Dsh, 0, 0);
+        for ev in &events {
+            idx.feed_dsh_turn(ev);
+        }
+
+        assert_eq!(idx.turns.len(), 4);
+
+        let u0 = &idx.turns[0].msg;
+        assert_eq!(u0.role, TranscriptRole::User);
+        assert_eq!(u0.ts_ms, Some(1_766_100_002_000));
+        assert_eq!(u0.text, "[图片: screenshot1.jpg]\n\n帮我看下这个报错");
+
+        let s1 = &idx.turns[1].msg;
+        assert_eq!(s1.role, TranscriptRole::Assistant);
+        assert_eq!(s1.ts_ms, Some(1_766_100_005_000));
+        assert_eq!(s1.text, "先用 bash 检查一下配置文件");
+        assert_eq!(s1.tools, vec!["bash".to_string()]);
+        assert_eq!(s1.kind, Some(TranscriptMessageKind::Intermediate));
+        assert_eq!(s1.model.as_deref(), Some("deepseek-v4.1-flash-1214"));
+        assert_eq!(s1.effort.as_deref(), Some("high"));
+
+        let s2 = &idx.turns[2].msg;
+        assert_eq!(s2.ts_ms, Some(1_766_100_008_000));
+        assert_eq!(s2.text, "继续读取源码确认");
+        assert_eq!(s2.tools, vec!["read_file".to_string()]);
+        assert_eq!(s2.kind, Some(TranscriptMessageKind::Intermediate));
+
+        let s3 = &idx.turns[3].msg;
+        assert_eq!(s3.ts_ms, Some(1_766_100_012_000));
+        assert_eq!(s3.text, "根因已定位并修复完成。");
+        assert!(s3.tools.is_empty());
+        assert_eq!(s3.kind, Some(TranscriptMessageKind::Final));
+        assert_eq!(s3.model.as_deref(), Some("kimi-k3.1-pro"));
+        assert_eq!(s3.effort.as_deref(), Some("medium"));
+    }
+
+    #[test]
+    fn zstd_incremental_line_indexing_skips_matching_prefix_and_rebuilds_on_mutation() {
+        let line1 = r#"{"type":"user/message","time":1766100001000,"data":{"message":{"content":[{"type":"text","text":"q1"}]}}}"#;
+        let line2 = r#"{"type":"assistant/message","time":1766100002000,"data":{"message":{"content":[{"type":"text","text":"a1"}]}}}"#;
+        let line3 = r#"{"type":"turn/end","time":1766100002100}"#;
+        let line4 = r#"{"type":"user/message","time":1766100005000,"data":{"message":{"content":[{"type":"text","text":"q2"}]}}}"#;
+        let line5 = r#"{"type":"assistant/message","time":1766100006000,"data":{"message":{"content":[{"type":"text","text":"a2"}]}}}"#;
+
+        let initial = format!("{line1}\n{line2}\n{line3}\n");
+        let grown = format!("{line1}\n{line2}\n{line3}\n{line4}\n{line5}\n");
+        let mutated_line1 = line1.replace("q1", "q1-edited");
+        let mutated = format!("{mutated_line1}\n{line2}\n{line3}\n{line4}\n{line5}\n");
+
+        let mut idx = TranscriptIndex::new(AgentKind::Dsh, 1, 1);
+        idx.apply_zstd_text(&initial, 1, 1, 100, 10);
+        assert_eq!(idx.zstd_lines_indexed, 3);
+        assert_eq!(idx.zstd_lines_parsed_last_sync, 3);
+        assert_eq!(idx.turns.len(), 2);
+
+        // Append 2 lines: only the 2 new trailing lines are parsed.
+        idx.apply_zstd_text(&grown, 1, 1, 200, 20);
+        assert_eq!(idx.zstd_lines_indexed, 5);
+        assert_eq!(idx.zstd_lines_parsed_last_sync, 2);
+        assert_eq!(idx.turns.len(), 4);
+
+        // Mutate leading line 1: prefix hash mismatch triggers full re-index.
+        idx.apply_zstd_text(&mutated, 1, 1, 300, 30);
+        assert_eq!(idx.zstd_lines_indexed, 5);
+        assert_eq!(idx.zstd_lines_parsed_last_sync, 5);
+        assert_eq!(idx.turns.len(), 4);
+        assert_eq!(idx.turns[0].msg.text, "q1-edited");
     }
 }

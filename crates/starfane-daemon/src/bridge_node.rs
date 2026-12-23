@@ -22,15 +22,19 @@ use crate::core::transcript::{TranscriptIndexCache, TranscriptQuery, TranscriptR
 use crate::core::util::sanitize_line;
 use crate::nodes::{
     build_compound_discover_script_v3, build_remote_bare_interactive_cmd,
-    build_remote_session_file_read_script, encode_base64, fnv1a_64, has_codex_mcp_env_vars_arg,
-    hash_tail, is_ssh_transport_tmux_error, parse_capture_pane_output,
-    parse_remote_file_read_output, parse_remote_session_file_read_output,
-    parse_spawn_preflight_output, parse_ssh_compound_v3_output, parse_ssh_watch_probe,
+    build_remote_dsh_probe_script, build_remote_quota_script, build_remote_respawn_pane_script,
+    build_remote_session_file_read_script, build_remote_spawn_resumed_window_script,
+    dsh_bridge_rel_path, encode_base64, fnv1a_64, has_codex_mcp_env_vars_arg, hash_tail,
+    is_ssh_transport_tmux_error, parse_capture_pane_output, parse_remote_dsh_probe_output,
+    parse_remote_file_read_output, parse_remote_quota_script_output,
+    parse_remote_session_file_read_output, parse_remote_spawn_out, parse_spawn_preflight_output,
+    parse_ssh_compound_v3_output, parse_ssh_watch_probe,
     parse_zellij_sessions_into_panes_and_clients, reconcile_ssh_discovery_inner,
-    resolve_remote_project_arg, resolve_remote_session_roots, stderr_means_zellij_not_found,
-    validate_stage_filename, validate_tmux_pane_id, zellij_suspend_resume_argv, HostCircuitBreaker,
-    HostProbeOutcome, NodeProvider, NodeSnapshot, RemoteFileRead, RemoteSessionLookup,
-    RemoteSpawnOutcome, RemoteSpawnReq, SshDiscoveryState, SshSpawnedPaneMeta, StagedFileCache,
+    remote_quota_err_source, resolve_remote_project_arg, resolve_remote_session_roots,
+    rewrite_dsh_argv_for_node_bridge, stderr_means_zellij_not_found, validate_stage_filename,
+    validate_tmux_pane_id, zellij_suspend_resume_argv, HostCircuitBreaker, HostProbeOutcome,
+    NodeProvider, NodeSnapshot, RemoteFileRead, RemoteSessionLookup, RemoteSpawnOutcome,
+    RemoteSpawnReq, SshDiscoveryState, SshSpawnedPaneMeta, StagedFileCache, DSH_BRIDGE_SCRIPT,
     REMOTE_FILE_READ_PY, REMOTE_PATH_BOOTSTRAP, REMOTE_SF_STAT_FN,
 };
 use crate::remote_mirror::{RemoteFileStat, RemoteTranscriptMirror};
@@ -771,6 +775,49 @@ impl BridgeNodeProvider {
             }
         }
         names.join(" ")
+    }
+
+    async fn stage_remote_dsh_bridge_chunked(&self, bridge_abs: &str) -> Result<(), ApiError> {
+        let bytes = DSH_BRIDGE_SCRIPT.as_bytes();
+        let seq = BRIDGE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp_abs = format!("{bridge_abs}.tmp.{seq}");
+        let dst_q = shell_single_quote(bridge_abs);
+        let tmp_q = shell_single_quote(&tmp_abs);
+        let chunks: Vec<&[u8]> = bytes.chunks(BRIDGE_B64_CHUNK_RAW_BYTES).collect();
+        for (idx, chunk) in chunks.iter().enumerate() {
+            let b64 = encode_base64(chunk);
+            let op = if idx == 0 { ">" } else { ">>" };
+            let finalize = if idx + 1 == chunks.len() {
+                format!("\nchmod 755 {tmp_q} && mv -f {tmp_q} {dst_q}")
+            } else {
+                String::new()
+            };
+            let script = format!(
+                "{crypto}\nDST={dst_q}\nTMP={tmp_q}\nmkdir -p \"$(dirname \"$DST\")\" || exit 2\n(printf '%s' '{b64}' | sf_b64_dec {op} \"$TMP\") || {{ rm -f \"$TMP\"; exit 3; }}{finalize}\n",
+                crypto = REMOTE_BRIDGE_CRYPTO_FN,
+            );
+            let out = self
+                .exec_remote_script(&script, self.transport.timeout())
+                .await
+                .map_err(|e| {
+                    ApiError::new(
+                        ErrorCode::Unavailable,
+                        format!("bridge stage dsh-bridge failed on {}: {e}", self.host_id),
+                    )
+                })?
+                .into_utf8_lossy();
+            if !out.success {
+                return Err(ApiError::new(
+                    ErrorCode::Unavailable,
+                    format!(
+                        "bridge stage dsh-bridge failed on {}: {}",
+                        self.host_id,
+                        out.stderr.trim()
+                    ),
+                ));
+            }
+        }
+        Ok(())
     }
 
     fn ensure_zellij_enabled(&self) -> Result<(), ApiError> {
@@ -2442,6 +2489,8 @@ printf 'SPAWN_OUT=%s\n' "$OUT"
                 recovery: None,
                 service_tier: effective_tier,
                 agy_orchestrator: effective_orch,
+                rollover_from: None,
+                rollover_to: None,
             };
             let response = serde_json::json!({
                 "session_id": qualified_sid,
@@ -3305,6 +3354,251 @@ printf 'POST_CY:%s\n__SF_POST__\n' "$POST_CY"
         })
     }
 
+    fn respawn_session_in_place<'a>(
+        &'a self,
+        local_pane: &'a PaneId,
+        cwd: Option<&'a str>,
+        agent: AgentKind,
+        argv: &'a [String],
+    ) -> BoxFuture<'a, Result<(), ApiError>> {
+        let cwd_owned = cwd.map(str::to_string);
+        let argv_owned = argv.to_vec();
+        let dsh_bin_cfg = self.agent_bin(AgentKind::Dsh).trim().to_string();
+        Box::pin(async move {
+            validate_tmux_pane_id(local_pane)?;
+            if argv_owned.is_empty() {
+                return Err(ApiError::bad_request(
+                    "respawn_session_in_place requires non-empty argv",
+                ));
+            }
+            let _permit = self
+                .interactive_sem
+                .clone()
+                .acquire_owned()
+                .await
+                .map_err(|_| ApiError::internal("bridge interactive semaphore closed"))?;
+            let mut argv = argv_owned;
+            if agent == AgentKind::Dsh {
+                let rel = dsh_bridge_rel_path();
+                let probe = build_remote_dsh_probe_script(&dsh_bin_cfg, &rel);
+                let pf_out = self
+                    .exec_remote_script(&probe, self.transport.timeout())
+                    .await
+                    .map_err(|e| {
+                        ApiError::new(ErrorCode::Unavailable, format!("bridge dsh probe: {e}"))
+                    })?
+                    .into_utf8_lossy();
+                let (dsh_bin, node_bin, rhome, ready) =
+                    parse_remote_dsh_probe_output(&pf_out.stdout);
+                if dsh_bin.is_empty() {
+                    return Err(ApiError::new(
+                        ErrorCode::Unavailable,
+                        format!("dsh binary not found on remote host {}", self.host_id),
+                    ));
+                }
+                if !argv.iter().any(|a| a == "--bin") && argv.len() >= 2 && argv[1] == "dsh-session"
+                {
+                    argv.insert(2, "--bin".into());
+                    argv.insert(3, dsh_bin);
+                }
+                if !node_bin.is_empty() && !rhome.is_empty() {
+                    let bridge_abs = format!("{}/{}", rhome.trim_end_matches('/'), rel);
+                    if !ready {
+                        self.stage_remote_dsh_bridge_chunked(&bridge_abs).await?;
+                    }
+                    argv = rewrite_dsh_argv_for_node_bridge(argv, &node_bin, &bridge_abs);
+                }
+            }
+            let tmux = self.tmux_cmd_prefix();
+            let script =
+                build_remote_respawn_pane_script(&tmux, local_pane, cwd_owned.as_deref(), &argv);
+            let out = self
+                .exec_remote_script(&script, self.transport.timeout())
+                .await
+                .map_err(|e| {
+                    ApiError::new(ErrorCode::Unavailable, format!("bridge respawn-pane: {e}"))
+                })?
+                .into_utf8_lossy();
+            if !out.success {
+                return Err(ApiError::new(
+                    ErrorCode::Unavailable,
+                    format!("bridge respawn-pane failed: {}", out.stderr.trim()),
+                ));
+            }
+            let now_hub = id::now_ms();
+            let mut remote_spawn_ms = now_hub;
+            let mut meta_target = String::new();
+            let mut meta_label = String::new();
+            for line in out.stdout.lines() {
+                if let Some(v) = line.strip_prefix("SPAWN_MS=") {
+                    if let Ok(ms) = v.trim().parse::<u64>() {
+                        if ms > 0 {
+                            remote_spawn_ms = ms;
+                        }
+                    }
+                } else if let Some(v) = line.strip_prefix("PANE_META=") {
+                    let cols = starfane_tmux::split_tmux_fields(v.trim_end_matches(['\r', '\n']));
+                    if let Some(t) = cols.first() {
+                        meta_target = t.trim().to_string();
+                    }
+                    if let Some(l) = cols.get(1) {
+                        meta_label = l.trim().to_string();
+                    }
+                }
+            }
+            let mut ds = self.discovery.lock().unwrap_or_else(|p| p.into_inner());
+            let prev = ds.spawned_panes.get(local_pane).cloned();
+            let git_root = prev.as_ref().and_then(|m| m.git_root.clone());
+            let fallback_cwd = prev.as_ref().map(|m| m.cwd.clone()).unwrap_or_default();
+            if meta_target.is_empty() {
+                meta_target = prev
+                    .as_ref()
+                    .map(|m| m.tmux_target.clone())
+                    .unwrap_or_default();
+            }
+            if meta_label.is_empty() {
+                meta_label = prev
+                    .as_ref()
+                    .map(|m| m.tmux_label.clone())
+                    .unwrap_or_default();
+            }
+            ds.clear_pane_cache(local_pane);
+            ds.pane_first_seen_remote_ms
+                .insert(local_pane.clone(), remote_spawn_ms);
+            ds.pane_birth_remote_ms
+                .insert(local_pane.clone(), remote_spawn_ms);
+            ds.pane_agent.insert(local_pane.clone(), agent);
+            ds.spawned_panes.insert(
+                local_pane.clone(),
+                SshSpawnedPaneMeta {
+                    remote_spawned_at_ms: remote_spawn_ms,
+                    hub_spawned_at_ms: now_hub,
+                    agent,
+                    cwd: cwd_owned.unwrap_or(fallback_cwd),
+                    git_root,
+                    tmux_target: meta_target,
+                    tmux_label: meta_label,
+                    model: None,
+                    effort: None,
+                    service_tier: None,
+                    agy_orchestrator: None,
+                },
+            );
+            Ok(())
+        })
+    }
+
+    fn spawn_resumed_window<'a>(
+        &'a self,
+        tmux_session: &'a str,
+        window_name: &'a str,
+        cwd: Option<&'a str>,
+        agent: AgentKind,
+        resume_argv: &'a [String],
+    ) -> BoxFuture<'a, Result<(PaneId, String, String), ApiError>> {
+        let sess_owned = tmux_session.to_string();
+        let win_owned = window_name.to_string();
+        let cwd_owned = cwd.map(str::to_string);
+        let argv_owned = resume_argv.to_vec();
+        let dsh_bin_cfg = self.agent_bin(AgentKind::Dsh).trim().to_string();
+        Box::pin(async move {
+            if argv_owned.is_empty() {
+                return Err(ApiError::bad_request(
+                    "spawn_resumed_window requires non-empty resume_argv",
+                ));
+            }
+            let _permit = self
+                .interactive_sem
+                .clone()
+                .acquire_owned()
+                .await
+                .map_err(|_| ApiError::internal("bridge interactive semaphore closed"))?;
+            let mut argv = argv_owned;
+            if agent == AgentKind::Dsh {
+                let rel = dsh_bridge_rel_path();
+                let probe = build_remote_dsh_probe_script(&dsh_bin_cfg, &rel);
+                let pf_out = self
+                    .exec_remote_script(&probe, self.transport.timeout())
+                    .await
+                    .map_err(|e| {
+                        ApiError::new(ErrorCode::Unavailable, format!("bridge dsh probe: {e}"))
+                    })?
+                    .into_utf8_lossy();
+                let (dsh_bin, node_bin, rhome, ready) =
+                    parse_remote_dsh_probe_output(&pf_out.stdout);
+                if dsh_bin.is_empty() {
+                    return Err(ApiError::new(
+                        ErrorCode::Unavailable,
+                        format!("dsh binary not found on remote host {}", self.host_id),
+                    ));
+                }
+                if !argv.iter().any(|a| a == "--bin") && argv.len() >= 2 && argv[1] == "dsh-session"
+                {
+                    argv.insert(2, "--bin".into());
+                    argv.insert(3, dsh_bin);
+                }
+                if !node_bin.is_empty() && !rhome.is_empty() {
+                    let bridge_abs = format!("{}/{}", rhome.trim_end_matches('/'), rel);
+                    if !ready {
+                        self.stage_remote_dsh_bridge_chunked(&bridge_abs).await?;
+                    }
+                    argv = rewrite_dsh_argv_for_node_bridge(argv, &node_bin, &bridge_abs);
+                }
+            }
+            let tmux = self.tmux_cmd_prefix();
+            let script = build_remote_spawn_resumed_window_script(
+                &tmux,
+                &sess_owned,
+                &win_owned,
+                cwd_owned.as_deref(),
+                &argv,
+            );
+            let out = self
+                .exec_remote_script(&script, self.transport.timeout())
+                .await
+                .map_err(|e| {
+                    ApiError::new(
+                        ErrorCode::Unavailable,
+                        format!("bridge spawn_resumed_window: {e}"),
+                    )
+                })?
+                .into_utf8_lossy();
+            if !out.success {
+                return Err(ApiError::new(
+                    ErrorCode::Unavailable,
+                    format!("bridge spawn_resumed_window failed: {}", out.stderr.trim()),
+                ));
+            }
+            let now_hub = id::now_ms();
+            let (remote_spawn_ms, pane_id, tmux_target, tmux_label) =
+                parse_remote_spawn_out(&out.stdout, now_hub)?;
+            let mut ds = self.discovery.lock().unwrap_or_else(|p| p.into_inner());
+            ds.clear_pane_cache(&pane_id);
+            ds.pane_first_seen_remote_ms
+                .insert(pane_id.clone(), remote_spawn_ms);
+            ds.pane_birth_remote_ms
+                .insert(pane_id.clone(), remote_spawn_ms);
+            ds.pane_agent.insert(pane_id.clone(), agent);
+            ds.spawned_panes.insert(
+                pane_id.clone(),
+                SshSpawnedPaneMeta {
+                    remote_spawned_at_ms: remote_spawn_ms,
+                    hub_spawned_at_ms: now_hub,
+                    agent,
+                    cwd: cwd_owned.unwrap_or_default(),
+                    git_root: None,
+                    tmux_target: tmux_target.clone(),
+                    tmux_label: tmux_label.clone(),
+                    model: None,
+                    effort: None,
+                    service_tier: None,
+                    agy_orchestrator: None,
+                },
+            );
+            Ok((pane_id, tmux_target, tmux_label))
+        })
+    }
+
     fn send_key<'a>(
         &'a self,
         remote_session: &'a SessionId,
@@ -4117,6 +4411,84 @@ printf '\n__SF_RF_B64_END__\n'
             .map_err(|e| ApiError::internal(format!("bridge git-diff join: {e}")))?
         })
     }
+
+    fn fetch_quota<'a>(
+        &'a self,
+        agent: AgentKind,
+    ) -> BoxFuture<'a, Result<crate::core::quota::AgentQuotaReport, ApiError>> {
+        Box::pin(async move {
+            use crate::core::quota::{error_report, not_implemented_report};
+
+            let host = self.host_id.as_str();
+            let raw_bin = self.agent_bin(agent).trim().to_string();
+            let Some((script, timeout, bin_label)) = build_remote_quota_script(agent, &raw_bin)
+            else {
+                return Ok(not_implemented_report(agent, host));
+            };
+            let err_source = remote_quota_err_source("bridge", agent);
+            {
+                let cb = self.circuit.lock().unwrap_or_else(|p| p.into_inner());
+                if let Err(err) = cb.fast_fail_if_offline(&self.host_id, id::now_ms()) {
+                    return Ok(error_report(agent, host, &err_source, err.message, None));
+                }
+            }
+
+            let started = Instant::now();
+            let _permit = self
+                .io_sem
+                .clone()
+                .acquire_owned()
+                .await
+                .map_err(|_| ApiError::internal("bridge io semaphore closed"))?;
+
+            let raw_res = self.exec_remote_script(&script, timeout).await;
+            let elapsed_ms = started.elapsed().as_millis() as u64;
+            let out = match raw_res {
+                Ok(o) => o.into_utf8_lossy(),
+                Err(e) => {
+                    let msg = format!("bridge {host} {} 额度查询失败：{e}", agent.as_str());
+                    self.circuit
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .record_failure(id::now_ms(), msg.clone());
+                    return Ok(error_report(
+                        agent,
+                        host,
+                        &err_source,
+                        msg,
+                        Some(elapsed_ms),
+                    ));
+                }
+            };
+            if out.code == Some(255) {
+                let msg = format!(
+                    "bridge {host} {} 额度查询连接中断（exit 255）：{}",
+                    agent.as_str(),
+                    out.stderr.trim()
+                );
+                self.circuit
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .record_failure(id::now_ms(), msg.clone());
+                return Ok(error_report(
+                    agent,
+                    host,
+                    &err_source,
+                    msg,
+                    Some(elapsed_ms),
+                ));
+            }
+            self.circuit
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .record_success();
+
+            Ok(parse_remote_quota_script_output(
+                agent, &bin_label, host, "bridge", &out, elapsed_ms,
+            )
+            .await)
+        })
+    }
 }
 
 #[allow(dead_code)]
@@ -4427,6 +4799,20 @@ exec /bin/sh -c "$1"
             .await
             .expect("pull_cmd fetch with SHA-256 check should succeed");
         assert_eq!(pulled_xfer, small_bytes);
+
+        // 7. `fetch_quota` over zero-stdin BridgeExec (Dsh unconfigured + Claude not_implemented)
+        let dsh_quota = provider.fetch_quota(AgentKind::Dsh).await.unwrap();
+        assert_eq!(
+            dsh_quota.status,
+            crate::core::quota::QuotaStatus::NotConfigured,
+            "expected NotConfigured DSH quota report on clean mock home, got: {dsh_quota:?}"
+        );
+        assert_eq!(dsh_quota.source, "bridge_dsh_account");
+        let claude_quota = provider.fetch_quota(AgentKind::Claude).await.unwrap();
+        assert_eq!(
+            claude_quota.status,
+            crate::core::quota::QuotaStatus::NotImplemented
+        );
 
         let _ = fs::remove_dir_all(&root);
     }
