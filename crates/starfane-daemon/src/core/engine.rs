@@ -3535,6 +3535,8 @@ mod tests {
             recovery: None,
             service_tier: None,
             agy_orchestrator: None,
+            rollover_from: None,
+            rollover_to: None,
         };
 
         let s_old = mk_sess("s-old", "%1", SessionState::Ended);
@@ -3664,6 +3666,8 @@ mod tests {
             recovery: None,
             service_tier: None,
             agy_orchestrator: None,
+            rollover_from: None,
+            rollover_to: None,
         };
         let s_from = mk_sess("sess-main", AgentKind::Agy, "%13");
         let s_to = mk_sess("sess-codex", AgentKind::Codex, "%119");

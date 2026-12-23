@@ -17,6 +17,7 @@ pub(crate) struct AutoSpawnPolicyOverride {
 pub const MAX_CHECKPOINTS_PER_SESSION: usize = 40;
 pub const MAX_CHECKPOINT_SESSIONS: usize = 120;
 pub const ENDED_SESSION_RETENTION_MS: u64 = 24 * 3_600_000;
+pub const ENDED_SUBAGENT_RETENTION_MS: u64 = 2 * 3_600_000;
 pub const DISCOVERED_ONLY_ENDED_RETENTION_MS: u64 = 6 * 3_600_000;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -577,7 +578,9 @@ impl State {
                     return true;
                 }
                 if s.state == SessionState::Ended && s.stage.is_none() {
-                    let retention_ms = if s.discovered_only {
+                    let retention_ms = if s.is_subagent {
+                        ENDED_SUBAGENT_RETENTION_MS
+                    } else if s.discovered_only {
                         DISCOVERED_ONLY_ENDED_RETENTION_MS
                     } else {
                         ENDED_SESSION_RETENTION_MS
@@ -690,6 +693,7 @@ impl State {
         if leg_id == real_id || !self.sessions.contains_key(real_id) {
             return false;
         }
+        self.migrate_session_rollover_links(leg_id, real_id);
         let Some(legacy) = self.sessions.remove(leg_id) else {
             return false;
         };
@@ -767,6 +771,38 @@ impl State {
             }
             if handoff.to.session_id.as_ref() == Some(old_id) {
                 handoff.to.session_id = Some(new_id.clone());
+            }
+        }
+    }
+
+    /// Migrate `rollover_from`/`rollover_to` lineage pointers when upgrading or re-keying `old_id -> new_id`.
+    pub(crate) fn migrate_session_rollover_links(
+        &mut self,
+        old_id: &SessionId,
+        new_id: &SessionId,
+    ) {
+        if old_id == new_id {
+            return;
+        }
+        let (old_from, old_to) = self
+            .sessions
+            .get(old_id)
+            .map(|s| (s.rollover_from.clone(), s.rollover_to.clone()))
+            .unwrap_or((None, None));
+        if let Some(target) = self.sessions.get_mut(new_id) {
+            if target.rollover_from.is_none() && old_from.as_ref() != Some(new_id) {
+                target.rollover_from = old_from;
+            }
+            if target.rollover_to.is_none() && old_to.as_ref() != Some(new_id) {
+                target.rollover_to = old_to;
+            }
+        }
+        for s in self.sessions.values_mut() {
+            if s.rollover_to.as_ref() == Some(old_id) {
+                s.rollover_to = Some(new_id.clone());
+            }
+            if s.rollover_from.as_ref() == Some(old_id) {
+                s.rollover_from = Some(new_id.clone());
             }
         }
     }
@@ -915,6 +951,8 @@ impl State {
 
     /// Clear stale tmux metadata on non-tmux (`pane == None`) sessions that previously held a
     /// `tmux_target`, `tmux_label`, or speculative `CwdMatch` binding before being detached.
+    /// For pane-less `Suspended` sessions (e.g. rolled-over predecessors), clears `tmux_target`
+    /// and `pane_resolution` while preserving `tmux_label` for workspace grouping & `<window>-prev` wake.
     pub fn sanitize_orphan_tmux_metadata(&mut self) -> bool {
         let mut changed = false;
         for s in self.sessions.values_mut() {
@@ -922,7 +960,13 @@ impl State {
                 continue;
             }
             let has_tmux_meta = s.tmux_target.is_some() || s.tmux_label.is_some();
-            if s.state != SessionState::Ended {
+            if s.state == SessionState::Suspended {
+                if s.tmux_target.is_some() || s.pane_resolution != PaneResolution::Unknown {
+                    s.pane_resolution = PaneResolution::Unknown;
+                    s.tmux_target = None;
+                    changed = true;
+                }
+            } else if s.state != SessionState::Ended {
                 if has_tmux_meta || s.pane_resolution != PaneResolution::Unknown {
                     clear_tmux_binding(s);
                     changed = true;
@@ -1251,6 +1295,8 @@ mod tests {
             recovery: None,
             service_tier: None,
             agy_orchestrator: None,
+            rollover_from: None,
+            rollover_to: None,
         }
     }
 
@@ -1371,6 +1417,55 @@ mod tests {
 
         let ee = &st.sessions[&SessionId::new("ended-exact")];
         assert_eq!(ee.tmux_target.as_deref(), Some("learning:2.1"));
+
+        // Pane-less Suspended session (e.g. rolled-over predecessor): clear tmux_target &
+        // pane_resolution, but preserve tmux_label for workspace grouping & <window>-prev wake.
+        let mut susp_detached = mk_rec("susp-rolled-over", AgentKind::Claude, None, false);
+        susp_detached.state = SessionState::Suspended;
+        susp_detached.pane_resolution = PaneResolution::Env;
+        susp_detached.tmux_target = Some("learning:6.0".into());
+        susp_detached.tmux_label = Some("learning-workflow".into());
+        susp_detached.rollover_to = Some(SessionId::new("next-uuid"));
+        st.sessions
+            .insert(susp_detached.session_id.clone(), susp_detached);
+        assert!(st.sanitize_orphan_tmux_metadata());
+        assert!(!st.sanitize_orphan_tmux_metadata());
+        let sd = &st.sessions[&SessionId::new("susp-rolled-over")];
+        assert_eq!(sd.pane_resolution, PaneResolution::Unknown);
+        assert!(sd.tmux_target.is_none());
+        assert_eq!(sd.tmux_label.as_deref(), Some("learning-workflow"));
+    }
+
+    #[test]
+    fn migrate_session_rollover_links_updates_both_directions_on_legacy_upgrade() {
+        let mut st = State::default();
+        let old_id = SessionId::new("old-uuid");
+        let leg_id = SessionId::new("tmux-%11");
+        let real_id = SessionId::new("new-uuid");
+
+        let mut old_rec = mk_rec(old_id.as_str(), AgentKind::Claude, None, false);
+        old_rec.state = SessionState::Suspended;
+        old_rec.rollover_to = Some(leg_id.clone());
+        st.sessions.insert(old_id.clone(), old_rec);
+
+        let mut leg_rec = mk_rec(leg_id.as_str(), AgentKind::Claude, Some("%11"), true);
+        leg_rec.rollover_from = Some(old_id.clone());
+        st.sessions.insert(leg_id.clone(), leg_rec);
+
+        let real_rec = mk_rec(real_id.as_str(), AgentKind::Claude, Some("%11"), false);
+        st.sessions.insert(real_id.clone(), real_rec);
+
+        assert!(st.merge_legacy_into_real(&leg_id, &real_id));
+        assert_eq!(
+            st.sessions[&old_id].rollover_to.as_ref(),
+            Some(&real_id),
+            "predecessor rollover_to must follow legacy -> real UUID promotion"
+        );
+        assert_eq!(
+            st.sessions[&real_id].rollover_from.as_ref(),
+            Some(&old_id),
+            "successor rollover_from must be preserved across legacy -> real UUID promotion"
+        );
     }
 
     #[test]
@@ -1730,5 +1825,28 @@ mod tests {
                 .state,
             SessionState::Ended
         );
+
+        // 6. Ended subagent retained for 2h (not 24h): 3h old pruned, 1h old kept.
+        let mut sub_recent_end = mk_rec("sub-end-1h", AgentKind::Agy, None, false);
+        sub_recent_end.is_subagent = true;
+        sub_recent_end.parent_session_id = Some(SessionId::new("live-idle"));
+        sub_recent_end.state = SessionState::Ended;
+        sub_recent_end.last_event_ms = now_ms - 3_600_000;
+        sub_recent_end.state_since_ms = sub_recent_end.last_event_ms;
+        st.sessions
+            .insert(sub_recent_end.session_id.clone(), sub_recent_end);
+
+        let mut sub_old_end = mk_rec("sub-end-3h", AgentKind::Agy, None, false);
+        sub_old_end.is_subagent = true;
+        sub_old_end.parent_session_id = Some(SessionId::new("live-idle"));
+        sub_old_end.state = SessionState::Ended;
+        sub_old_end.last_event_ms = now_ms - ENDED_SUBAGENT_RETENTION_MS - 3_600_000;
+        sub_old_end.state_since_ms = sub_old_end.last_event_ms;
+        st.sessions
+            .insert(sub_old_end.session_id.clone(), sub_old_end);
+
+        assert_eq!(st.prune_stale_sessions(now_ms), 1);
+        assert!(st.sessions.contains_key(&SessionId::new("sub-end-1h")));
+        assert!(!st.sessions.contains_key(&SessionId::new("sub-end-3h")));
     }
 }

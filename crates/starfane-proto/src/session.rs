@@ -251,15 +251,15 @@ pub struct AgyOrchestratorConfig {
     /// Planner reasoning effort, e.g. `"xhigh"`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub planner_effort: Option<String>,
-    /// Exact AGY display label for `settings.json` `orchestrator.planner` (e.g. `"Gemini 4 Neon (XHigh)"`).
+    /// Exact AGY display label for `settings.json` `orchestrator.planner` (e.g. `"Gemini Neon (XHigh)"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub planner_label: Option<String>,
-    /// Executor (execution/coding) base model ID, e.g. `"gemini-4-hydrogen"`.
+    /// Executor (execution/coding) base model ID, e.g. `"gemini-helium"`.
     pub executor_model: String,
     /// Executor reasoning effort, e.g. `"high"`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub executor_effort: Option<String>,
-    /// Exact AGY display label for `settings.json` `orchestrator.executor` (e.g. `"Gemini 4 Hydrogen (High)"`).
+    /// Exact AGY display label for `settings.json` `orchestrator.executor` (e.g. `"Gemini Helium (High)"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub executor_label: Option<String>,
 }
@@ -353,6 +353,12 @@ pub struct SessionRecord {
     /// AGY Orchestrator dual-model configuration (Planner + Executor).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agy_orchestrator: Option<AgyOrchestratorConfig>,
+    /// Predecessor session ID when launched via Session Rollover ("接力新开").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rollover_from: Option<SessionId>,
+    /// Latest successor session ID created by rolling over this session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rollover_to: Option<SessionId>,
 }
 
 impl SessionRecord {
@@ -483,5 +489,32 @@ mod tests {
         );
         let back: HostRecord = serde_json::from_value(ser).unwrap();
         assert_eq!(back, with_net);
+    }
+
+    #[test]
+    fn session_record_rollover_fields_default_and_roundtrip() {
+        let legacy_json = serde_json::json!({
+            "session_id": "s-legacy",
+            "agent": "claude",
+            "state": "idle"
+        });
+        let legacy: SessionRecord = serde_json::from_value(legacy_json).unwrap();
+        assert_eq!(legacy.rollover_from, None);
+        assert_eq!(legacy.rollover_to, None);
+        let ser_legacy = serde_json::to_value(&legacy).unwrap();
+        assert!(ser_legacy.get("rollover_from").is_none());
+        assert!(ser_legacy.get("rollover_to").is_none());
+
+        let linked = SessionRecord {
+            rollover_from: Some(SessionId::new("s-prev")),
+            rollover_to: Some(SessionId::new("s-next")),
+            ..legacy
+        };
+        let ser = serde_json::to_value(&linked).unwrap();
+        assert_eq!(ser["rollover_from"], "s-prev");
+        assert_eq!(ser["rollover_to"], "s-next");
+        let back: SessionRecord = serde_json::from_value(ser).unwrap();
+        assert_eq!(back.rollover_from, Some(SessionId::new("s-prev")));
+        assert_eq!(back.rollover_to, Some(SessionId::new("s-next")));
     }
 }

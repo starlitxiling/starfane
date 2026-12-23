@@ -294,6 +294,11 @@ const EMBEDDED_ASSETS: &[(&str, &[u8], &str)] = &[
         include_bytes!("../embedded/web/js/ports_popover.js"),
         "text/javascript; charset=utf-8",
     ),
+    (
+        "js/rollover.js",
+        include_bytes!("../embedded/web/js/rollover.js"),
+        "text/javascript; charset=utf-8",
+    ),
 ];
 const COOKIE: &str = "starfane_token";
 
@@ -398,6 +403,18 @@ pub fn router(core: Core) -> Router {
         .route("/api/sessions/{id}/checkpoints", get(session_checkpoints))
         .route("/api/sessions/{id}/rewind", post(rewind_session))
         .route("/api/sessions/{id}/model", post(switch_session_model))
+        .route(
+            "/api/sessions/{id}/rollover/prepare",
+            post(prepare_session_rollover),
+        )
+        .route(
+            "/api/sessions/{id}/rollover/refine",
+            post(refine_session_rollover),
+        )
+        .route(
+            "/api/sessions/{id}/rollover",
+            post(execute_session_rollover),
+        )
         .route("/api/sessions/{id}/ports", get(session_ports))
         .route("/api/sessions/{id}/files", get(session_files))
         .route("/api/sessions/{id}/file-read", get(session_file_read))
@@ -1199,18 +1216,130 @@ async fn health(State(core): State<Core>, headers: HeaderMap) -> Response {
     })))
 }
 
-async fn state(State(core): State<Core>, Query(q): Query<HashMap<String, String>>) -> Response {
+const JSON_GZIP_THRESHOLD_BYTES: usize = 16 * 1024;
+
+fn fnv1a_weak_etag(bytes: &[u8]) -> String {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    fnv1a_update(&mut h, bytes);
+    format!("W/\"{h:016x}\"")
+}
+
+/// Computes a weak FNV-1a ETag over `/api/state` JSON bytes while ignoring the volatile
+/// `"uptime_ms":<digits>` field value so unchanged state snapshots can return `304 Not Modified`.
+fn fnv1a_weak_etag_ignoring_uptime_ms(bytes: &[u8]) -> String {
+    const KEY: &[u8] = b"\"uptime_ms\"";
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut cursor = 0usize;
+    while cursor < bytes.len() {
+        let Some(rel) = bytes[cursor..].windows(KEY.len()).position(|w| w == KEY) else {
+            fnv1a_update(&mut h, &bytes[cursor..]);
+            break;
+        };
+        let key_start = cursor + rel;
+        let escaped = key_start > 0 && bytes[key_start - 1] == b'\\';
+        if !escaped {
+            let mut j = key_start + KEY.len();
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if j < bytes.len() && bytes[j] == b':' {
+                j += 1;
+                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                let digits_start = j;
+                while j < bytes.len() && bytes[j].is_ascii_digit() {
+                    j += 1;
+                }
+                if j > digits_start {
+                    let mut k = j;
+                    while k < bytes.len() && bytes[k].is_ascii_whitespace() {
+                        k += 1;
+                    }
+                    if k == bytes.len() || matches!(bytes[k], b',' | b'}') {
+                        fnv1a_update(&mut h, &bytes[cursor..digits_start]);
+                        cursor = j;
+                        continue;
+                    }
+                }
+            }
+        }
+        let next = key_start + KEY.len();
+        fnv1a_update(&mut h, &bytes[cursor..next]);
+        cursor = next;
+    }
+    format!("W/\"{h:016x}\"")
+}
+
+fn json_bytes_etag_response_with_etag(
+    req_headers: &HeaderMap,
+    bytes: Bytes,
+    etag: String,
+) -> Response {
+    if etag_matches_header(req_headers, &etag) {
+        let mut resp = Response::new(Body::empty());
+        *resp.status_mut() = StatusCode::NOT_MODIFIED;
+        if let Ok(ev) = HeaderValue::from_str(&etag) {
+            resp.headers_mut().insert(header::ETAG, ev);
+        }
+        resp.headers_mut()
+            .insert(header::VARY, HeaderValue::from_static("Accept-Encoding"));
+        resp.headers_mut()
+            .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        return resp;
+    }
+
+    let compressed = (bytes.len() >= JSON_GZIP_THRESHOLD_BYTES && accepts_gzip(req_headers))
+        .then(|| compress_gzip(&bytes, Compression::fast()))
+        .flatten();
+    let (body_bytes, is_gzip) = match compressed {
+        Some(gz) => (Bytes::from(gz), true),
+        None => (bytes, false),
+    };
+    let mut resp = (StatusCode::OK, body_bytes).into_response();
+    resp.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json; charset=utf-8"),
+    );
+    resp.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    if let Ok(ev) = HeaderValue::from_str(&etag) {
+        resp.headers_mut().insert(header::ETAG, ev);
+    }
+    resp.headers_mut()
+        .insert(header::VARY, HeaderValue::from_static("Accept-Encoding"));
+    if is_gzip {
+        resp.headers_mut()
+            .insert(header::CONTENT_ENCODING, HeaderValue::from_static("gzip"));
+    }
+    resp
+}
+
+fn json_bytes_etag_response(req_headers: &HeaderMap, bytes: Bytes) -> Response {
+    let etag = fnv1a_weak_etag(&bytes);
+    json_bytes_etag_response_with_etag(req_headers, bytes, etag)
+}
+
+fn respond_with_etag(req_headers: &HeaderMap, r: Result<serde_json::Value, ApiError>) -> Response {
+    match r {
+        Ok(data) => match serde_json::to_vec(&serde_json::json!({"ok": true, "data": data})) {
+            Ok(vec) => json_bytes_etag_response(req_headers, Bytes::from(vec)),
+            Err(e) => respond(Err(ApiError::internal(e.to_string()))),
+        },
+        Err(e) => respond(Err(e)),
+    }
+}
+
+async fn state(
+    State(core): State<Core>,
+    headers: HeaderMap,
+    Query(q): Query<HashMap<String, String>>,
+) -> Response {
     let include_recent_turns = flag(&q, "include_recent_turns");
     match core.state_json_response_bytes(include_recent_turns).await {
         Ok(bytes) => {
-            let mut resp = (StatusCode::OK, bytes).into_response();
-            resp.headers_mut().insert(
-                header::CONTENT_TYPE,
-                HeaderValue::from_static("application/json; charset=utf-8"),
-            );
-            resp.headers_mut()
-                .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-            resp
+            let etag = fnv1a_weak_etag_ignoring_uptime_ms(&bytes);
+            json_bytes_etag_response_with_etag(&headers, Bytes::from(bytes), etag)
         }
         Err(e) => respond(Err(e)),
     }
@@ -1358,7 +1487,11 @@ fn flag(q: &HashMap<String, String>, key: &str) -> bool {
         .is_some_and(|v| matches!(v.as_str(), "1" | "true" | "yes"))
 }
 
-async fn sessions(State(core): State<Core>, Query(q): Query<HashMap<String, String>>) -> Response {
+async fn sessions(
+    State(core): State<Core>,
+    headers: HeaderMap,
+    Query(q): Query<HashMap<String, String>>,
+) -> Response {
     let include_recent_turns = flag(&q, "include_recent_turns");
     let mut list = core.list_sessions(
         q.get("project")
@@ -1380,7 +1513,10 @@ async fn sessions(State(core): State<Core>, Query(q): Query<HashMap<String, Stri
             }
         }
     }
-    respond(serde_json::to_value(list).map_err(|e| ApiError::internal(e.to_string())))
+    respond_with_etag(
+        &headers,
+        serde_json::to_value(list).map_err(|e| ApiError::internal(e.to_string())),
+    )
 }
 
 fn enforce_peer_hop_guard(
@@ -1650,6 +1786,7 @@ async fn dismiss_all_feishu_unread(State(core): State<Core>) -> Response {
 
 async fn session_transcript(
     State(core): State<Core>,
+    headers: HeaderMap,
     Path(id): Path<String>,
     Query(q): Query<HashMap<String, String>>,
 ) -> Response {
@@ -1670,7 +1807,7 @@ async fn session_transcript(
         .session_transcript(&SessionId(id), query)
         .await
         .and_then(|t| serde_json::to_value(t).map_err(|e| ApiError::internal(e.to_string())));
-    respond(r)
+    respond_with_etag(&headers, r)
 }
 
 async fn session_metrics(
@@ -1743,6 +1880,49 @@ async fn switch_session_model(
     let r = async {
         let req: crate::core::model_switch::SwitchModelRequest = parse_body(&body)?;
         let res = core.switch_session_model(&SessionId(id), req).await?;
+        serde_json::to_value(res).map_err(|e| ApiError::internal(e.to_string()))
+    };
+    respond(r.await)
+}
+
+async fn prepare_session_rollover(
+    State(core): State<Core>,
+    Path(id): Path<String>,
+    _body: Bytes,
+) -> Response {
+    let r = async {
+        let res = core.prepare_session_rollover(&SessionId(id)).await?;
+        serde_json::to_value(res).map_err(|e| ApiError::internal(e.to_string()))
+    };
+    respond(r.await)
+}
+
+async fn refine_session_rollover(
+    State(core): State<Core>,
+    Path(id): Path<String>,
+    body: Bytes,
+) -> Response {
+    let r = async {
+        let req: crate::core::rollover::RolloverRefineRequest =
+            if body.iter().all(|b| b.is_ascii_whitespace()) {
+                crate::core::rollover::RolloverRefineRequest::default()
+            } else {
+                parse_body(&body)?
+            };
+        let res = core.refine_session_rollover(&SessionId(id), req).await?;
+        serde_json::to_value(res).map_err(|e| ApiError::internal(e.to_string()))
+    };
+    respond(r.await)
+}
+
+async fn execute_session_rollover(
+    State(core): State<Core>,
+    Path(id): Path<String>,
+    body: Bytes,
+) -> Response {
+    let r = async {
+        let req: crate::core::rollover::RolloverExecuteRequest = parse_body(&body)?;
+        let res = core.execute_session_rollover(&SessionId(id), req).await?;
         serde_json::to_value(res).map_err(|e| ApiError::internal(e.to_string()))
     };
     respond(r.await)
@@ -3018,13 +3198,14 @@ async fn file_open(State(core): State<Core>, body: Bytes) -> Response {
 }
 
 fn etag_matches_header(headers: &HeaderMap, tag: &str) -> bool {
+    let target = tag.trim().trim_start_matches("W/");
     headers
         .get(header::IF_NONE_MATCH)
         .and_then(|v| v.to_str().ok())
         .is_some_and(|inm| {
             inm.split(',').any(|part| {
                 let t = part.trim().trim_start_matches("W/");
-                t == tag || t == "*"
+                t == target || t == "*"
             })
         })
 }
@@ -4293,6 +4474,22 @@ mod tests {
         for (path, bytes, _) in EMBEDDED_ASSETS {
             assert!(!bytes.is_empty(), "embedded asset {path} is empty");
         }
+        // Every JS module under web/js/ must be registered in EMBEDDED_ASSETS.
+        let web_js_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../web/js");
+        if web_js_dir.is_dir() {
+            for entry in std::fs::read_dir(&web_js_dir).unwrap() {
+                let entry = entry.unwrap();
+                let path = entry.path();
+                if path.extension().and_then(|e| e.to_str()) == Some("js") {
+                    let name = path.file_name().unwrap().to_str().unwrap();
+                    let rel = format!("js/{name}");
+                    assert!(
+                        EMBEDDED_ASSETS.iter().any(|(p, _, _)| *p == rel),
+                        "web/js/{name} is missing from EMBEDDED_ASSETS"
+                    );
+                }
+            }
+        }
         // Traversal protection on relative asset paths
         assert!(safe_relative_asset_path("js/terminal.js").is_some());
         assert!(safe_relative_asset_path("../secret").is_none());
@@ -4822,6 +5019,8 @@ mod tests {
             recovery: None,
             service_tier: None,
             agy_orchestrator: None,
+            rollover_from: None,
+            rollover_to: None,
         });
 
         let app = router(core.clone());
@@ -5267,6 +5466,8 @@ mod tests {
             recovery: None,
             service_tier: None,
             agy_orchestrator: None,
+            rollover_from: None,
+            rollover_to: None,
         }
     }
 
@@ -7967,7 +8168,7 @@ exit 1
         );
         assert_eq!(
             v_ok["data"]["session"]["agy_orchestrator"]["planner_label"],
-            "Gemini 4 Neon (XHigh)"
+            "Gemini Neon (XHigh)"
         );
 
         server.abort();
@@ -8360,5 +8561,130 @@ exit 1
 
         server.abort();
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn json_etag_returns_304_and_gzips_large_payloads() {
+        let payload = Bytes::from(
+            serde_json::json!({
+                "ok": true,
+                "data": { "items": vec!["alpha-beta-gamma-delta-epsilon"; 1024] }
+            })
+            .to_string(),
+        );
+        assert!(payload.len() >= JSON_GZIP_THRESHOLD_BYTES);
+
+        // 1. Initial GET with Accept-Encoding: gzip returns 200, weak ETag, Vary, and valid gzip bytes.
+        let mut req_gz = HeaderMap::new();
+        req_gz.insert(header::ACCEPT_ENCODING, HeaderValue::from_static("gzip"));
+        let resp = json_bytes_etag_response(&req_gz, payload.clone());
+        assert_eq!(resp.status(), StatusCode::OK);
+        let etag = resp
+            .headers()
+            .get(header::ETAG)
+            .and_then(|v| v.to_str().ok())
+            .expect("ETag missing")
+            .to_string();
+        assert!(etag.starts_with("W/\"") && etag.ends_with('"'), "{etag}");
+        assert_eq!(
+            resp.headers()
+                .get(header::CONTENT_ENCODING)
+                .and_then(|v| v.to_str().ok()),
+            Some("gzip")
+        );
+        assert_eq!(
+            resp.headers()
+                .get(header::VARY)
+                .and_then(|v| v.to_str().ok()),
+            Some("Accept-Encoding")
+        );
+        let gz_bytes = axum::body::to_bytes(resp.into_body(), 4 * 1024 * 1024)
+            .await
+            .unwrap();
+        assert!(gz_bytes.len() < payload.len());
+        let mut dec = flate2::read::GzDecoder::new(&gz_bytes[..]);
+        let mut roundtrip = Vec::new();
+        std::io::Read::read_to_end(&mut dec, &mut roundtrip).unwrap();
+        assert_eq!(Bytes::from(roundtrip), payload);
+
+        // 2. Conditional GET with matching weak ETag, strong ETag, comma-list, and `*` returns 304 empty body.
+        let strong = etag.trim_start_matches("W/").to_string();
+        let list_hdr = format!("\"other\", {strong}");
+        for candidate in [etag.as_str(), strong.as_str(), list_hdr.as_str(), "*"] {
+            let mut h = HeaderMap::new();
+            h.insert(
+                header::IF_NONE_MATCH,
+                HeaderValue::from_str(candidate).unwrap(),
+            );
+            let r304 = json_bytes_etag_response(&h, payload.clone());
+            assert_eq!(r304.status(), StatusCode::NOT_MODIFIED, "{candidate}");
+            assert_eq!(
+                r304.headers()
+                    .get(header::ETAG)
+                    .and_then(|v| v.to_str().ok()),
+                Some(etag.as_str())
+            );
+            assert_eq!(
+                r304.headers()
+                    .get(header::VARY)
+                    .and_then(|v| v.to_str().ok()),
+                Some("Accept-Encoding")
+            );
+            let body304 = axum::body::to_bytes(r304.into_body(), 1024).await.unwrap();
+            assert!(body304.is_empty());
+        }
+
+        // 3. Mismatched ETag or small payload without gzip returns uncompressed 200 OK.
+        let small = Bytes::from_static(br#"{"ok":true,"data":{}}"#);
+        let mut h_miss = HeaderMap::new();
+        h_miss.insert(header::ACCEPT_ENCODING, HeaderValue::from_static("gzip"));
+        h_miss.insert(header::IF_NONE_MATCH, HeaderValue::from_static("\"stale\""));
+        let r_small = json_bytes_etag_response(&h_miss, small.clone());
+        assert_eq!(r_small.status(), StatusCode::OK);
+        assert!(r_small.headers().get(header::CONTENT_ENCODING).is_none());
+        let b_small = axum::body::to_bytes(r_small.into_body(), 1024)
+            .await
+            .unwrap();
+        assert_eq!(b_small, small);
+    }
+
+    #[tokio::test]
+    async fn state_etag_ignores_uptime_ms_and_returns_304() {
+        let s1 = Bytes::from_static(br#"{"ok":true,"data":{"sessions":[],"uptime_ms":24027}}"#);
+        let s2 = Bytes::from_static(br#"{"ok":true,"data":{"sessions":[],"uptime_ms":10924087}}"#);
+        let s3 = Bytes::from_static(
+            br#"{"ok":true,"data":{"sessions":[{"id":"a"}],"uptime_ms":10924087}}"#,
+        );
+        let etag1 = fnv1a_weak_etag_ignoring_uptime_ms(&s1);
+        let etag2 = fnv1a_weak_etag_ignoring_uptime_ms(&s2);
+        let etag3 = fnv1a_weak_etag_ignoring_uptime_ms(&s3);
+        assert_eq!(etag1, etag2);
+        assert_ne!(etag1, etag3);
+
+        // Escaped `"uptime_ms":` inside a string value must NOT be ignored.
+        let e1 =
+            Bytes::from_static(br#"{"ok":true,"data":{"msg":"\"uptime_ms\":1","uptime_ms":5}}"#);
+        let e2 =
+            Bytes::from_static(br#"{"ok":true,"data":{"msg":"\"uptime_ms\":2","uptime_ms":5}}"#);
+        assert_ne!(
+            fnv1a_weak_etag_ignoring_uptime_ms(&e1),
+            fnv1a_weak_etag_ignoring_uptime_ms(&e2)
+        );
+
+        let mut h_inm = HeaderMap::new();
+        h_inm.insert(
+            header::IF_NONE_MATCH,
+            HeaderValue::from_str(&etag1).unwrap(),
+        );
+        let r304 = json_bytes_etag_response_with_etag(&h_inm, s2, etag2);
+        assert_eq!(r304.status(), StatusCode::NOT_MODIFIED);
+        let b304 = axum::body::to_bytes(r304.into_body(), 64).await.unwrap();
+        assert!(b304.is_empty());
+
+        // Original payload still retains uptime_ms on 200 OK.
+        let r200 = json_bytes_etag_response_with_etag(&HeaderMap::new(), s1.clone(), etag1);
+        assert_eq!(r200.status(), StatusCode::OK);
+        let b200 = axum::body::to_bytes(r200.into_body(), 1024).await.unwrap();
+        assert_eq!(b200, s1);
     }
 }

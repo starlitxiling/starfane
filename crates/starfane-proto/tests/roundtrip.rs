@@ -276,6 +276,8 @@ fn state_snapshot_and_sse_roundtrip() {
             executor_effort: Some("high".into()),
             executor_label: Some("Gemini 4 Hydrogen (High)".into()),
         }),
+        rollover_from: None,
+        rollover_to: None,
     };
     let snap = StateSnapshot {
         v: 1,

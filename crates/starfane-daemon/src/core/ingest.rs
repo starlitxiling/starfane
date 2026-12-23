@@ -513,6 +513,8 @@ fn new_record(
         recovery: None,
         service_tier: None,
         agy_orchestrator: None,
+        rollover_from: None,
+        rollover_to: None,
     }
 }
 
@@ -957,6 +959,8 @@ fn apply_event_with_ctx(
     let mut inherited_effort: Option<String> = None;
     let mut inherited_service_tier: Option<String> = None;
     let mut inherited_agy_orchestrator: Option<AgyOrchestratorConfig> = None;
+    let mut inherited_rollover_from: Option<SessionId> = None;
+    let mut inherited_rollover_to: Option<SessionId> = None;
     let mut inherited_transcript: Option<String> = None;
     let mut inherited_metrics: Option<SessionMetrics> = None;
 
@@ -1061,6 +1065,8 @@ fn apply_event_with_ctx(
             inherited_effort = legacy.effort.clone();
             inherited_service_tier = legacy.service_tier.clone();
             inherited_agy_orchestrator = legacy.agy_orchestrator.clone();
+            inherited_rollover_from = legacy.rollover_from.clone();
+            inherited_rollover_to = legacy.rollover_to.clone();
             inherited_transcript = legacy.transcript_path.clone();
             inherited_metrics = legacy.metrics.clone();
             if let Some(p) = &legacy.pane {
@@ -1079,6 +1085,7 @@ fn apply_event_with_ctx(
         st.migrate_session_feishu_thread(&leg_id, &root_id);
         st.migrate_session_checkpoints(&leg_id, &root_id);
         st.migrate_session_handoffs(&leg_id, &root_id);
+        st.migrate_session_rollover_links(&leg_id, &root_id);
         for sync_rec in st.syncs.values_mut() {
             if sync_rec.session_id == leg_id {
                 sync_rec.session_id = root_id.clone();
@@ -1096,6 +1103,7 @@ fn apply_event_with_ctx(
         let leg_id = super::discover::legacy_session_id(p);
         if leg_id != root_id {
             st.migrate_session_feishu_thread(&leg_id, &root_id);
+            st.migrate_session_rollover_links(&leg_id, &root_id);
             for sync_rec in st.syncs.values_mut() {
                 if sync_rec.session_id == leg_id {
                     sync_rec.session_id = root_id.clone();
@@ -1175,6 +1183,12 @@ fn apply_event_with_ctx(
     }
     if rec.agy_orchestrator.is_none() && inherited_agy_orchestrator.is_some() {
         rec.agy_orchestrator = inherited_agy_orchestrator;
+    }
+    if rec.rollover_from.is_none() && inherited_rollover_from.as_ref() != Some(&rec.session_id) {
+        rec.rollover_from = inherited_rollover_from;
+    }
+    if rec.rollover_to.is_none() && inherited_rollover_to.as_ref() != Some(&rec.session_id) {
+        rec.rollover_to = inherited_rollover_to;
     }
     if rec.transcript_path.is_none() && inherited_transcript.is_some() {
         rec.transcript_path = inherited_transcript;
@@ -1303,6 +1317,8 @@ mod tests {
                 recovery: None,
                 service_tier: None,
                 agy_orchestrator: None,
+                rollover_from: None,
+                rollover_to: None,
             },
         );
 
@@ -1753,6 +1769,8 @@ mod tests {
                 recovery: None,
                 service_tier: None,
                 agy_orchestrator: None,
+                rollover_from: None,
+                rollover_to: None,
             },
         );
         st.sessions.insert(
@@ -1793,6 +1811,8 @@ mod tests {
                 recovery: None,
                 service_tier: None,
                 agy_orchestrator: None,
+                rollover_from: None,
+                rollover_to: None,
             },
         );
 
@@ -1881,6 +1901,8 @@ mod tests {
                 recovery: None,
                 service_tier: None,
                 agy_orchestrator: None,
+                rollover_from: None,
+                rollover_to: None,
             },
         );
         st.sessions.insert(
@@ -1921,6 +1943,8 @@ mod tests {
                 recovery: None,
                 service_tier: None,
                 agy_orchestrator: None,
+                rollover_from: None,
+                rollover_to: None,
             },
         );
 
@@ -2042,6 +2066,8 @@ mod tests {
                 recovery: None,
                 service_tier: None,
                 agy_orchestrator: None,
+                rollover_from: None,
+                rollover_to: None,
             },
         );
         st.handoffs.insert(
@@ -2190,6 +2216,8 @@ mod tests {
                 recovery: None,
                 service_tier: None,
                 agy_orchestrator: Some(orch.clone()),
+                rollover_from: None,
+                rollover_to: None,
             },
         );
 

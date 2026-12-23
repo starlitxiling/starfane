@@ -25,6 +25,7 @@ pub(crate) mod quota;
 pub(crate) mod recovery;
 mod review;
 pub mod rewind;
+pub mod rollover;
 pub(crate) mod router;
 pub(crate) mod session_search;
 pub mod skills;
@@ -84,7 +85,7 @@ const FEISHU_RATE_WINDOW_MS: u64 = 60_000;
 
 type RemoteSlashCacheMap =
     HashMap<(String, Option<AgentKind>), (Instant, slash::SlashCommandsResponse)>;
-type CachedLocalModelCatalog = (Instant, Vec<(u64, u64)>, models::ModelCatalog);
+type CachedLocalModelCatalog = (Instant, Vec<(u64, u64)>, models::ModelCatalog, bool);
 const MAX_FEISHU_NOTICES_PER_WINDOW: usize = 6;
 /// Maximum serialized byte size of inline `appended_messages` in `DaemonEvent::Output` (32 KiB).
 pub(crate) const MAX_INLINE_OUTPUT_BYTES: usize = 32 * 1024;
@@ -229,6 +230,8 @@ pub(crate) struct Inner {
     pub startup_restore_done: AtomicBool,
     pub last_attention: Mutex<Vec<AttentionItem>>,
     pub model_catalog: Mutex<Option<CachedLocalModelCatalog>>,
+    pub model_catalog_lock: tokio::sync::Mutex<()>,
+    pub model_catalog_refreshing: AtomicBool,
     pub remote_model_catalogs: Mutex<HashMap<String, (Instant, models::ModelCatalog)>>,
     pub slash_cache: Mutex<slash::SlashCache>,
     pub remote_slash_cache: Mutex<RemoteSlashCacheMap>,
@@ -257,6 +260,23 @@ pub(crate) struct Inner {
 
 const EVENT_BATCH_MAX_SIZE: usize = 64;
 const EVENT_BATCH_WINDOW: Duration = Duration::from_millis(100);
+
+pub(crate) fn translate_interactive_keys_for_session(
+    agent: AgentKind,
+    state: SessionState,
+    keys: &[String],
+    has_text: bool,
+) -> Vec<String> {
+    if agent == AgentKind::Dsh
+        && state == SessionState::Working
+        && !has_text
+        && keys.len() == 1
+        && keys[0] == "Escape"
+    {
+        return vec!["C-c".to_string()];
+    }
+    keys.to_vec()
+}
 
 pub(crate) enum EventBatchMsg {
     Event(Box<NormalizedEvent>),
@@ -768,6 +788,8 @@ impl Core {
                 startup_restore_done: AtomicBool::new(false),
                 last_attention: Mutex::new(Vec::new()),
                 model_catalog: Mutex::new(None),
+                model_catalog_lock: tokio::sync::Mutex::new(()),
+                model_catalog_refreshing: AtomicBool::new(false),
                 remote_model_catalogs: Mutex::new(HashMap::new()),
                 slash_cache: Mutex::new(slash::SlashCache::default()),
                 remote_slash_cache: Mutex::new(HashMap::new()),
@@ -1686,27 +1708,84 @@ impl Core {
         };
 
         if resolved_host == LOCAL_HOST_ID {
-            // 15-min TTL + instant mtime fingerprint invalidation (incl. agy binary mtime)
-            // reduces unnecessary `agy models` cold-start subprocess writes; `?refresh=1` still bypasses.
+            // 15-min TTL + instant mtime fingerprint invalidation + Stale-While-Revalidate +
+            // async singleflight lock so concurrent requests never stampede `agy models`.
             const LOCAL_MODEL_TTL: Duration = Duration::from_secs(900);
+            const LOCAL_MODEL_FALLBACK_TTL: Duration = Duration::from_secs(60);
             let home_env = self.effective_home_dir();
             let agy_bin = self.inner.cfg.agent_bin(AgentKind::Agy);
             let cur_fp =
                 models::local_model_catalog_fingerprint(home_env.as_deref(), Some(&agy_bin));
             if !force_refresh {
-                if let Some((ts, cached_fp, cached_cat)) = lock(&self.inner.model_catalog).as_ref()
+                let cached_hit = lock(&self.inner.model_catalog).as_ref().map(
+                    |(ts, cached_fp, cached_cat, agy_live_ok)| {
+                        let ttl = if *agy_live_ok {
+                            LOCAL_MODEL_TTL
+                        } else {
+                            LOCAL_MODEL_FALLBACK_TTL
+                        };
+                        let is_fresh = ts.elapsed() < ttl && *cached_fp == cur_fp;
+                        (cached_cat.clone(), is_fresh)
+                    },
+                );
+                if let Some((mut cat, is_fresh)) = cached_hit {
+                    if !is_fresh
+                        && self
+                            .inner
+                            .model_catalog_refreshing
+                            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                            .is_ok()
+                    {
+                        let bg = self.clone();
+                        tokio::spawn(async move {
+                            let _guard = bg.inner.model_catalog_lock.lock().await;
+                            let bg_home = bg.effective_home_dir();
+                            let bg_bin = bg.inner.cfg.agent_bin(AgentKind::Agy);
+                            let bg_fp = models::local_model_catalog_fingerprint(
+                                bg_home.as_deref(),
+                                Some(&bg_bin),
+                            );
+                            let res = tokio::task::spawn_blocking(move || {
+                                models::discover_model_catalog_with_status(&bg_bin)
+                            })
+                            .await;
+                            if let Ok((new_cat, agy_live_ok)) = res {
+                                *lock(&bg.inner.model_catalog) =
+                                    Some((Instant::now(), bg_fp, new_cat, agy_live_ok));
+                            }
+                            bg.inner
+                                .model_catalog_refreshing
+                                .store(false, Ordering::Release);
+                        });
+                    }
+                    models::merge_observed_session_models(&mut cat, &observed);
+                    return Ok((cat, true));
+                }
+            }
+            let _sf_guard = self.inner.model_catalog_lock.lock().await;
+            if !force_refresh {
+                if let Some((ts, cached_fp, cached_cat, agy_live_ok)) =
+                    lock(&self.inner.model_catalog).as_ref()
                 {
-                    if ts.elapsed() < LOCAL_MODEL_TTL && *cached_fp == cur_fp {
+                    let ttl = if *agy_live_ok {
+                        LOCAL_MODEL_TTL
+                    } else {
+                        LOCAL_MODEL_FALLBACK_TTL
+                    };
+                    if ts.elapsed() < ttl && *cached_fp == cur_fp {
                         let mut cat = cached_cat.clone();
                         models::merge_observed_session_models(&mut cat, &observed);
                         return Ok((cat, true));
                     }
                 }
             }
-            let cat = tokio::task::spawn_blocking(move || models::discover_model_catalog(&agy_bin))
-                .await
-                .map_err(|e| ApiError::internal(e.to_string()))?;
-            *lock(&self.inner.model_catalog) = Some((Instant::now(), cur_fp, cat.clone()));
+            let (cat, agy_live_ok) = tokio::task::spawn_blocking(move || {
+                models::discover_model_catalog_with_status(&agy_bin)
+            })
+            .await
+            .map_err(|e| ApiError::internal(e.to_string()))?;
+            *lock(&self.inner.model_catalog) =
+                Some((Instant::now(), cur_fp, cat.clone(), agy_live_ok));
             let mut merged = cat;
             models::merge_observed_session_models(&mut merged, &observed);
             return Ok((merged, true));
@@ -2313,7 +2392,7 @@ impl Core {
             }
         }
 
-        let (pane, host_id) = {
+        let (pane, host_id, sess_agent, sess_state) = {
             let st = lock(&self.inner.state);
             let s = st
                 .sessions
@@ -2329,8 +2408,14 @@ impl Core {
                     "cannot send interactive key to subagent or session without terminal pane",
                 ));
             };
-            (pane, HostId::new(s.effective_host_id()))
+            (pane, HostId::new(s.effective_host_id()), s.agent, s.state)
         };
+        let effective_keys = translate_interactive_keys_for_session(
+            sess_agent,
+            sess_state,
+            keys,
+            clean_text.is_some(),
+        );
 
         let core_key = Arc::as_ptr(&self.inner) as usize;
         let lock_pane = if host_id.as_str() == LOCAL_HOST_ID {
@@ -2353,13 +2438,19 @@ impl Core {
                 .map(SessionId::new)
                 .unwrap_or_else(|| session_id.clone());
             provider
-                .send_keys_and_text(&remote_sid, &local_pane, keys, clean_text, submit_text)
+                .send_keys_and_text(
+                    &remote_sid,
+                    &local_pane,
+                    &effective_keys,
+                    clean_text,
+                    submit_text,
+                )
                 .await?;
             Some(local_pane)
         } else {
             let core = self.clone();
             let pane_for_mux = pane.clone();
-            let keys_owned = keys.to_vec();
+            let keys_owned = effective_keys.clone();
             let text_owned = clean_text.map(str::to_string);
             tokio::task::spawn_blocking(move || -> Result<(), starfane_tmux::TmuxError> {
                 for (idx, k) in keys_owned.iter().enumerate() {
@@ -2401,14 +2492,17 @@ impl Core {
                 "session_id": session_id,
                 "pane": pane,
                 "host_id": host_id,
-                "key": keys.first(),
-                "keys": keys,
+                "key": effective_keys.first(),
+                "keys": effective_keys,
+                "requested_keys": keys,
                 "text_len": clean_text.map(|t| t.chars().count()).unwrap_or(0),
                 "submit_text": clean_text.is_some() && submit_text,
             }),
         );
 
-        let is_interrupt = keys.iter().any(|k| matches!(k.as_str(), "Escape" | "C-c"));
+        let is_interrupt = effective_keys
+            .iter()
+            .any(|k| matches!(k.as_str(), "Escape" | "C-c"));
         let core_refresh = self.clone();
         let refresh_host = host_id;
         let refresh_sid = session_id.clone();
@@ -3441,6 +3535,16 @@ impl Core {
                                     if s.resume_id.is_none() {
                                         s.resume_id = ps.resume_id.clone();
                                     }
+                                    if s.rollover_from.is_none()
+                                        && ps.rollover_from.as_ref() != Some(&s.session_id)
+                                    {
+                                        s.rollover_from = ps.rollover_from.clone();
+                                    }
+                                    if s.rollover_to.is_none()
+                                        && ps.rollover_to.as_ref() != Some(&s.session_id)
+                                    {
+                                        s.rollover_to = ps.rollover_to.clone();
+                                    }
                                     s.suspended_at_ms = None;
                                     if s.session_id != susp_sid {
                                         for sync_rec in st.syncs.values_mut() {
@@ -3456,6 +3560,7 @@ impl Core {
                                         }
                                         st.migrate_session_checkpoints(&susp_sid, &s.session_id);
                                         st.migrate_session_handoffs(&susp_sid, &s.session_id);
+                                        st.migrate_session_rollover_links(&susp_sid, &s.session_id);
                                         if let Some(mut old) = st.sessions.remove(&susp_sid) {
                                             old.state = SessionState::Ended;
                                             old.state_since_ms = now_ms;
@@ -3482,6 +3587,12 @@ impl Core {
                 if let Some(prev) = st.sessions.get(&s.session_id) {
                     if prev.resume_id.is_some() && s.resume_id.is_none() {
                         s.resume_id = prev.resume_id.clone();
+                    }
+                    if prev.rollover_from.is_some() && s.rollover_from.is_none() {
+                        s.rollover_from = prev.rollover_from.clone();
+                    }
+                    if prev.rollover_to.is_some() && s.rollover_to.is_none() {
+                        s.rollover_to = prev.rollover_to.clone();
                     }
                     if s.agent == AgentKind::Dsh
                         && s.transcript_path.is_none()
@@ -3612,15 +3723,19 @@ impl Core {
                     }
                 }
                 let prev_opt = st.sessions.get(&s.session_id);
+                let has_usage_signal = s.transcript_path.is_some()
+                    || s.metrics.as_ref().is_some_and(|m| {
+                        m.total_input_tokens.is_some() || m.total_output_tokens.is_some()
+                    });
                 if prev_opt != Some(&s) {
-                    if let Some(ref m) = s.metrics {
-                        if m.total_input_tokens.is_some() || m.total_output_tokens.is_some() {
-                            remote_usage_records.push(s.clone());
-                        }
+                    if has_usage_signal {
+                        remote_usage_records.push(s.clone());
                     }
                     st.sessions.insert(s.session_id.clone(), s.clone());
                     updated_sessions.push(s);
                     changed = true;
+                } else if !is_partial && has_usage_signal {
+                    remote_usage_records.push(s.clone());
                 }
             }
 
@@ -3640,9 +3755,14 @@ impl Core {
                         }
                         if kind == HostKind::Ssh
                             && s.state == SessionState::Suspended
-                            && s.pane
+                            && (s
+                                .pane
                                 .as_ref()
                                 .is_some_and(|p| snap.live_pane_ids.contains(p))
+                                || (s.pane.is_none()
+                                    && (s.rollover_to.is_some()
+                                        || s.resume_id.is_some()
+                                        || s.transcript_path.is_some())))
                         {
                             return false;
                         }
@@ -3680,6 +3800,16 @@ impl Core {
                 changed = true;
             }
 
+            let live_mux_session_count = st
+                .sessions
+                .values()
+                .filter(|s| {
+                    !s.is_subagent
+                        && s.state != SessionState::Ended
+                        && s.pane.is_some()
+                        && s.effective_host_id() == hid.as_str()
+                })
+                .count();
             snap.host.session_count = st
                 .sessions
                 .values()
@@ -3724,7 +3854,7 @@ impl Core {
             maybe_auto_restore = !is_partial
                 && kind == HostKind::Ssh
                 && snap.host.status == HostStatus::Online
-                && snap.host.session_count == 0
+                && live_mux_session_count == 0
                 && snap.live_pane_ids.is_empty()
                 && provider.auto_restore_on_reboot();
             st.hosts.insert(hid.clone(), snap.host);
@@ -4049,6 +4179,7 @@ impl Core {
             let sessions: Vec<SessionRecord> = st
                 .sessions
                 .values()
+                .filter(|s| !(s.is_subagent && s.state == SessionState::Ended))
                 .map(|s| {
                     if include_recent_turns {
                         s.clone()
@@ -4311,7 +4442,9 @@ impl Core {
                                 && s.state == SessionState::Idle
                                 && self.resolve_session_resume_id(s).is_some()
                         }
-                        "close_suspended" => s.state == SessionState::Suspended,
+                        "close_suspended" => {
+                            s.state == SessionState::Suspended && s.rollover_to.is_none()
+                        }
                         _ => false,
                     }
                 })
@@ -6620,6 +6753,12 @@ pub(crate) async fn run_with_config_path(
     }
     core.spawn_remote_host_supervisors();
     {
+        let mc = core.clone();
+        tokio::spawn(async move {
+            let _ = mc.model_catalog_for_host_with_status(None, false).await;
+        });
+    }
+    {
         let sc = core.clone();
         tokio::spawn(async move {
             let mut shut = sc.subscribe_shutdown();
@@ -6895,6 +7034,8 @@ pub(crate) fn build_core_with_mock_provider<P: NodeProvider + 'static>(
             startup_restore_done: AtomicBool::new(false),
             last_attention: Mutex::new(Vec::new()),
             model_catalog: Mutex::new(None),
+            model_catalog_lock: tokio::sync::Mutex::new(()),
+            model_catalog_refreshing: AtomicBool::new(false),
             remote_model_catalogs: Mutex::new(HashMap::new()),
             slash_cache: Mutex::new(slash::SlashCache::default()),
             remote_slash_cache: Mutex::new(HashMap::new()),
@@ -7024,6 +7165,8 @@ mod push_tests {
                 recovery: None,
                 service_tier: None,
                 agy_orchestrator: None,
+                rollover_from: None,
+                rollover_to: None,
             }
         }
     }
@@ -7333,6 +7476,8 @@ mod push_tests {
                 startup_restore_done: AtomicBool::new(false),
                 last_attention: Mutex::new(Vec::new()),
                 model_catalog: Mutex::new(None),
+                model_catalog_lock: tokio::sync::Mutex::new(()),
+                model_catalog_refreshing: AtomicBool::new(false),
                 remote_model_catalogs: Mutex::new(HashMap::new()),
                 slash_cache: Mutex::new(slash::SlashCache::default()),
                 remote_slash_cache: Mutex::new(HashMap::new()),
@@ -7603,6 +7748,8 @@ mod push_tests {
                     recovery: None,
                     service_tier: None,
                     agy_orchestrator: None,
+                    rollover_from: None,
+                    rollover_to: None,
                 }
             }
         }
@@ -7851,6 +7998,8 @@ mod push_tests {
                 startup_restore_done: AtomicBool::new(false),
                 last_attention: Mutex::new(Vec::new()),
                 model_catalog: Mutex::new(None),
+                model_catalog_lock: tokio::sync::Mutex::new(()),
+                model_catalog_refreshing: AtomicBool::new(false),
                 remote_model_catalogs: Mutex::new(HashMap::new()),
                 slash_cache: Mutex::new(slash::SlashCache::default()),
                 remote_slash_cache: Mutex::new(HashMap::new()),
@@ -8210,6 +8359,8 @@ mod push_tests {
                 startup_restore_done: AtomicBool::new(false),
                 last_attention: Mutex::new(Vec::new()),
                 model_catalog: Mutex::new(None),
+                model_catalog_lock: tokio::sync::Mutex::new(()),
+                model_catalog_refreshing: AtomicBool::new(false),
                 remote_model_catalogs: Mutex::new(HashMap::new()),
                 slash_cache: Mutex::new(slash::SlashCache::default()),
                 remote_slash_cache: Mutex::new(HashMap::new()),
@@ -8932,6 +9083,8 @@ mod push_tests {
             recovery: None,
             service_tier: None,
             agy_orchestrator: None,
+            rollover_from: None,
+            rollover_to: None,
         };
 
         {
@@ -9246,6 +9399,8 @@ mod push_tests {
             recovery: None,
             service_tier: None,
             agy_orchestrator: None,
+            rollover_from: None,
+            rollover_to: None,
         };
         let to_sid = SessionId::new("ssh-t2:tmux-%9");
         let to_rec = SessionRecord {
@@ -9284,6 +9439,8 @@ mod push_tests {
             recovery: None,
             service_tier: None,
             agy_orchestrator: None,
+            rollover_from: None,
+            rollover_to: None,
         };
         {
             let mut st = lock(&core.inner.state);
@@ -9457,5 +9614,48 @@ mod push_tests {
 
         core.request_shutdown();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn translates_standalone_escape_to_ctrl_c_only_for_working_dsh_sessions() {
+        let esc = vec!["Escape".to_string()];
+        assert_eq!(
+            super::translate_interactive_keys_for_session(
+                AgentKind::Dsh,
+                SessionState::Working,
+                &esc,
+                false
+            ),
+            vec!["C-c".to_string()]
+        );
+        // Permission dialog cancel (`NeedsPermission`) and `Idle` must preserve raw `Escape`.
+        assert_eq!(
+            super::translate_interactive_keys_for_session(
+                AgentKind::Dsh,
+                SessionState::NeedsPermission,
+                &esc,
+                false
+            ),
+            esc
+        );
+        assert_eq!(
+            super::translate_interactive_keys_for_session(
+                AgentKind::Dsh,
+                SessionState::Idle,
+                &esc,
+                false
+            ),
+            esc
+        );
+        // Non-DSH agents preserve `Escape` during `Working`.
+        assert_eq!(
+            super::translate_interactive_keys_for_session(
+                AgentKind::Codex,
+                SessionState::Working,
+                &esc,
+                false
+            ),
+            esc
+        );
     }
 }

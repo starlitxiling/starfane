@@ -7614,6 +7614,8 @@ mod tests {
             recovery: None,
             service_tier: None,
             agy_orchestrator: None,
+            rollover_from: None,
+            rollover_to: None,
         };
         let ev = NormalizedEvent {
             v: PROTO_VERSION,
@@ -9976,6 +9978,8 @@ esac
                     recovery: None,
                     service_tier: None,
                     agy_orchestrator: None,
+                    rollover_from: None,
+                    rollover_to: None,
                 },
             );
         }
@@ -10523,6 +10527,8 @@ echo "{{\"data\":{{\"message_id\":\"om_msg_${{n}}\"}}}}"
                     recovery: None,
                     service_tier: None,
                     agy_orchestrator: None,
+                    rollover_from: None,
+                    rollover_to: None,
                 },
             );
         }

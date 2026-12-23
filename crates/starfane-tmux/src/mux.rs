@@ -125,6 +125,19 @@ pub trait TerminalMux: Send + Sync {
     fn spawn_window(&self, req: &SpawnWindow) -> Result<PaneId, TmuxError>;
     fn suspend_pane(&self, req: &SuspendPaneReq) -> Result<PaneId, TmuxError>;
     fn wake_suspended_pane(&self, req: &WakePaneReq) -> Result<PaneId, TmuxError>;
+    fn respawn_pane_interactive(
+        &self,
+        _pane: &PaneId,
+        _cwd: Option<&std::path::Path>,
+        _env: &[(String, String)],
+        _argv: &[String],
+    ) -> Result<(), TmuxError> {
+        Err(TmuxError::Command {
+            args: "respawn-pane".into(),
+            code: None,
+            stderr: "in-place respawn not supported by multiplexer".into(),
+        })
+    }
     fn focus_pane(&self, pane: &PaneId) -> Result<FocusOutcome, TmuxError>;
     fn kill_pane(&self, pane: &PaneId) -> Result<(), TmuxError>;
     fn set_status(&self, pane: &PaneId, st: &PaneStatus) -> Result<(), TmuxError>;

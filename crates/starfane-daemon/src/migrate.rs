@@ -4546,6 +4546,8 @@ async fn launch_native_target(
                 recovery: None,
                 service_tier: None,
                 agy_orchestrator: None,
+                rollover_from: None,
+                rollover_to: None,
             };
             lock(&core.inner.state)
                 .sessions
@@ -4778,6 +4780,8 @@ printf 'SPAWN_OUT=%s\n' "$OUT"
                 recovery: None,
                 service_tier: None,
                 agy_orchestrator: None,
+                rollover_from: None,
+                rollover_to: None,
             };
 
             lock(&core.inner.state)
@@ -5650,6 +5654,8 @@ mod tests {
                     recovery: None,
                     service_tier: None,
                     agy_orchestrator: None,
+                    rollover_from: None,
+                    rollover_to: None,
                 },
             );
         }

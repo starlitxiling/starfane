@@ -1024,6 +1024,73 @@ impl Tmux {
         Ok(args)
     }
 
+    /// Build arguments for `tmux respawn-pane -k` replacing a pane's running process directly
+    /// with an interactive command (no intermediate shell), preserving window name, index, and splits.
+    pub fn build_respawn_pane_interactive_args(
+        pane: &PaneId,
+        cwd: Option<&std::path::Path>,
+        env: &[(String, String)],
+        argv: &[String],
+    ) -> Result<Vec<String>, TmuxError> {
+        valid_pane(pane)?;
+        if argv.is_empty() || argv[0].is_empty() {
+            return Err(TmuxError::InvalidRequest("argv is empty".into()));
+        }
+        for (k, _) in env {
+            if !valid_env_key(k) {
+                return Err(TmuxError::InvalidRequest(format!("bad env key {k:?}")));
+            }
+        }
+        let mut args = vec![
+            "respawn-pane".to_string(),
+            "-k".to_string(),
+            "-t".to_string(),
+            pane.0.clone(),
+        ];
+        if let Some(dir) = cwd {
+            let dir_s = dir.to_string_lossy();
+            let trimmed = dir_s.trim();
+            if !trimmed.is_empty() {
+                args.push("-c".to_string());
+                args.push(trimmed.to_string());
+            }
+        }
+        for (k, v) in env {
+            args.push("-e".to_string());
+            args.push(format!("{k}={v}"));
+        }
+        args.push("--".to_string());
+        args.extend(argv.iter().cloned());
+        Ok(args)
+    }
+
+    /// Replace the running process inside `pane` directly with `argv`, preserving the exact
+    /// tmux window name, window index, attached client focus, and any sibling split panes.
+    pub fn respawn_pane_interactive(
+        &self,
+        pane: &PaneId,
+        cwd: Option<&std::path::Path>,
+        env: &[(String, String)],
+        argv: &[String],
+    ) -> Result<(), TmuxError> {
+        let args = Self::build_respawn_pane_interactive_args(pane, cwd, env, argv)?;
+        self.run_owned(&args, None)?;
+        Ok(())
+    }
+
+    /// Rename the window containing `pane` to `window_name`.
+    pub fn rename_window(&self, pane: &PaneId, window_name: &str) -> Result<(), TmuxError> {
+        valid_pane(pane)?;
+        let trimmed = window_name.trim();
+        if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+            return Err(TmuxError::InvalidRequest(format!(
+                "invalid window name {window_name:?}"
+            )));
+        }
+        self.run(&["rename-window", "-t", pane.as_str(), trimmed], None)?;
+        Ok(())
+    }
+
     /// Replace the running process inside `pane` with the interactive suspend waiter while preserving the pane/window.
     pub fn suspend_pane(&self, req: &crate::mux::SuspendPaneReq) -> Result<PaneId, TmuxError> {
         let args =
@@ -1139,6 +1206,16 @@ impl TerminalMux for Tmux {
 
     fn wake_suspended_pane(&self, req: &crate::mux::WakePaneReq) -> Result<PaneId, TmuxError> {
         Tmux::wake_suspended_pane(self, req)
+    }
+
+    fn respawn_pane_interactive(
+        &self,
+        pane: &PaneId,
+        cwd: Option<&std::path::Path>,
+        env: &[(String, String)],
+        argv: &[String],
+    ) -> Result<(), TmuxError> {
+        Tmux::respawn_pane_interactive(self, pane, cwd, env, argv)
     }
 
     fn focus_pane(&self, pane: &PaneId) -> Result<FocusOutcome, TmuxError> {
@@ -1404,5 +1481,47 @@ mod tests {
             ]
         );
         assert_eq!(calls[1], vec!["send-keys", "-t", "%14", "C-m"]);
+        drop(calls);
+
+        let args = Tmux::build_respawn_pane_interactive_args(
+            &pane,
+            Some(Path::new("/repo/work")),
+            &[("STARFANE_SPAWNED_AT_MS".into(), "1700000000000".into())],
+            &["claude".into(), "--model".into(), "opus".into()],
+        )
+        .unwrap();
+        assert_eq!(
+            args,
+            vec![
+                "respawn-pane",
+                "-k",
+                "-t",
+                "%14",
+                "-c",
+                "/repo/work",
+                "-e",
+                "STARFANE_SPAWNED_AT_MS=1700000000000",
+                "--",
+                "claude",
+                "--model",
+                "opus",
+            ]
+        );
+        tmux.respawn_pane_interactive(
+            &pane,
+            Some(Path::new("/repo/work")),
+            &[("STARFANE_SPAWNED_AT_MS".into(), "1700000000000".into())],
+            &["claude".into()],
+        )
+        .unwrap();
+        assert!(Tmux::build_respawn_pane_interactive_args(
+            &pane,
+            None,
+            &[("BAD-KEY".into(), "1".into())],
+            &["claude".into()],
+        )
+        .is_err());
+        assert!(Tmux::build_respawn_pane_interactive_args(&pane, None, &[], &[]).is_err());
+        assert_eq!(exec.calls.lock().unwrap().len(), 3);
     }
 }

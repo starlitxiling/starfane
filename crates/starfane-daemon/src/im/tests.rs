@@ -911,6 +911,8 @@ async fn discord_plain_channel_bind_creates_thread_and_ignores_unrelated_channel
                 recovery: None,
                 service_tier: None,
                 agy_orchestrator: None,
+                rollover_from: None,
+                rollover_to: None,
             },
         );
     }
@@ -1119,6 +1121,8 @@ async fn slack_inbound_file_share_downloads_stages_and_forwards() {
                 recovery: None,
                 service_tier: None,
                 agy_orchestrator: None,
+                rollover_from: None,
+                rollover_to: None,
             },
         );
     }
@@ -1368,6 +1372,8 @@ async fn discord_inbound_attachments_download_stage_and_forward() {
                 recovery: None,
                 service_tier: None,
                 agy_orchestrator: None,
+                rollover_from: None,
+                rollover_to: None,
             },
         );
     }

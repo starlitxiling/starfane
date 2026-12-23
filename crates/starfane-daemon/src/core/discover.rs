@@ -117,6 +117,7 @@ pub(crate) struct DshDesktopMeta {
     pub model: Option<String>,
     pub effort: Option<String>,
     pub last_message: Option<String>,
+    pub metrics: Option<SessionMetrics>,
 }
 
 const MAX_CODEX_RESUME_PATH_CACHE: usize = 512;
@@ -148,6 +149,21 @@ impl DiscoveryScanCache {
     pub(crate) fn evict_session_output_cache(&mut self, sid: &SessionId) {
         self.last_output_watermarks.remove(sid);
         self.last_output_tail_hash.remove(sid);
+    }
+
+    pub(crate) fn seed_spawned_pane(
+        &mut self,
+        pane: &PaneId,
+        sid: &SessionId,
+        now_ms: u64,
+        meta: SpawnedPaneMeta,
+    ) {
+        self.evict_pane(pane);
+        self.pane_first_seen_ms.insert(pane.clone(), now_ms);
+        self.pane_birth_ms.insert(pane.clone(), now_ms);
+        self.spawned_panes.insert(pane.clone(), meta);
+        self.last_output_watermarks
+            .insert(sid.clone(), TranscriptWatermark::default());
     }
 
     fn cached_codex_resume_path(&mut self, home: Option<&Path>, uuid: &str) -> Option<PathBuf> {
@@ -614,6 +630,8 @@ pub(crate) fn reconcile_discovered_panes_with_restarts(
                     recovery: None,
                     service_tier: None,
                     agy_orchestrator: None,
+                    rollover_from: None,
+                    rollover_to: None,
                 };
                 st.sessions.insert(target_sid.clone(), rec.clone());
                 changed = true;
@@ -930,6 +948,8 @@ pub(crate) fn reconcile_discovered_panes_with_restarts(
                     recovery: None,
                     service_tier: None,
                     agy_orchestrator: None,
+                    rollover_from: None,
+                    rollover_to: None,
                 };
                 st.sessions.insert(leg_id.clone(), rec.clone());
                 changed = true;
@@ -960,7 +980,11 @@ pub(crate) fn reconcile_discovered_panes_with_restarts(
                 return false;
             }
             match s.pane.as_ref() {
-                None => true,
+                None => {
+                    !(s.state == SessionState::Suspended
+                        && ((s.agent == AgentKind::Dsh && s.transcript_path.is_some())
+                            || s.rollover_to.is_some()))
+                }
                 Some(p) => {
                     if !live_pane_ids.contains(p) {
                         return true;
@@ -1036,7 +1060,11 @@ pub(crate) fn reconcile_discovered_panes_with_restarts(
                             None => true,
                         }
                     }
-                    None => s.stage.is_none() && now_ms.saturating_sub(s.last_event_ms) > 3_600_000,
+                    None => {
+                        s.stage.is_none()
+                            && s.state != SessionState::Suspended
+                            && now_ms.saturating_sub(s.last_event_ms) > 3_600_000
+                    }
                 }
             })
             .map(|(id, _)| id.clone())
@@ -1065,13 +1093,22 @@ pub(crate) fn reconcile_discovered_panes_with_restarts(
             && rec.is_local_host()
             && rec.state != SessionState::Ended
             && rec.pane.is_none()
-            && (rec.tmux_target.is_some()
-                || rec.tmux_label.is_some()
-                || rec.pane_resolution != PaneResolution::Unknown)
         {
-            super::state::clear_tmux_binding(rec);
-            updated.push(rec.clone());
-            changed = true;
+            if rec.state == SessionState::Suspended {
+                if rec.tmux_target.is_some() || rec.pane_resolution != PaneResolution::Unknown {
+                    rec.pane_resolution = PaneResolution::Unknown;
+                    rec.tmux_target = None;
+                    updated.push(rec.clone());
+                    changed = true;
+                }
+            } else if rec.tmux_target.is_some()
+                || rec.tmux_label.is_some()
+                || rec.pane_resolution != PaneResolution::Unknown
+            {
+                super::state::clear_tmux_binding(rec);
+                updated.push(rec.clone());
+                changed = true;
+            }
         }
     }
 
@@ -1262,6 +1299,15 @@ pub(crate) fn apply_legacy_tail_hash(
                 watch.stable_ticks = watch.stable_ticks.saturating_add(1);
                 if watch.stable_ticks >= LEGACY_STABLE_TICKS {
                     if rec.state == SessionState::Working {
+                        if rec.agent == AgentKind::Dsh
+                            && starfane_tmux::check_tail_idle_for_recovery_continue(
+                                AgentKind::Dsh,
+                                tail,
+                            )
+                            .is_err()
+                        {
+                            return None;
+                        }
                         rec.state = SessionState::Idle;
                         rec.state_since_ms = now_ms;
                         rec.last_event_ms = now_ms;
@@ -1511,11 +1557,7 @@ fn apply_computed_root_metrics(
             item.tr_model
                 .as_deref()
                 .map(str::trim)
-                .filter(|s| {
-                    !s.is_empty()
-                        && *s != "<synthetic>"
-                        && !(item.agent == AgentKind::Agy && *s == "gemini-flash-worker-agy")
-                })
+                .filter(|s| super::metrics::is_usable_transcript_model(item.agent, s))
                 .map(str::to_string)
         };
         let valid_st = if skip_st_model {
@@ -1571,7 +1613,10 @@ fn apply_computed_root_metrics(
             && item.st_effort.is_some()
         {
             item.st_effort
-        } else if item.agent == AgentKind::Codex && !skip_tr_model && item.tr_effort.is_some() {
+        } else if matches!(item.agent, AgentKind::Codex | AgentKind::Dsh)
+            && !skip_tr_model
+            && item.tr_effort.is_some()
+        {
             item.tr_effort
         } else if item.agent == AgentKind::Agy {
             rec.model
@@ -2623,6 +2668,7 @@ impl Core {
             agy_roots,
             live_roots,
             live_subagents,
+            quiescent_subagent_sids,
             live_shell_panes,
             live_local_sids,
             transient_tail_candidates,
@@ -3041,10 +3087,26 @@ impl Core {
                 .map(|s| s.session_id.clone())
                 .collect();
 
+            let quiescent_subagent_sids: HashSet<String> = st
+                .sessions
+                .values()
+                .filter(|s| {
+                    s.is_subagent
+                        && s.is_local_host()
+                        && !s.agent.is_shell()
+                        && (s.state == SessionState::Ended
+                            || (s.state == SessionState::Idle
+                                && poll_now.saturating_sub(s.last_event_ms.max(s.state_since_ms))
+                                    >= 30_000))
+                })
+                .map(|s| s.session_id.0.clone())
+                .collect();
+
             (
                 agy_roots,
                 live_roots,
                 live_subagents,
+                quiescent_subagent_sids,
                 live_shell_panes,
                 live_local_sids,
                 transient_tail_candidates,
@@ -3101,11 +3163,19 @@ impl Core {
                     .collect()
             };
 
-            let agy_kid_count: usize = agy_batches.iter().map(|b| b.kids.len()).sum();
+            let active_agy_kid_count: usize = agy_batches
+                .iter()
+                .flat_map(|b| b.kids.iter())
+                .filter(|k| {
+                    k.state != SessionState::Ended
+                        && !(k.state == SessionState::Idle
+                            && quiescent_subagent_sids.contains(&k.conversation_id))
+                })
+                .count();
             let working_set = live_roots
                 .len()
                 .saturating_add(live_subagents.len())
-                .saturating_add(agy_kid_count)
+                .saturating_add(active_agy_kid_count)
                 .saturating_add(64);
             core_tel
                 .inner
@@ -3211,6 +3281,11 @@ impl Core {
                         continue;
                     }
                     live_local_sids.insert(ksid.clone());
+                    if kid.state == SessionState::Idle
+                        && quiescent_subagent_sids.contains(&kid.conversation_id)
+                    {
+                        continue;
+                    }
                     if kid.transcript_path.is_file() {
                         let (sub_metrics, _, _, output_delta) =
                             sync_transcript_and_output_delta_with_label(
@@ -3373,6 +3448,8 @@ impl Core {
                                     recovery: None,
                                     service_tier: None,
                                     agy_orchestrator: None,
+                                    rollover_from: None,
+                                    rollover_to: None,
                                 };
                                 st.sessions.insert(ksid.clone(), rec.clone());
                                 metrics_updated.push(rec);
@@ -3592,60 +3669,134 @@ impl Core {
         let core = self.clone();
         tokio::task::spawn_blocking(move || {
             let sessions_root = home.join(".dsh").join("sessions");
-            if !sessions_root.is_dir() {
-                return None;
-            }
-            let Ok(ws_dirs) = std::fs::read_dir(&sessions_root) else {
-                return None;
-            };
             let mut zstd_files: Vec<(PathBuf, u64, u64)> = Vec::new();
-            for ws_ent in ws_dirs.flatten() {
-                let ws_path = ws_ent.path();
-                if !ws_path.is_dir() {
-                    continue;
-                }
-                let Ok(sess_dirs) = std::fs::read_dir(&ws_path) else {
-                    continue;
-                };
-                for sd in sess_dirs.flatten() {
-                    let f = sd.path().join("session.v4.jsonl.zstd");
-                    if let Ok(meta) = std::fs::metadata(&f) {
-                        if meta.is_file() && meta.len() > 0 {
-                            let mtime_ns = meta
-                                .modified()
-                                .ok()
-                                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                                .map(|d| d.as_nanos().min(u128::from(u64::MAX)) as u64)
-                                .unwrap_or(0);
-                            zstd_files.push((f, mtime_ns, meta.len()));
+            if sessions_root.is_dir() {
+                if let Ok(ws_dirs) = std::fs::read_dir(&sessions_root) {
+                    for ws_ent in ws_dirs.flatten() {
+                        let ws_path = ws_ent.path();
+                        if !ws_path.is_dir() {
+                            continue;
+                        }
+                        let Ok(sess_dirs) = std::fs::read_dir(&ws_path) else {
+                            continue;
+                        };
+                        for sd in sess_dirs.flatten() {
+                            let f = sd.path().join("session.v4.jsonl.zstd");
+                            if let Ok(meta) = std::fs::metadata(&f) {
+                                if meta.is_file() && meta.len() > 0 {
+                                    let mtime_ns = meta
+                                        .modified()
+                                        .ok()
+                                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                                        .map(|d| d.as_nanos().min(u128::from(u64::MAX)) as u64)
+                                        .unwrap_or(0);
+                                    zstd_files.push((f, mtime_ns, meta.len()));
+                                }
+                            }
                         }
                     }
                 }
             }
+
+            let mut updated = Vec::new();
+            let existing_paths: HashSet<String> = zstd_files
+                .iter()
+                .map(|(p, _, _)| p.to_string_lossy().into_owned())
+                .collect();
+            {
+                let mut st = lock(&core.inner.state);
+                let vanished_ids: Vec<SessionId> = st
+                    .sessions
+                    .iter()
+                    .filter(|(_, s)| {
+                        s.discovered_only
+                            && !s.is_subagent
+                            && s.is_local_host()
+                            && s.agent == AgentKind::Dsh
+                            && s.pane.is_none()
+                            && s.state == SessionState::Suspended
+                            && s.transcript_path.as_deref().is_some_and(|tp| {
+                                !existing_paths.contains(tp) && !Path::new(tp).is_file()
+                            })
+                    })
+                    .map(|(id, _)| id.clone())
+                    .collect();
+                for sid in vanished_ids {
+                    if let Some(mut removed) = st.sessions.remove(&sid) {
+                        removed.state = SessionState::Ended;
+                        removed.state_since_ms = poll_now;
+                        removed.last_event_ms = poll_now;
+                        updated.push(removed);
+                    }
+                }
+            }
+
             if zstd_files.is_empty() {
-                return None;
+                lock(&core.inner.discovery_cache).dsh_desktop_cache.clear();
+                return (!updated.is_empty()).then_some(updated);
             }
 
             let (prev_cache, already_synced) = {
                 let dc = lock(&core.inner.discovery_cache);
                 (dc.dsh_desktop_cache.clone(), dc.dsh_desktop_synced)
             };
+            let (tz_ms, _) = super::metrics::local_tz_offset_info();
             let mut parsed_list: Vec<(PathBuf, u64, u64, Option<DshDesktopMeta>)> =
                 Vec::with_capacity(zstd_files.len());
             let mut any_cache_miss = zstd_files.len() != prev_cache.len();
             for (path, mtime_ns, len) in zstd_files {
-                if let Some((cm, cl, cmeta)) = prev_cache.get(&path) {
-                    if *cm == mtime_ns && *cl == len {
-                        parsed_list.push((path, mtime_ns, len, cmeta.clone()));
-                        continue;
+                let canon_path = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+                let canon_key = canon_path.to_string_lossy().into_owned();
+                let usage_fresh = lock(&core.inner.usage_ledger).source_matches_sig(
+                    &canon_key,
+                    len,
+                    u128::from(mtime_ns),
+                );
+                if usage_fresh {
+                    if let Some((cm, cl, cmeta)) = prev_cache.get(&path) {
+                        if *cm == mtime_ns && *cl == len {
+                            parsed_list.push((path, mtime_ns, len, cmeta.clone()));
+                            continue;
+                        }
                     }
                 }
                 any_cache_miss = true;
-                let meta = parse_dsh_desktop_meta(&path, mtime_ns);
+                let parsed = parse_dsh_desktop_meta_with_usage(&path, mtime_ns, tz_ms, poll_now);
+                let meta = match parsed {
+                    Some((meta, daily)) => {
+                        if !daily.is_empty() {
+                            let short: String = meta
+                                .session_id
+                                .strip_prefix("session-")
+                                .unwrap_or(&meta.session_id)
+                                .chars()
+                                .take(8)
+                                .collect();
+                            let default_lbl = format!("dsh-{short}");
+                            let lbl = meta.title.as_deref().unwrap_or(&default_lbl);
+                            core.record_transcript_usage(super::usage::TranscriptUsageRecord {
+                                source_path: &canon_path,
+                                agent: AgentKind::Dsh,
+                                session_id: &meta.session_id,
+                                label: Some(lbl),
+                                model: meta.model.as_deref(),
+                                file_len: len,
+                                mtime_ns: u128::from(mtime_ns),
+                                last_active_ms: meta
+                                    .updated_ms
+                                    .max(meta.created_ms)
+                                    .max(mtime_ns / 1_000_000),
+                                daily,
+                            });
+                        }
+                        Some(meta)
+                    }
+                    None => None,
+                };
                 parsed_list.push((path, mtime_ns, len, meta));
             }
             if !any_cache_miss && already_synced {
-                return None;
+                return (!updated.is_empty()).then_some(updated);
             }
             {
                 let mut dc = lock(&core.inner.discovery_cache);
@@ -3659,7 +3810,6 @@ impl Core {
                 dc.dsh_desktop_synced = true;
             }
 
-            let mut updated = Vec::new();
             {
                 let mut st = lock(&core.inner.state);
                 for (path, _, _, meta_opt) in parsed_list {
@@ -3690,8 +3840,14 @@ impl Core {
                             .collect();
                         format!("dsh-{short}")
                     };
+                    let mut inserted = false;
                     let rec = st.sessions.entry(sid.clone()).or_insert_with(|| {
-                        let ts_ms = meta.updated_ms.max(meta.created_ms).max(poll_now);
+                        inserted = true;
+                        let ts_ms = if meta.updated_ms > 0 {
+                            meta.updated_ms.max(meta.created_ms)
+                        } else {
+                            poll_now
+                        };
                         SessionRecord {
                             session_id: sid.clone(),
                             agent: AgentKind::Dsh,
@@ -3719,7 +3875,7 @@ impl Core {
                             tmux_label: Some(meta.title.clone().unwrap_or(default_lbl.clone())),
                             discovered_only: true,
                             transcript_path: Some(tp_str.clone()),
-                            metrics: None,
+                            metrics: meta.metrics.clone(),
                             host_id: None,
                             host_display_name: None,
                             mux_kind: None,
@@ -3728,10 +3884,12 @@ impl Core {
                             recovery: None,
                             service_tier: None,
                             agy_orchestrator: None,
+                            rollover_from: None,
+                            rollover_to: None,
                         }
                     });
-                    let mut changed = false;
-                    if rec.discovered_only && rec.pane.is_none() {
+                    let mut changed = inserted;
+                    if !inserted && rec.discovered_only && rec.pane.is_none() {
                         if rec.transcript_path.as_deref() != Some(tp_str.as_str()) {
                             rec.transcript_path = Some(tp_str);
                             changed = true;
@@ -3754,6 +3912,12 @@ impl Core {
                         }
                         if meta.title.is_some() && rec.tmux_label != meta.title {
                             rec.tmux_label = meta.title.clone();
+                            changed = true;
+                        }
+                        if meta.metrics.is_some()
+                            && !metrics_meaningfully_equal(&rec.metrics, &meta.metrics)
+                        {
+                            rec.metrics = meta.metrics;
                             changed = true;
                         }
                         if rec.last_event_ms < meta.updated_ms {
@@ -3959,6 +4123,8 @@ impl Core {
                             recovery: None,
                             service_tier: None,
                             agy_orchestrator: None,
+                            rollover_from: None,
+                            rollover_to: None,
                         };
                         st.sessions.insert(ksid, rec.clone());
                         updated.push(rec);
@@ -4928,6 +5094,8 @@ impl Core {
             recovery: None,
             service_tier: effective_tier.clone(),
             agy_orchestrator: effective_orch.clone(),
+            rollover_from: None,
+            rollover_to: None,
         };
         let resp_model = rec.model.clone();
         let resp_effort = rec.effort.clone();
@@ -5169,6 +5337,8 @@ impl Core {
             recovery: None,
             service_tier: None,
             agy_orchestrator: None,
+            rollover_from: None,
+            rollover_to: None,
         };
         let resp_model = rec.model.clone();
         let resp_effort = rec.effort.clone();
@@ -5199,11 +5369,13 @@ impl Core {
     ///
     /// Immediately marks the session `SessionState::Ended`, clears `last_error` and pending
     /// attention items, broadcasts SSE `event: session`, and persists the state snapshot.
+    /// For pane-less `SessionState::Suspended` sessions (e.g. rolled-over predecessors),
+    /// archives them directly to `Ended` in SQLite without touching any terminal pane.
     pub async fn close_session_window(
         &self,
         session_id: &SessionId,
     ) -> Result<serde_json::Value, ApiError> {
-        let (pane, tmux_target, host_id, codex_archive_tid) = {
+        let (pane_opt, is_suspended, tmux_target, host_id, codex_archive_tid) = {
             let st = lock(&self.inner.state);
             let s = st
                 .sessions
@@ -5214,16 +5386,21 @@ impl Core {
                     "cannot close subagent or session without terminal pane",
                 ));
             }
-            let Some(pane) = s.pane.clone() else {
+            if s.pane.is_none() && s.state != SessionState::Suspended {
                 return Err(ApiError::bad_request(
                     "cannot close subagent or session without terminal pane",
                 ));
-            };
-            let leg_id = (s.effective_host_id() == LOCAL_HOST_ID).then(|| legacy_session_id(&pane));
+            }
+            let leg_id = s
+                .pane
+                .as_ref()
+                .filter(|_| s.effective_host_id() == LOCAL_HOST_ID)
+                .map(legacy_session_id);
             let is_auto = st.is_session_auto_spawned(s)
-                || leg_id
+                || s.pane
                     .as_ref()
-                    .is_some_and(|leg| st.is_auto_spawned(Some(leg), Some(&pane)));
+                    .zip(leg_id.as_ref())
+                    .is_some_and(|(p, leg)| st.is_auto_spawned(Some(leg), Some(p)));
             let codex_archive_tid = if is_auto && s.agent == AgentKind::Codex {
                 self.resolve_session_resume_id(s)
                     .filter(|tid| Core::is_valid_codex_archive_id(tid))
@@ -5231,11 +5408,94 @@ impl Core {
                 None
             };
             (
-                pane,
+                s.pane.clone(),
+                s.state == SessionState::Suspended,
                 s.tmux_target.clone(),
                 HostId::new(s.effective_host_id()),
                 codex_archive_tid,
             )
+        };
+
+        let Some(pane) = pane_opt else {
+            debug_assert!(is_suspended);
+            let now_ms = id::now_ms();
+            let (updated_sessions, all_syncs_before_remove, removed_syncs) = {
+                let mut st = lock(&self.inner.state);
+                st.clear_auto_spawned(session_id, None);
+                let mut updated = Vec::new();
+                if let Some(rec) = st.sessions.get_mut(session_id) {
+                    rec.state = SessionState::Ended;
+                    rec.state_since_ms = now_ms;
+                    rec.last_event_ms = now_ms;
+                    rec.last_error = None;
+                    rec.active_subagents = 0;
+                    updated.push(rec.clone());
+                }
+                for child in st.sessions.values_mut() {
+                    if child.is_subagent
+                        && child.parent_session_id.as_ref() == Some(session_id)
+                        && child.state != SessionState::Ended
+                    {
+                        child.state = SessionState::Ended;
+                        child.state_since_ms = now_ms;
+                        child.last_event_ms = now_ms;
+                        child.last_error = None;
+                        updated.push(child.clone());
+                    }
+                }
+                st.pending_away_notices.remove(session_id);
+                st.unconfirmed
+                    .retain(|a| a.session_id.as_ref() != Some(session_id));
+                st.feishu_unread_inbox
+                    .retain(|item| item.session_id != *session_id);
+                let all_syncs: Vec<crate::sync::ManagedSyncRecord> =
+                    st.syncs.values().cloned().collect();
+                let mut removed_syncs = Vec::new();
+                st.syncs.retain(|_, rec| {
+                    if rec.session_id == *session_id {
+                        removed_syncs.push(rec.clone());
+                        false
+                    } else {
+                        true
+                    }
+                });
+                (updated, all_syncs, removed_syncs)
+            };
+            if host_id.as_str() == LOCAL_HOST_ID {
+                let mut dc = lock(&self.inner.discovery_cache);
+                dc.last_output_watermarks.remove(session_id);
+                for s in &updated_sessions {
+                    dc.last_output_watermarks.remove(&s.session_id);
+                }
+                dc.last_output_tail_hash.remove(session_id);
+            }
+            lock(&self.inner.acks).remove(session_id);
+            self.mark_dirty();
+            for s in updated_sessions {
+                self.publish_session(s);
+            }
+            self.refresh_attention();
+            self.flush_snapshot_async().await;
+            self.terminate_removed_syncs_best_effort(&all_syncs_before_remove, &removed_syncs)
+                .await;
+            self.audit(
+                "web",
+                serde_json::json!({
+                    "action": "close_session_window",
+                    "session_id": session_id,
+                    "pane": serde_json::Value::Null,
+                    "tmux_target": serde_json::Value::Null,
+                    "host_id": host_id,
+                    "archived_paneless": true,
+                }),
+            );
+            return Ok(serde_json::json!({
+                "closed": true,
+                "session_id": session_id,
+                "pane": serde_json::Value::Null,
+                "tmux_target": serde_json::Value::Null,
+                "archived_paneless": true,
+            }));
         };
 
         let mut response_tmux_target = tmux_target;
@@ -6453,17 +6713,31 @@ impl Core {
                     "session is not suspended",
                 ));
             }
-            if s.pane.is_none() && s.agent != AgentKind::Dsh {
+            let rid_opt = self.resolve_session_resume_id(s);
+            if s.pane.is_none() && s.agent != AgentKind::Dsh && rid_opt.is_none() {
                 return Err(ApiError::bad_request(
-                    "suspended session has no terminal pane",
+                    "suspended session has no terminal pane or resumable conversation id",
                 ));
             }
-            let rid_opt = self.resolve_session_resume_id(s);
             if s.pane.is_none() && rid_opt.is_none() {
                 return Err(ApiError::bad_request(
                     "suspended session has no resumable conversation id",
                 ));
             }
+            let pane_occupied_by_other = s.rollover_to.is_some()
+                && s.pane.as_ref().is_some_and(|p| {
+                    st.sessions.values().any(|other| {
+                        other.session_id != s.session_id
+                            && !other.is_subagent
+                            && other.state != SessionState::Ended
+                            && other.pane.as_ref() == Some(p)
+                    })
+                });
+            let eff_pane_opt = if pane_occupied_by_other {
+                None
+            } else {
+                s.pane.clone()
+            };
             let host_id = HostId::new(s.effective_host_id());
             if self.is_upgrade_blocking_sessions(host_id.as_str(), s.agent) {
                 return Err(ApiError::new(
@@ -6483,7 +6757,7 @@ impl Core {
                     PathBuf::from(self.inner.cfg.agent_bin(s.agent))
                 }
             });
-            (s.clone(), s.pane.clone(), host_id, rid_opt, bypass, bin)
+            (s.clone(), eff_pane_opt, host_id, rid_opt, bypass, bin)
         };
 
         let had_resume_id = resume_id_opt.is_some();
@@ -6540,7 +6814,7 @@ impl Core {
             )?,
         };
 
-        let new_pane = if let Some(ref pane) = pane_opt {
+        let (new_pane, spawned_target, spawned_label) = if let Some(ref pane) = pane_opt {
             if host_id.as_str() != LOCAL_HOST_ID {
                 let provider = self
                     .remote_node(&host_id)
@@ -6554,7 +6828,11 @@ impl Core {
                 let new_local = provider
                     .wake_suspended_pane(&remote_sid, &PaneId::new(local_pane))
                     .await?;
-                starfane_tmux::qualify_host_pane(&host_id, &new_local)
+                (
+                    starfane_tmux::qualify_host_pane(&host_id, &new_local),
+                    None,
+                    None,
+                )
             } else {
                 let core = self.clone();
                 let req = starfane_tmux::WakePaneReq {
@@ -6566,24 +6844,81 @@ impl Core {
                         .or_else(|| rec_snapshot.tmux_target.clone()),
                     resume_argv,
                 };
-                tokio::task::spawn_blocking(move || core.inner.mux.wake_suspended_pane(&req))
-                    .await
-                    .map_err(|e| ApiError::internal(e.to_string()))?
-                    .map_err(|e| match e {
-                        starfane_tmux::TmuxError::InvalidRequest(m) => ApiError::bad_request(m),
-                        other => {
-                            ApiError::new(ErrorCode::Unavailable, format!("resume pane: {other}"))
-                        }
-                    })?
+                let p =
+                    tokio::task::spawn_blocking(move || core.inner.mux.wake_suspended_pane(&req))
+                        .await
+                        .map_err(|e| ApiError::internal(e.to_string()))?
+                        .map_err(|e| match e {
+                            starfane_tmux::TmuxError::InvalidRequest(m) => ApiError::bad_request(m),
+                            other => ApiError::new(
+                                ErrorCode::Unavailable,
+                                format!("resume pane: {other}"),
+                            ),
+                        })?;
+                (p, None, None)
             }
+        } else if host_id.as_str() != LOCAL_HOST_ID {
+            let provider = self
+                .remote_node(&host_id)
+                .ok_or_else(|| ApiError::not_found(format!("unknown remote host {host_id}")))?;
+            let (target_sess, base_win) = parse_tmux_session_and_window(
+                rec_snapshot.tmux_label.as_deref(),
+                rec_snapshot.tmux_target.as_deref(),
+                &[],
+                rec_snapshot.agent,
+            );
+            let win_name = if rec_snapshot.rollover_to.is_some() {
+                format!("{base_win}-prev")
+            } else {
+                base_win
+            };
+            let (new_local, t_target, t_label) = provider
+                .spawn_resumed_window(
+                    &target_sess,
+                    &win_name,
+                    rec_snapshot.cwd.as_deref(),
+                    rec_snapshot.agent,
+                    &resume_argv,
+                )
+                .await?;
+            let qualified_pane = starfane_tmux::qualify_host_pane(&host_id, &new_local);
+            let qualified_target = (!t_target.trim().is_empty())
+                .then(|| format!("{}:{}", host_id.as_str(), t_target.trim()));
+            let qualified_label = (!t_label.trim().is_empty()).then_some(t_label);
+            (qualified_pane, qualified_target, qualified_label)
         } else {
-            // Takeover of discovered DeepSeek Harness Desktop session into a new managed tmux window.
-            let target_sess = Self::resolve_default_tmux_session(None, false)?;
-            let win_name = rec_snapshot
-                .tmux_label
-                .clone()
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or_else(|| "dsh-takeover".to_string());
+            // Re-open pane-less suspended or rolled-over session in a non-clobbering window
+            // (`<window>-prev` when `rollover_to` is set so the active successor stays untouched).
+            let known_sessions = {
+                let core_s = self.clone();
+                tokio::task::spawn_blocking(move || {
+                    core_s.inner.tmux.list_sessions().unwrap_or_default()
+                })
+                .await
+                .unwrap_or_default()
+            };
+            let (target_sess, base_win) =
+                if rec_snapshot.tmux_label.is_some() || rec_snapshot.tmux_target.is_some() {
+                    parse_tmux_session_and_window(
+                        rec_snapshot.tmux_label.as_deref(),
+                        rec_snapshot.tmux_target.as_deref(),
+                        &known_sessions,
+                        rec_snapshot.agent,
+                    )
+                } else {
+                    let fallback_sess = Self::resolve_default_tmux_session(None, false)?;
+                    let fallback_win = if rec_snapshot.agent == AgentKind::Dsh {
+                        "dsh-takeover".to_string()
+                    } else {
+                        rec_snapshot.agent.as_str().to_string()
+                    };
+                    (fallback_sess, fallback_win)
+                };
+            let desired_win = if rec_snapshot.rollover_to.is_some() {
+                format!("{base_win}-prev")
+            } else {
+                base_win
+            };
             let cwd_dir = rec_snapshot
                 .cwd
                 .as_deref()
@@ -6591,19 +6926,46 @@ impl Core {
                 .filter(|p| p.is_dir())
                 .unwrap_or_else(|| PathBuf::from("."));
             let core = self.clone();
-            tokio::task::spawn_blocking(move || {
-                core.inner.tmux.spawn_window(&starfane_tmux::SpawnWindow {
-                    target_session: Some(target_sess),
+            let sess_clone = target_sess.clone();
+            let (pane, t_target, t_label) = tokio::task::spawn_blocking(move || {
+                let existing_wins: Vec<String> = core
+                    .inner
+                    .tmux
+                    .list_panes()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|p| p.session_name == sess_clone)
+                    .map(|p| p.window_name)
+                    .collect();
+                let win_name = dedup_window_name_in_session(&existing_wins, &desired_win);
+                let pane = core.inner.tmux.spawn_window(&starfane_tmux::SpawnWindow {
+                    target_session: Some(sess_clone.clone()),
                     create_session: true,
-                    window_name: win_name,
+                    window_name: win_name.clone(),
                     cwd: cwd_dir,
                     env: Vec::new(),
                     argv: resume_argv,
-                })
+                })?;
+                let (tt, tl) = core
+                    .inner
+                    .tmux
+                    .list_panes()
+                    .ok()
+                    .and_then(|panes| {
+                        panes.into_iter().find(|p| p.pane_id == pane).map(|p| {
+                            (
+                                format!("{}:{}.{}", p.session_name, p.window_index, p.pane_index),
+                                p.tmux_label(),
+                            )
+                        })
+                    })
+                    .unwrap_or_else(|| (pane.0.clone(), format!("{sess_clone}-{win_name}")));
+                Ok::<_, starfane_tmux::TmuxError>((pane, tt, tl))
             })
             .await
             .map_err(|e| ApiError::internal(e.to_string()))?
-            .map_err(|e| ApiError::new(ErrorCode::Unavailable, format!("takeover pane: {e}")))?
+            .map_err(|e| ApiError::new(ErrorCode::Unavailable, format!("takeover pane: {e}")))?;
+            (pane, Some(t_target), Some(t_label))
         };
 
         let now_ms = id::now_ms();
@@ -6624,6 +6986,13 @@ impl Core {
             rec.suspended_at_ms = None;
             rec.discovered_only = false;
             rec.pane = Some(new_pane.clone());
+            if let Some(tt) = spawned_target {
+                rec.tmux_target = Some(tt);
+                rec.pane_resolution = PaneResolution::Env;
+            }
+            if let Some(tl) = spawned_label {
+                rec.tmux_label = Some(tl);
+            }
             rec.state_since_ms = now_ms;
             rec.last_event_ms = now_ms;
             rec.last_error = None;
@@ -6773,7 +7142,71 @@ pub(crate) fn collect_sync_ids_to_pause_on_suspend(
         .collect()
 }
 
-fn build_bare_interactive_cmd(
+pub(crate) fn parse_tmux_session_and_window(
+    tmux_label: Option<&str>,
+    tmux_target: Option<&str>,
+    known_sessions: &[String],
+    fallback_agent: AgentKind,
+) -> (String, String) {
+    if let Some(raw_target) = tmux_target.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some((sess, _rest)) = raw_target.split_once(':') {
+            let sess = sess.trim();
+            if !sess.is_empty() && sess != "zj" {
+                let win = tmux_label
+                    .and_then(|l| l.trim().strip_prefix(&format!("{sess}-")))
+                    .map(str::trim)
+                    .filter(|w| !w.is_empty())
+                    .unwrap_or_else(|| fallback_agent.as_str());
+                return (sess.to_string(), win.to_string());
+            }
+        }
+    }
+    if let Some(raw_label) = tmux_label.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(best_sess) = known_sessions
+            .iter()
+            .filter(|s| !s.is_empty() && raw_label.starts_with(&format!("{s}-")))
+            .max_by_key(|s| s.len())
+        {
+            let win = raw_label[best_sess.len() + 1..].trim();
+            if !win.is_empty() {
+                return (best_sess.clone(), win.to_string());
+            }
+        }
+        if let Some((sess, win)) = raw_label.split_once('-') {
+            let (sess, win) = (sess.trim(), win.trim());
+            if !sess.is_empty() && !win.is_empty() {
+                return (sess.to_string(), win.to_string());
+            }
+        }
+        return (
+            starfane_tmux::DEFAULT_DETACHED_SESSION.to_string(),
+            raw_label.to_string(),
+        );
+    }
+    (
+        starfane_tmux::DEFAULT_DETACHED_SESSION.to_string(),
+        fallback_agent.as_str().to_string(),
+    )
+}
+
+pub(crate) fn dedup_window_name_in_session(existing: &[String], desired: &str) -> String {
+    let base = desired.trim();
+    if base.is_empty() {
+        return "session".to_string();
+    }
+    if !existing.iter().any(|w| w.trim() == base) {
+        return base.to_string();
+    }
+    for n in 2..=99 {
+        let cand = format!("{base}-{n}");
+        if !existing.iter().any(|w| w.trim() == cand) {
+            return cand;
+        }
+    }
+    format!("{base}-{}", id::now_ms() % 10_000)
+}
+
+pub(crate) fn build_bare_interactive_cmd(
     agent: AgentKind,
     bin: &Path,
     cwd: &str,
@@ -6866,7 +7299,10 @@ pub(crate) fn resolve_starfane_self_exe() -> String {
     "starfane".to_string()
 }
 
-fn resolve_starfane_dsh_bin_and_extra(cfg_dsh_bin: &str, extra: &mut Vec<String>) -> PathBuf {
+pub(crate) fn resolve_starfane_dsh_bin_and_extra(
+    cfg_dsh_bin: &str,
+    extra: &mut Vec<String>,
+) -> PathBuf {
     let trimmed = cfg_dsh_bin.trim();
     if !trimmed.is_empty() && trimmed != "dsh" {
         extra.push("--bin".into());
@@ -6875,16 +7311,35 @@ fn resolve_starfane_dsh_bin_and_extra(cfg_dsh_bin: &str, extra: &mut Vec<String>
     PathBuf::from(resolve_starfane_self_exe())
 }
 
-fn parse_dsh_desktop_meta(path: &Path, mtime_ns: u64) -> Option<DshDesktopMeta> {
+pub(crate) type ParsedDshDesktopMetaWithUsage = (
+    DshDesktopMeta,
+    std::collections::BTreeMap<String, super::metrics::DailyTokenCounts>,
+);
+
+pub(crate) fn parse_dsh_desktop_meta(
+    path: &Path,
+    mtime_ns: u64,
+    now_ms: u64,
+) -> Option<DshDesktopMeta> {
+    parse_dsh_desktop_meta_with_usage(path, mtime_ns, 0, now_ms).map(|(meta, _)| meta)
+}
+
+pub(crate) fn parse_dsh_desktop_meta_with_usage(
+    path: &Path,
+    mtime_ns: u64,
+    tz_offset_ms: i64,
+    now_ms: u64,
+) -> Option<ParsedDshDesktopMetaWithUsage> {
     let text = super::transcript::decompress_zstd_text(path)?;
     let mut session_id: Option<String> = None;
     let mut cwd: Option<String> = None;
     let mut created_ms: u64 = 0;
-    let mut updated_ms: u64 = mtime_ns / 1_000_000;
+    let mut max_event_ts: u64 = 0;
     let mut title: Option<String> = None;
     let mut model: Option<String> = None;
     let mut effort: Option<String> = None;
     let mut last_message: Option<String> = None;
+    let mut fold = super::metrics::TelemetryFold::new(AgentKind::Dsh);
 
     for line in text.lines() {
         let trimmed = line.trim();
@@ -6894,12 +7349,14 @@ fn parse_dsh_desktop_meta(path: &Path, mtime_ns: u64) -> Option<DshDesktopMeta> 
         let Ok(obj) = serde_json::from_str::<serde_json::Value>(trimmed) else {
             continue;
         };
+        fold.feed_obj(&obj);
         let kind = obj
             .get("type")
             .and_then(serde_json::Value::as_str)
             .unwrap_or("");
         if let Some(ts) = obj
-            .get("createdAt")
+            .get("time")
+            .or_else(|| obj.get("createdAt"))
             .or_else(|| obj.get("ts"))
             .or_else(|| obj.get("timestamp"))
             .and_then(serde_json::Value::as_u64)
@@ -6907,7 +7364,31 @@ fn parse_dsh_desktop_meta(path: &Path, mtime_ns: u64) -> Option<DshDesktopMeta> 
             if created_ms == 0 {
                 created_ms = ts;
             }
-            updated_ms = updated_ms.max(ts);
+            max_event_ts = max_event_ts.max(ts);
+        }
+        if let Some(m) = obj
+            .pointer("/data/selection/model")
+            .or_else(|| obj.pointer("/data/model"))
+            .or_else(|| obj.pointer("/data/header/config/model"))
+            .or_else(|| obj.pointer("/data/message/source/model"))
+            .or_else(|| obj.pointer("/data/message/model"))
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != "<synthetic>")
+        {
+            model = Some(m.to_string());
+        }
+        if let Some(e) = obj
+            .pointer("/data/selection/reasoningEffort")
+            .or_else(|| obj.pointer("/data/reasoningEffort"))
+            .or_else(|| obj.pointer("/data/header/config/reasoningEffort"))
+            .or_else(|| obj.pointer("/data/selection/effort"))
+            .or_else(|| obj.pointer("/data/effort"))
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            effort = Some(e.to_ascii_lowercase());
         }
         match kind {
             "session" => {
@@ -6916,26 +7397,6 @@ fn parse_dsh_desktop_meta(path: &Path, mtime_ns: u64) -> Option<DshDesktopMeta> 
                 }
                 if let Some(c) = obj.get("cwd").and_then(serde_json::Value::as_str) {
                     cwd = Some(c.to_string());
-                }
-            }
-            "model/selection" => {
-                if let Some(m) = obj
-                    .pointer("/data/selection/model")
-                    .or_else(|| obj.pointer("/data/model"))
-                    .and_then(serde_json::Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                {
-                    model = Some(m.to_string());
-                }
-                if let Some(e) = obj
-                    .pointer("/data/selection/reasoningEffort")
-                    .or_else(|| obj.pointer("/data/reasoningEffort"))
-                    .and_then(serde_json::Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                {
-                    effort = Some(e.to_ascii_lowercase());
                 }
             }
             "session/title" => {
@@ -6977,20 +7438,32 @@ fn parse_dsh_desktop_meta(path: &Path, mtime_ns: u64) -> Option<DshDesktopMeta> 
             .and_then(|s| s.to_str())
             .map(str::to_string)
     })?;
+    let updated_ms = if max_event_ts > 0 {
+        max_event_ts
+    } else {
+        mtime_ns / 1_000_000
+    };
+    let (metrics, fold_model, fold_effort) = fold.snapshot(now_ms);
+    let fallback_ts = (updated_ms.max(created_ms) > 0).then_some(updated_ms.max(created_ms));
+    let daily = fold.daily_usage(tz_offset_ms, fallback_ts);
     let git_root = cwd
         .as_deref()
         .and_then(|c| crate::core::util::git_root(Path::new(c)));
-    Some(DshDesktopMeta {
-        session_id: sid,
-        cwd,
-        git_root,
-        created_ms,
-        updated_ms,
-        title,
-        model,
-        effort,
-        last_message,
-    })
+    Some((
+        DshDesktopMeta {
+            session_id: sid,
+            cwd,
+            git_root,
+            created_ms,
+            updated_ms,
+            title,
+            model: model.or(fold_model),
+            effort: effort.or(fold_effort),
+            last_message,
+            metrics,
+        },
+        daily,
+    ))
 }
 
 /// Helper map of pane_id -> tmux_target from live non-Ended sessions (for hook ingest enrichment).
@@ -7231,7 +7704,7 @@ pub(crate) fn pick_suspended_auto_archive_candidates(
 
     let mut out = Vec::new();
     for s in st.sessions.values() {
-        if !st.is_session_auto_spawned(s) {
+        if s.rollover_to.is_some() || !st.is_session_auto_spawned(s) {
             continue;
         }
         let host_id = s.effective_host_id();
@@ -7394,6 +7867,8 @@ mod tests {
                 recovery: None,
                 service_tier: None,
                 agy_orchestrator: None,
+                rollover_from: None,
+                rollover_to: None,
             },
         );
 
@@ -7456,6 +7931,8 @@ mod tests {
             recovery: None,
             service_tier: None,
             agy_orchestrator: None,
+            rollover_from: None,
+            rollover_to: None,
         };
 
         let mut s_codex = mk_rec(
@@ -7604,6 +8081,8 @@ mod tests {
                 recovery: None,
                 service_tier: None,
                 agy_orchestrator: None,
+                rollover_from: None,
+                rollover_to: None,
             },
         );
 
@@ -7918,6 +8397,8 @@ mod tests {
                 recovery: None,
                 service_tier: None,
                 agy_orchestrator: None,
+                rollover_from: None,
+                rollover_to: None,
             },
         );
         st.feishu_session_threads
@@ -7960,6 +8441,8 @@ mod tests {
                 recovery: None,
                 service_tier: None,
                 agy_orchestrator: None,
+                rollover_from: None,
+                rollover_to: None,
             },
         );
 
@@ -8124,6 +8607,8 @@ mod tests {
                 recovery: None,
                 service_tier: None,
                 agy_orchestrator: None,
+                rollover_from: None,
+                rollover_to: None,
             },
         );
         // Also seed a remote peer session with `pane: None` and `tmux_label: Some(...)`.
@@ -8166,6 +8651,8 @@ mod tests {
                 recovery: None,
                 service_tier: None,
                 agy_orchestrator: None,
+                rollover_from: None,
+                rollover_to: None,
             },
         );
 
@@ -8401,6 +8888,8 @@ esc to cancel                 auto · Gemini 4 Neon · xhigh
                 recovery: None,
                 service_tier: None,
                 agy_orchestrator: None,
+                rollover_from: None,
+                rollover_to: None,
             },
         );
 
@@ -8685,6 +9174,8 @@ esc to cancel                 auto · Gemini 4 Neon · xhigh
                 recovery: None,
                 service_tier: None,
                 agy_orchestrator: None,
+                rollover_from: None,
+                rollover_to: None,
             },
         );
 
@@ -8781,6 +9272,8 @@ esc to cancel                 auto · Gemini 4 Neon · xhigh
             recovery: None,
             service_tier: None,
             agy_orchestrator: None,
+            rollover_from: None,
+            rollover_to: None,
         };
 
         let mut pane_birth = HashMap::new();
@@ -8986,6 +9479,8 @@ esc to cancel                 auto · Gemini 4 Neon · xhigh
                 recovery: None,
                 service_tier: None,
                 agy_orchestrator: None,
+                rollover_from: None,
+                rollover_to: None,
             },
         );
 
@@ -9090,6 +9585,8 @@ esc to cancel                 auto · Gemini 4 Neon · xhigh
                 recovery: None,
                 service_tier: None,
                 agy_orchestrator: None,
+                rollover_from: None,
+                rollover_to: None,
             },
         );
         let err = core.suspend_session(&sid, false).await.unwrap_err();
@@ -9139,6 +9636,8 @@ esc to cancel                 auto · Gemini 4 Neon · xhigh
                 recovery: None,
                 service_tier: None,
                 agy_orchestrator: None,
+                rollover_from: None,
+                rollover_to: None,
             },
         );
         let shell_err = core.suspend_session(&shell_sid, false).await.unwrap_err();
@@ -9230,6 +9729,8 @@ esc to cancel                 auto · Gemini 4 Neon · xhigh
                 recovery: None,
                 service_tier: None,
                 agy_orchestrator: None,
+                rollover_from: None,
+                rollover_to: None,
             },
         );
 
@@ -9330,6 +9831,8 @@ esc to cancel
             recovery: None,
             service_tier: None,
             agy_orchestrator: None,
+            rollover_from: None,
+            rollover_to: None,
         }
     }
 
@@ -9604,6 +10107,8 @@ esc to cancel                         auto · Gemini 4 Neon · high
             recovery: None,
             service_tier: None,
             agy_orchestrator: None,
+            rollover_from: None,
+            rollover_to: None,
         }
     }
 
@@ -10538,6 +11043,155 @@ esc to cancel                         auto · Gemini 4 Neon · high
     }
 
     #[test]
+    fn rollover_guards_protect_detached_suspended_sessions_and_window_helpers() {
+        let now_ms = 1_800_000_000_000u64;
+        let mut st = State::default();
+
+        // 1. Pane-less Suspended rolled-over session > 1h old survives reconcile_discovered_panes
+        //    and preserves tmux_label while clearing tmux_target & pane_resolution.
+        let mut old = mk_auto_suspend_session(
+            "old-rolled-over",
+            AgentKind::Claude,
+            None,
+            None,
+            SessionState::Suspended,
+            now_ms - 5 * 3_600_000,
+            now_ms - 5 * 3_600_000,
+            Some("old-uuid-1"),
+        );
+        old.pane_resolution = PaneResolution::Env;
+        old.tmux_target = Some("learning:6.0".into());
+        old.tmux_label = Some("learning-workflow".into());
+        old.suspended_at_ms = Some(now_ms - 24 * 3_600_000);
+        old.rollover_to = Some(SessionId::new("new-uuid-2"));
+        st.sessions.insert(old.session_id.clone(), old);
+
+        let live_panes: HashSet<PaneId> = [PaneId::new("%99")].into_iter().collect();
+        let _delta = reconcile_discovered_panes(&mut st, &[], &live_panes, now_ms);
+        let after = &st.sessions[&SessionId::new("old-rolled-over")];
+        assert_eq!(after.state, SessionState::Suspended);
+        assert_eq!(after.pane_resolution, PaneResolution::Unknown);
+        assert!(after.tmux_target.is_none());
+        assert_eq!(after.tmux_label.as_deref(), Some("learning-workflow"));
+
+        // 2. Rolled-over session in starfane-sessions-* is NEVER auto-archived.
+        let mut auto_rolled = mk_auto_suspend_session(
+            "auto-rolled-over",
+            AgentKind::Agy,
+            None,
+            None,
+            SessionState::Suspended,
+            now_ms - 24 * 3_600_000,
+            now_ms - 24 * 3_600_000,
+            Some("auto-old-uuid"),
+        );
+        auto_rolled.tmux_label = Some("starfane-sessions-agy-1".into());
+        auto_rolled.suspended_at_ms = Some(now_ms - 24 * 3_600_000);
+        auto_rolled.rollover_to = Some(SessionId::new("auto-new-uuid"));
+        st.sessions
+            .insert(auto_rolled.session_id.clone(), auto_rolled);
+        let cfg = crate::config::StarfaneConfig::default();
+        assert!(pick_suspended_auto_archive_candidates(
+            &st,
+            &cfg,
+            &HashMap::new(),
+            &HashMap::new(),
+            now_ms
+        )
+        .is_empty());
+
+        // 3. Window session/name parsing & deduplication helpers.
+        let known = vec!["my-proj".to_string(), "learning".to_string()];
+        assert_eq!(
+            parse_tmux_session_and_window(
+                Some("my-proj-workflow"),
+                None,
+                &known,
+                AgentKind::Claude
+            ),
+            ("my-proj".into(), "workflow".into())
+        );
+        assert_eq!(
+            parse_tmux_session_and_window(
+                Some("learning-workflow"),
+                Some("learning:6.0"),
+                &known,
+                AgentKind::Claude
+            ),
+            ("learning".into(), "workflow".into())
+        );
+        let existing = vec!["workflow-prev".into(), "workflow-prev-2".into()];
+        assert_eq!(
+            dedup_window_name_in_session(&existing, "workflow-prev"),
+            "workflow-prev-3"
+        );
+        assert_eq!(
+            dedup_window_name_in_session(&existing, "workflow-next"),
+            "workflow-next"
+        );
+    }
+
+    #[tokio::test]
+    async fn close_session_window_archives_paneless_suspended_and_rejects_paneless_idle() {
+        let root = std::env::temp_dir().join(format!("sf-close-paneless-{}", id::new_id("T")));
+        let core = test_core(&root);
+        let susp_sid = SessionId::new("rollover-prev-test-1");
+        let idle_sid = SessionId::new("idle-paneless-test-1");
+        let now_ms = 1_800_000_000_000u64;
+
+        {
+            let mut st = lock(&core.inner.state);
+            let mut susp = mk_auto_suspend_session(
+                susp_sid.as_str(),
+                AgentKind::Claude,
+                None,
+                None,
+                SessionState::Suspended,
+                now_ms,
+                now_ms,
+                Some("resume-prev-1"),
+            );
+            susp.tmux_label = Some("learning-workflow".into());
+            susp.rollover_to = Some(SessionId::new("next-active-1"));
+            st.sessions.insert(susp_sid.clone(), susp);
+
+            let idle = mk_auto_suspend_session(
+                idle_sid.as_str(),
+                AgentKind::Claude,
+                None,
+                None,
+                SessionState::Idle,
+                now_ms,
+                now_ms,
+                Some("resume-idle-1"),
+            );
+            st.sessions.insert(idle_sid.clone(), idle);
+        }
+
+        // Pane-less Idle session must still be rejected with 400 BadRequest.
+        let err = core.close_session_window(&idle_sid).await.unwrap_err();
+        assert_eq!(err.code, ErrorCode::BadRequest);
+
+        // Batch `close_suspended` must skip rolled-over predecessor.
+        let batch = core
+            .batch_sessions("close_suspended", std::slice::from_ref(&susp_sid))
+            .await
+            .unwrap();
+        assert_eq!(batch["ok_ids"].as_array().unwrap().len(), 0);
+        assert_eq!(batch["skipped_ids"].as_array().unwrap().len(), 1);
+
+        // Individual manual close archives pane-less Suspended session to Ended.
+        let res = core.close_session_window(&susp_sid).await.unwrap();
+        assert_eq!(res["closed"], serde_json::json!(true));
+        assert_eq!(res["archived_paneless"], serde_json::json!(true));
+        assert_eq!(
+            lock(&core.inner.state).sessions[&susp_sid].state,
+            SessionState::Ended
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn auto_spawned_provenance_survives_legacy_merge_and_clears_on_close() {
         let mut st = State::default();
         let leg = SessionId::new("tmux-%77");
@@ -10679,6 +11333,8 @@ esc to cancel                         auto · Gemini 4 Neon · high
             recovery: None,
             service_tier: None,
             agy_orchestrator: None,
+            rollover_from: None,
+            rollover_to: None,
             unread_inbox: 0,
             transcript_path: None,
             resume_id: Some("8a38e832-5c6f-40b9-9385-71bd09289c3d".into()),
@@ -10764,6 +11420,8 @@ esc to cancel                                        auto · Gemini 4 Neon · hi
             recovery: None,
             service_tier: None,
             agy_orchestrator: Some(orch_cfg.clone()),
+            rollover_from: None,
+            rollover_to: None,
         };
 
         let mut pin = Some(super::super::state::ModelSwitchPin {
@@ -10969,6 +11627,8 @@ esc to cancel                                        auto · Gemini 4 Neon · hi
                     recovery: None,
                     service_tier: None,
                     agy_orchestrator: None,
+                    rollover_from: None,
+                    rollover_to: None,
                 },
             );
         }
@@ -11005,6 +11665,197 @@ esc to cancel                                        auto · Gemini 4 Neon · hi
         assert_eq!(parent.active_subagents, 0);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn encode_test_uncompressed_zstd_frame(payload: &[u8]) -> Vec<u8> {
+        assert!(payload.len() < 128 * 1024);
+        let len = payload.len() as u32;
+        let mut out = Vec::with_capacity(12 + payload.len());
+        out.extend_from_slice(&0xFD2F_B528u32.to_le_bytes());
+        out.push(0xA0); // Single_Segment_Flag=1, Frame_Content_Size_Flag=2 (4-byte FCS)
+        out.extend_from_slice(&len.to_le_bytes());
+        let bh = (len << 3) | 1; // Raw_Block (0) + Last_Block (1)
+        out.push((bh & 0xff) as u8);
+        out.push(((bh >> 8) & 0xff) as u8);
+        out.push(((bh >> 16) & 0xff) as u8);
+        out.extend_from_slice(payload);
+        out
+    }
+
+    #[tokio::test]
+    async fn local_dsh_desktop_sessions_persist_across_reconcile_ticks_record_usage_and_prune_on_delete(
+    ) {
+        let dir = std::env::temp_dir().join(format!(
+            "starfane-dsh-desktop-{}",
+            starfane_proto::id::new_id("T")
+        ));
+        let home = dir.join("home");
+        let sess_dir = home
+            .join(".dsh/sessions/--Users-wujie-Work--")
+            .join("session-beed761a-1f91-4ab5-aa71-60d9b0119f4c");
+        std::fs::create_dir_all(&sess_dir).unwrap();
+
+        let poll_now = starfane_proto::id::now_ms();
+        let created_ts = poll_now.saturating_sub(60_000);
+        let turn_ts = poll_now.saturating_sub(5_000);
+        let jsonl = [
+            serde_json::json!({
+                "type": "session",
+                "id": "session-beed761a-1f91-4ab5-aa71-60d9b0119f4c",
+                "cwd": "/Users/wujie/Work",
+                "createdAt": created_ts
+            }),
+            serde_json::json!({
+                "type": "request/header",
+                "time": turn_ts.saturating_sub(1_000),
+                "data": {
+                    "header": {
+                        "config": {
+                            "model": "deepseek-v4.1-flash-1214",
+                            "reasoningEffort": "high",
+                            "maxTokens": 256_000
+                        }
+                    }
+                }
+            }),
+            serde_json::json!({
+                "type": "assistant/message",
+                "time": turn_ts,
+                "data": {
+                    "message": {
+                        "content": [{"type": "text", "text": "DSH desktop reply"}]
+                    },
+                    "usage": {
+                        "inputTokens": 364_123,
+                        "cacheReadTokens": 7_324_672,
+                        "cacheWriteTokens": 14_080,
+                        "outputTokens": 56_539
+                    }
+                }
+            }),
+        ]
+        .iter()
+        .map(serde_json::Value::to_string)
+        .collect::<Vec<_>>()
+        .join("\n");
+        let compressed = encode_test_uncompressed_zstd_frame(jsonl.as_bytes());
+        let zstd_path = sess_dir.join("session.v4.jsonl.zstd");
+        std::fs::write(&zstd_path, &compressed).unwrap();
+
+        let core = test_core(&dir);
+        let discovered = core
+            .sync_local_dsh_desktop_sessions(Some(&home), poll_now)
+            .await
+            .expect("should discover local dsh desktop session");
+        assert_eq!(discovered.len(), 1);
+        let sid = SessionId::new("session-beed761a-1f91-4ab5-aa71-60d9b0119f4c");
+
+        // Subsequent 2s `reconcile_discovered_panes_with_restarts` ticks MUST NOT reap `pane: None` DSH Suspended sessions!
+        {
+            let mut st = lock(&core.inner.state);
+            let _ = reconcile_discovered_panes_with_restarts(
+                &mut st,
+                &[],
+                &HashSet::new(),
+                &HashSet::new(),
+                poll_now + 2_000,
+            );
+            let rec = st.sessions.get(&sid).expect("must survive reconcile tick");
+            assert_eq!(rec.state, SessionState::Suspended);
+            assert_eq!(rec.model.as_deref(), Some("deepseek-v4.1-flash-1214"));
+            assert_eq!(rec.effort.as_deref(), Some("high"));
+            assert_eq!(rec.last_event_ms, turn_ts);
+            let m = rec.metrics.as_ref().expect("dsh metrics populated");
+            assert_eq!(m.total_input_tokens, Some(364_123 + 7_324_672 + 14_080));
+            assert_eq!(m.context_window_tokens, Some(256_000));
+        }
+
+        // Verify `usage_ledger` recorded the exact DSH daily usage!
+        let summary = core.usage_summary(30).await;
+        let dsh_totals = summary
+            .by_agent_range
+            .get("dsh")
+            .expect("dsh usage recorded");
+        assert_eq!(dsh_totals.input_tokens, 364_123 + 7_324_672 + 14_080);
+        assert_eq!(dsh_totals.cache_read_tokens, 7_324_672);
+        assert_eq!(dsh_totals.output_tokens, 56_539);
+
+        // Deleting `.zstd` from disk prunes the session cleanly on next sync.
+        std::fs::remove_file(&zstd_path).unwrap();
+        let pruned = core
+            .sync_local_dsh_desktop_sessions(Some(&home), poll_now + 4_000)
+            .await
+            .expect("should emit Ended on delete");
+        assert_eq!(pruned.len(), 1);
+        assert_eq!(pruned[0].state, SessionState::Ended);
+        assert!(!lock(&core.inner.state).sessions.contains_key(&sid));
+
+        core.request_shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dsh_working_state_requires_idle_prompt_before_heuristic_idle_transition() {
+        let mut st = State::default();
+        let sid = SessionId::new("dsh-77");
+        let pane = PaneId::new("%77");
+        st.sessions.insert(
+            sid.clone(),
+            SessionRecord {
+                session_id: sid.clone(),
+                agent: AgentKind::Dsh,
+                custom_agent: None,
+                pane: Some(pane.clone()),
+                pane_resolution: PaneResolution::Env,
+                cwd: Some("/tmp".into()),
+                git_root: None,
+                model: Some("deepseek-chat".into()),
+                effort: Some("medium".into()),
+                state: SessionState::Working,
+                state_since_ms: 1_000,
+                last_event_id: None,
+                last_event_ms: 1_000,
+                last_message: None,
+                last_error: None,
+                parent_session_id: None,
+                is_subagent: false,
+                subagent_count: 0,
+                active_subagents: 0,
+                stage: None,
+                unread_inbox: 0,
+                confidence: Confidence::Heuristic,
+                tmux_target: Some("dev:1.0".into()),
+                tmux_label: Some("dsh".into()),
+                discovered_only: true,
+                transcript_path: None,
+                metrics: None,
+                host_id: None,
+                host_display_name: None,
+                mux_kind: Some("tmux".into()),
+                resume_id: None,
+                suspended_at_ms: None,
+                recovery: None,
+                service_tier: None,
+                agy_orchestrator: None,
+                rollover_from: None,
+                rollover_to: None,
+            },
+        );
+
+        // Silent tool output without a trailing `❯` prompt must NOT flap Working -> Idle.
+        let silent_tail = "❯ run slow command\n[tool] bash";
+        for tick in 0..5u64 {
+            let _ = apply_legacy_tail_hash(&mut st, &sid, &pane, silent_tail, 2_000 + tick * 2_000);
+        }
+        assert_eq!(st.sessions[&sid].state, SessionState::Working);
+
+        // Once the empty `❯` prompt appears and stabilizes, Working -> Idle succeeds.
+        let ready_tail = "❯ run slow command\n[tool] bash\ndone\n❯ ";
+        let _ = apply_legacy_tail_hash(&mut st, &sid, &pane, ready_tail, 20_000);
+        for tick in 1..=LEGACY_STABLE_TICKS as u64 {
+            let _ = apply_legacy_tail_hash(&mut st, &sid, &pane, ready_tail, 20_000 + tick * 2_000);
+        }
+        assert_eq!(st.sessions[&sid].state, SessionState::Idle);
     }
 }
 

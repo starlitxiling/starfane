@@ -2843,6 +2843,8 @@ mod tests {
             recovery: None,
             service_tier: None,
             agy_orchestrator: None,
+            rollover_from: None,
+            rollover_to: None,
         };
 
         let s_disc = make_idle("disc-local", true);
