@@ -4,7 +4,37 @@ import { GLYPH_MODE_KEY, TERM_CHUNK_LINES, TERM_WRAP_KEY } from './constants.js'
 import { h } from './dom.js';
 import { L } from './i18n.js';
 import { parseUnicodeQrMatrix, renderQrCodeBlock } from './markdown.js';
-import { APP, S, UI, hashStr } from './store.js';
+import { APP, S, UI, clampWindowZoom, hashStr } from './store.js';
+
+const BASE_XTERM_FONT_SIZE = 13;
+const mountedXtermInstances = new Set();
+
+export function registerXtermInstance(inst) {
+  if (!inst || !inst.term) return () => {};
+  const entry = {
+    term: inst.term,
+    fitAddon: inst.fitAddon || null,
+    baseFontSize: Number(inst.baseFontSize) > 0 ? Number(inst.baseFontSize) : BASE_XTERM_FONT_SIZE,
+  };
+  mountedXtermInstances.add(entry);
+  syncTerminalZoom(S.windowZoom);
+  return () => { mountedXtermInstances.delete(entry); };
+}
+
+export function syncTerminalZoom(zoomPct = S.windowZoom) {
+  cachedCharWidth = null;
+  const cleanZoom = clampWindowZoom(zoomPct);
+  const factor = cleanZoom / 100;
+  for (const inst of mountedXtermInstances) {
+    try {
+      if (inst.term?.options) {
+        inst.term.options.fontSize = Math.max(10, Math.round(inst.baseFontSize * factor));
+      }
+      inst.fitAddon?.fit?.();
+    } catch { /* ignore detached xterm fit errors */ }
+  }
+  return { zoomPct: cleanZoom, zoomFactor: factor, xtermCount: mountedXtermInstances.size };
+}
 
 let cachedNerdSupport = null;
 let cachedCharWidth = null;

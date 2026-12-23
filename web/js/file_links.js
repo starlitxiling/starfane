@@ -2,7 +2,7 @@
 import { api } from './api.js';
 import { btn, copyText, h, span, toast } from './dom.js';
 import { L } from './i18n.js';
-import { APP, currentSession, enc, hostDisplayName } from './store.js';
+import { APP, currentSession, enc, hostDisplayName, windowZoomFactor } from './store.js';
 
 let activePop = null;
 let initialized = false;
@@ -37,23 +37,27 @@ export function closeFileLinkPopover() {
 }
 
 function positionPopover(popEl, anchorEl) {
-  const vw = window.innerWidth || 1280;
-  const vh = window.innerHeight || 800;
+  const z = windowZoomFactor();
+  const vw = (window.innerWidth || 1280) / z;
+  const vh = (window.innerHeight || 800) / z;
   const rect = anchorEl.getBoundingClientRect();
+  const anchorLeft = rect.left / z;
+  const anchorTop = rect.top / z;
+  const anchorBottom = rect.bottom / z;
   const popW = Math.min(360, vw - 24);
-  popEl.style.width = `${popW}px`;
+  popEl.style.width = `${Math.round(popW)}px`;
   popEl.style.left = '0px';
   popEl.style.top = '0px';
   const popRect = popEl.getBoundingClientRect();
-  const estH = Math.max(popRect.height || 240, 200);
+  const estH = Math.max((popRect.height || 0) / z || 240, 200);
 
-  let left = rect.left;
+  let left = anchorLeft;
   if (left + popW > vw - 12) left = vw - popW - 12;
   if (left < 12) left = 12;
 
-  let top = rect.bottom + 8;
+  let top = anchorBottom + 8;
   if (top + estH > vh - 12) {
-    const above = rect.top - estH - 8;
+    const above = anchorTop - estH - 8;
     top = above >= 12 ? above : Math.max(12, vh - estH - 12);
   }
   popEl.style.left = `${Math.round(left)}px`;

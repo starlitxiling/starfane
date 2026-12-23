@@ -247,24 +247,69 @@ export function sessionTotalTokens(m) {
   return Number.isFinite(tot) && tot > 0 ? tot : null;
 }
 
+const AGY_DB_WARN_BYTES = 100 * 1048576;
+const AGY_DB_INLINE_BYTES = 200 * 1048576;
+const AGY_DB_HIGH_BYTES = 250 * 1048576;
+let telPinnedSid = '';
+let telDismissBound = false;
+
+function clearPinnedTel() {
+  telPinnedSid = '';
+  if (typeof document === 'undefined' || typeof document.querySelectorAll !== 'function') return;
+  for (const node of document.querySelectorAll('.ws-telemetry.is-pinned')) {
+    node.classList.remove('is-pinned');
+    node.querySelector('.ws-tel-sum')?.setAttribute('aria-expanded', 'false');
+  }
+}
+
+function bindTelDismiss() {
+  if (telDismissBound || typeof document === 'undefined' || typeof document.addEventListener !== 'function') return;
+  telDismissBound = true;
+  document.addEventListener('pointerdown', (e) => {
+    if (!telPinnedSid) return;
+    if (typeof Element !== 'undefined' && e.target instanceof Element && e.target.closest('.ws-telemetry')) return;
+    clearPinnedTel();
+  });
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && telPinnedSid) {
+      e.stopPropagation();
+      clearPinnedTel();
+    }
+  });
+}
+
 export function patchTelemetryStripEl(el, s) {
   if (!el) return el;
+  bindTelDismiss();
   const sid = s?.session_id || '';
   if (el.dataset.telSid !== sid) el.dataset.telSid = sid;
   let refs = el._telRefs;
   if (!refs) {
     const emptyEl = span('ws-tel-empty ws-hidden', '');
-    const ctxTextEl = document.createTextNode('');
-    const ctxFillEl = h('i');
-    const ctxBarEl = h('span', { class: 'm-bar ws-hidden' }, ctxFillEl);
-    const ctxEl = h('span', { class: 'ws-tel-pill ws-hidden' }, ctxTextEl, ctxBarEl);
-    const usageBtn = h('button', {
+    const isPinnedInit = Boolean(sid) && telPinnedSid === sid;
+    const sumCtxEl = span('ws-tel-sum-ctx', '');
+    const sumBarFillEl = h('i');
+    const sumBarEl = h('span', { class: 'm-bar sm ws-hidden' }, sumBarFillEl);
+    const sumTpsEl = span('ws-tel-sum-tps ws-hidden', '');
+    const sumAlertEl = h('i', { class: 'ws-tel-sum-alert ws-hidden', 'aria-hidden': 'true' });
+    const sumCaretEl = span('ws-tel-sum-caret', '▾');
+    sumCaretEl.setAttribute('aria-hidden', 'true');
+    const sumBtn = h('button', {
       type: 'button',
-      class: 'ws-tel-pill ws-tel-usage ws-hidden',
-      onclick: () => { UI.modal = 'usage'; APP.rerender(); },
-    });
-    const tpsEl = h('span', { class: 'ws-tel-pill ws-hidden' });
-    const ttftEl = h('span', { class: 'ws-tel-pill ws-hidden' });
+      class: 'ws-tel-sum ws-hidden',
+      'aria-haspopup': 'dialog',
+      'aria-expanded': isPinnedInit ? 'true' : 'false',
+      onclick: (e) => {
+        e?.stopPropagation?.();
+        const curSid = el.dataset.telSid;
+        if (!curSid) return;
+        telPinnedSid = telPinnedSid === curSid ? '' : curSid;
+        const pinned = telPinnedSid === curSid;
+        el.classList.toggle('is-pinned', pinned);
+        sumBtn.setAttribute('aria-expanded', pinned ? 'true' : 'false');
+      },
+    }, sumCtxEl, sumBarEl, sumTpsEl, sumAlertEl, sumCaretEl);
+
     const dbBtn = h('button', {
       type: 'button',
       class: 'ws-tel-pill ws-tel-db ws-hidden',
@@ -273,41 +318,217 @@ export function patchTelemetryStripEl(el, s) {
         if (curSid) APP.compactAgyDb(curSid);
       },
     });
-    refs = { emptyEl, ctxEl, ctxTextEl, ctxBarEl, ctxFillEl, usageBtn, tpsEl, ttftEl, dbBtn };
+
+    const popTitleEl = span('ws-tel-pop-title', '');
+    const popSrcEl = span('ws-tel-pop-src ws-hidden', '');
+    const popHeadEl = h('div', { class: 'ws-tel-pop-head' }, popTitleEl, popSrcEl);
+
+    const ctxKeyEl = span('ws-tel-k ws-hidden', '');
+    const ctxTextEl = document.createTextNode('');
+    const ctxFillEl = h('i');
+    const ctxBarEl = h('span', { class: 'm-bar ws-hidden' }, ctxFillEl);
+    const ctxEl = h('span', { class: 'ws-tel-pill ws-hidden' }, ctxTextEl, ctxBarEl);
+    const ctxRowV = h('div', { class: 'ws-tel-v ws-hidden' }, ctxEl);
+
+    const tpsKeyEl = span('ws-tel-k ws-hidden', '');
+    const tpsEl = span('', '');
+    const tpsSubEl = span('ws-tel-sub ws-hidden', '');
+    const tpsRowV = h('div', { class: 'ws-tel-v ws-hidden' }, tpsEl, tpsSubEl);
+
+    const ttftKeyEl = span('ws-tel-k ws-hidden', '');
+    const ttftEl = span('', '');
+    const ttftSubEl = span('ws-tel-sub ws-hidden', '');
+    const ttftRowV = h('div', { class: 'ws-tel-v ws-hidden' }, ttftEl, ttftSubEl);
+
+    const usageKeyEl = span('ws-tel-k ws-hidden', '');
+    const usageBtn = h('button', {
+      type: 'button',
+      class: 'ws-tel-pill ws-tel-usage',
+      onclick: () => {
+        clearPinnedTel();
+        UI.modal = 'usage';
+        APP.rerender();
+      },
+    });
+    const usageSubEl = span('ws-tel-sub ws-hidden', '');
+    const usageRowV = h('div', { class: 'ws-tel-v ws-hidden' }, usageBtn, usageSubEl);
+
+    const dbKeyEl = span('ws-tel-k ws-hidden', '');
+    const dbValEl = span('ws-tel-pop-db-val', '');
+    const dbActBtn = h('button', {
+      type: 'button',
+      class: 'ws-tel-pop-db-act',
+      onclick: () => {
+        const curSid = el.dataset.telSid;
+        if (curSid) APP.compactAgyDb(curSid);
+      },
+    });
+    const dbRowV = h('div', { class: 'ws-tel-v ws-tel-pop-db ws-hidden' }, dbValEl, dbActBtn);
+
+    const popGridEl = h('div', { class: 'ws-tel-grid' },
+      ctxKeyEl, ctxRowV,
+      tpsKeyEl, tpsRowV,
+      ttftKeyEl, ttftRowV,
+      usageKeyEl, usageRowV,
+      dbKeyEl, dbRowV,
+    );
+
+    const popMoreBtn = h('button', {
+      type: 'button',
+      class: 'ws-tel-pop-more',
+      onclick: () => {
+        const curSid = el.dataset.telSid;
+        clearPinnedTel();
+        if (curSid) APP.openDrawer('session', { sessionId: curSid });
+      },
+    });
+    const popFootEl = h('div', { class: 'ws-tel-pop-foot' }, popMoreBtn);
+
+    const popEl = h('div', {
+      class: 'ws-tel-pop ws-hidden',
+      role: 'dialog',
+      'aria-label': L('会话遥测', 'Session telemetry'),
+    }, popHeadEl, popGridEl, popFootEl);
+
+    if (isPinnedInit) el.classList.add('is-pinned');
+    refs = {
+      emptyEl,
+      sumBtn,
+      sumCtxEl,
+      sumBarEl,
+      sumBarFillEl,
+      sumTpsEl,
+      sumAlertEl,
+      sumCaretEl,
+      dbBtn,
+      popEl,
+      popTitleEl,
+      popSrcEl,
+      ctxKeyEl,
+      ctxRowV,
+      ctxEl,
+      ctxTextEl,
+      ctxBarEl,
+      ctxFillEl,
+      tpsKeyEl,
+      tpsRowV,
+      tpsEl,
+      tpsSubEl,
+      ttftKeyEl,
+      ttftRowV,
+      ttftEl,
+      ttftSubEl,
+      usageKeyEl,
+      usageRowV,
+      usageBtn,
+      usageSubEl,
+      dbKeyEl,
+      dbRowV,
+      dbValEl,
+      dbActBtn,
+      popMoreBtn,
+    };
     el._telRefs = refs;
-    el.replaceChildren(emptyEl, ctxEl, usageBtn, tpsEl, ttftEl, dbBtn);
+    el.replaceChildren(emptyEl, sumBtn, dbBtn, popEl);
   }
+
+  const isPinnedNow = Boolean(sid) && telPinnedSid === sid;
+  if (el.classList.contains('is-pinned') !== isPinnedNow) el.classList.toggle('is-pinned', isPinnedNow);
+  const wantExp = isPinnedNow ? 'true' : 'false';
+  if (refs.sumBtn.getAttribute('aria-expanded') !== wantExp) refs.sumBtn.setAttribute('aria-expanded', wantExp);
 
   const m = s?.metrics;
   const pctVal = ctxPctOf(m);
   const tpsVal = tpsOf(m);
   const ttftVal = ttftOf(m);
   const totVal = sessionTotalTokens(m);
-  const dbBytes = s?.agent === 'agy' && !s?.custom_agent ? (S.agyDbSizes?.get(sid) || 0) : 0;
-  const showDbWarn = dbBytes >= 100 * 1024 * 1024;
+  const isAgyNative = s?.agent === 'agy' && !s?.custom_agent;
+  const dbBytes = isAgyNative ? (S.agyDbSizes?.get(sid) || 0) : 0;
+  const isWorking = s?.state === 'working';
+  const isArmed = Boolean(S.autoCompactAgyOnIdle?.has?.(sid));
+  const busyCompact = UI.busy.has(`compact-db:${sid}`);
+  const showDbInPop = isAgyNative && dbBytes > 0;
+  const showDbInline = showDbInPop && (dbBytes >= AGY_DB_INLINE_BYTES || (isWorking && isArmed) || busyCompact);
   const tone = ctxTone(pctVal);
+  const tTone = ttftTone(ttftVal);
   const hasUsed = isFin(m?.context_used_tokens);
   const hasWin = isFin(m?.context_window_tokens) && m.context_window_tokens > 0;
   const hasCtx = pctVal != null || hasUsed;
-  const isEmpty = !hasCtx && tpsVal == null && ttftVal == null && totVal == null && !showDbWarn;
+  const isEmpty = !hasCtx && tpsVal == null && ttftVal == null && totVal == null && !showDbInPop;
 
   refs.emptyEl.classList.toggle('ws-hidden', !isEmpty);
   if (isEmpty) {
     const emptyTxt = L('遥测待采集', 'Telemetry pending');
     if (refs.emptyEl.textContent !== emptyTxt) refs.emptyEl.textContent = emptyTxt;
-    refs.ctxEl.classList.add('ws-hidden');
-    refs.usageBtn.classList.add('ws-hidden');
-    refs.tpsEl.classList.add('ws-hidden');
-    refs.ttftEl.classList.add('ws-hidden');
+    refs.sumBtn.classList.add('ws-hidden');
     refs.dbBtn.classList.add('ws-hidden');
+    refs.popEl.classList.add('ws-hidden');
     return el;
   }
 
+  refs.sumBtn.classList.remove('ws-hidden');
+  refs.popEl.classList.remove('ws-hidden');
+
+  const wantPopTitle = L('会话遥测', 'Session telemetry');
+  if (refs.popTitleEl.textContent !== wantPopTitle) refs.popTitleEl.textContent = wantPopTitle;
+  if (refs.popEl.getAttribute('aria-label') !== wantPopTitle) refs.popEl.setAttribute('aria-label', wantPopTitle);
+  const srcTxt = m?.source && m.source !== 'none' ? metricsSrcLabel(m.source) : '';
+  refs.popSrcEl.classList.toggle('ws-hidden', !srcTxt);
+  if (srcTxt && refs.popSrcEl.textContent !== srcTxt) refs.popSrcEl.textContent = srcTxt;
+  const wantMoreTxt = L('打开会话详情 →', 'Open session details →');
+  if (refs.popMoreBtn.textContent !== wantMoreTxt) refs.popMoreBtn.textContent = wantMoreTxt;
+
+  // Summary pill
+  const sumCtxTxt = pctVal != null
+    ? `${Math.round(pctVal)}%`
+    : (hasUsed ? fmtTokens(m.context_used_tokens) : L('遥测', 'Metrics'));
+  const sumCtxTone = pctVal != null || hasUsed ? (tone === 'high' ? ' ws-tel-high' : tone === 'warn' ? ' ws-tel-warn' : '') : '';
+  const wantSumCtxCls = `ws-tel-sum-ctx${sumCtxTone}`;
+  if (refs.sumCtxEl.className !== wantSumCtxCls) refs.sumCtxEl.className = wantSumCtxCls;
+  if (refs.sumCtxEl.textContent !== sumCtxTxt) refs.sumCtxEl.textContent = sumCtxTxt;
+
+  if (pctVal != null) {
+    const wantSumBarCls = `m-bar sm${tone !== 'ok' ? ` m-${tone}` : ''}`;
+    if (refs.sumBarEl.className !== wantSumBarCls) refs.sumBarEl.className = wantSumBarCls;
+    const w = `${Math.max(0, Math.min(100, pctVal)).toFixed(1)}%`;
+    if (refs.sumBarFillEl.style.width !== w) refs.sumBarFillEl.style.width = w;
+  } else {
+    refs.sumBarEl.classList.add('ws-hidden');
+  }
+
+  if (tpsVal != null) {
+    refs.sumTpsEl.classList.remove('ws-hidden');
+    const wantSumTps = `${tpsVal.toFixed(1)} tok/s`;
+    if (refs.sumTpsEl.textContent !== wantSumTps) refs.sumTpsEl.textContent = wantSumTps;
+  } else {
+    refs.sumTpsEl.classList.add('ws-hidden');
+  }
+
+  const dbNeedsAttention = dbBytes >= AGY_DB_WARN_BYTES && dbBytes < AGY_DB_INLINE_BYTES;
+  const hasAlert = tTone === 'slow' || dbNeedsAttention;
+  refs.sumAlertEl.classList.toggle('ws-hidden', !hasAlert);
+
+  const ariaParts = [];
+  if (pctVal != null) ariaParts.push(L(`上下文 ${Math.round(pctVal)}%`, `context ${Math.round(pctVal)}%`));
+  else if (hasUsed) ariaParts.push(L(`上下文 ${fmtTokens(m.context_used_tokens)}`, `context ${fmtTokens(m.context_used_tokens)}`));
+  if (tpsVal != null) ariaParts.push(`${tpsVal.toFixed(1)} tok/s`);
+  if (ttftVal != null) ariaParts.push(L(`首字 ${fmtMs(ttftVal)}`, `TTFT ${fmtMs(ttftVal)}`));
+  if (hasAlert) ariaParts.push(L('有待关注项', 'attention needed'));
+  const wantAria = ariaParts.length
+    ? L(`会话遥测：${ariaParts.join(' · ')}`, `Session telemetry: ${ariaParts.join(' · ')}`)
+    : L('会话遥测', 'Session telemetry');
+  if (refs.sumBtn.getAttribute('aria-label') !== wantAria) refs.sumBtn.setAttribute('aria-label', wantAria);
+
+  // Popover row: Context
   if (hasCtx) {
+    const wantK = L('上下文', 'Context');
+    if (refs.ctxKeyEl.textContent !== wantK) refs.ctxKeyEl.textContent = wantK;
+    refs.ctxKeyEl.classList.remove('ws-hidden');
+    refs.ctxRowV.classList.remove('ws-hidden');
     let ctxText = '';
-    if (hasUsed && hasWin && pctVal != null) ctxText = `${L('上下文', 'CTX')} ${fmtTokens(m.context_used_tokens)} / ${fmtTokens(m.context_window_tokens)} · ${Math.round(pctVal)}%`;
-    else if (pctVal != null) ctxText = `${L('上下文', 'CTX')} ${Math.round(pctVal)}%`;
-    else if (hasUsed) ctxText = `${L('上下文', 'CTX')} ${fmtTokens(m.context_used_tokens)}`;
+    if (hasUsed && hasWin && pctVal != null) ctxText = `${fmtTokens(m.context_used_tokens)} / ${fmtTokens(m.context_window_tokens)} · ${Math.round(pctVal)}%`;
+    else if (pctVal != null) ctxText = `${Math.round(pctVal)}%`;
+    else if (hasUsed) ctxText = fmtTokens(m.context_used_tokens);
     const ctxTipParts = [];
     if (m?.source && m.source !== 'none') ctxTipParts.push(`${L('来源：', 'Source: ')}${metricsSrcLabel(m.source)}`);
     if (isFin(m?.total_input_tokens) || isFin(m?.total_output_tokens)) {
@@ -328,15 +549,78 @@ export function patchTelemetryStripEl(el, s) {
       refs.ctxBarEl.classList.add('ws-hidden');
     }
   } else {
-    refs.ctxEl.classList.add('ws-hidden');
+    refs.ctxKeyEl.classList.add('ws-hidden');
+    refs.ctxRowV.classList.add('ws-hidden');
   }
 
+  // Popover row: Speed
+  if (tpsVal != null) {
+    const wantK = L('速度', 'Speed');
+    if (refs.tpsKeyEl.textContent !== wantK) refs.tpsKeyEl.textContent = wantK;
+    refs.tpsKeyEl.classList.remove('ws-hidden');
+    refs.tpsRowV.classList.remove('ws-hidden');
+    const wantTpsText = `${tpsVal.toFixed(1)} tok/s`;
+    if (refs.tpsEl.textContent !== wantTpsText) refs.tpsEl.textContent = wantTpsText;
+    const tpsSub = (isFin(m?.last_output_tokens) && isFin(m?.last_duration_ms))
+      ? L(`样本（含思考）${fmtTokens(m.last_output_tokens)} tok / ${fmtMs(m.last_duration_ms)}`, `Sample (incl. thinking) ${fmtTokens(m.last_output_tokens)} tok / ${fmtMs(m.last_duration_ms)}`)
+      : '';
+    refs.tpsSubEl.classList.toggle('ws-hidden', !tpsSub);
+    if (tpsSub && refs.tpsSubEl.textContent !== tpsSub) refs.tpsSubEl.textContent = tpsSub;
+    const tpsTipParts = [];
+    if (tpsSub) tpsTipParts.push(tpsSub);
+    if (ttftVal != null) tpsTipParts.push(L(`最近首字 TTFT：${fmtMs(ttftVal)}`, `Latest TTFT: ${fmtMs(ttftVal)}`));
+    if (m?.source && m.source !== 'none') tpsTipParts.push(`${L('来源：', 'Source: ')}${metricsSrcLabel(m.source)}`);
+    const wantTpsTitle = tpsTipParts.join(' | ') || L('输出速度', 'Output speed');
+    if (refs.tpsEl.title !== wantTpsTitle) refs.tpsEl.title = wantTpsTitle;
+  } else {
+    refs.tpsKeyEl.classList.add('ws-hidden');
+    refs.tpsRowV.classList.add('ws-hidden');
+  }
+
+  // Popover row: TTFT
+  if (ttftVal != null) {
+    const wantK = L('首字', 'TTFT');
+    if (refs.ttftKeyEl.textContent !== wantK) refs.ttftKeyEl.textContent = wantK;
+    refs.ttftKeyEl.classList.remove('ws-hidden');
+    refs.ttftRowV.classList.remove('ws-hidden');
+    const turnCnt = (Array.isArray(m?.recent_turns) && m.recent_turns.length)
+      ? m.recent_turns.length
+      : (isFin(m?.recent_turn_count) ? m.recent_turn_count : 0);
+    const ttftSubParts = [];
+    if (isFin(m?.avg_ttft_ms) && m.avg_ttft_ms > 0) {
+      ttftSubParts.push(L(`平均 ${fmtMs(m.avg_ttft_ms)}`, `Avg ${fmtMs(m.avg_ttft_ms)}`));
+    }
+    ttftSubParts.push(L(`已记录 ${turnCnt} 回合`, `${turnCnt} turns recorded`));
+    const ttftSub = ttftSubParts.join(' · ');
+    refs.ttftSubEl.classList.remove('ws-hidden');
+    if (refs.ttftSubEl.textContent !== ttftSub) refs.ttftSubEl.textContent = ttftSub;
+    const wantTtftCls = tTone === 'fast' ? 'ttft-fast' : tTone === 'slow' ? 'ttft-slow' : '';
+    if (refs.ttftEl.className !== wantTtftCls) refs.ttftEl.className = wantTtftCls;
+    const wantTtftText = fmtMs(ttftVal);
+    if (refs.ttftEl.textContent !== wantTtftText) refs.ttftEl.textContent = wantTtftText;
+    const ttftTipParts = [
+      L(`最近首字延迟：${fmtMs(ttftVal)}`, `Latest TTFT: ${fmtMs(ttftVal)}`),
+      ...(isFin(m?.avg_ttft_ms) && m.avg_ttft_ms > 0 ? [L(`平均首字延迟：${fmtMs(m.avg_ttft_ms)}`, `Average TTFT: ${fmtMs(m.avg_ttft_ms)}`)] : []),
+      L(`已记录回合：${turnCnt}`, `Recorded turns: ${turnCnt}`),
+      ...(m?.source && m.source !== 'none' ? [`${L('来源：', 'Source: ')}${metricsSrcLabel(m.source)}`] : []),
+    ];
+    const wantTtftTitle = ttftTipParts.join(' | ') || L('首字延迟', 'Time to first token');
+    if (refs.ttftEl.title !== wantTtftTitle) refs.ttftEl.title = wantTtftTitle;
+  } else {
+    refs.ttftKeyEl.classList.add('ws-hidden');
+    refs.ttftRowV.classList.add('ws-hidden');
+  }
+
+  // Popover row: Total usage
   if (totVal != null) {
+    const wantK = L('累计', 'Total');
+    if (refs.usageKeyEl.textContent !== wantK) refs.usageKeyEl.textContent = wantK;
+    refs.usageKeyEl.classList.remove('ws-hidden');
+    refs.usageRowV.classList.remove('ws-hidden');
     const totHit = isFin(m?.total_cache_read_tokens) && m.total_cache_read_tokens > 0
       ? cacheHitRate(m?.total_input_tokens, m.total_cache_read_tokens)
       : null;
-    const usageTipParts = [
-      L(`会话总消耗：${fmtTokens(totVal)} tokens`, `Session total: ${fmtTokens(totVal)} tokens`),
+    const usageSubParts = [
       L(`输入 ${fmtTokens(m?.total_input_tokens || 0)} · 输出 ${fmtTokens(m?.total_output_tokens || 0)}`, `In ${fmtTokens(m?.total_input_tokens || 0)} · Out ${fmtTokens(m?.total_output_tokens || 0)}`),
       ...(isFin(m?.total_cache_read_tokens) && m.total_cache_read_tokens > 0
         ? [L(
@@ -344,71 +628,75 @@ export function patchTelemetryStripEl(el, s) {
           `Cache read ${fmtTokens(m.total_cache_read_tokens)}${totHit != null ? ` (${fmtHitRate(totHit)} hit)` : ''}`,
         )]
         : []),
+    ];
+    const usageSub = usageSubParts.join(' · ');
+    refs.usageSubEl.classList.remove('ws-hidden');
+    if (refs.usageSubEl.textContent !== usageSub) refs.usageSubEl.textContent = usageSub;
+    const usageTipParts = [
+      L(`会话总消耗：${fmtTokens(totVal)} tokens`, `Session total: ${fmtTokens(totVal)} tokens`),
+      ...usageSubParts,
       L('点击查看每日 Token 用量统计', 'Click to view daily token usage dashboard'),
     ];
-    refs.usageBtn.classList.remove('ws-hidden');
     const wantUsageTitle = usageTipParts.join(' | ');
     if (refs.usageBtn.title !== wantUsageTitle) refs.usageBtn.title = wantUsageTitle;
-    const wantUsageText = L(`消耗 ${fmtTokens(totVal)}`, `Used ${fmtTokens(totVal)}`);
+    const wantUsageText = `${fmtTokens(totVal)} tokens ›`;
     if (refs.usageBtn.textContent !== wantUsageText) refs.usageBtn.textContent = wantUsageText;
   } else {
-    refs.usageBtn.classList.add('ws-hidden');
+    refs.usageKeyEl.classList.add('ws-hidden');
+    refs.usageRowV.classList.add('ws-hidden');
   }
 
-  if (tpsVal != null) {
-    const tpsTipParts = [];
-    if (isFin(m?.last_output_tokens) && isFin(m?.last_duration_ms)) {
-      tpsTipParts.push(L(`速度样本（含思考）：${fmtTokens(m.last_output_tokens)} tok / ${fmtMs(m.last_duration_ms)}`, `Speed sample (incl. thinking): ${fmtTokens(m.last_output_tokens)} tok / ${fmtMs(m.last_duration_ms)}`));
-    }
-    if (ttftVal != null) tpsTipParts.push(L(`最近首字 TTFT：${fmtMs(ttftVal)}`, `Latest TTFT: ${fmtMs(ttftVal)}`));
-    if (m?.source && m.source !== 'none') tpsTipParts.push(`${L('来源：', 'Source: ')}${metricsSrcLabel(m.source)}`);
-    refs.tpsEl.classList.remove('ws-hidden');
-    const wantTpsTitle = tpsTipParts.join(' | ') || L('输出速度', 'Output speed');
-    if (refs.tpsEl.title !== wantTpsTitle) refs.tpsEl.title = wantTpsTitle;
-    const wantTpsText = `${tpsVal.toFixed(1)} tok/s`;
-    if (refs.tpsEl.textContent !== wantTpsText) refs.tpsEl.textContent = wantTpsText;
-  } else {
-    refs.tpsEl.classList.add('ws-hidden');
-  }
-
-  if (ttftVal != null) {
-    const ttftTipParts = [];
-    const turnCnt = (Array.isArray(m?.recent_turns) && m.recent_turns.length)
-      ? m.recent_turns.length
-      : (isFin(m?.recent_turn_count) ? m.recent_turn_count : 0);
-    ttftTipParts.push(L(`最近首字延迟：${fmtMs(ttftVal)}`, `Latest TTFT: ${fmtMs(ttftVal)}`));
-    if (isFin(m?.avg_ttft_ms) && m.avg_ttft_ms > 0) {
-      ttftTipParts.push(L(`平均首字延迟：${fmtMs(m.avg_ttft_ms)}`, `Average TTFT: ${fmtMs(m.avg_ttft_ms)}`));
-    }
-    ttftTipParts.push(L(`已记录回合：${turnCnt}`, `Recorded turns: ${turnCnt}`));
-    if (m?.source && m.source !== 'none') ttftTipParts.push(`${L('来源：', 'Source: ')}${metricsSrcLabel(m.source)}`);
-    const t = ttftTone(ttftVal);
-    const ttftCls = t === 'fast' ? ' ttft-fast' : t === 'slow' ? ' ttft-slow' : '';
-    const wantTtftCls = `ws-tel-pill${ttftCls}`;
-    if (refs.ttftEl.className !== wantTtftCls) refs.ttftEl.className = wantTtftCls;
-    const wantTtftTitle = ttftTipParts.join(' | ') || L('首字延迟', 'Time to first token');
-    if (refs.ttftEl.title !== wantTtftTitle) refs.ttftEl.title = wantTtftTitle;
-    const wantTtftText = L(`首字 ${fmtMs(ttftVal)}`, `TTFT ${fmtMs(ttftVal)}`);
-    if (refs.ttftEl.textContent !== wantTtftText) refs.ttftEl.textContent = wantTtftText;
-  } else {
-    refs.ttftEl.classList.add('ws-hidden');
-  }
-
-  if (showDbWarn) {
+  // Inline DB anomaly pill + Popover DB row
+  if (showDbInPop) {
     const mb = (dbBytes / (1024 * 1024)).toFixed(0);
-    const isHigh = dbBytes >= 250 * 1024 * 1024;
-    const busyCompact = UI.busy.has(`compact-db:${sid}`);
-    const wantDbCls = `ws-tel-pill ws-tel-db${isHigh ? ' is-high' : ''}`;
-    if (refs.dbBtn.className !== wantDbCls) refs.dbBtn.className = wantDbCls;
-    refs.dbBtn.disabled = busyCompact;
-    const wantDbTxt = busyCompact ? L('压缩中…', 'Compacting…') : `DB ${mb} MB`;
-    if (refs.dbBtn.textContent !== wantDbTxt) refs.dbBtn.textContent = wantDbTxt;
-    const wantDbTip = L(
-      `AGY 会话数据库较大（${mb} MB，含 WAL），可能加剧 32 KB 页写放大。建议发送 /compact 或新开会话；空闲/休眠时点击此处可执行 agy conversations compact 安全压缩（保留备份）。`,
-      `Large AGY conversation DB (${mb} MB incl. WAL) increases 32 KB WAL write amplification. Use /compact or start a new session; click here when idle/suspended to run agy conversations compact (keeps backup).`,
-    );
-    if (refs.dbBtn.title !== wantDbTip) refs.dbBtn.title = wantDbTip;
+    const isHigh = dbBytes >= AGY_DB_HIGH_BYTES;
+    const isWarn = dbBytes >= AGY_DB_WARN_BYTES && !isHigh;
+    const wantDbTip = isWorking && isArmed
+      ? L(
+        '已预约：本轮对话空闲后将自动短暂休眠 → 压缩释放碎片与进程内存 → 原位恢复（点击取消预约）',
+        'Scheduled: once this turn becomes idle, will briefly suspend → compact SQLite & free RAM → resume in-place (click to cancel).',
+      )
+      : isWorking
+        ? L(
+          'AGY 会话数据库较大；点击预约在本轮对话结束后自动压缩释放碎片与内存（也可点『接力新开』彻底开启轻量新会话）',
+          'Large AGY conversation DB; click to schedule auto-compact once this turn finishes (or use Rollover for a fresh lightweight session).',
+        )
+        : L(
+          '点击自动短暂休眠 → 压缩 SQLite 碎片与释放进程内存 → 原位恢复会话',
+          'Click to briefly suspend → compact SQLite fragmentation & free RAM → resume in-place',
+        );
+
+    const wantK = L('会话库', 'DB');
+    if (refs.dbKeyEl.textContent !== wantK) refs.dbKeyEl.textContent = wantK;
+    refs.dbKeyEl.classList.remove('ws-hidden');
+    const wantPopDbCls = `ws-tel-v ws-tel-pop-db${isHigh ? ' is-high' : isWarn ? ' is-warn' : ''}`;
+    if (refs.dbRowV.className !== wantPopDbCls) refs.dbRowV.className = wantPopDbCls;
+    const wantPopDbVal = `${mb} MB`;
+    if (refs.dbValEl.textContent !== wantPopDbVal) refs.dbValEl.textContent = wantPopDbVal;
+    refs.dbActBtn.disabled = busyCompact;
+    const wantActTxt = busyCompact
+      ? L('压缩中…', 'Compacting…')
+      : (isWorking && isArmed
+        ? L('取消预约', 'Cancel')
+        : (isWorking ? L('预约压缩', 'Schedule') : L('立即压缩', 'Compact')));
+    if (refs.dbActBtn.textContent !== wantActTxt) refs.dbActBtn.textContent = wantActTxt;
+    if (refs.dbActBtn.title !== wantDbTip) refs.dbActBtn.title = wantDbTip;
+
+    if (showDbInline) {
+      const wantDbCls = `ws-tel-pill ws-tel-db${isHigh ? ' is-high' : ''}${isWorking && isArmed ? ' is-armed' : ''}`;
+      if (refs.dbBtn.className !== wantDbCls) refs.dbBtn.className = wantDbCls;
+      refs.dbBtn.disabled = busyCompact;
+      const wantDbTxt = busyCompact
+        ? L('压缩中…', 'Compacting…')
+        : (isWorking && isArmed ? L(`DB ${mb} MB · 待压`, `DB ${mb} MB · Armed`) : `DB ${mb} MB`);
+      if (refs.dbBtn.textContent !== wantDbTxt) refs.dbBtn.textContent = wantDbTxt;
+      if (refs.dbBtn.title !== wantDbTip) refs.dbBtn.title = wantDbTip;
+    } else {
+      refs.dbBtn.classList.add('ws-hidden');
+    }
   } else {
+    refs.dbKeyEl.classList.add('ws-hidden');
+    refs.dbRowV.classList.add('ws-hidden');
     refs.dbBtn.classList.add('ws-hidden');
   }
   return el;

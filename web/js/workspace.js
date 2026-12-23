@@ -125,6 +125,7 @@ import {
   fmtRtt,
   formatRetryCountdown,
   sessionAgentId,
+  getSplitWindowKeys,
   groupDisplayName,
   hasOptimisticTurn,
   hasPendingRewindHandoff,
@@ -152,8 +153,10 @@ import {
   saveCollapsedHosts,
   setShowAllSuspended,
   sessionDisplayGrouping,
+  sessionHoverFullTitle,
   sessionLabel,
   sessionModelDisplay,
+  sessionWindowTitle,
   short,
   shortPaneId,
   sidebarSubMeta,
@@ -161,10 +164,12 @@ import {
   stateText,
   subagentDisplayName,
   subagentsOf,
+  visibleSubagentsOf,
   syncsForSession,
   tmuxGroupOf,
   updateOptimisticTurnStatus,
   upsertSession,
+  windowZoomFactor,
   workspaceHash,
 } from './store.js';
 import { hydrateMathInElement } from './math.js';
@@ -175,6 +180,7 @@ import {
   effectiveGlyphMode,
   estimateTerminalCols,
   formatTerminalText,
+  isTuiMenuSelectionLine,
   measureTermCharWidth,
   parseTerminalTurns,
   patchRawTerminalView,
@@ -191,8 +197,15 @@ import {
   shortDocTitle,
 } from './linked_docs.js';
 import { interactivePromptStateFor, isInteractivePromptSession, renderInteractivePromptBar } from './views.js';
-import { buildGitDiffHeaderButton } from './git_diff.js';
-import { buildPortsHeaderControl, maybeAutoProbeSessionPorts } from './ports_popover.js';
+import { buildGitDiffHeaderButton, gitDiffIconSvg, openGitDiffModal } from './git_diff.js';
+import { buildPortsHeaderControl, maybeAutoProbeSessionPorts, portsPlugIconSvg, togglePortsPopover } from './ports_popover.js';
+import {
+  buildSessionLineagePills,
+  buildTimelineLineageBanner,
+  canRolloverSession,
+  computeSessionLineageSig,
+  resolveRolloverChainHead,
+} from './rollover.js';
 
 export { renderInteractivePromptBar, collectSessionLinkedDocs };
 
@@ -239,16 +252,18 @@ export function sidebarDefaultWidth(vw = currentViewportWidth()) {
   return vw > 960 && vw <= 1180 ? SIDEBAR_TABLET_DEFAULT_W : SIDEBAR_DEFAULT_W;
 }
 
-export function sidebarMaxWidth(vw = currentViewportWidth()) {
+export function sidebarMaxWidth(vw = currentViewportWidth(), zoomFactor = windowZoomFactor()) {
+  const z = Number.isFinite(zoomFactor) && zoomFactor > 0 ? zoomFactor : 1;
+  const logicalVw = vw / z;
   if (vw > 960 && vw <= 1180) {
-    return Math.max(SIDEBAR_TABLET_DEFAULT_W, Math.min(SIDEBAR_TABLET_MAX_W, Math.floor(vw * 0.36)));
+    return Math.max(SIDEBAR_MIN_W, Math.min(SIDEBAR_TABLET_MAX_W, Math.floor(logicalVw * 0.36)));
   }
-  return Math.max(SIDEBAR_DEFAULT_W, Math.min(SIDEBAR_MAX_W, Math.floor(vw * 0.48)));
+  return Math.max(SIDEBAR_MIN_W, Math.min(SIDEBAR_MAX_W, Math.floor(logicalVw * 0.48)));
 }
 
-export function clampSidebarWidth(w, vw = currentViewportWidth()) {
+export function clampSidebarWidth(w, vw = currentViewportWidth(), zoomFactor = windowZoomFactor()) {
   const defW = sidebarDefaultWidth(vw);
-  const maxW = sidebarMaxWidth(vw);
+  const maxW = sidebarMaxWidth(vw, zoomFactor);
   return Math.round(Math.min(maxW, Math.max(SIDEBAR_MIN_W, Number.isFinite(w) ? w : defW)));
 }
 
@@ -407,19 +422,175 @@ function openNewTabIcon(size = 13) {
   ]);
 }
 
-function buildOpenNewTabHeaderButton(s, effectiveMode) {
-  if (!s || UI.focusMode) return null;
-  const href = workspaceHash(s.session_id, true, effectiveMode === 'raw' && s.agent !== 'shell' ? 'raw' : '');
-  const tip = L('在新浏览器标签页中打开此会话（专注模式）', 'Open this session in a new focused browser tab');
-  return h('a', {
-    class: 'btn sm ws-newtab-btn',
-    href,
-    target: '_blank',
-    rel: 'noopener',
-    'data-action': 'open-new-tab',
-    'aria-label': tip,
-    title: tip,
-  }, openNewTabIcon(14));
+function inspectorPanelIcon(size = 14) {
+  return wsSvg({
+    class: 'ws-head-ico',
+    viewBox: '0 0 20 20',
+    width: String(size),
+    height: String(size),
+    fill: 'none',
+    stroke: 'currentColor',
+    'stroke-width': '1.85',
+    'stroke-linecap': 'round',
+    'stroke-linejoin': 'round',
+    'aria-hidden': 'true',
+  }, [
+    ['rect', { x: 2.5, y: 3.5, width: 15, height: 13, rx: 2 }],
+    ['line', { x1: 12, y1: 3.5, x2: 12, y2: 16.5 }],
+  ]);
+}
+
+function modelSlidersIcon(size = 14) {
+  return wsSvg({
+    class: 'ws-head-ico',
+    viewBox: '0 0 20 20',
+    width: String(size),
+    height: String(size),
+    fill: 'none',
+    stroke: 'currentColor',
+    'stroke-width': '1.85',
+    'stroke-linecap': 'round',
+    'stroke-linejoin': 'round',
+    'aria-hidden': 'true',
+  }, [
+    ['line', { x1: 3, y1: 6.5, x2: 17, y2: 6.5 }],
+    ['line', { x1: 3, y1: 13.5, x2: 17, y2: 13.5 }],
+    ['circle', { cx: 7, cy: 6.5, r: 2, fill: 'var(--surface)' }],
+    ['circle', { cx: 13, cy: 13.5, r: 2, fill: 'var(--surface)' }],
+  ]);
+}
+
+function suspendMoonIcon(size = 14) {
+  return wsSvg({
+    class: 'ws-head-ico',
+    viewBox: '0 0 20 20',
+    width: String(size),
+    height: String(size),
+    fill: 'none',
+    stroke: 'currentColor',
+    'stroke-width': '1.85',
+    'stroke-linecap': 'round',
+    'stroke-linejoin': 'round',
+    'aria-hidden': 'true',
+  }, [
+    ['path', { d: 'M15.8 11.9A6.5 6.5 0 0 1 8.1 4.2a6.5 6.5 0 1 0 7.7 7.7Z' }],
+  ]);
+}
+
+let headMenuOpenSid = '';
+let headMenuDismissBound = false;
+
+function setHeadMenuOpen(sid) {
+  headMenuOpenSid = sid || '';
+  const wrap = UI.wsShell?.headEl?.querySelector('.ws-head-more');
+  if (!wrap) return;
+  const open = Boolean(headMenuOpenSid) && wrap.dataset.sid === headMenuOpenSid;
+  wrap.classList.toggle('is-open', open);
+  wrap.querySelector('.ws-head-more-btn')?.setAttribute('aria-expanded', open ? 'true' : 'false');
+}
+
+function ensureHeadMenuDismiss() {
+  if (headMenuDismissBound || typeof document === 'undefined' || typeof document.addEventListener !== 'function') return;
+  headMenuDismissBound = true;
+  document.addEventListener('pointerdown', (e) => {
+    if (!headMenuOpenSid) return;
+    if (typeof Element !== 'undefined' && e.target instanceof Element && e.target.closest('.ws-head-more')) return;
+    setHeadMenuOpen('');
+  });
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && headMenuOpenSid) {
+      e.stopPropagation();
+      const trigger = UI.wsShell?.headEl?.querySelector('.ws-head-more-btn');
+      setHeadMenuOpen('');
+      trigger?.focus?.();
+    }
+  });
+}
+
+function buildSessionHeadMenu(s, { effectiveMode, canSusp, suspBusy, canSwitchModel, modelLabel, canRollover }) {
+  ensureHeadMenuDismiss();
+  const sid = s.session_id;
+  if (headMenuOpenSid && headMenuOpenSid !== sid) headMenuOpenSid = '';
+  const open = headMenuOpenSid === sid;
+  const item = (action, ico, lbl, sub, run, { cls = '', disabled = false } = {}) => h('button', {
+    type: 'button',
+    role: 'menuitem',
+    class: `theme-opt ws-hm-item${cls ? ` ${cls}` : ''}`,
+    'data-action': action,
+    disabled,
+    onclick: () => {
+      setHeadMenuOpen('');
+      run();
+    },
+  },
+  span('theme-opt-ico', ico),
+  h('span', { class: 'theme-opt-txt' },
+    span('theme-opt-lbl', lbl),
+    sub ? span('theme-opt-sub', sub) : null));
+
+  const newTabHref = workspaceHash(sid, true, effectiveMode === 'raw' && s.agent !== 'shell' ? 'raw' : '');
+  const mirrorItems = [
+    item('hm-git-diff', gitDiffIconSvg(14), 'Git Diff', L('查看改动与行内批注', 'Review changes and comments'), () => openGitDiffModal(sid)),
+    (!s.is_subagent && s.agent !== 'shell')
+      ? item('hm-rewind', rewindHistoryIcon(14), L('回溯', 'Rewind'), L('按轮次预览改动或回退对话', 'Preview changes or rewind turns'), () => APP.openRewindModal(sid))
+      : null,
+    canRollover
+      ? item('hm-rollover', span(null, '⇄'), L('接力新开', 'Rollover Fresh'), L('提炼上下文开启干净新会话', 'Distill context into a clean session'), () => APP.openRolloverModal(sid))
+      : null,
+    item('hm-ports', portsPlugIconSvg(14), L('端口', 'Ports'), L('查看本地监听端口与预览', 'Inspect listening ports and previews'), () => togglePortsPopover(sid)),
+  ].filter(Boolean);
+
+  const items = [
+    h('div', { class: 'theme-pop-head' }, L('会话操作', 'Session actions')),
+    item('hm-details', inspectorPanelIcon(14), L('会话详情', 'Session details'), L('检查抽屉：终端 / 性能与上下文 / 元数据', 'Inspector drawer: terminal / metrics / metadata'), () => APP.openDrawer('session', { sessionId: sid })),
+    canSwitchModel
+      ? item('hm-model', modelSlidersIcon(14), L('切换模型与思考强度', 'Switch model & effort'), modelLabel || '', () => openModelSwitchModal(sid))
+      : null,
+    !UI.focusMode
+      ? h('a', {
+        role: 'menuitem',
+        class: 'theme-opt ws-hm-item',
+        'data-action': 'hm-newtab',
+        href: newTabHref,
+        target: '_blank',
+        rel: 'noopener',
+        onclick: () => setHeadMenuOpen(''),
+      },
+      span('theme-opt-ico', openNewTabIcon(14)),
+      h('span', { class: 'theme-opt-txt' },
+        span('theme-opt-lbl', L('新标签页打开', 'Open in new tab')),
+        span('theme-opt-sub', L('专注模式打开此会话', 'Open this session in focus mode'))))
+      : null,
+    h('div', { class: 'ws-hm-mirror' },
+      h('div', { class: 'theme-pop-sep', role: 'separator' }),
+      ...mirrorItems),
+    canSusp
+      ? [
+        h('div', { class: 'theme-pop-sep', role: 'separator' }),
+        item(
+          'hm-suspend',
+          suspendMoonIcon(14),
+          suspBusy ? L('休眠中…', 'Suspending…') : L('休眠', 'Suspend'),
+          L('结束 Agent 进程释放 CPU/内存，可原位唤醒', 'Exit agent process to free CPU/RAM while keeping pane resumable'),
+          () => suspendSessionApi(sid),
+          { cls: 'is-warn', disabled: suspBusy },
+        ),
+      ]
+      : null,
+  ];
+
+  return h('div', { class: `ws-head-more${open ? ' is-open' : ''}`, 'data-sid': sid },
+    h('button', {
+      type: 'button',
+      class: 'btn sm ws-head-more-btn',
+      'data-action': 'session-menu',
+      'aria-haspopup': 'menu',
+      'aria-expanded': open ? 'true' : 'false',
+      'aria-label': L('会话操作', 'Session actions'),
+      title: L('会话操作：详情 / 新标签页 / 切换模型 / 休眠', 'Session actions: details / new tab / model / suspend'),
+      onclick: () => setHeadMenuOpen(headMenuOpenSid === sid ? '' : sid),
+    }, infoDotsIcon()),
+    h('div', { class: 'theme-pop ws-hm-pop', role: 'menu', 'aria-label': L('会话操作', 'Session actions') }, items));
 }
 
 function buildFocusModeHeaderButton() {
@@ -695,9 +866,10 @@ function telemetrySigOf(s) {
   const m = s?.metrics;
   const dbMb = s?.agent === 'agy' && !s?.custom_agent ? Math.floor((S.agyDbSizes?.get(s?.session_id) || 0) / 1048576) : 0;
   const dbBusy = UI.busy.has(`compact-db:${s?.session_id || ''}`) ? 1 : 0;
-  if (!m) return `${s?.session_id || ''}:none:${dbMb}:${dbBusy}:${getLang()}`;
+  const dbArmed = S.autoCompactAgyOnIdle?.has?.(s?.session_id) ? 1 : 0;
+  if (!m) return `${s?.session_id || ''}:none:${dbMb}:${dbBusy}:${dbArmed}:${getLang()}`;
   const turnCnt = m.recent_turn_count ?? m.recent_turns?.length ?? 0;
-  return `${s.session_id}:${m.source || ''}:${m.context_used_pct ?? ''}:${m.context_used_tokens ?? ''}:${m.context_window_tokens ?? ''}:${m.tps ?? ''}:${m.ttft_ms ?? ''}:${m.avg_ttft_ms ?? ''}:${turnCnt}:${m.recent_turns?.at(-1)?.ts_ms || 0}:${m.total_input_tokens ?? ''}:${m.total_output_tokens ?? ''}:${m.total_cache_read_tokens ?? ''}:${m.last_output_tokens ?? ''}:${m.last_duration_ms ?? ''}:${dbMb}:${dbBusy}:${getLang()}`;
+  return `${s.session_id}:${m.source || ''}:${m.context_used_pct ?? ''}:${m.context_used_tokens ?? ''}:${m.context_window_tokens ?? ''}:${m.tps ?? ''}:${m.ttft_ms ?? ''}:${m.avg_ttft_ms ?? ''}:${turnCnt}:${m.recent_turns?.at(-1)?.ts_ms || 0}:${m.total_input_tokens ?? ''}:${m.total_output_tokens ?? ''}:${m.total_cache_read_tokens ?? ''}:${m.last_output_tokens ?? ''}:${m.last_duration_ms ?? ''}:${dbMb}:${dbBusy}:${dbArmed}:${getLang()}`;
 }
 
 export function patchTelemetryStrip(sessionId) {
@@ -725,13 +897,14 @@ function setOutlineActive(rail, activeIdx) {
   const listEl = nextEl ? nextEl.closest('.outline-list') : null;
   let nextScrollTop = null;
   if (nextEl && listEl && listEl.clientHeight > 0) {
+    const z = windowZoomFactor();
     const curScrollTop = listEl.scrollTop;
     const listRect = listEl.getBoundingClientRect();
     const itemRect = nextEl.getBoundingClientRect();
-    if (itemRect.top < listRect.top + 4) {
-      nextScrollTop = Math.max(0, curScrollTop + (itemRect.top - listRect.top) - 6);
-    } else if (itemRect.bottom > listRect.bottom - 4) {
-      nextScrollTop = curScrollTop + (itemRect.bottom - listRect.bottom) + 6;
+    if (itemRect.top < listRect.top + 4 * z) {
+      nextScrollTop = Math.max(0, curScrollTop + (itemRect.top - listRect.top) / z - 6);
+    } else if (itemRect.bottom > listRect.bottom - 4 * z) {
+      nextScrollTop = curScrollTop + (itemRect.bottom - listRect.bottom) / z + 6;
     }
   }
   if (prevEl) prevEl.classList.remove('active');
@@ -1227,7 +1400,7 @@ function computeFitTargetSize() {
   const vp = UI.wsShell?.vp || $('.term-viewport');
   const vpW = vp?.clientWidth || 0;
   const vpH = vp?.clientHeight || 0;
-  if (vpW < 900) return null;
+  if (vpW * windowZoomFactor() < 900) return null;
   const charW = measureTermCharWidth();
   const cols = Math.min(148, Math.max(116, Math.floor((vpW - 96) / charW)));
   const rows = Math.min(54, Math.max(32, Math.floor(((vpH || 720) - 160) / 21)));
@@ -1951,28 +2124,263 @@ function resolveLiveTailSource(s, tr, pv) {
   return { rawText: pv?.text || '', hashPart: pv?.hash || '' };
 }
 
+const DSH_STREAM_MARKER_RE = /^(?:\[thought\]\s?|●(?:\s|$)|\s*⎿(?:\s|$)|\s*[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]\s*Thinking|\[(?:dsh|deepseek-harness|permission)\]|Permission\s*$|Requesting permission for:|\^C\b)/i;
+const DSH_SPINNER_RE = /^\s*[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]\s*Thinking(?:…|\.\.\.)?(?:\s*\([^)]*\))?\s*$/i;
+const DSH_PERM_START_RE = /^(?:\[permission\]\s+Allow\b|Permission\s*$|Requesting permission for:)/i;
+const DSH_TOOL_CALL_RE = /^●\s+([a-zA-Z0-9_.:/-]+\(.*\))\s*$/;
+
+function extractDshStreamingPreview(s, tr, rawTailText) {
+  if (!s || s.agent !== 'dsh' || s.custom_agent || s.state !== 'working') return null;
+  if (!rawTailText) return null;
+  const formatted = formatTerminalText(rawTailText);
+  if (!formatted.trim()) return null;
+  const rawLines = formatted.replace(/\r\n?/g, '\n').split('\n');
+  let endIdx = rawLines.length - 1;
+  while (endIdx >= 0 && !rawLines[endIdx].trim()) endIdx--;
+  if (endIdx < 0) return null;
+  if (/^\s*❯\s*$/.test(rawLines[endIdx])) return null;
+
+  let promptIdx = -1;
+  let promptLine1 = '';
+  for (let i = endIdx; i >= 0; i--) {
+    const m = rawLines[i].match(/^\s*❯(?:\s+(.*))?$/);
+    if (!m) continue;
+    if (isTuiMenuSelectionLine(rawLines, i, m[1] || '')) continue;
+    promptIdx = i;
+    promptLine1 = String(m[1] || '').trim();
+    break;
+  }
+
+  const promptEchoLines = promptLine1 ? [promptLine1] : [];
+  let bodyLines;
+  if (promptIdx >= 0) {
+    const afterPrompt = rawLines.slice(promptIdx + 1, endIdx + 1);
+    const firstMarkerIdx = afterPrompt.findIndex((l) => DSH_STREAM_MARKER_RE.test(l));
+    if (firstMarkerIdx < 0) return null;
+    for (let i = 0; i < firstMarkerIdx; i++) {
+      if (afterPrompt[i].trim() || promptEchoLines.length) promptEchoLines.push(afterPrompt[i]);
+    }
+    bodyLines = afterPrompt.slice(firstMarkerIdx);
+  } else {
+    bodyLines = rawLines
+      .slice(0, endIdx + 1)
+      .filter((l) => !/^\[deepseek-harness\]\s+connected\b/i.test(l.trim()));
+  }
+
+  let committedAsst = [];
+  if (
+    tr?.state === 'ok'
+    && tr.source === 'transcript'
+    && Array.isArray(tr.messages)
+    && tr.messages.length > 0
+    && !hasOptimisticTurn(s.session_id)
+  ) {
+    let lastUserIdx = -1;
+    for (let i = tr.messages.length - 1; i >= 0; i--) {
+      if (tr.messages[i]?.role === 'user') {
+        lastUserIdx = i;
+        break;
+      }
+    }
+    if (lastUserIdx >= 0) {
+      committedAsst = tr.messages.slice(lastUserIdx + 1).filter((m) => m?.role === 'assistant');
+    }
+    const committedToolCount = committedAsst.reduce(
+      (acc, m) => acc + (Array.isArray(m.tools) ? m.tools.length : 0),
+      0,
+    );
+    if (committedToolCount > 0 && promptIdx >= 0) {
+      const toolOutIdxs = [];
+      for (let i = 0; i < bodyLines.length; i++) {
+        if (/^\s*⎿(?:\s|$)/.test(bodyLines[i])) toolOutIdxs.push(i);
+      }
+      if (toolOutIdxs.length > 0) {
+        const skipPast = toolOutIdxs[Math.min(committedToolCount, toolOutIdxs.length) - 1];
+        bodyLines = bodyLines.slice(skipPast + 1);
+      }
+    }
+  }
+
+  const thoughtLines = [];
+  const answerLines = [];
+  const tools = [];
+  let sawSpinner = false;
+  let section = 'none';
+
+  const findNextContentLine = (fromIdx) => {
+    for (let j = fromIdx + 1; j < bodyLines.length; j++) {
+      const cand = bodyLines[j].trim();
+      if (!cand || DSH_SPINNER_RE.test(cand)) continue;
+      return bodyLines[j];
+    }
+    return null;
+  };
+
+  for (let i = 0; i < bodyLines.length; i++) {
+    const line = bodyLines[i];
+    const trimmed = line.trim();
+    if (DSH_SPINNER_RE.test(trimmed)) {
+      sawSpinner = true;
+      continue;
+    }
+    if (DSH_PERM_START_RE.test(trimmed)) break;
+    if (/^(?:\^C\s*\[cancelling turn\]|\[deepseek-harness\]\s+)/i.test(trimmed)) continue;
+    if (/^\[thought\](?:\s|$)/.test(line)) {
+      section = 'thought';
+      thoughtLines.push(line.replace(/^\[thought\]\s?/, ''));
+      continue;
+    }
+    if (/^\s*⎿(?:\s|$)/.test(line)) {
+      section = 'tool';
+      continue;
+    }
+    if (/^●(?:\s|$)/.test(line)) {
+      const nextLine = findNextContentLine(i);
+      const isToolCall = (nextLine !== null && /^\s*⎿(?:\s|$)/.test(nextLine))
+        || (nextLine === null && DSH_TOOL_CALL_RE.test(trimmed));
+      if (isToolCall) {
+        const toolDesc = trimmed.replace(/^●\s+/, '').trim();
+        if (toolDesc) tools.push(toolDesc);
+        section = 'tool';
+        continue;
+      }
+      section = 'answer';
+      answerLines.push(line.replace(/^●\s?/, ''));
+      continue;
+    }
+    if (section === 'thought') {
+      thoughtLines.push(line);
+    } else if (section === 'answer') {
+      answerLines.push(line);
+    } else if (section === 'none' && promptIdx < 0 && trimmed) {
+      section = 'answer';
+      answerLines.push(line);
+    }
+  }
+
+  const thoughtText = thoughtLines.join('\n').trim();
+  const answerText = answerLines.join('\n').trim();
+  const promptText = promptEchoLines.join('\n').trim();
+
+  if (committedAsst.length > 0) {
+    const lastAsst = committedAsst[committedAsst.length - 1];
+    const lastNorm = normalizeTurnText(lastAsst?.text || '');
+    if (answerText && lastNorm && lastNorm === normalizeTurnText(answerText) && !tools.length) {
+      return null;
+    }
+    if (!answerText && !tools.length && thoughtText && lastNorm && lastNorm === normalizeTurnText(thoughtText)) {
+      return null;
+    }
+  }
+
+  if (!thoughtText && !answerText && !tools.length) {
+    if (sawSpinner && !hasOptimisticTurn(s.session_id)) {
+      return {
+        thoughtText: '',
+        answerText: '',
+        tools: [],
+        thinkingOnly: true,
+        promptText,
+        sig: `spin:${getLang()}`,
+      };
+    }
+    return null;
+  }
+
+  return {
+    thoughtText,
+    answerText,
+    tools,
+    thinkingOnly: false,
+    promptText,
+    sig: `${hashStr(thoughtText)}:${hashStr(answerText)}:${hashStr(tools.join('|'))}:${getLang()}`,
+  };
+}
+
+function renderDshStreamingCard(s, preview) {
+  const agentName = agentDisplayName(s);
+  const meLabel = modelEffortLabel(s.model, s.effort);
+  const statusText = preview.thinkingOnly
+    ? L('深度思考中…', 'Thinking…')
+    : (preview.answerText
+      ? L('实时生成中…', 'Streaming…')
+      : (preview.tools.length ? L('工具执行中…', 'Running tools…') : L('思考推理中…', 'Reasoning…')));
+  let thoughtEl = null;
+  if (preview.thoughtText) {
+    const thoughtKey = `dsh-thought:${s.session_id}`;
+    const lineCount = preview.thoughtText.split('\n').length;
+    const isOpen = UI.open.has(thoughtKey) || !preview.answerText;
+    thoughtEl = h('details', {
+      class: 'dsh-stream-thought',
+      'data-k': thoughtKey,
+      open: isOpen,
+    },
+    h('summary', { class: 'msg-mid-summary' },
+      span('msg-mid-tag', L('思考过程', 'Thought')),
+      span('msg-mid-preview trunc grow', summarizeCollapsePreview(preview.thoughtText)),
+      span('msg-mid-meta tabular', L(`${lineCount} 行`, `${lineCount} lines`))),
+    h('div', { class: 'dsh-stream-thought-body' }, renderMarkdown(preview.thoughtText)));
+  }
+  return h('article', {
+    class: 'msg-card assistant is-dsh-streaming',
+    'data-dsh-stream': '1',
+  },
+  h('div', { class: 'msg-head' },
+    h('span', { class: 'row' },
+      h('i', { class: 'dot agent-dot-dsh' }),
+      span('tag a-dsh', agentName),
+      meLabel ? span('mono muted msg-model-lbl', meLabel) : null,
+      h('span', { class: 'msg-stream-pill' },
+        h('i', { class: 'msg-opt-dot is-sending', 'aria-hidden': 'true' }),
+        statusText))),
+  thoughtEl,
+  preview.answerText
+    ? renderMarkdown(preview.answerText)
+    : (preview.thinkingOnly
+      ? h('div', { class: 'muted', style: 'font-size:13.5px' }, L('正在思考并准备输出（按 Esc 可中断）…', 'Thinking and preparing response (press Esc to cancel)…'))
+      : null),
+  preview.tools.length
+    ? h('div', { class: 'msg-tool-list', style: 'margin-top:10px' }, preview.tools.map((t) => span('tag mono', t)))
+    : null);
+}
+
+function patchDshStreamSlot(tv, s, preview, streamSig) {
+  tv.streamSig = streamSig;
+  if (!preview) {
+    if (tv.streamSlot.childNodes.length) tv.streamSlot.replaceChildren();
+    return;
+  }
+  tv.streamSlot.replaceChildren(renderDshStreamingCard(s, preview));
+}
+
 function createTimelineView(sid) {
   const alertSlot = h('div', { class: 'timeline-slot timeline-alert-slot' });
+  const lineageSlot = h('div', { class: 'timeline-slot timeline-lineage-slot' });
   const historySlot = h('div', { class: 'timeline-slot timeline-history-slot' });
   const chunksEl = h('div', { class: 'timeline-chunks' });
   const optimisticSlot = h('div', { class: 'timeline-slot timeline-optimistic-slot' });
+  const streamSlot = h('div', { class: 'timeline-slot timeline-stream-slot' });
   const tailSlot = h('div', { class: 'timeline-slot timeline-tail-slot' });
-  const root = h('div', { class: 'timeline' }, alertSlot, historySlot, chunksEl, optimisticSlot, tailSlot);
+  const root = h('div', { class: 'timeline' }, alertSlot, lineageSlot, historySlot, chunksEl, optimisticSlot, streamSlot, tailSlot);
   return {
     sid,
     root,
     alertSlot,
+    lineageSlot,
     historySlot,
     chunksEl,
     optimisticSlot,
+    streamSlot,
     tailSlot,
     chunkMap: new Map(),
     chunkOrder: [],
     hydrateRafId: 0,
     errSig: '',
+    lineageSig: '',
     historySig: '',
     messagesSig: '',
     optSig: '',
+    streamSig: '',
     tailSig: '',
     tailKey: '',
     tailDetails: null,
@@ -2234,7 +2642,7 @@ function patchLiveTail(tv, s, rawTailText, autoOpenTail, tailSig) {
   tv.prevAutoOpenTail = autoOpenTail;
 }
 
-function computeNonTranscriptSig(s, mode, pane, curPvMode, pv, tr, glyphSig, errSig, optSig, lang) {
+function computeNonTranscriptSig(s, mode, pane, curPvMode, pv, tr, glyphSig, errSig, optSig, dshStreamSig, lang) {
   const staleSig = pv?.staleErr ? hashStr(pv.staleErr) : '';
   const geomSig = `${pv?.paneWidth || 0}:${pv?.canResize === true ? 1 : 0}:${UI.focusMode ? 1 : 0}`;
   if (mode === 'raw') {
@@ -2243,6 +2651,9 @@ function computeNonTranscriptSig(s, mode, pane, curPvMode, pv, tr, glyphSig, err
     if (pv.state === 'err' && !pv.text) return `raw:err:${pane}:${curPvMode}:${pv.err}:${errSig}:${lang}`;
     if (!pv.text.trim()) return `raw:empty:${pane}:${curPvMode}:${errSig}:${lang}`;
     return `raw:ok:${pane}:${curPvMode}:${pv.hash}:${staleSig}:${glyphSig}:${geomSig}:${errSig}:${UI.busy.has(`resize:${pane}`) ? 1 : 0}:${UI.busy.has(`pvmore:${pane}`) ? 1 : 0}:${lang}`;
+  }
+  if (dshStreamSig) {
+    return `read:dshstream:${s.session_id}:${dshStreamSig}:${staleSig}:${errSig}:${optSig}:${lang}`;
   }
   if (!pane) {
     if (tr?.state === 'loading' && !optSig) return `read:trload:${s.session_id}:${errSig}:${lang}`;
@@ -2361,11 +2772,34 @@ export function buildOutputBody(s) {
     reconcileTimelineChunks(tv, s, tr);
     if (optCards.length) tv.optimisticSlot.replaceChildren(...optCards);
     const tailSrc = resolveLiveTailSource(s, tr, pv);
-    patchLiveTail(tv, s, tailSrc.rawText, sessionNeedsLiveTail(s, tr), `${tailSrc.hashPart}:${glyphSig}`);
+    const dshPreview = extractDshStreamingPreview(s, tr, tailSrc.rawText);
+    const streamSig = dshPreview ? `${dshPreview.sig}:${s.model || ''}:${s.effort || ''}` : '';
+    patchDshStreamSlot(tv, s, dshPreview, streamSig);
+    const autoOpenTail = sessionNeedsLiveTail(s, tr) && !dshPreview;
+    patchLiveTail(tv, s, tailSrc.rawText, autoOpenTail, `${tailSrc.hashPart}:${glyphSig}`);
     return {
-      sig: `read:tr:${s.session_id}:${tr.hash}:${hashStr(trStaleErr)}:${errSig}:${optSig}:${UI.showSystemWakes ? 1 : 0}:${lang}`,
+      sig: `read:tr:${s.session_id}:${tr.hash}:${hashStr(trStaleErr)}:${errSig}:${optSig}:${streamSig}:${UI.showSystemWakes ? 1 : 0}:${lang}`,
       sourceLabel: L('对话记录', 'Transcript'),
       node: tv.root,
+    };
+  }
+
+  const nonTrTailSrc = resolveLiveTailSource(s, tr, pv);
+  const nonTrDshPreview = extractDshStreamingPreview(s, tr, nonTrTailSrc.rawText);
+  if (nonTrDshPreview) {
+    clearPendingRewindHandoff(s);
+    const streamSig = `${nonTrDshPreview.sig}:${s.model || ''}:${s.effort || ''}`;
+    const leadUserCards = optCards.length
+      ? optCards
+      : (nonTrDshPreview.promptText ? [renderMessageCard(s, { role: 'user', text: nonTrDshPreview.promptText }, 0, 1)] : []);
+    return {
+      sig: `read:dshstream:${s.session_id}:${streamSig}:${staleSig}:${errSig}:${optSig}:${lang}`,
+      sourceLabel: L('实时对话流', 'Live stream'),
+      node: h('div', { class: 'timeline' },
+        alertBanner,
+        pvStaleBanner,
+        ...leadUserCards,
+        renderDshStreamingCard(s, nonTrDshPreview)),
     };
   }
 
@@ -2506,20 +2940,23 @@ function syncOutputViewport(vp, s) {
   if (isTranscript) {
     vp._rv = null;
     clearPendingRewindHandoff(s);
-    const autoOpenTail = sessionNeedsLiveTail(s, tr);
+    const tailSrc = resolveLiveTailSource(s, tr, pv);
+    const dshPreview = extractDshStreamingPreview(s, tr, tailSrc.rawText);
+    const streamSig = dshPreview ? `${dshPreview.sig}:${s.model || ''}:${s.effort || ''}` : '';
+    const autoOpenTail = sessionNeedsLiveTail(s, tr) && !dshPreview;
     const tailOpen = UI.open.has(`tail:${s.session_id}`) || autoOpenTail;
     const staleErr = tr.staleErr || (tailOpen ? (pv?.staleErr || '') : '');
     const errSig = `${baseErrSig}:${hashStr(staleErr)}`;
-    const tailSrc = resolveLiveTailSource(s, tr, pv);
     const tailSig = `${tailSrc.hashPart}:${glyphSig}:${autoOpenTail ? 1 : 0}:${paneDisplayId(s)}:${lang}`;
     const historySig = `${tr.startSeq}:${tr.totalMessages}:${tr.messages.length}:${tr.hasMore ? 1 : 0}:${tr.explicitAll ? 1 : 0}:${tr.autoPollPaused ? 1 : 0}:${tr.latestTotalMessages || 0}:${UI.busy.has(`trmore:${s.session_id}`) ? 1 : 0}:${UI.busy.has(`trall:${s.session_id}`) ? 1 : 0}:${UI.showSystemWakes ? 1 : 0}:${lang}`;
+    const lineageSig = `${computeSessionLineageSig(s)}:${lang}`;
     let delSig = '';
     for (let i = 0; i < tr.messages.length; i++) {
       const dk = tr.messages[i]?.delegation;
       if (dk) delSig += `${i}:${dk},`;
     }
     const messagesSig = `${s.session_id}:${s.agent}:${s.model || ''}:${s.effort || ''}:${s.is_subagent ? 1 : 0}:${s.state === 'ended' ? 1 : 0}:${tr.hash}:${delSig}:${UI.showSystemWakes ? 1 : 0}:${lang}`;
-    const fullSig = `read:tr:${messagesSig}:${optSig}`;
+    const fullSig = `read:tr:${lineageSig}:${messagesSig}:${optSig}:${streamSig}`;
     const renderAlertNodes = () => [
       sessionAlertBanner(s),
       staleErr ? buildStaleBanner(s, staleErr, () => loadSessionOutput(s, { silent: false, forcePreview: Boolean(pv?.staleErr), force: true })) : null,
@@ -2527,19 +2964,26 @@ function syncOutputViewport(vp, s) {
 
     const tv = vp._tv;
     if (sameView && tv && tv.sid === s.session_id && tv.root.isConnected) {
-      if (tv.errSig === errSig && tv.historySig === historySig && tv.messagesSig === messagesSig && tv.optSig === optSig && tv.tailSig === tailSig) {
+      if (tv.errSig === errSig && tv.lineageSig === lineageSig && tv.historySig === historySig && tv.messagesSig === messagesSig && tv.optSig === optSig && tv.streamSig === streamSig && tv.tailSig === tailSig) {
         if (forceBottom) scrollViewportToBottom(vp);
         return;
       }
-      const onlyTailChanged = tv.errSig === errSig && tv.historySig === historySig && tv.messagesSig === messagesSig && tv.optSig === optSig;
+      const onlyLiveChanged = tv.errSig === errSig && tv.lineageSig === lineageSig && tv.historySig === historySig && tv.messagesSig === messagesSig && tv.optSig === optSig;
       const jumping = isJumpActive();
-      if (onlyTailChanged) {
-        const isTailOpen = Boolean(tv.tailDetails?.open);
-        const atBottom = !jumping && isTailOpen && (vp.scrollHeight - vp.scrollTop - vp.clientHeight < 64);
-        patchLiveTail(tv, s, tailSrc.rawText, autoOpenTail, tailSig);
-        if ((atBottom && tv.tailDetails?.open) || forceBottom) {
+      if (onlyLiveChanged) {
+        const hadLiveOpen = Boolean(tv.streamSig || tv.tailDetails?.open || dshPreview);
+        const atBottom = !jumping && hadLiveOpen && (vp.scrollHeight - vp.scrollTop - vp.clientHeight < 64);
+        if (tv.streamSig !== streamSig) {
+          patchDshStreamSlot(tv, s, dshPreview, streamSig);
+        }
+        if (tv.tailSig !== tailSig) {
+          patchLiveTail(tv, s, tailSrc.rawText, autoOpenTail, tailSig);
+        }
+        vp.dataset.sig = fullSig;
+        if ((atBottom && (Boolean(dshPreview) || tv.tailDetails?.open)) || forceBottom) {
           vp.scrollTop = vp.scrollHeight;
         }
+        syncScrollLatestBtn(vp);
         return;
       }
       const prevHeight = vp.scrollHeight;
@@ -2551,6 +2995,12 @@ function syncOutputViewport(vp, s) {
         const nodes = renderAlertNodes();
         if (nodes.length) tv.alertSlot.replaceChildren(...nodes);
         else tv.alertSlot.replaceChildren();
+      }
+      if (tv.lineageSig !== lineageSig) {
+        tv.lineageSig = lineageSig;
+        const lb = buildTimelineLineageBanner(s);
+        if (lb) tv.lineageSlot.replaceChildren(lb);
+        else tv.lineageSlot.replaceChildren();
       }
       if (tv.historySig !== historySig) {
         tv.historySig = historySig;
@@ -2567,6 +3017,9 @@ function syncOutputViewport(vp, s) {
         const optCards = optSig ? renderOptimisticCards(s.session_id) : [];
         if (optCards.length) tv.optimisticSlot.replaceChildren(...optCards);
         else tv.optimisticSlot.replaceChildren();
+      }
+      if (tv.streamSig !== streamSig) {
+        patchDshStreamSlot(tv, s, dshPreview, streamSig);
       }
       if (tv.tailSig !== tailSig) {
         patchLiveTail(tv, s, tailSrc.rawText, autoOpenTail, tailSig);
@@ -2598,6 +3051,12 @@ function syncOutputViewport(vp, s) {
         if (nodes.length) cachedTv.alertSlot.replaceChildren(...nodes);
         else cachedTv.alertSlot.replaceChildren();
       }
+      if (cachedTv.lineageSig !== lineageSig) {
+        cachedTv.lineageSig = lineageSig;
+        const lb = buildTimelineLineageBanner(s);
+        if (lb) cachedTv.lineageSlot.replaceChildren(lb);
+        else cachedTv.lineageSlot.replaceChildren();
+      }
       if (cachedTv.historySig !== historySig) {
         cachedTv.historySig = historySig;
         const hb = buildHistoryBar(s, tr);
@@ -2613,6 +3072,9 @@ function syncOutputViewport(vp, s) {
         const optCards = optSig ? renderOptimisticCards(s.session_id) : [];
         if (optCards.length) cachedTv.optimisticSlot.replaceChildren(...optCards);
         else cachedTv.optimisticSlot.replaceChildren();
+      }
+      if (cachedTv.streamSig !== streamSig) {
+        patchDshStreamSlot(cachedTv, s, dshPreview, streamSig);
       }
       if (cachedTv.tailSig !== tailSig) {
         patchLiveTail(cachedTv, s, tailSrc.rawText, autoOpenTail, tailSig);
@@ -2643,6 +3105,9 @@ function syncOutputViewport(vp, s) {
     nextTv.errSig = errSig;
     const initAlerts = renderAlertNodes();
     if (initAlerts.length) nextTv.alertSlot.replaceChildren(...initAlerts);
+    nextTv.lineageSig = lineageSig;
+    const initLb = buildTimelineLineageBanner(s);
+    if (initLb) nextTv.lineageSlot.replaceChildren(initLb);
     nextTv.historySig = historySig;
     const hb = buildHistoryBar(s, tr);
     if (hb) nextTv.historySlot.replaceChildren(hb);
@@ -2651,6 +3116,7 @@ function syncOutputViewport(vp, s) {
     nextTv.optSig = optSig;
     const initOptCards = optSig ? renderOptimisticCards(s.session_id) : [];
     if (initOptCards.length) nextTv.optimisticSlot.replaceChildren(...initOptCards);
+    patchDshStreamSlot(nextTv, s, dshPreview, streamSig);
     patchLiveTail(nextTv, s, tailSrc.rawText, autoOpenTail, tailSig);
     vp._tv = nextTv;
     vp.dataset.sid = s.session_id;
@@ -2674,7 +3140,11 @@ function syncOutputViewport(vp, s) {
   }
   const staleSig = pv?.staleErr ? hashStr(pv.staleErr) : '';
   const rawBusySig = mode === 'raw' ? `${UI.busy.has(`key:${s.session_id}`) ? 1 : 0}` : '';
-  const nextSig = computeNonTranscriptSig(s, mode, pane, curPvMode, pv, tr, glyphSig, baseErrSig, optSig, lang)
+  const nonTrDshPreview = mode === 'reading'
+    ? extractDshStreamingPreview(s, tr, resolveLiveTailSource(s, tr, pv).rawText)
+    : null;
+  const nonTrDshSig = nonTrDshPreview ? `${nonTrDshPreview.sig}:${s.model || ''}:${s.effort || ''}` : '';
+  const nextSig = computeNonTranscriptSig(s, mode, pane, curPvMode, pv, tr, glyphSig, baseErrSig, optSig, nonTrDshSig, lang)
     + (rawBusySig ? `:${rawBusySig}` : '');
   if (sameView && vp.dataset.sig === nextSig && (mode !== 'raw' || !pane || !pv?.text?.trim() || vp._rv?.root?.isConnected)) {
     if (forceBottom) scrollViewportToBottom(vp);
@@ -2857,13 +3327,15 @@ export function scrollToTimelineElement(target, { align = 'start', flash = true,
   };
 
   const computeWantTop = () => {
+    const z = windowZoomFactor();
     const vpRect = vp.getBoundingClientRect();
     const tRect = target.getBoundingClientRect();
     const isMob = window.innerWidth <= 768;
+    const targetLogicalH = tRect.height / z;
     const pad = align === 'center'
-      ? Math.max(20, Math.min(vp.clientHeight * 0.32, (vp.clientHeight - tRect.height) / 2))
+      ? Math.max(20, Math.min(vp.clientHeight * 0.32, (vp.clientHeight - targetLogicalH) / 2))
       : (isMob ? 14 : 20);
-    const raw = vp.scrollTop + (tRect.top - vpRect.top) - pad;
+    const raw = vp.scrollTop + (tRect.top - vpRect.top) / z - pad;
     const maxScroll = Math.max(0, vp.scrollHeight - vp.clientHeight);
     return Math.max(0, Math.min(maxScroll, raw));
   };
@@ -3367,15 +3839,11 @@ function reconcileSidebarItem(W, s, group, splitWindowKeys, curId, lang, seenIte
   entry.sess = s;
 
   const sel = curId === s.session_id;
-  const subs = subagentsOf(s.session_id).filter((c) => UI.showEnded || c.state !== 'ended');
   const subOpenKey = `subs:${s.session_id}`;
-  const childSelId = subs.find((c) => c.session_id === curId)?.session_id || '';
-  const childSelected = Boolean(childSelId);
-  const subsOpen = childSelected || UI.open.has(subOpenKey);
-  const closable = canCloseSessionWindow(s);
-  const isSplit = Boolean(closable && splitWindowKeys && splitWindowKeys.has(windowGroupKeyOf(s)));
-  const isAutoSpawned = isAutoSpawnedSession(s);
+  const subsOpenFlag = UI.open.has(subOpenKey);
   const hostNameVal = S.hosts.get(hostOf(s))?.display_name || '';
+  const showEndedVal = Boolean(UI.showEnded);
+  const autoIdsRef = S.autoSpawnedIds;
 
   if (
     entry.cardSig
@@ -3384,19 +3852,30 @@ function reconcileSidebarItem(W, s, group, splitWindowKeys, curId, lang, seenIte
     && entry.lastSel === sel
     && entry.lastLang === lang
     && entry.lastGroup === (group || '')
-    && entry.lastIsSplit === isSplit
-    && entry.lastSubsOpen === subsOpen
-    && entry.lastChildSelId === childSelId
-    && entry.lastShowEnded === Boolean(UI.showEnded)
-    && entry.lastAutoSpawned === isAutoSpawned
+    && entry.lastSubsOpenFlag === subsOpenFlag
+    && entry.lastCurId === curId
+    && entry.lastShowEnded === showEndedVal
+    && entry.lastAutoIdsRef === autoIdsRef
     && entry.lastHostName === hostNameVal
     && entry.lastSyncRef === S.sync
+    && entry.lastSplitWindowKeysRef === splitWindowKeys
   ) {
-    if (subs.length && subsOpen) {
-      for (let i = 0; i < subs.length; i++) seenSubIds.add(subs[i].session_id);
+    const cachedSubs = entry.lastSubs;
+    if (cachedSubs && cachedSubs.length && entry.lastSubsOpen) {
+      for (let i = 0; i < cachedSubs.length; i++) seenSubIds.add(cachedSubs[i].session_id);
     }
     return entry.rootEl;
   }
+
+  const subs = visibleSubagentsOf(s.session_id);
+  const childSelId = subs.length ? (subs.find((c) => c.session_id === curId)?.session_id || '') : '';
+  const childSelected = Boolean(childSelId);
+  const subsOpen = childSelected || subsOpenFlag;
+  const hasLivePane = Boolean(String(s.pane || '').trim());
+  const isPaneLessSuspended = Boolean(s && !s.is_subagent && s.state === 'suspended' && !hasLivePane);
+  const closable = canCloseSessionWindow(s) || isPaneLessSuspended;
+  const isSplit = Boolean(hasLivePane && canCloseSessionWindow(s) && splitWindowKeys && splitWindowKeys.has(windowGroupKeyOf(s)));
+  const isAutoSpawned = isAutoSpawnedSession(s);
 
   entry.lastSessRef = s;
   entry.lastSessionsRev = S.sessionsRev;
@@ -3404,12 +3883,17 @@ function reconcileSidebarItem(W, s, group, splitWindowKeys, curId, lang, seenIte
   entry.lastLang = lang;
   entry.lastGroup = group || '';
   entry.lastIsSplit = isSplit;
+  entry.lastSubs = subs;
   entry.lastSubsOpen = subsOpen;
+  entry.lastSubsOpenFlag = subsOpenFlag;
+  entry.lastCurId = curId;
   entry.lastChildSelId = childSelId;
-  entry.lastShowEnded = Boolean(UI.showEnded);
+  entry.lastShowEnded = showEndedVal;
+  entry.lastAutoIdsRef = autoIdsRef;
   entry.lastAutoSpawned = isAutoSpawned;
   entry.lastHostName = hostNameVal;
   entry.lastSyncRef = S.sync;
+  entry.lastSplitWindowKeysRef = splitWindowKeys;
 
   const subCount = subs.length || s.subagent_count || 0;
   const pctVal = ctxPctOf(s.metrics);
@@ -3423,7 +3907,7 @@ function reconcileSidebarItem(W, s, group, splitWindowKeys, curId, lang, seenIte
     ? `${grp.sync.status || ''}:${grp.sync.paused ? 1 : 0}:${grp.sync.paused_by_suspend ? 1 : 0}:${grp.sync.conflicts_count || 0}:${grp.sync.local_path || ''}`
     : '';
 
-  const cardSig = `${lang}|${group || ''}|${s.state}|${sel ? 1 : 0}|${s.agent}|${s.tmux_label || ''}|${s.tmux_target || ''}|${s.git_root || ''}|${s.cwd || ''}|${s.pane || ''}|${s.model || ''}|${s.effort || ''}|${mux}|${isAutoSpawned ? 1 : 0}|${s.discovered_only ? 1 : 0}|${subCount}|${subs.length}|${subsOpen ? 1 : 0}|${closable ? 1 : 0}|${isSplit ? 1 : 0}|${pctVal ?? ''}|${tpsVal ?? ''}|${ttftVal ?? ''}|${s.metrics?.avg_ttft_ms ?? ''}|${computeHostLabel}|${syncBadgeState}|${hashStr(s.last_message || '')}`;
+  const cardSig = `${lang}|${group || ''}|${s.state}|${s.rollover_to || ''}|${sel ? 1 : 0}|${s.agent}|${s.tmux_label || ''}|${s.tmux_target || ''}|${s.git_root || ''}|${s.cwd || ''}|${s.pane || ''}|${s.model || ''}|${s.effort || ''}|${mux}|${isAutoSpawned ? 1 : 0}|${s.discovered_only ? 1 : 0}|${subCount}|${subs.length}|${subsOpen ? 1 : 0}|${closable ? 1 : 0}|${isSplit ? 1 : 0}|${pctVal ?? ''}|${tpsVal ?? ''}|${ttftVal ?? ''}|${s.metrics?.avg_ttft_ms ?? ''}|${computeHostLabel}|${syncBadgeState}|${hashStr(s.last_message || '')}`;
   if (entry.cardSig !== cardSig) {
     entry.cardSig = cardSig;
     const fullTitle = s.tmux_label || s.tmux_target || base(s.git_root || s.cwd);
@@ -3485,9 +3969,14 @@ function reconcileSidebarItem(W, s, group, splitWindowKeys, curId, lang, seenIte
       if (entry.computeTagEl.textContent !== compTxt) entry.computeTagEl.textContent = compTxt;
       if (entry.computeTagEl.title !== compTip) entry.computeTagEl.title = compTip;
     }
+    const isRolledOverSusp = s.state === 'suspended' && Boolean(s.rollover_to);
     entry.suspTagEl.classList.toggle('ws-hidden', s.state !== 'suspended');
-    const suspTxt = L('已休眠', 'Suspended');
-    if (s.state === 'suspended' && entry.suspTagEl.textContent !== suspTxt) entry.suspTagEl.textContent = suspTxt;
+    if (s.state === 'suspended') {
+      const wantSuspCls = isRolledOverSusp ? 'tag soft-rolled-over' : 'tag soft-suspended';
+      if (entry.suspTagEl.className !== wantSuspCls) entry.suspTagEl.className = wantSuspCls;
+      const suspTxt = isRolledOverSusp ? L('已接力', 'Rolled over') : L('已休眠', 'Suspended');
+      if (entry.suspTagEl.textContent !== suspTxt) entry.suspTagEl.textContent = suspTxt;
+    }
     entry.autoTagEl.classList.toggle('ws-hidden', !isAutoSpawned);
     if (isAutoSpawned) {
       const autoTxt = L('自动', 'Auto');
@@ -3575,9 +4064,11 @@ function reconcileSidebarItem(W, s, group, splitWindowKeys, curId, lang, seenIte
 
     entry.closeBtn.classList.toggle('ws-hidden', !closable);
     if (closable) {
-      const closeTip = isSplit
-        ? L(`关闭窗格 ${sessionLabel(s)}`, `Close pane ${sessionLabel(s)}`)
-        : L(`关闭窗口 ${sessionLabel(s)}`, `Close window ${sessionLabel(s)}`);
+      const closeTip = (!String(s.pane || '').trim() && s.state === 'suspended')
+        ? L(`归档已休眠会话 ${sessionLabel(s)}`, `Archive suspended session ${sessionLabel(s)}`)
+        : (isSplit
+          ? L(`关闭窗格 ${sessionLabel(s)}`, `Close pane ${sessionLabel(s)}`)
+          : L(`关闭窗口 ${sessionLabel(s)}`, `Close window ${sessionLabel(s)}`));
       if (entry.closeBtn.title !== closeTip) {
         entry.closeBtn.title = closeTip;
         entry.closeBtn.setAttribute('aria-label', closeTip);
@@ -4914,7 +5405,8 @@ export function createWorkspaceShell() {
     try { sideResizer.setPointerCapture(pointerId); } catch { /* ignore */ }
     const onMove = (ev) => {
       if (!active) return;
-      applySidebarWidth(startW + (ev.clientX - startX), { persist: false });
+      const z = windowZoomFactor();
+      applySidebarWidth(startW + (ev.clientX - startX) / z, { persist: false });
     };
     const cleanup = (persist = true) => {
       if (!active) return;
@@ -5110,7 +5602,10 @@ export function patchWorkspace(W) {
       return a.localeCompare(b);
     });
 
-    const activeRootId = active?.is_subagent && active.parent_session_id ? active.parent_session_id : active?.session_id;
+    const isHiddenPred = Boolean(active && !active.is_subagent && active.state === 'suspended' && active.rollover_to && !UI.showEnded);
+    const activeRootId = active?.is_subagent && active.parent_session_id
+      ? active.parent_session_id
+      : (isHiddenPred ? (resolveRolloverChainHead(active).targetId || active.session_id) : active?.session_id);
     const allCollapseKeys = [];
     for (const hid of hostOrder) {
       const hb = hostMap.get(hid);
@@ -5217,20 +5712,8 @@ export function patchWorkspace(W) {
       }, a ? (customAgentSpec(a)?.display_name || a) : L('全部', 'All'))));
     }
 
-    // Precompute active multi-pane tmux windows in O(N) for split-pane tooltips & signature tracking.
-    const windowPaneSets = new Map();
-    for (const sess of S.sessions.values()) {
-      if (!canCloseSessionWindow(sess)) continue;
-      const wk = windowGroupKeyOf(sess);
-      if (!wk) continue;
-      let set = windowPaneSets.get(wk);
-      if (!set) { set = new Set(); windowPaneSets.set(wk, set); }
-      set.add(String(sess.pane).trim());
-    }
-    const splitWindowKeys = new Set();
-    for (const [wk, set] of windowPaneSets.entries()) {
-      if (set.size > 1) splitWindowKeys.add(wk);
-    }
+    // Reuse memoized active multi-pane tmux windows from getDerivedSessions() cache.
+    const splitWindowKeys = getSplitWindowKeys();
 
     // Keyed in-place reconciliation keeps existing sidebar nodes attached across live SSE ticks,
     // preventing :hover drops and close-button / title-ellipsis flicker.
@@ -5306,9 +5789,11 @@ export function patchWorkspace(W) {
   const headHostLabel = showMobHost ? hostDisplayName(headHostId, s) : '';
   const headHostChipLabel = isWorkspaceBoundRemote ? `⚡ ${headHostLabel}` : headHostLabel;
   const wsTitleExtra = activeGrp.sync?.local_path ? `${hostDisplayName(activeGrp.displayHostId)}:${activeGrp.sync.local_path}` : '';
-  const titleTip = [wsTitleExtra, hostDisplayName(headHostId, s), dir, s.tmux_target, paneBadge, modelDisp.label || meLabel].filter(Boolean).join(' · ');
   const parent = s.is_subagent && s.parent_session_id ? S.sessions.get(s.parent_session_id) : null;
-  const displayTitle = s.is_subagent ? subagentDisplayName(s) : sessionLabel(s);
+  const displayTitle = s.is_subagent ? subagentDisplayName(s) : sessionWindowTitle(s);
+  const fullHoverTitle = sessionHoverFullTitle(s) || displayTitle;
+  const headTitleTip = [fullHoverTitle, s.tmux_target].filter(Boolean).join(' · ');
+  const titleTip = [fullHoverTitle, wsTitleExtra, hostDisplayName(headHostId, s), dir, s.tmux_target, paneBadge, modelDisp.label || meLabel].filter(Boolean).join(' · ');
   const isShell = s.agent === 'shell';
   const effectiveMode = isShell ? 'raw' : UI.outputMode;
   const canSusp = canSuspendSession(s);
@@ -5321,7 +5806,9 @@ export function patchWorkspace(W) {
     ? `${primarySync.id}:${primarySync.status}:${primarySync.paused ? 1 : 0}:${primarySync.paused_by_suspend ? 1 : 0}:${primarySync.conflicts_count || 0}:${primarySync.last_error || ''}:${sessionSyncs.length}`
     : '';
   const focusConn = UI.focusMode ? connState() : 'live';
-  const headBaseSig = `${s.session_id}|${displayTitle}|${paneBadge}|${s.agent}|${muxKindOf(s)}|${modelDisp.label}|${s.service_tier || ''}|${orchSig}|${canSwitchModel ? 1 : 0}|${s.state}|${effectiveMode}|${headHostLabel}|${titleTip}|${canSusp ? 1 : 0}|${canWake ? 1 : 0}|${suspBusy ? 1 : 0}|${wakeBusy ? 1 : 0}|${syncHeadSig}|fm:${UI.focusMode ? 1 : 0}|fc:${focusConn}|${lang}`;
+  const lineageSig = computeSessionLineageSig(s);
+  const canRollover = canRolloverSession(s);
+  const headBaseSig = `${s.session_id}|${displayTitle}|${fullHoverTitle}|${paneBadge}|${s.agent}|${muxKindOf(s)}|${modelDisp.label}|${s.service_tier || ''}|${orchSig}|${canSwitchModel ? 1 : 0}|${s.state}|${effectiveMode}|${headHostLabel}|${titleTip}|${canSusp ? 1 : 0}|${canWake ? 1 : 0}|${suspBusy ? 1 : 0}|${wakeBusy ? 1 : 0}|${canRollover ? 1 : 0}|${lineageSig}|${syncHeadSig}|fm:${UI.focusMode ? 1 : 0}|fc:${focusConn}|${lang}`;
   const nextTelSig = telemetrySigOf(s);
   if (W.headSig !== headBaseSig) {
     W.headSig = headBaseSig;
@@ -5352,7 +5839,7 @@ export function patchWorkspace(W) {
     },
     h('span', { class: 'ws-mob-title-row' },
       h('i', { class: `dot dot-${s.state}` }),
-      h('span', { class: 'ws-mob-title-name trunc' }, displayTitle)),
+      h('span', { class: 'ws-mob-title-name trunc', title: headTitleTip }, displayTitle)),
     h('span', { class: 'ws-mob-sub-row' },
       span(`ws-mob-agent a-${s.custom_agent ? 'custom' : (s.agent || 'x')}`, s.custom_agent ? agentDisplayName(s) : (s.agent || '?')),
       buildMobCtxEl(s),
@@ -5397,21 +5884,14 @@ export function patchWorkspace(W) {
           APP.rerender();
         },
       }, modeSwitchIcon(effectiveMode === 'reading'), span('ws-mode-txt', effectiveMode === 'reading' ? L('终端', 'Term') : L('阅读', 'Read')));
-    const suspendWakeBtn = canWake
+    const wakeBtn = canWake
       ? btn(L('唤醒', 'Wake'), {
         cls: 'sm primary ws-head-wake-btn',
         busyKey: `resume:${s.session_id}`,
         title: L('原地唤醒并恢复原会话上下文', 'Wake and restore this conversation in-place'),
         onclick: () => resumeSessionApi(s.session_id),
       })
-      : (canSusp
-        ? btn(L('休眠', 'Suspend'), {
-          cls: 'ghost sm ws-head-susp-btn',
-          busyKey: `suspend:${s.session_id}`,
-          title: L('结束当前 Agent 进程释放 CPU/内存，保留终端窗口以便随时恢复原会话', 'Exit agent process to save CPU/RAM while keeping pane resumable'),
-          onclick: () => suspendSessionApi(s.session_id),
-        })
-        : null);
+      : null;
     const detailsBtn = h('button', {
       type: 'button',
       class: 'btn sm ws-head-info-btn',
@@ -5435,6 +5915,7 @@ export function patchWorkspace(W) {
       : (modelDisp.label ? h('span', { class: 'tag mono ws-model-pill ws-head-desk-item', title: modelDisp.tooltip || modelDisp.label }, modelDisp.label) : null);
     const deskStatus = statusInd(s.state, stateText(s.state));
     deskStatus.classList.add('ws-head-desk-item');
+    deskStatus.title = stateText(s.state);
     const deskComputePill = isWorkspaceBoundRemote
       ? span('tag soft-compute ws-head-desk-item', headHostChipLabel)
       : null;
@@ -5480,29 +5961,51 @@ export function patchWorkspace(W) {
       h('div', { class: 'ws-head-left', title: titleTip },
         mobMenuBtn,
         mobTitleBtn,
-        h('h2', { class: 'ws-head-title' }, displayTitle),
+        h('h2', { class: 'ws-head-title', title: headTitleTip }, displayTitle),
         deskPane,
         deskAgent,
         deskMux,
         deskModel,
         deskComputePill,
         deskStatus,
+        ...(buildSessionLineagePills(s) || []),
         deskSyncPill),
       h('div', { class: 'ws-head-right' },
         buildFocusConnPill(),
         buildTelemetryStrip(s),
         mobDocsBtn,
         mobOutlineBtn,
-        buildGitDiffHeaderButton(s),
-        buildRewindHeaderButton(s),
-        buildPortsHeaderControl(s),
+        h('div', { class: 'ws-head-tools', role: 'group', 'aria-label': L('会话工具', 'Session tools') },
+          buildGitDiffHeaderButton(s),
+          buildRewindHeaderButton(s),
+          canRollover
+            ? h('button', {
+              type: 'button',
+              class: 'btn sm ws-rollover-btn',
+              'data-action': 'rollover',
+              'data-sid': s.session_id,
+              'aria-label': L('接力新开', 'Rollover Fresh'),
+              title: L('接力新开：提炼上下文并在干净的新会话中继续', 'Rollover Fresh: distill context into a clean new session'),
+              onclick: () => APP.openRolloverModal(s.session_id),
+            },
+            span('ws-rollover-btn-ico', '⇄'),
+            span('ws-rollover-btn-label', L('接力新开', 'Rollover Fresh')))
+            : null,
+          buildPortsHeaderControl(s)),
         viewToggle,
         mobModeBtn,
-        suspendWakeBtn,
+        wakeBtn,
         detailsBtn,
         h('div', { class: 'ws-head-focus-grp' },
-          buildOpenNewTabHeaderButton(s, effectiveMode),
-          buildFocusModeHeaderButton())),
+          buildFocusModeHeaderButton()),
+        buildSessionHeadMenu(s, {
+          effectiveMode,
+          canSusp,
+          suspBusy,
+          canSwitchModel,
+          modelLabel: modelDisp.label || meLabel,
+          canRollover,
+        })),
     );
   } else if (W.telSig !== nextTelSig) {
     patchTelemetryStrip(s.session_id);
@@ -5557,16 +6060,24 @@ export function patchWorkspace(W) {
     C.suspendBanner.classList.remove('ws-hidden');
     const wakeInFlight = UI.busy.has(`resume:${s.session_id}`);
     const hasResume = Boolean(s.resume_id);
+    const hasPane = Boolean(s.pane);
+    const isRolledOver = Boolean(s.rollover_to);
     const isDesktopTakeover = !s.pane && s.agent === 'dsh' && Boolean(s.discovered_only);
-    const suspSig = `${s.session_id}|${s.resume_id || ''}|${wakeInFlight ? 1 : 0}|${isDesktopTakeover ? 1 : 0}|${lang}`;
+    const suspSig = `${s.session_id}|${s.resume_id || ''}|${s.pane || ''}|${s.rollover_to || ''}|${wakeInFlight ? 1 : 0}|${isDesktopTakeover ? 1 : 0}|${lang}`;
     if (C.suspendBanner.dataset.sig !== suspSig) {
       C.suspendBanner.dataset.sig = suspSig;
+      const wakeLabel = isRolledOver && (hasResume || hasPane)
+        ? L('在新窗口唤醒原会话', 'Wake in New Window')
+        : (hasResume ? L('唤醒原会话', 'Wake Session') : L('唤醒会话', 'Relaunch Session'));
+      const showPrimaryWake = !isRolledOver || hasResume || hasPane;
       C.suspendBanner.replaceChildren(
         h('div', { class: 'comp-suspend-info' },
           h('div', { class: 'comp-suspend-title' },
             isDesktopTakeover
               ? L('DeepSeek Harness 桌面会话 · 待接管', 'DeepSeek Harness Desktop · Ready to take over')
-              : L('会话已休眠 · 资源已释放', 'Session suspended · resources reclaimed'),
+              : (isRolledOver
+                ? L('会话已接力 · 原记录已保留', 'Session rolled over · history preserved')
+                : L('会话已休眠 · 资源已释放', 'Session suspended · resources reclaimed')),
             hasResume
               ? h('code', { class: 'comp-suspend-rid' }, short(s.resume_id, 14))
               : span('tag', L('重开空白会话', 'Fresh on wake'))),
@@ -5576,20 +6087,34 @@ export function patchWorkspace(W) {
                 '已从本地 DeepSeek Harness Desktop 历史只读发现；点击右侧「唤醒原会话」将创建受管 tmux 窗口并接管继续对话（需 Desktop 未占用写入锁）。',
                 'Discovered read-only from local DeepSeek Harness Desktop history. Click Wake Session to take over inside a managed tmux window (requires Desktop not holding the write lock).',
               )
-              : hasResume
+              : isRolledOver
                 ? L(
-                  'Agent 进程已安全退出以节省 CPU/内存，终端窗口与对话记录已保留；点击右侧按钮或在终端按 Enter 即可原地恢复原会话。',
-                  'Agent process exited to save CPU/RAM while keeping your pane and transcript intact. Click Wake or press Enter in the terminal to resume in-place.',
+                  '该会话已接力至新会话，原记录只读保留；可点右侧在新窗口唤醒原会话，或再次接力新开。',
+                  'This session was rolled over into a successor. You can wake the original in a new window or roll over fresh.',
                 )
-                : L(
-                  'Agent 进程已退出以节省 CPU/内存，终端窗口已保留；点击右侧按钮或在终端按 Enter 将在该目录启动全新交互会话。',
-                  'Agent process exited to save CPU/RAM while keeping your pane open. Click Wake or press Enter in the terminal to launch a fresh interactive session.',
-                ))),
-        btn(hasResume ? L('唤醒原会话', 'Wake Session') : L('唤醒会话', 'Relaunch Session'), {
-          cls: 'sm primary comp-wake-btn',
-          busyKey: `resume:${s.session_id}`,
-          onclick: () => resumeSessionApi(s.session_id),
-        }),
+                : hasResume
+                  ? L(
+                    'Agent 进程已安全退出以节省 CPU/内存，终端窗口与对话记录已保留；点击右侧按钮或在终端按 Enter 即可原地恢复原会话。',
+                    'Agent process exited to save CPU/RAM while keeping your pane and transcript intact. Click Wake or press Enter in the terminal to resume in-place.',
+                  )
+                  : L(
+                    'Agent 进程已退出以节省 CPU/内存，终端窗口已保留；点击右侧按钮或在终端按 Enter 将在该目录启动全新交互会话。',
+                    'Agent process exited to save CPU/RAM while keeping your pane open. Click Wake or press Enter in the terminal to launch a fresh interactive session.',
+                  ))),
+        h('div', { class: 'row-nowrap', style: 'gap:8px;flex-shrink:0' },
+          isRolledOver
+            ? btn(L('⇄ 接力新开', '⇄ Rollover Fresh'), {
+              cls: 'sm ghost comp-rollover-btn',
+              onclick: () => APP.openRolloverModal(s.session_id),
+            })
+            : null,
+          showPrimaryWake
+            ? btn(wakeLabel, {
+              cls: 'sm primary comp-wake-btn',
+              busyKey: `resume:${s.session_id}`,
+              onclick: () => resumeSessionApi(s.session_id),
+            })
+            : null),
       );
     }
     return;

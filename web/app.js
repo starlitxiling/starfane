@@ -9,6 +9,7 @@ import {
   compactAgyDbApi,
   connectSSE,
   isSseLeader,
+  isSessionOutputFresh,
   loadAll,
   loadAllTranscript,
   loadEarlierPreview,
@@ -45,12 +46,15 @@ import {
   openMigrateSessionModal,
   openRenameHostModal,
   openRewindModal,
+  openSettingsModal,
   openSpawnModal,
   renderDrawer,
   renderModal,
 } from './js/overlays.js';
 import { consumeBootPairParam, openMobilePairModal, stopPairCountdownTimer } from './js/pairing.js';
 import { openAgentUpgradeModal } from './js/agent_upgrade.js';
+import { openRolloverModal } from './js/rollover.js';
+import { syncTerminalZoom } from './js/terminal.js';
 import {
   APP,
   S,
@@ -59,8 +63,10 @@ import {
   allPipelines,
   compactTranscriptEntry,
   connState,
+  createWindowZoomWheelHandler,
   currentSession,
   enc,
+  handleWindowZoomKeydown,
   hashStr,
   isFinished,
   muted,
@@ -72,11 +78,13 @@ import {
   rootSessions,
   saveTabFocusMode,
   sessionLabel,
+  sessionWindowTitle,
   subagentDisplayName,
   systemTheme,
+  windowZoomFactor,
   workspaceHash,
 } from './js/store.js';
-import { renderDiskAlertBar, renderTop, syncConnTitle } from './js/topbar.js';
+import { renderDiskAlertBar, renderTop, showWindowZoomToast, syncConnTitle } from './js/topbar.js';
 import { viewMemory } from './js/memory.js';
 import { viewInbox, viewPipelines, viewReviews } from './js/views.js';
 import { collectSessionLinkedDocs } from './js/linked_docs.js';
@@ -269,11 +277,11 @@ function computeTopSig(alerts) {
     0,
   );
   const upMin = S.uptimeMs != null ? Math.floor(S.uptimeMs / 60000) : -1;
-  const localQuotaTs = S.quotaByHost.get('local')?.updated_ms || 0;
+  const quotaTopSig = `${UI.quotaDisplayMode || 'auto'}:${S.quotaHost || 'local'}:${[...S.quotaByHost.entries()].map(([hid, sn]) => `${hid}@${sn?.updated_ms || 0}`).sort().join(',')}`;
   const todayTok = S.todayUsage?.total_tokens ?? '';
   const todayIn = S.todayUsage?.input_tokens ?? '';
   const todayOut = S.todayUsage?.output_tokens ?? '';
-  return `${getLang()}|${resolvedTheme()}|${UI.themePref}|${UI.themeMenu ? 1 : 0}|${systemTheme()}|${UI.view}|${cs}|${S.conn}|${S.restarting ? 1 : 0}|${S.uiUpdateAvailable ? 1 : 0}|${S.version}|${todayTok}|${todayIn}|${todayOut}|${upMin}|${liveSessions}|${alerts}|${activePipes}|${pendingVerdicts}|${localQuotaTs}|${S.quotaLoading.size}|${notifyTopSig()}`;
+  return `${getLang()}|${resolvedTheme()}|${UI.themePref}|${UI.themeMenu ? 1 : 0}|${systemTheme()}|${UI.view}|${cs}|${S.conn}|${S.restarting ? 1 : 0}|${S.uiUpdateAvailable ? 1 : 0}|${S.version}|${todayTok}|${todayIn}|${todayOut}|${upMin}|${liveSessions}|${alerts}|${activePipes}|${pendingVerdicts}|${quotaTopSig}|${S.quotaLoading.size}|${notifyTopSig()}|${S.windowZoom}|${S.interceptZoomKeys ? 1 : 0}`;
 }
 
 function computeNonWsViewSig() {
@@ -388,12 +396,12 @@ function computeDocumentTitle(alerts) {
   if (UI.view === 'workspace') {
     const cur = currentSession();
     if (cur) {
-      const name = (cur.is_subagent ? subagentDisplayName(cur) : sessionLabel(cur)) || cur.tmux_target || cur.pane || L('控制面', 'Control Plane');
+      const winName = sessionWindowTitle(cur) || cur.tmux_target || cur.pane || L('控制面', 'Control Plane');
       if (UI.focusMode) {
         const needsAttn = cur.state === 'needs_permission' || cur.state === 'needs_input' || cur.state === 'error';
-        return `${needsAttn ? '! ' : ''}${name} · starfane`;
+        return `${needsAttn ? '! ' : ''}${winName}`;
       }
-      baseTitle = `starfane · ${name}`;
+      baseTitle = winName;
     }
   } else if (UI.view === 'inbox') {
     baseTitle = `starfane · ${L('待处理', 'Inbox')}`;
@@ -592,6 +600,12 @@ Object.assign(APP, {
   openDrawer,
   closeDrawer,
   openSpawnModal,
+  openSettingsModal,
+  onWindowZoomChanged: (z) => {
+    syncTerminalZoom(z);
+    UI.wsShell?.syncSidebarWidth?.();
+    syncMobileViewport();
+  },
   openAddMachineModal,
   openEditMachineModal,
   openRenameHostModal,
@@ -599,6 +613,7 @@ Object.assign(APP, {
   openCleanupModal,
   openMigrateSessionModal,
   openRewindModal,
+  openRolloverModal: (sid) => openRolloverModal(sid),
   openMobilePairModal,
   openAgentUpgradeModal,
   closeModal,
@@ -669,6 +684,21 @@ document.addEventListener('click', (e) => {
 });
 window.addEventListener('hashchange', route);
 window.addEventListener('popstate', route);
+window.addEventListener('keydown', (e) => {
+  handleWindowZoomKeydown(e, {
+    onZoomChange: (nextZoom) => {
+      showWindowZoomToast(nextZoom);
+      rerender();
+    },
+  });
+}, { capture: true });
+window.addEventListener('wheel', createWindowZoomWheelHandler({
+  threshold: 40,
+  onZoomChange: (nextZoom) => {
+    showWindowZoomToast(nextZoom);
+    rerender();
+  },
+}), { passive: false, capture: true });
 document.addEventListener('keydown', (e) => {
   if (e.key === 'Escape' && UI.themeMenu) { UI.themeMenu = false; schedule(); return; }
   if (e.key === 'Escape' && UI.muteMenu) { UI.muteMenu = false; schedule(); return; }
@@ -705,12 +735,13 @@ function ensureFocusedOverlayFieldVisible(el) {
   const bodyRect = body.getBoundingClientRect();
   const elRect = el.getBoundingClientRect();
   if (bodyRect.height <= 0) return;
-  const pad = 12;
+  const z = windowZoomFactor();
+  const pad = 12 * z;
   if (elRect.bottom > bodyRect.bottom - pad) {
-    const delta = elRect.bottom - (bodyRect.bottom - pad);
+    const delta = (elRect.bottom - (bodyRect.bottom - pad)) / z;
     body.scrollTop = Math.min(Math.max(0, body.scrollHeight - body.clientHeight), Math.max(0, body.scrollTop + delta));
   } else if (elRect.top < bodyRect.top + pad) {
-    const delta = (bodyRect.top + pad) - elRect.top;
+    const delta = ((bodyRect.top + pad) - elRect.top) / z;
     body.scrollTop = Math.max(0, body.scrollTop - delta);
   }
 }
@@ -751,8 +782,8 @@ function syncMobileViewport() {
   lastNarrowW = window.innerWidth;
   const hPx = Math.max(220, Math.round(vv.height));
   const kbInset = Math.max(0, Math.round(window.innerHeight - vv.height - vv.offsetTop));
-  document.documentElement.style.setProperty('--app-h', `${hPx}px`);
-  document.documentElement.style.setProperty('--kb-inset', `${kbInset}px`);
+  document.documentElement.style.setProperty('--app-h', `calc(${hPx}px / var(--sf-ui-zoom, 1))`);
+  document.documentElement.style.setProperty('--kb-inset', `calc(${kbInset}px / var(--sf-ui-zoom, 1))`);
   const kbOpen = kbInset > 100 || (maxNarrowInnerH - vv.height > 120);
   const wasKbOpen = document.documentElement.classList.contains('kb-open');
   const dimsChanged = hPx !== lastVvHeight || kbInset !== lastKbInset;
@@ -782,6 +813,7 @@ function scheduleViewportSync() {
 }
 
 async function boot() {
+  syncTerminalZoom(S.windowZoom);
   syncMobileViewport();
   window.addEventListener('resize', scheduleViewportSync, { passive: true });
   if (window.visualViewport) {
@@ -790,9 +822,13 @@ async function boot() {
   }
   const u = new URL(location.href);
   const tk = u.searchParams.get('token');
+  const hadZoom = u.searchParams.has('zoom');
   if (tk) {
     localStorage.setItem(TOKEN_KEY, tk);
+  }
+  if (tk || hadZoom) {
     u.searchParams.delete('token');
+    u.searchParams.delete('zoom');
     history.replaceState(null, '', u.pathname + u.search + u.hash);
   }
   await consumeBootPairParam();
@@ -863,6 +899,13 @@ async function boot() {
     scheduleWebSeenSync();
     if (document.hidden || (now - lastFocusRefreshAt) < 2000) return;
     lastFocusRefreshAt = now;
+    if (connState() === 'live' && (now - (S.lastSseAt || 0)) < 15_000) {
+      const cur = currentSession();
+      if (cur && cur.state !== 'ended' && !isSessionOutputFresh(cur, 30_000)) {
+        loadSessionOutput(cur, { silent: true });
+      }
+      return;
+    }
     refreshActiveOnResume();
     syncStateSilent();
   });

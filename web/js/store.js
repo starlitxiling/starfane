@@ -127,17 +127,19 @@ export function setShowAllSuspended(val) {
   } catch { /* ignore */ }
 }
 
+const QUOTA_DISPLAY_MODES = new Set(['auto', 'agy', 'codex', 'dsh', 'both', 'all']);
+
 function loadQuotaDisplayMode() {
   try {
     const v = localStorage.getItem(QUOTA_DISPLAY_KEY);
-    return (v === 'auto' || v === 'agy' || v === 'codex' || v === 'both') ? v : 'auto';
+    return QUOTA_DISPLAY_MODES.has(v) ? v : 'auto';
   } catch {
     return 'auto';
   }
 }
 
 export function setQuotaDisplayMode(mode) {
-  const next = (mode === 'agy' || mode === 'codex' || mode === 'both') ? mode : 'auto';
+  const next = QUOTA_DISPLAY_MODES.has(mode) ? mode : 'auto';
   UI.quotaDisplayMode = next;
   try {
     localStorage.setItem(QUOTA_DISPLAY_KEY, next);
@@ -181,9 +183,81 @@ export function workspaceHash(sid = '', focus = UI.focusMode, mode = '') {
   return params.length ? `${baseHash}?${params.join('&')}` : baseHash;
 }
 
+export const WINDOW_ZOOM_MIN = 70;
+export const WINDOW_ZOOM_MAX = 160;
+export const WINDOW_ZOOM_STEP = 5;
+export const WINDOW_ZOOM_DEFAULT = 100;
+export const WINDOW_ZOOM_SESSION_KEY = 'sf_window_zoom';
+export const SCREEN_ZOOM_KEY_PREFIX = 'sf_screen_zoom_';
+export const INTERCEPT_ZOOM_KEYS_KEY = 'sf_intercept_zoom_keys';
+
+export function clampWindowZoom(raw, fallback = WINDOW_ZOOM_DEFAULT) {
+  if (raw === null || raw === undefined || typeof raw === 'boolean') return fallback;
+  if (typeof raw === 'string' && raw.trim() === '') return fallback;
+  const n = Number(raw);
+  if (!Number.isFinite(n)) return fallback;
+  const stepped = Math.round(n / WINDOW_ZOOM_STEP) * WINDOW_ZOOM_STEP;
+  return Math.min(WINDOW_ZOOM_MAX, Math.max(WINDOW_ZOOM_MIN, stepped));
+}
+
+export function computeScreenZoomKey(win = typeof window !== 'undefined' ? window : null) {
+  const w = Number(win?.screen?.width) || 0;
+  const h = Number(win?.screen?.height) || 0;
+  const dpr = Number(win?.devicePixelRatio) || 1;
+  return `${w}x${h}@${Math.round(dpr * 100)}`;
+}
+
+export function loadInterceptZoomKeys() {
+  try {
+    return localStorage.getItem(INTERCEPT_ZOOM_KEYS_KEY) !== '0';
+  } catch {
+    return true;
+  }
+}
+
+function parseQueryZoomOverride(searchStr, hashStr) {
+  const candidates = [];
+  if (typeof searchStr === 'string' && searchStr.includes('zoom=')) {
+    candidates.push(searchStr.startsWith('?') ? searchStr.slice(1) : searchStr);
+  }
+  if (typeof hashStr === 'string') {
+    const qIdx = hashStr.indexOf('?');
+    if (qIdx >= 0 && hashStr.slice(qIdx + 1).includes('zoom=')) {
+      candidates.push(hashStr.slice(qIdx + 1));
+    }
+  }
+  for (const qsStr of candidates) {
+    try {
+      const val = new URLSearchParams(qsStr).get('zoom');
+      if (val !== null && val.trim() !== '' && Number.isFinite(Number(val.trim()))) {
+        return clampWindowZoom(val);
+      }
+    } catch { /* ignore malformed search */ }
+  }
+  return null;
+}
+
+export function applyWindowZoomDom(zoomPct = WINDOW_ZOOM_DEFAULT) {
+  const z = clampWindowZoom(zoomPct);
+  const factor = Number((z / 100).toFixed(4));
+  const root = typeof document !== 'undefined' ? document.documentElement : null;
+  if (root) {
+    if (root.style && typeof root.style.setProperty === 'function') {
+      root.style.setProperty('--sf-ui-zoom', String(factor));
+    }
+    if (root.dataset) {
+      root.dataset.windowZoom = String(z);
+    }
+  }
+  return factor;
+}
+
 export const S = {
   conn: 'connecting',
   restarting: false,
+  windowZoom: WINDOW_ZOOM_DEFAULT,
+  windowZoomFactor: 1,
+  interceptZoomKeys: loadInterceptZoomKeys(),
   healthFails: 0,
   version: '',
   uiHash: '',
@@ -210,6 +284,7 @@ export const S = {
   attention: [],
   diskAlerts: [],
   agyDbSizes: new Map(),
+  autoCompactAgyOnIdle: new Set(),
   models: null,
   modelsByHost: new Map(),
   modelsFetchedAt: new Map(),
@@ -244,6 +319,7 @@ export const S = {
   codexThreadsState: new Map(),
   codexThreadsErr: new Map(),
   codexDoctorByHost: new Map(),
+  codexDoctorFetchedAt: new Map(),
   codexDoctorLoading: new Set(),
   activity: [],
   muteUntil: Number(localStorage.getItem('starfane_mute_until') || 0),
@@ -356,6 +432,7 @@ export const UI = {
   rewindCheckpointId: null,
   rewindNotifyAgent: true,
   rewindErr: '',
+  rollover: null,
   modelSwitchSessionId: null,
   modelSwitchErr: '',
   modelSwitchNeedsFresh: false,
@@ -483,6 +560,151 @@ if (THEME_MEDIA) {
   }
 }
 
+export function windowZoomFactor() {
+  return Number.isFinite(S.windowZoomFactor) && S.windowZoomFactor > 0
+    ? S.windowZoomFactor
+    : ((Number(S.windowZoom) || WINDOW_ZOOM_DEFAULT) / 100);
+}
+
+export function initWindowZoom({ search, hash, win } = {}) {
+  S.interceptZoomKeys = loadInterceptZoomKeys();
+  const w = win || (typeof window !== 'undefined' ? window : null);
+  const searchStr = search !== undefined
+    ? search
+    : (w?.location?.search ?? (typeof location !== 'undefined' ? location.search : ''));
+  const hashStrVal = hash !== undefined
+    ? hash
+    : (w?.location?.hash ?? (typeof location !== 'undefined' ? location.hash : ''));
+  const screenKey = computeScreenZoomKey(w);
+  const queryOverride = parseQueryZoomOverride(searchStr, hashStrVal);
+  let z = WINDOW_ZOOM_DEFAULT;
+
+  if (queryOverride !== null) {
+    z = queryOverride;
+    try { sessionStorage.setItem(WINDOW_ZOOM_SESSION_KEY, String(z)); } catch { /* ignore */ }
+    try { localStorage.setItem(SCREEN_ZOOM_KEY_PREFIX + screenKey, String(z)); } catch { /* ignore */ }
+  } else {
+    let sessRaw = null;
+    try { sessRaw = sessionStorage.getItem(WINDOW_ZOOM_SESSION_KEY); } catch { /* ignore */ }
+    if (sessRaw !== null && sessRaw.trim() !== '' && Number.isFinite(Number(sessRaw.trim()))) {
+      z = clampWindowZoom(sessRaw);
+      try { sessionStorage.setItem(WINDOW_ZOOM_SESSION_KEY, String(z)); } catch { /* ignore */ }
+    } else {
+      let screenRaw = null;
+      try { screenRaw = localStorage.getItem(SCREEN_ZOOM_KEY_PREFIX + screenKey); } catch { /* ignore */ }
+      if (screenRaw !== null && screenRaw.trim() !== '' && Number.isFinite(Number(screenRaw.trim()))) {
+        z = clampWindowZoom(screenRaw);
+      }
+      try { sessionStorage.setItem(WINDOW_ZOOM_SESSION_KEY, String(z)); } catch { /* ignore */ }
+    }
+  }
+
+  S.windowZoom = z;
+  S.windowZoomFactor = applyWindowZoomDom(z);
+  return z;
+}
+
+export function setWindowZoom(nextZoom, { persistScreen = true, win } = {}) {
+  const z = clampWindowZoom(nextZoom, S.windowZoom || WINDOW_ZOOM_DEFAULT);
+  const changed = S.windowZoom !== z;
+  S.windowZoom = z;
+  S.windowZoomFactor = applyWindowZoomDom(z);
+  try {
+    sessionStorage.setItem(WINDOW_ZOOM_SESSION_KEY, String(z));
+  } catch { /* ignore */ }
+  if (persistScreen) {
+    const screenKey = computeScreenZoomKey(win);
+    try {
+      localStorage.setItem(SCREEN_ZOOM_KEY_PREFIX + screenKey, String(z));
+    } catch { /* ignore */ }
+  }
+  if (changed) {
+    APP.onWindowZoomChanged?.(z);
+    APP.schedule();
+  }
+  return z;
+}
+
+export function stepWindowZoom(steps = 1, opts = {}) {
+  const delta = (Number(steps) || 0) * WINDOW_ZOOM_STEP;
+  return setWindowZoom((S.windowZoom || WINDOW_ZOOM_DEFAULT) + delta, opts);
+}
+
+export function resetWindowZoom(opts = {}) {
+  return setWindowZoom(WINDOW_ZOOM_DEFAULT, opts);
+}
+
+export function setInterceptZoomKeys(enabled) {
+  const next = Boolean(enabled);
+  S.interceptZoomKeys = next;
+  try {
+    localStorage.setItem(INTERCEPT_ZOOM_KEYS_KEY, next ? '1' : '0');
+  } catch { /* ignore */ }
+  APP.schedule();
+  return next;
+}
+
+export function formatWindowZoomToast(z = S.windowZoom) {
+  const clean = clampWindowZoom(z);
+  return clean === WINDOW_ZOOM_DEFAULT
+    ? L('当前窗口缩放: 100% (Ctrl+0 重置)', 'Window zoom: 100% (Ctrl+0 reset)')
+    : L(`当前窗口缩放: ${clean}% (Ctrl+0 重置)`, `Window zoom: ${clean}% (Ctrl+0 reset)`);
+}
+
+export function handleWindowZoomKeydown(e, { onZoomChange, win } = {}) {
+  if (!e || !S.interceptZoomKeys || e.isComposing) return false;
+  if (!(e.ctrlKey || e.metaKey) || e.altKey) return false;
+  const key = String(e.key || '');
+  const code = String(e.code || '');
+  let action = null;
+  if (key === '+' || key === '=' || code === 'Equal' || code === 'NumpadAdd') {
+    action = 'in';
+  } else if (key === '-' || key === '_' || code === 'Minus' || code === 'NumpadSubtract') {
+    action = 'out';
+  } else if (!e.shiftKey && (key === '0' || code === 'Digit0' || code === 'Numpad0')) {
+    action = 'reset';
+  }
+  if (!action) return false;
+  e.preventDefault?.();
+  const prev = S.windowZoom;
+  const next = action === 'in'
+    ? stepWindowZoom(1, { win })
+    : action === 'out'
+      ? stepWindowZoom(-1, { win })
+      : resetWindowZoom({ win });
+  if (typeof onZoomChange === 'function') onZoomChange(next, prev, action);
+  return true;
+}
+
+export function createWindowZoomWheelHandler({ threshold = 40, onZoomChange, win } = {}) {
+  let accum = 0;
+  let lastTs = 0;
+  return function onWindowZoomWheel(e) {
+    if (!e || !S.interceptZoomKeys || !e.ctrlKey || e.altKey) return false;
+    e.preventDefault?.();
+    const rawDy = Number(e.deltaY);
+    if (!Number.isFinite(rawDy) || rawDy === 0) return true;
+    const mode = Number(e.deltaMode) || 0;
+    const dy = mode === 1 ? rawDy * 16 : mode === 2 ? rawDy * 120 : rawDy;
+    const now = Number.isFinite(e.timeStamp) && e.timeStamp > 0 ? e.timeStamp : Date.now();
+    if ((now - lastTs) > 350 || (accum !== 0 && Math.sign(accum) !== Math.sign(dy))) {
+      accum = 0;
+    }
+    lastTs = now;
+    accum += dy;
+    if (Math.abs(accum) >= threshold) {
+      const dir = accum < 0 ? 1 : -1;
+      accum = 0;
+      const prev = S.windowZoom;
+      const next = stepWindowZoom(dir, { win });
+      if (typeof onZoomChange === 'function') onZoomChange(next, prev, dir > 0 ? 'in' : 'out');
+    }
+    return true;
+  };
+}
+
+initWindowZoom();
+
 // Cross-module callback registry wired at boot in web/app.js (prevents circular ES module imports).
 export const APP = {
   schedule: () => {},
@@ -495,6 +717,8 @@ export const APP = {
   openDrawer: () => {},
   closeDrawer: () => {},
   openSpawnModal: () => {},
+  openSettingsModal: () => {},
+  onWindowZoomChanged: () => {},
   openRenameHostModal: () => {},
   openBackupModal: () => {},
   openMigrateSessionModal: () => {},
@@ -1457,8 +1681,13 @@ export function isTmuxSession(s) {
   return hasPane || Boolean(s?.tmux_target && String(s.tmux_target).trim());
 }
 
-export function tmuxGroupOf(s) {
-  if (s?.state !== 'ended' && !(s?.pane && String(s.pane).trim())) return NON_TMUX_GROUP;
+function stripHostPrefixFromMux(val, hostId) {
+  const str = String(val || '').trim();
+  const hid = hostId ? String(hostId).trim() : '';
+  return hid && hid !== 'local' && str.startsWith(`${hid}:`) ? str.slice(hid.length + 1).trim() : str;
+}
+
+function rawTmuxGroupOfActive(s) {
   if (s.tmux_target && String(s.tmux_target).includes(':')) {
     const raw = String(s.tmux_target);
     if (raw.startsWith('zj:')) return raw.slice(3).split('/')[0] || 'zellij';
@@ -1470,6 +1699,47 @@ export function tmuxGroupOf(s) {
     return muxKindOf(s) === 'zellij' ? 'zellij' : 'tmux';
   }
   return NON_TMUX_GROUP;
+}
+
+export function tmuxGroupOf(s) {
+  const hasPane = Boolean(s?.pane && String(s.pane).trim());
+  if (s?.state !== 'ended' && !hasPane) {
+    if (s?.state === 'suspended' && s?.tmux_label && String(s.tmux_label).trim()) {
+      const hid = s.host_id ? String(s.host_id).trim() : 'local';
+      const rawLabel = String(s.tmux_label).trim();
+      const hasHostPfx = Boolean(hid && hid !== 'local' && rawLabel.startsWith(`${hid}:`));
+      const cleanLabel = stripHostPrefixFromMux(rawLabel, hid);
+      if (cleanLabel) {
+        let bestRaw = '';
+        let bestBaseLen = -1;
+        let hostUsesPrefix = false;
+        for (const other of S.sessions.values()) {
+          if (!other || other === s || other.is_subagent || other.state === 'ended') continue;
+          if (!String(other.pane || '').trim()) continue;
+          const ohid = other.host_id ? String(other.host_id).trim() : 'local';
+          if (ohid !== hid) continue;
+          const og = rawTmuxGroupOfActive(other);
+          if (!og || og === NON_TMUX_GROUP) continue;
+          if (hid !== 'local' && og.startsWith(`${hid}:`)) hostUsesPrefix = true;
+          const ogBase = stripHostPrefixFromMux(og, hid);
+          if (!ogBase) continue;
+          if ((cleanLabel === ogBase || cleanLabel.startsWith(`${ogBase}-`)) && ogBase.length > bestBaseLen) {
+            bestBaseLen = ogBase.length;
+            bestRaw = og;
+          }
+        }
+        if (bestRaw) return bestRaw;
+        const fallbackPrefix = cleanLabel.includes('-') ? cleanLabel.split('-')[0] : cleanLabel;
+        if (fallbackPrefix) {
+          return (hostUsesPrefix || hasHostPfx) && hid !== 'local'
+            ? `${hid}:${fallbackPrefix}`
+            : fallbackPrefix;
+        }
+      }
+    }
+    return NON_TMUX_GROUP;
+  }
+  return rawTmuxGroupOfActive(s);
 }
 
 export function modelBaseOf(model, effort) {
@@ -1518,6 +1788,7 @@ export function shortAgyModelTag(modelId, effort = '') {
   const low = raw.toLowerCase();
   let shortName = raw;
   if (low === 'gemini-4-neon') shortName = 'Neon';
+  else if (low === 'gemini-helium' || low === 'gemini-4-helium') shortName = 'Helium';
   else if (low === 'gemini-4-hydrogen') shortName = 'Hydrogen';
   else if (low === 'gemini-4-carbon') shortName = 'Carbon';
   else if (low === 'gemini-4-argon') shortName = 'Argon';
@@ -1581,6 +1852,43 @@ export function sessionLabel(s) {
   if (s.tmux_label) return s.tmux_label;
   if (s.tmux_target) return s.tmux_target;
   return `${sessionAgentId(s)} ${s.pane || base(s.git_root || s.cwd)}`.trim();
+}
+
+export function sessionWindowTitle(s) {
+  if (!s) return '';
+  if (s.is_subagent) return subagentDisplayName(s);
+  const hid = s.host_id ? String(s.host_id).trim() : '';
+  const stripHost = (v) => {
+    const str = String(v || '').trim();
+    return hid && hid !== 'local' && str.startsWith(`${hid}:`) ? str.slice(hid.length + 1).trim() : str;
+  };
+  const cleanLabel = stripHost(s.tmux_label);
+  const cleanTarget = stripHost(s.tmux_target);
+  let muxSession = '';
+  if (cleanTarget.startsWith('zj:')) {
+    muxSession = cleanTarget.slice(3).split('/')[0] || '';
+  } else if (cleanTarget.includes(':')) {
+    muxSession = cleanTarget.split(':')[0] || '';
+  } else if (cleanLabel.startsWith(`${AGENT_AUTO_TMUX_SESSION}-`)) {
+    muxSession = AGENT_AUTO_TMUX_SESSION;
+  } else {
+    const g = tmuxGroupOf(s);
+    if (g && g !== NON_TMUX_GROUP) muxSession = stripHost(g);
+  }
+  if (cleanLabel) {
+    return muxSession
+      ? sidebarWindowTitle({ ...s, tmux_label: cleanLabel, tmux_target: cleanTarget }, muxSession)
+      : cleanLabel;
+  }
+  if (cleanTarget) return cleanTarget;
+  return sessionLabel(s);
+}
+
+export function sessionHoverFullTitle(s) {
+  if (!s) return '';
+  const full = (s.is_subagent ? subagentDisplayName(s) : sessionLabel(s)) || '';
+  if (!full) return '';
+  return /^starfane(?:\b|[-·:\s])/i.test(full) ? full : `starfane · ${full}`;
 }
 
 export function sidebarWindowTitle(s, group = '') {
@@ -1863,6 +2171,23 @@ export function sessionRecordEqual(a, b) {
   return true;
 }
 
+function deriveWindowGroupKey(s) {
+  if (!s || !s.tmux_target) return null;
+  const raw = String(s.tmux_target).trim();
+  if (!raw || raw.startsWith('zj:')) return null;
+  const colon = raw.lastIndexOf(':');
+  if (colon <= 0) return null;
+  const afterColon = raw.slice(colon + 1);
+  const dot = afterColon.lastIndexOf('.');
+  const winPart = dot > 0 ? afterColon.slice(0, dot) : afterColon;
+  if (!winPart) return null;
+  return `${hostOf(s)}|${raw.slice(0, colon)}:${winPart}`;
+}
+
+function isRolledOverPredecessor(s) {
+  return Boolean(s && !s.is_subagent && s.state === 'suspended' && String(s.rollover_to || '').trim());
+}
+
 function getDerivedSessions() {
   const rev = S.sessionsRev;
   const showEnded = Boolean(UI.showEnded);
@@ -1871,6 +2196,8 @@ function getDerivedSessions() {
   }
   const roots = [];
   const subsByParent = new Map();
+  const visibleSubagentsByParent = new Map();
+  const windowPaneSets = new Map();
   for (const s of S.sessions.values()) {
     if (s.is_subagent) {
       const pid = s.parent_session_id;
@@ -1881,13 +2208,36 @@ function getDerivedSessions() {
           subsByParent.set(pid, arr);
         }
         arr.push(s);
+        if (showEnded || s.state !== 'ended') {
+          let vis = visibleSubagentsByParent.get(pid);
+          if (!vis) {
+            vis = [];
+            visibleSubagentsByParent.set(pid, vis);
+          }
+          vis.push(s);
+        }
       }
-    } else if (showEnded || s.state !== 'ended') {
+    } else if (showEnded || (s.state !== 'ended' && !isRolledOverPredecessor(s))) {
       roots.push(s);
     }
+    if (s && !s.is_subagent && String(s.pane || '').trim() && s.state !== 'ended' && !isRolledOverPredecessor(s)) {
+      const wk = deriveWindowGroupKey(s);
+      if (wk) {
+        let set = windowPaneSets.get(wk);
+        if (!set) {
+          set = new Set();
+          windowPaneSets.set(wk, set);
+        }
+        set.add(String(s.pane).trim());
+      }
+    }
+  }
+  const splitWindowKeys = new Set();
+  for (const [wk, set] of windowPaneSets.entries()) {
+    if (set.size > 1) splitWindowKeys.add(wk);
   }
   roots.sort((a, b) => (STATE_PRIO[a.state] ?? 5) - (STATE_PRIO[b.state] ?? 5) || (b.last_event_ms || 0) - (a.last_event_ms || 0));
-  derivedSessionsCache = { rev, showEnded, roots, subsByParent };
+  derivedSessionsCache = { rev, showEnded, roots, subsByParent, visibleSubagentsByParent, splitWindowKeys };
   return derivedSessionsCache;
 }
 
@@ -1897,6 +2247,14 @@ export function rootSessions() {
 
 export function subagentsOf(parentId) {
   return getDerivedSessions().subsByParent.get(parentId) || EMPTY_ARR;
+}
+
+export function visibleSubagentsOf(parentId) {
+  return getDerivedSessions().visibleSubagentsByParent.get(parentId) || EMPTY_ARR;
+}
+
+export function getSplitWindowKeys() {
+  return getDerivedSessions().splitWindowKeys;
 }
 
 export function currentSession() {
@@ -2392,23 +2750,28 @@ export function hydrateSpawnAgent(ag, prefs = loadSpawnPrefs(), hostId = 'local'
     UI.drafts.set(`sp:permMode:${ag}`, normalizeDshPermissionMode(saved.permission_mode));
   }
   if (ag === 'agy') {
+    const nonOrch = mInfo.models.filter((m) => !isAgyOrchestratorModel(m.id));
+    const fallbackExec = nonOrch.some((m) => m.id === 'gemini-helium')
+      ? 'gemini-helium'
+      : (nonOrch.some((m) => m.id === 'gemini-4-hydrogen') ? 'gemini-4-hydrogen' : 'gemini-helium');
     const defOrch = mInfo.default_orchestrator || {
       planner_model: 'gemini-4-neon',
       planner_effort: 'xhigh',
-      executor_model: 'gemini-4-hydrogen',
+      executor_model: fallbackExec,
       executor_effort: 'high',
     };
     const savedOrch = saved.orchestrator && typeof saved.orchestrator === 'object' ? saved.orchestrator : {};
-    const nonOrch = mInfo.models.filter((m) => !isAgyOrchestratorModel(m.id));
     const pickRole = (rawModel, rawEff, fbModel, fbEff) => {
       const mBase = modelBaseOf(String(rawModel || '').trim(), '') || fbModel;
-      const validModel = nonOrch.some((m) => m.id === mBase) ? mBase : (nonOrch[0]?.id || fbModel);
+      const validModel = nonOrch.some((m) => m.id === mBase)
+        ? mBase
+        : (nonOrch.some((m) => m.id === fbModel) ? fbModel : (nonOrch[0]?.id || fbModel));
       const effsForRole = effortsForModel(mInfo, validModel);
       const validEff = effsForRole.includes(rawEff) ? rawEff : (effsForRole.includes(fbEff) ? fbEff : (effsForRole[0] || 'high'));
       return [validModel, validEff];
     };
     const [pm, pe] = pickRole(savedOrch.planner_model, savedOrch.planner_effort, defOrch.planner_model || 'gemini-4-neon', defOrch.planner_effort || 'xhigh');
-    const [em, ee] = pickRole(savedOrch.executor_model, savedOrch.executor_effort, defOrch.executor_model || 'gemini-4-hydrogen', defOrch.executor_effort || 'high');
+    const [em, ee] = pickRole(savedOrch.executor_model, savedOrch.executor_effort, defOrch.executor_model || fallbackExec, defOrch.executor_effort || 'high');
     UI.drafts.set('sp:orchPlannerModel', pm);
     UI.drafts.set('sp:orchPlannerEff', pe);
     UI.drafts.set('sp:orchExecModel', em);
@@ -2462,6 +2825,7 @@ export function sessionDisplayGrouping(s) {
 
 export function isAutoSpawnedSession(s) {
   if (!s?.session_id) return false;
+  if (Boolean(s?.rollover_to)) return false;
   if (S.autoSpawnedIds instanceof Set && S.autoSpawnedIds.has(s.session_id)) return true;
   // Fallback for suspended / restarted sessions before auto_spawned_ids catches up:
   // starfane-sessions is reserved strictly for agent/pipeline auto-spawned panes.

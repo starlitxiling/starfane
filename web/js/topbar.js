@@ -24,6 +24,7 @@ import {
   APP,
   S,
   UI,
+  WINDOW_ZOOM_DEFAULT,
   activeChannelMuteIds,
   alertCount,
   allPipelines,
@@ -32,10 +33,13 @@ import {
   channelMuteUntil,
   connState,
   effectiveMuteUntil,
+  formatWindowZoomToast,
   globalMuted,
+  hostDisplayName,
   isFinished,
   mutedChannelCount,
   notifiersDiffSig,
+  resetWindowZoom,
   resolvedTheme,
   rootSessions,
   setMute,
@@ -123,6 +127,33 @@ function netBridgeIcon() {
     svgNode('path', { d: 'M3.6 9h16.8M3.6 15h16.8' }),
     svgNode('path', { d: 'M12 3a14.5 14.5 0 0 0 0 18M12 3a14.5 14.5 0 0 1 0 18' }),
   ]);
+}
+
+function zoomScaleIcon() {
+  return svgNode('svg', {
+    class: 'top-zoom-ico',
+    viewBox: '0 0 24 24',
+    width: '14',
+    height: '14',
+    fill: 'none',
+    stroke: 'currentColor',
+    'stroke-width': '1.9',
+    'stroke-linecap': 'round',
+    'stroke-linejoin': 'round',
+    'aria-hidden': 'true',
+  }, [
+    svgNode('circle', { cx: 11, cy: 11, r: 7 }),
+    svgNode('path', { d: 'M21 21l-4.35-4.35M8 11h6M11 8v6' }),
+  ]);
+}
+
+export function showWindowZoomToast(z = S.windowZoom) {
+  const box = $('#toasts');
+  const prev = box?.querySelector?.('[data-toast-slot="window-zoom"]');
+  if (prev) prev.remove();
+  toast(formatWindowZoomToast(z), 'ok', { durationMs: 1500 });
+  const latest = box?.lastElementChild;
+  if (latest) latest.setAttribute('data-toast-slot', 'window-zoom');
 }
 
 function mobileTabIcon(v) {
@@ -822,6 +853,23 @@ function buildThemePopover() {
       span('theme-opt-sub', opt.sub)),
     active ? span('theme-opt-check', '✓') : null);
   }),
+  h('div', { class: 'theme-pop-sep' }),
+  h('button', {
+    type: 'button',
+    role: 'menuitem',
+    class: 'theme-opt',
+    'data-action': 'open-window-zoom-settings',
+    onclick: () => {
+      UI.themeMenu = false;
+      APP.openSettingsModal();
+      APP.rerender();
+    },
+  },
+  span('theme-opt-ico', zoomScaleIcon()),
+  h('span', { class: 'theme-opt-txt' },
+    span('theme-opt-lbl', L('窗口独立缩放设置', 'Window Zoom & Display')),
+    span('theme-opt-sub', L('多屏多窗口独立缩放 · Ctrl/⌘ ± / 0', 'Per-window zoom · Ctrl/⌘ ± / 0'))),
+  span('tag mono tabular theme-zoom-tag', `${S.windowZoom || WINDOW_ZOOM_DEFAULT}%`)),
   h('div', { class: 'theme-mob-extra' },
     h('button', {
       type: 'button',
@@ -926,6 +974,21 @@ export function renderTop() {
       title: L('移动端扫码或 6 位短码快速配对登录', 'Pair mobile device via QR code or 6-digit short code'),
       onclick: () => openMobilePairModal(),
     }, qrMiniIcon(14), span('top-pair-lbl', L('扫码配对', 'Pair')));
+    const zoomBtn = h('button', {
+      type: 'button',
+      class: 'btn sm pill top-zoom-btn',
+      'data-action': 'window-zoom',
+      hidden: true,
+      onclick: (e) => {
+        if (e?.shiftKey) {
+          const z = resetWindowZoom();
+          showWindowZoomToast(z);
+          APP.rerender();
+        } else {
+          APP.openSettingsModal();
+        }
+      },
+    });
     const themeBtn = h('button', {
       type: 'button',
       class: 'btn sm pill top-theme-btn',
@@ -977,10 +1040,10 @@ export function renderTop() {
         h('img', { class: 'logo', src: '/assets/logo.svg', alt: '', width: 26, height: 26 }),
         h('span', null, 'starfane')),
       nav,
-      h('div', { class: 'top-tools' }, connPill, updateBtn, usageBtn, quotaBtn, netBtn, pairBtn, themeWrap, muteWrap),
+      h('div', { class: 'top-tools' }, connPill, updateBtn, usageBtn, quotaBtn, netBtn, pairBtn, zoomBtn, themeWrap, muteWrap),
     );
     const mobileNav = $('#mobile-nav');
-    TOP = { bar, nav, mobileNav, connPill, updateBtn, usageBtn, quotaBtn, netBtn, netBtnKey: '', pairBtn, themeBtn, themeBtnKey: '', themePopSlot, themePopKey: '', muteBtn, muteBtnKey: '', mutePopSlot, popKey: '' };
+    TOP = { bar, nav, mobileNav, connPill, updateBtn, usageBtn, quotaBtn, netBtn, netBtnKey: '', pairBtn, zoomBtn, themeBtn, themeBtnKey: '', themePopSlot, themePopKey: '', muteBtn, muteBtnKey: '', mutePopSlot, popKey: '' };
     UI.topShell = TOP;
   }
   TOP.nav.replaceChildren(...VIEWS.map((v, i) => h('a', {
@@ -1032,7 +1095,7 @@ export function renderTop() {
     : L('查看每日与会话 Token 消耗统计', 'View daily & per-session token usage');
 
   if (TOP.quotaBtn) {
-    const qSnap = S.quotaByHost.get('local');
+    const qMode = UI.quotaDisplayMode || 'auto';
     const findMinBucket = (rep) => {
       if (rep?.status !== 'ok') return null;
       let best = null;
@@ -1051,13 +1114,70 @@ export function renderTop() {
       }
       return best;
     };
-    const agyRep = (qSnap?.agents || []).find((a) => a?.agent === 'agy');
-    const codexRep = (qSnap?.agents || []).find((a) => a?.agent === 'codex');
-    const dshRep = (qSnap?.agents || []).find((a) => a?.agent === 'dsh');
-    const agyBest = findMinBucket(agyRep);
-    const codexBest = findMinBucket(codexRep);
-    const qMode = UI.quotaDisplayMode || 'auto';
-    const anyLoading = [...S.quotaLoading].some((k) => k.startsWith('local:'));
+    const fmtDshBalance = (rep) => {
+      if (rep?.status !== 'ok') return null;
+      const bal = isFin(rep?.wallet?.total_balance)
+        ? rep.wallet.total_balance
+        : (isFin(rep?.credits?.remaining) ? rep.credits.remaining : null);
+      if (bal == null) return null;
+      const unit = String(rep?.wallet?.currency || rep?.credits?.unit || 'CNY').trim().toUpperCase();
+      if (unit === 'CNY' || unit === 'RMB') return `DSH ¥${bal.toFixed(2)}`;
+      if (unit === 'USD') return `DSH $${bal.toFixed(2)}`;
+      return `DSH ${bal.toFixed(2)}${unit ? ` ${unit}` : ''}`;
+    };
+    const summarizeQuotaSnap = (snap) => {
+      const agents = Array.isArray(snap?.agents) ? snap.agents : [];
+      const agyRep = agents.find((a) => a?.agent === 'agy');
+      const codexRep = agents.find((a) => a?.agent === 'codex');
+      const dshRep = agents.find((a) => a?.agent === 'dsh');
+      const agyBest = findMinBucket(agyRep);
+      const codexBest = findMinBucket(codexRep);
+      const dshText = fmtDshBalance(dshRep);
+      const hasAny = Boolean(agyBest || codexBest || dshText);
+      const matchesMode = qMode === 'agy'
+        ? Boolean(agyBest)
+        : qMode === 'codex'
+          ? Boolean(codexBest)
+          : qMode === 'dsh'
+            ? Boolean(dshText)
+            : qMode === 'both'
+              ? Boolean(agyBest || codexBest)
+              : hasAny;
+      return { agyBest, codexBest, dshRep, dshText, hasAny, matchesMode };
+    };
+    const candidateHids = ['local'];
+    if (S.quotaHost && S.quotaHost !== 'local') candidateHids.push(S.quotaHost);
+    const otherHids = [...S.quotaByHost.entries()]
+      .filter(([hid]) => !candidateHids.includes(hid))
+      .sort((a, b) => (b[1]?.updated_ms || 0) - (a[1]?.updated_ms || 0))
+      .map(([hid]) => hid);
+    candidateHids.push(...otherHids);
+
+    let pickedHid = 'local';
+    let picked = summarizeQuotaSnap(S.quotaByHost.get('local'));
+    if (!picked.matchesMode) {
+      let firstAny = picked.hasAny ? { hid: 'local', sum: picked } : null;
+      for (let i = 1; i < candidateHids.length; i++) {
+        const hid = candidateHids[i];
+        const sum = summarizeQuotaSnap(S.quotaByHost.get(hid));
+        if (sum.matchesMode) {
+          pickedHid = hid;
+          picked = sum;
+          firstAny = null;
+          break;
+        }
+        if (!firstAny && sum.hasAny) {
+          firstAny = { hid, sum };
+        }
+      }
+      if (firstAny) {
+        pickedHid = firstAny.hid;
+        picked = firstAny.sum;
+      }
+    }
+
+    const { agyBest, codexBest, dshText } = picked;
+    const anyLoading = [...S.quotaLoading].some((k) => k.startsWith(`${pickedHid}:`) || k.startsWith('local:') || (S.quotaHost && k.startsWith(`${S.quotaHost}:`)));
     let pillText = L('额度', 'Quota');
     if (anyLoading) {
       pillText = L('查额中…', 'Quota…');
@@ -1065,10 +1185,18 @@ export function renderTop() {
       pillText = codexBest ? `CX ${Math.round(codexBest.pct)}%` : 'CX —';
     } else if (qMode === 'agy') {
       pillText = agyBest ? `AGY ${Math.round(agyBest.pct)}%` : 'AGY —';
+    } else if (qMode === 'dsh') {
+      pillText = dshText || 'DSH —';
     } else if (qMode === 'both') {
       const segs = [];
       if (agyBest) segs.push(`AGY ${Math.round(agyBest.pct)}%`);
       if (codexBest) segs.push(`CX ${Math.round(codexBest.pct)}%`);
+      pillText = segs.length ? segs.join(' · ') : L('额度', 'Quota');
+    } else if (qMode === 'all') {
+      const segs = [];
+      if (agyBest) segs.push(`AGY ${Math.round(agyBest.pct)}%`);
+      if (codexBest) segs.push(`CX ${Math.round(codexBest.pct)}%`);
+      if (dshText) segs.push(dshText);
       pillText = segs.length ? segs.join(' · ') : L('额度', 'Quota');
     } else {
       const primary = agyBest
@@ -1076,10 +1204,13 @@ export function renderTop() {
         : (codexBest ? { agentLabel: 'Codex', ...codexBest } : null);
       pillText = primary != null
         ? L(`额度 ${Math.round(primary.pct)}%`, `Quota ${Math.round(primary.pct)}%`)
-        : L('额度', 'Quota');
+        : (dshText || L('额度', 'Quota'));
     }
     TOP.quotaBtn.textContent = pillText;
     const parts = [];
+    if (pickedHid !== 'local' && picked.hasAny) {
+      parts.push(`[${hostDisplayName(pickedHid)}]`);
+    }
     if (agyBest) {
       const agyRound = Math.round(agyBest.pct);
       const srcDesc = [agyBest.group, agyBest.win].filter(Boolean).join(' · ');
@@ -1092,9 +1223,8 @@ export function renderTop() {
       const codexDesc = [codexBest.group, codexBest.win].filter(Boolean).join(' · ');
       parts.push(`Codex ${Math.round(codexBest.pct)}%${codexDesc ? ` (${codexDesc})` : ''}`);
     }
-    if (dshRep?.status === 'ok' && isFin(dshRep?.wallet?.total_balance)) {
-      const cur = dshRep.wallet.currency || 'CNY';
-      parts.push(`DSH ${dshRep.wallet.total_balance.toFixed(2)} ${cur}`);
+    if (dshText) {
+      parts.push(dshText);
     }
     TOP.quotaBtn.title = parts.length
       ? `${parts.join(' · ')} · ${L('点击查看或一键查询全部 Agent 额度', 'Click to view or query all 4 agents')}`
@@ -1127,6 +1257,22 @@ export function renderTop() {
     TOP.pairBtn.setAttribute('aria-label', L('扫码配对', 'Mobile Pair'));
   }
 
+  if (TOP.zoomBtn) {
+    const z = Number(S.windowZoom) || WINDOW_ZOOM_DEFAULT;
+    const showZoom = z !== WINDOW_ZOOM_DEFAULT;
+    TOP.zoomBtn.hidden = !showZoom;
+    if (showZoom) {
+      const zTxt = `${z}%`;
+      if (TOP.zoomBtn.textContent !== zTxt) TOP.zoomBtn.textContent = zTxt;
+      const zTip = L(
+        `当前窗口独立缩放 ${z}%（点击打开缩放控制，Ctrl/⌘+0 重置 100%）`,
+        `Window zoom ${z}% (Click to open zoom controls, Ctrl/⌘+0 to reset 100%)`,
+      );
+      if (TOP.zoomBtn.title !== zTip) TOP.zoomBtn.title = zTip;
+      TOP.zoomBtn.setAttribute('aria-label', zTip);
+    }
+  }
+
   const isDark = resolvedTheme() === 'dark';
   const pref = UI.themePref;
   const modeLabel = pref === 'auto'
@@ -1156,7 +1302,7 @@ export function renderTop() {
   }
 
   const themePopKey = UI.themeMenu
-    ? `open:${getLang()}:${pref}:${systemTheme()}`
+    ? `open:${getLang()}:${pref}:${systemTheme()}:${S.windowZoom || WINDOW_ZOOM_DEFAULT}`
     : 'closed';
   if (TOP.themePopKey !== themePopKey) {
     TOP.themePopKey = themePopKey;

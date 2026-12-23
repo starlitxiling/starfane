@@ -70,6 +70,7 @@ import {
   deleteSyncApi,
   flushSyncApi,
   getMigrationJobApi,
+  isCodexDoctorFresh,
   isTmuxSessionsLoading,
   listHostBackupsApi,
   loadAll,
@@ -114,14 +115,27 @@ import { openGitDiffModal } from './git_diff.js';
 import { getSessionPortsCount, togglePortsPopover } from './ports_popover.js';
 import { mdProse, renderMarkdown } from './markdown.js';
 import {
+  abortRolloverRefine,
+  canRolloverSession,
+  computeRolloverModalSig,
+  openRolloverModal,
+  renderRolloverModal,
+  resolveRolloverChainHead,
+} from './rollover.js';
+import {
   APP,
   S,
   UI,
+  WINDOW_ZOOM_DEFAULT,
+  WINDOW_ZOOM_MAX,
+  WINDOW_ZOOM_MIN,
   agentPoliciesDiffSig,
   allSpawnableAgents,
+  applyTheme,
   base,
   canMigrateSession,
   canSwitchSessionModel,
+  computeScreenZoomKey,
   currentSession,
   customAgentSpec,
   discoveryPolicySig,
@@ -153,10 +167,16 @@ import {
   normalizeDiscoveryPolicy,
   paneDisplayId,
   pvKeyOf,
+  resetWindowZoom,
+  resolvedTheme,
   rootSessions,
   rttTone,
   saveSpawnPrefs,
+  setInterceptZoomKeys,
   setQuotaDisplayMode,
+  setWindowZoom,
+  stepWindowZoom,
+  systemTheme,
   sessionAgentId,
   sessionDisplayGrouping,
   sessionLabel,
@@ -290,17 +310,22 @@ export function openSpawnModal() {
   const { defaultGroup } = rankedHostWorkspaces('local');
   if (defaultGroup) UI.drafts.set('sp:wsGroup', defaultGroup);
   const defaultHost = resolveSpawnTargetHost(ag);
-  hydrateSpawnAgent(ag, prefs, defaultHost);
+  const availAgents = spawnableAgentsForHost(defaultHost);
+  const initAgent = (!availAgents.includes(ag) && availAgents.length) ? availAgents[0] : ag;
+  if (initAgent !== ag) UI.drafts.set('sp:agent', initAgent);
+  hydrateSpawnAgent(initAgent, prefs, defaultHost);
   UI.drafts.set('sp:host', defaultHost);
   loadModels(defaultHost);
   loadTmuxSessions(defaultHost);
+  if (initAgent === 'codex') loadCodexDoctor(defaultHost, { force: true });
   UI.spawnTab = 'new';
   UI.modal = 'spawn';
   APP.schedule();
 }
 
 export function canCloseSessionWindow(s) {
-  return Boolean(s && !s.is_subagent && String(s.pane || '').trim() && s.state !== 'ended');
+  if (!s || s.is_subagent || s.state === 'ended') return false;
+  return Boolean(String(s.pane || '').trim() || s.state === 'suspended');
 }
 
 export function canSuspendSession(s) {
@@ -308,7 +333,7 @@ export function canSuspendSession(s) {
 }
 
 export function canResumeSession(s) {
-  return Boolean(s && !s.is_subagent && s.agent !== 'shell' && String(s.pane || '').trim() && s.state === 'suspended');
+  return Boolean(s && !s.is_subagent && s.agent !== 'shell' && s.state === 'suspended' && (String(s.pane || '').trim() || s.resume_id));
 }
 
 export function windowGroupKeyOf(s) {
@@ -343,6 +368,108 @@ export function openRenameHostModal(hostId) {
   UI.drafts.set('host:rename', hostDisplayName(hostId));
   UI.modal = 'rename-host';
   APP.schedule();
+}
+
+export function openSettingsModal() {
+  UI.mobileSessionsOpen = false;
+  UI.themeMenu = false;
+  UI.muteMenu = false;
+  UI.modal = 'settings';
+  APP.schedule();
+}
+
+function computeSettingsModalSig() {
+  return `settings|${getLang()}|${S.windowZoom || WINDOW_ZOOM_DEFAULT}|${S.interceptZoomKeys ? 1 : 0}|${computeScreenZoomKey()}|${UI.themePref}|${resolvedTheme()}|${systemTheme()}`;
+}
+
+function settingsModalBody() {
+  const z = Number(S.windowZoom) || WINDOW_ZOOM_DEFAULT;
+  const screenKey = computeScreenZoomKey();
+  const presets = [80, 85, 90, 100, 110, 120, 135, 150];
+  const themeOpts = [
+    ['auto', L('跟随系统', 'System')],
+    ['light', L('日间模式', 'Light')],
+    ['dark', L('夜间模式', 'Dark')],
+  ];
+  return h('div', { class: 'modal-shell settings-modal' },
+    h('div', { class: 'sheet-handle', 'aria-hidden': 'true' }),
+    h('div', { class: 'modal-head' },
+      h('h3', null, L('显示与窗口设置', 'Display & Window Settings')),
+      btn(L('关闭', 'Close'), { cls: 'ghost sm', onclick: closeModal })),
+    h('div', { class: 'modal-body stack' },
+      h('section', { class: 'settings-sec', 'data-section': 'window-zoom' },
+        h('div', { class: 'settings-sec-head' },
+          h('div', { class: 'settings-sec-title' }, L('当前窗口独立缩放', 'Per-Window Independent Zoom')),
+          h('div', { class: 'row', style: 'gap:6px' },
+            span('tag soft-blue mono tabular settings-zoom-live', `${z}%`),
+            span('tag mono settings-screen-tag', L(`屏幕 ${screenKey}`, `Screen ${screenKey}`)))),
+        h('div', { class: 'settings-zoom-controls' },
+          h('button', {
+            type: 'button',
+            class: 'btn sm settings-zoom-step mono',
+            'data-zoom-act': 'out',
+            disabled: z <= WINDOW_ZOOM_MIN,
+            'aria-label': L('缩小当前窗口 (-5%)', 'Zoom out (-5%)'),
+            title: L('缩小 5% (Ctrl/⌘ -)', 'Zoom out 5% (Ctrl/⌘ -)'),
+            onclick: () => stepWindowZoom(-1),
+          }, '-'),
+          h('output', {
+            class: 'settings-zoom-readout mono tabular',
+            'data-zoom-readout': '1',
+            'aria-live': 'polite',
+          }, `${z}%`),
+          h('button', {
+            type: 'button',
+            class: 'btn sm settings-zoom-step mono',
+            'data-zoom-act': 'in',
+            disabled: z >= WINDOW_ZOOM_MAX,
+            'aria-label': L('放大当前窗口 (+5%)', 'Zoom in (+5%)'),
+            title: L('放大 5% (Ctrl/⌘ +)', 'Zoom in 5% (Ctrl/⌘ +)'),
+            onclick: () => stepWindowZoom(1),
+          }, '+'),
+          btn(L('100% 重置', '100% Reset'), {
+            cls: 'sm settings-zoom-reset',
+            disabled: z === WINDOW_ZOOM_DEFAULT,
+            title: L('重置当前窗口缩放为 100% (Ctrl/⌘ + 0)', 'Reset window zoom to 100% (Ctrl/⌘ + 0)'),
+            onclick: () => resetWindowZoom(),
+          })),
+        h('div', { class: 'chips settings-zoom-presets' },
+          ...presets.map((p) => h('button', {
+            type: 'button',
+            class: `chip tabular${z === p ? ' on' : ''}`,
+            'data-zoom-preset': String(p),
+            onclick: () => setWindowZoom(p),
+          }, `${p}%`))),
+        h('label', { class: 'settings-check-row' },
+          h('input', {
+            type: 'checkbox',
+            'data-zoom-intercept': '1',
+            checked: Boolean(S.interceptZoomKeys),
+            onchange: (e) => setInterceptZoomKeys(e.target.checked),
+          }),
+          h('span', null, L(
+            '拦截 Ctrl/⌘ ± 与 Ctrl+滚轮（多屏多窗口独立缩放）',
+            'Intercept Ctrl/⌘ ± & Ctrl+Wheel (independent per-window zoom across monitors)',
+          ))),
+        h('div', { class: 'settings-zoom-tip' },
+          L(
+            '提示：请先将 Chrome 浏览器自带缩放保持在 100% 一次，之后不同屏幕上的每个 Starfane 窗口均可独立调节缩放并按屏幕分辨率自动记忆默认值。',
+            'Tip: Leave Chrome’s native browser zoom at 100% once so each Starfane window scales independently and remembers its monitor default.',
+          ))),
+      h('section', { class: 'settings-sec', 'data-section': 'theme' },
+        h('div', { class: 'settings-sec-head' },
+          h('div', { class: 'settings-sec-title' }, L('外观主题', 'Appearance Theme'))),
+        h('div', { class: 'view-seg settings-theme-seg' },
+          ...themeOpts.map(([mode, lbl]) => h('button', {
+            type: 'button',
+            class: UI.themePref === mode ? 'on' : '',
+            onclick: () => {
+              applyTheme(mode, { persist: true });
+              APP.rerender();
+            },
+          }, lbl))))),
+    h('div', { class: 'modal-foot' },
+      btn(L('完成', 'Done'), { cls: 'primary', onclick: closeModal })));
 }
 
 function resetMachineDraftsFromConfig(cfg = null) {
@@ -553,6 +680,14 @@ export function openRewindModal(sessionId, focusTurn = null) {
   loadCheckpoints(sid);
 }
 
+function defaultAgyOrchestratorExecModel(nonOrch = [], defOrch = null) {
+  const preferred = defOrch?.executor_model;
+  if (preferred && (!nonOrch.length || nonOrch.some((m) => m.id === preferred))) return preferred;
+  if (nonOrch.some((m) => m.id === 'gemini-helium')) return 'gemini-helium';
+  if (nonOrch.some((m) => m.id === 'gemini-4-hydrogen')) return 'gemini-4-hydrogen';
+  return preferred || nonOrch[0]?.id || 'gemini-helium';
+}
+
 export function openModelSwitchModal(sessionId) {
   const s = sessionId ? S.sessions.get(String(sessionId).trim()) : null;
   if (!canSwitchSessionModel(s)) return;
@@ -593,23 +728,26 @@ export function openModelSwitchModal(sessionId) {
     UI.drafts.delete('ms:speed');
   }
   if (ag === 'agy') {
+    const nonOrch = (mInfo.models || []).filter((m) => !isAgyOrchestratorModel(m.id));
+    const fallbackExec = defaultAgyOrchestratorExecModel(nonOrch, mInfo.default_orchestrator);
     const defOrch = mInfo.default_orchestrator || {
       planner_model: 'gemini-4-neon',
       planner_effort: 'xhigh',
-      executor_model: 'gemini-4-hydrogen',
+      executor_model: fallbackExec,
       executor_effort: 'high',
     };
     const srcOrch = s.agy_orchestrator || defOrch;
-    const nonOrch = (mInfo.models || []).filter((m) => !isAgyOrchestratorModel(m.id));
     const pickOrchRole = (rawM, rawE, fbM, fbE) => {
       const mId = modelBaseOf(String(rawM || '').trim(), '') || fbM;
-      const validM = nonOrch.some((m) => m.id === mId) ? mId : (nonOrch[0]?.id || fbM);
+      const validM = nonOrch.some((m) => m.id === mId)
+        ? mId
+        : (nonOrch.some((m) => m.id === fbM) ? fbM : (nonOrch[0]?.id || fbM));
       const roleEffs = effortsForModel(mInfo, validM);
       const eId = roleEffs.includes(rawE) ? rawE : (roleEffs.includes(fbE) ? fbE : (roleEffs[0] || 'high'));
       return [validM, eId];
     };
-    const [pm, pe] = pickOrchRole(srcOrch.planner_model, srcOrch.planner_effort, 'gemini-4-neon', 'xhigh');
-    const [em, ee] = pickOrchRole(srcOrch.executor_model, srcOrch.executor_effort, 'gemini-4-hydrogen', 'high');
+    const [pm, pe] = pickOrchRole(srcOrch.planner_model, srcOrch.planner_effort, defOrch.planner_model || 'gemini-4-neon', defOrch.planner_effort || 'xhigh');
+    const [em, ee] = pickOrchRole(srcOrch.executor_model, srcOrch.executor_effort, fallbackExec, defOrch.executor_effort || 'high');
     UI.drafts.set('ms:orchPlannerModel', pm);
     UI.drafts.set('ms:orchPlannerEff', pe);
     UI.drafts.set('ms:orchExecModel', em);
@@ -657,6 +795,8 @@ export function openMigrateSessionModal(sessionId) {
 export function closeModal() {
   clearMigratePollTimer();
   stopPairCountdownTimer();
+  abortRolloverRefine();
+  UI.rollover = null;
   migratePreflightSeq++;
   UI.modal = null;
   UI.pairErr = '';
@@ -712,8 +852,9 @@ function computeDrawerSig(d) {
     const evs = (S.activity || []).filter((e) => e.session_id === d.sessionId || (s?.pane && e.pane === s.pane)).slice(0, 15);
     const cxDocHid = s?.agent === 'codex' && !s.custom_agent ? hostOf(s) : '';
     const cxDoc = cxDocHid ? S.codexDoctorByHost.get(cxDocHid) : null;
-    const cxDocSig = cxDocHid ? `${S.codexDoctorLoading.has(cxDocHid) ? 1 : 0}:${cxDoc ? `${cxDoc.ok ? 1 : 0}:${cxDoc.warnings || 0}:${cxDoc.errors || 0}:${(cxDoc.findings || []).length}` : 'none'}` : '';
-    return `session|${lang}|${d.sessionId}|${s?.state || ''}|${s?.agent || ''}|${s?.is_subagent ? 1 : 0}|${s?.last_event_ms || 0}|${s?.last_error || ''}|${s?.recovery?.status || ''}|${s?.recovery?.attempt || 0}|${s?.recovery?.next_retry_ms || 0}|${s?.tmux_target || ''}|${s?.pane || ''}|${s?.suspended_at_ms || 0}|${s?.metrics?.context_used_tokens || 0}|${s?.metrics?.total_output_tokens || 0}|${ho?.state || ''}|${ho?.items?.length || 0}|${evs.map((e) => e.id).join(',')}|${syncSig}|${S.hosts.size}|${hRec?.status || ''}|${cxDocSig}|${busySig}`;
+    const cxDocFindings = Array.isArray(cxDoc?.findings) ? cxDoc.findings.map((f) => `${f.id}:${f.level}`).join(',') : '';
+    const cxDocSig = cxDocHid ? `${S.codexDoctorLoading.has(cxDocHid) ? 1 : 0}:${cxDoc ? `${cxDoc.ok ? 1 : 0}:${cxDoc.warnings || 0}:${cxDoc.errors || 0}:${cxDoc.fix_cmd || ''}:${cxDoc.error || ''}:${cxDocFindings}` : 'none'}` : '';
+    return `session|${lang}|${d.sessionId}|${s?.state || ''}|${s?.agent || ''}|${s?.is_subagent ? 1 : 0}|${s?.last_event_ms || 0}|${s?.last_error || ''}|${s?.recovery?.status || ''}|${s?.recovery?.attempt || 0}|${s?.recovery?.next_retry_ms || 0}|${s?.tmux_target || ''}|${s?.pane || ''}|${s?.suspended_at_ms || 0}|${s?.rollover_from || ''}|${s?.rollover_to || ''}|${s?.metrics?.context_used_tokens || 0}|${s?.metrics?.total_output_tokens || 0}|${ho?.state || ''}|${ho?.items?.length || 0}|${evs.map((e) => e.id).join(',')}|${syncSig}|${S.hosts.size}|${hRec?.status || ''}|${cxDocSig}|${busySig}`;
   }
   if (d.kind === 'terminal') {
     const dMode = UI.drawerPvLines;
@@ -1159,6 +1300,11 @@ function drawerSession(s) {
         title: L('打开时空回溯 (/rewind)', 'Open Rewind Timeline (/rewind)'),
         onclick: () => { closeDrawer(); openRewindModal(s.session_id); },
       }) : null,
+      canRolloverSession(s) ? btn(L('⇄ 接力新开', '⇄ Rollover'), {
+        cls: 'ghost sm',
+        title: L('接力新开（继承记忆）：提炼高密度交接摘要，原位休眠旧进程释放内存并开启全新上下文', 'Roll over to a fresh session carrying a compact handoff summary'),
+        onclick: () => { closeDrawer(); openRolloverModal(s.session_id); },
+      }) : null,
       btn(portsCnt > 0 ? L(`端口 · ${portsCnt}`, `Ports · ${portsCnt}`) : L('开发端口', 'Ports'), {
         cls: `ghost sm${portsCnt > 0 ? ' drawer-ports-has' : ''}`,
         title: L('查看该会话监听中的开发端口与预览入口', 'Inspect dev ports & preview URLs for this session'),
@@ -1243,6 +1389,24 @@ function drawerSession(s) {
         hUnhealthy ? btn(L('重连', 'Retry'), { cls: 'xs', busyKey: `probe-host:${hid}`, onclick: () => probeHostApi(hid) }) : null)],
       [L('复用器', 'Multiplexer'), span(muxKindOf(s) === 'zellij' ? 'tag mux-zj' : 'tag', muxKindOf(s))],
       [L('会话 ID', 'Session ID'), h('code', null, s.session_id)],
+      s.rollover_from ? [L('前序会话', 'Predecessor'), (() => {
+        const pred = S.sessions.get(s.rollover_from);
+        return h('button', {
+          type: 'button',
+          class: 'btn ghost xs mono',
+          onclick: () => { UI.outputMode = 'reading'; closeDrawer(); APP.openSession(s.rollover_from); },
+        }, `↩ ${pred ? sessionLabel(pred) : s.rollover_from.slice(0, 14)}`);
+      })()] : null,
+      s.rollover_to ? [L('接力后继会话', 'Successor'), (() => {
+        const head = resolveRolloverChainHead(s);
+        const tid = head.targetId || s.rollover_to;
+        const succ = head.targetSession || S.sessions.get(tid);
+        return h('button', {
+          type: 'button',
+          class: 'btn ghost xs mono',
+          onclick: () => { closeDrawer(); APP.openSession(tid); },
+        }, `↪ ${succ ? sessionLabel(succ) : tid.slice(0, 14)}${head.hops > 1 ? ` (${head.hops})` : ''}`);
+      })()] : null,
       s.resume_id ? [L('恢复 ID', 'Resume ID'), h('code', null, s.resume_id)] : null,
       s.state === 'suspended' && s.suspended_at_ms ? [L('休眠时间', 'Suspended at'), ago(s.suspended_at_ms)] : null,
       [L('窗口标识', 'Window label'), s.tmux_label ? h('code', null, s.tmux_label) : null],
@@ -1467,6 +1631,7 @@ export function renderModal() {
   if (!want) {
     clearMigratePollTimer();
     stopPairCountdownTimer();
+    abortRolloverRefine();
     lastModalKey = null;
     lastModalCoreSig = '';
     lastModalListSig = '';
@@ -1475,6 +1640,7 @@ export function renderModal() {
   }
   if (want !== 'migrate') clearMigratePollTimer();
   if (want !== 'mobile-pair') stopPairCountdownTimer();
+  if (want !== 'rollover') abortRolloverRefine();
   const wasOpen = Boolean(d.open);
   if (!wasOpen) {
     lastModalKey = null;
@@ -1506,6 +1672,13 @@ export function renderModal() {
       d.replaceChildren(spawnCtrl.root);
     }
     spawnCtrl.patch(ctx);
+  } else if (want === 'settings') {
+    const sig = computeSettingsModalSig();
+    if (wasOpen && lastModalKey === 'settings' && lastModalCoreSig === sig) return;
+    lastModalKey = 'settings';
+    lastModalCoreSig = sig;
+    lastModalListSig = '';
+    d.replaceChildren(settingsModalBody());
   } else if (want === 'rename-host') {
     const hid = UI.renameHostId || 'local';
     const sig = `rename-host|${getLang()}|${hid}|${hostDisplayName(hid)}|${UI.busy.has(`rename-host:${hid}`) ? 1 : 0}`;
@@ -1558,9 +1731,16 @@ export function renderModal() {
     const resetConfirmSig = UI.quotaResetConfirm
       ? `${UI.quotaResetConfirm.hostId}:${UI.quotaResetConfirm.creditId || '__next__'}`
       : '';
+    const rawByAgent = S.usage?.by_agent_range;
+    const byAgentSig = (rawByAgent && typeof rawByAgent === 'object' && !Array.isArray(rawByAgent))
+      ? Object.entries(rawByAgent)
+        .sort(([a], [b]) => a.localeCompare(b))
+        .map(([ag, tot]) => `${ag}:${tot?.total_tokens ?? ''}:${tot?.cache_read_tokens ?? ''}`)
+        .join(',')
+      : '';
     const sig = tab === 'quota'
       ? `usage|quota|${getLang()}|${hid}|${UI.quotaDisplayMode || 'auto'}|${qSnap?.updated_ms || 0}|${qAgentsSig}|${S.quotaErrByHost.get(hid) || ''}|${[...S.quotaLoading].sort().join(',')}|${S.hosts.size}|${resetConfirmSig}|${UI.quotaResetBusyKey || ''}`
-      : `usage|tokens|${getLang()}|${S.usageDays || 14}|${S.usageState}|${S.usageErr || ''}|${S.usageSelDate || ''}|${S.usage?.daily?.length || 0}|${S.usage?.today?.total_tokens ?? ''}|${S.usage?.range_totals?.total_tokens ?? ''}`;
+      : `usage|tokens|${getLang()}|${S.usageDays || 14}|${S.usageState}|${S.usageErr || ''}|${S.usageSelDate || ''}|${S.usage?.updated_ms || 0}|${S.usage?.daily?.length || 0}|${S.usage?.today?.total_tokens ?? ''}|${S.usage?.today?.cache_read_tokens ?? ''}|${S.usage?.range_totals?.total_tokens ?? ''}|${S.usage?.range_totals?.cache_read_tokens ?? ''}|${byAgentSig}`;
     if (wasOpen && lastModalKey === 'usage' && lastModalCoreSig === sig) return;
     lastModalKey = 'usage';
     lastModalCoreSig = sig;
@@ -1623,6 +1803,13 @@ export function renderModal() {
     lastModalCoreSig = sig;
     lastModalListSig = '';
     d.replaceChildren(modelSwitchModalBody());
+  } else if (want === 'rollover') {
+    const sig = computeRolloverModalSig();
+    if (wasOpen && lastModalKey === 'rollover' && lastModalCoreSig === sig) return;
+    lastModalKey = 'rollover';
+    lastModalCoreSig = sig;
+    lastModalListSig = '';
+    renderRolloverModal(d);
   } else {
     const pv = UI.parsePreviews[`modal:${want}`];
     const sig = `${want}|${getLang()}|${UI.autoConfirm ? 1 : 0}|${UI.busy.has(`mcreate:${want}`) ? 1 : 0}|${JSON.stringify(pv?.data?.resolved || null)}`;
@@ -2152,7 +2339,9 @@ function quotaTabBody() {
     ['auto', L('自动', 'Auto')],
     ['agy', 'AGY'],
     ['codex', 'Codex'],
-    ['both', L('双显', 'Both')],
+    ['dsh', 'DSH'],
+    ...(qPinMode === 'both' ? [['both', L('双显', 'Both')]] : []),
+    ['all', L('全显', 'All')],
   ];
   const pinSeg = h('div', { class: 'quota-pin-wrap' },
     span('muted', L('顶栏胶囊：', 'Topbar:')),
@@ -2556,13 +2745,18 @@ function closeSessionModalBody() {
   }
   const siblings = siblingSplitPanesOf(s);
   const isSplit = siblings.length > 0;
+  const isDetachedArchive = !String(s.pane || '').trim() && s.state === 'suspended';
   const label = sessionLabel(s);
   const paneBadge = paneDisplayId(s);
   const mux = muxKindOf(s);
   const hid = hostOf(s);
   const busyKey = `close-session:${s.session_id}`;
-  const title = isSplit ? L('关闭窗格', 'Close Pane') : L('关闭窗口', 'Close Window');
-  const confirmLabel = isSplit ? L('确认关闭窗格', 'Close Pane') : L('确认关闭', 'Close Window');
+  const title = isDetachedArchive
+    ? L('归档已休眠会话', 'Archive Suspended Session')
+    : (isSplit ? L('关闭窗格', 'Close Pane') : L('关闭窗口', 'Close Window'));
+  const confirmLabel = isDetachedArchive
+    ? L('确认归档', 'Archive')
+    : (isSplit ? L('确认关闭窗格', 'Close Pane') : L('确认关闭', 'Close Window'));
   const siblingPreview = siblings
     .slice(0, 3)
     .map((x) => (x.tmux_target ? `${sessionLabel(x)} (${x.tmux_target})` : sessionLabel(x)))
@@ -2586,23 +2780,29 @@ function closeSessionModalBody() {
           span('muted', `${L('主机', 'Host')}: ${hostDisplayName(hid, s)}`),
           s.tmux_target ? [span('dim', '·'), h('code', null, s.tmux_target)] : null,
           paneBadge ? [span('dim', '·'), h('code', null, paneBadge)] : null)),
-      isSplit
-        ? h('div', { class: 'close-split-note' },
-          h('span', null, L(
-            `此操作将终止并仅关闭当前窗格；同一 tmux 窗口内的其余 ${siblings.length} 个分屏窗格将保持运行、不受影响。`,
-            `This will terminate and close only this pane. The other ${siblings.length} sibling split ${siblings.length === 1 ? 'pane' : 'panes'} in the same tmux window will remain untouched.`,
-          )),
-          siblingPreview ? h('span', { class: 'close-split-list' }, `${siblings.length === 1 ? L('保留的分屏：', 'Untouched split pane: ') : L('保留的分屏：', 'Untouched split panes: ')}${siblingPreview}`) : null)
-        : h('p', { class: 'muted', style: 'font-size:13.5px;line-height:1.6' },
-          mux === 'zellij'
-            ? L(
-              '此操作将终止该会话中的进程并关闭对应的 Zellij 窗格，其他标签页与窗口不受影响。',
-              'This will terminate the running process and close the Zellij pane. Other tabs and windows remain untouched.',
-            )
-            : L(
-              '此操作将终止该会话中的进程并关闭对应的 tmux 窗口，所属 tmux 会话中的其他窗口不受影响。',
-              'This will terminate the running process and close the tmux window. Other windows in the tmux session remain untouched.',
+      isDetachedArchive
+        ? h('p', { class: 'muted', style: 'font-size:13.5px;line-height:1.6' },
+          L(
+            '该休眠会话当前未绑定活动终端窗格（常见于接力新开后保留的历史记录）。确认后将归档为「已结束」状态，不会关闭任何正在运行的窗口，历史对话仍可在侧栏「含已结束」中查阅。',
+            'This suspended session has no live terminal pane (typically history preserved after a rollover). Archiving marks it as Ended without closing any live window; its transcript remains accessible under "Include Ended".',
+          ))
+        : isSplit
+          ? h('div', { class: 'close-split-note' },
+            h('span', null, L(
+              `此操作将终止并仅关闭当前窗格；同一 tmux 窗口内的其余 ${siblings.length} 个分屏窗格将保持运行、不受影响。`,
+              `This will terminate and close only this pane. The other ${siblings.length} sibling split ${siblings.length === 1 ? 'pane' : 'panes'} in the same tmux window will remain untouched.`,
             )),
+            siblingPreview ? h('span', { class: 'close-split-list' }, `${siblings.length === 1 ? L('保留的分屏：', 'Untouched split pane: ') : L('保留的分屏：', 'Untouched split panes: ')}${siblingPreview}`) : null)
+          : h('p', { class: 'muted', style: 'font-size:13.5px;line-height:1.6' },
+            mux === 'zellij'
+              ? L(
+                '此操作将终止该会话中的进程并关闭对应的 Zellij 窗格，其他标签页与窗口不受影响。',
+                'This will terminate the running process and close the Zellij pane. Other tabs and windows remain untouched.',
+              )
+              : L(
+                '此操作将终止该会话中的进程并关闭对应的 tmux 窗口，所属 tmux 会话中的其他窗口不受影响。',
+                'This will terminate the running process and close the tmux window. Other windows in the tmux session remain untouched.',
+              )),
       s.state === 'working'
         ? h('div', { class: 'callout warn' }, L(
           '该会话当前正在运行中，关闭会中断正在执行的任务。',
@@ -3209,9 +3409,12 @@ function buildSpawnModalContext() {
     if (!UI.drafts.has('sp:orchPlannerModel')) hydrateSpawnAgent('agy', prefs, targetHost);
     const nonOrch = mInfo.models.filter((m) => !isAgyOrchestratorModel(m.id));
     const defOrch = mInfo.default_orchestrator || {};
+    const fallbackExec = defaultAgyOrchestratorExecModel(nonOrch, defOrch);
     const normOrchRole = (mKey, eKey, fbM, fbE) => {
       const mRaw = UI.drafts.get(mKey) || fbM;
-      const mValid = nonOrch.some((m) => m.id === mRaw) ? mRaw : (nonOrch[0]?.id || fbM);
+      const mValid = nonOrch.some((m) => m.id === mRaw)
+        ? mRaw
+        : (nonOrch.some((m) => m.id === fbM) ? fbM : (nonOrch[0]?.id || fbM));
       if (UI.drafts.get(mKey) !== mValid) UI.drafts.set(mKey, mValid);
       const roleEffs = effortsForModel(mInfo, mValid);
       const eRaw = UI.drafts.get(eKey) || fbE;
@@ -3220,7 +3423,7 @@ function buildSpawnModalContext() {
       return [mValid, eValid];
     };
     [orchPlannerModel, orchPlannerEff] = normOrchRole('sp:orchPlannerModel', 'sp:orchPlannerEff', defOrch.planner_model || 'gemini-4-neon', defOrch.planner_effort || 'xhigh');
-    [orchExecModel, orchExecEff] = normOrchRole('sp:orchExecModel', 'sp:orchExecEff', defOrch.executor_model || 'gemini-4-hydrogen', defOrch.executor_effort || 'high');
+    [orchExecModel, orchExecEff] = normOrchRole('sp:orchExecModel', 'sp:orchExecEff', fallbackExec, defOrch.executor_effort || 'high');
   }
   const speedTiers = agent === 'codex' ? speedTiersForModel(mInfo, curSel) : [];
   let curSpeed = agent === 'codex'
@@ -3294,7 +3497,7 @@ function renderCodexDoctorStrip(hostId = 'local') {
   const hid = String(hostId || 'local').trim() || 'local';
   const doc = S.codexDoctorByHost.get(hid);
   const loading = S.codexDoctorLoading.has(hid);
-  if (!doc && !loading) {
+  if (!loading && !isCodexDoctorFresh(hid)) {
     queueMicrotask(() => loadCodexDoctor(hid));
   }
   if (loading && !doc) {
@@ -3543,11 +3746,12 @@ function createSpawnModalView() {
       const permMode = ag === 'dsh'
         ? normalizeDshPermissionMode(UI.drafts.get(`sp:permMode:${ag}`) || loadSpawnPrefs().by_agent?.dsh?.permission_mode)
         : '';
+      const agyNonOrch = ag === 'agy' ? (info.models || []).filter((m) => !isAgyOrchestratorModel(m.id)) : [];
       const agyOrch = (ag === 'agy' && isAgyOrchModelValue(model))
         ? {
           planner_model: UI.drafts.get('sp:orchPlannerModel') || info.default_orchestrator?.planner_model || 'gemini-4-neon',
           planner_effort: UI.drafts.get('sp:orchPlannerEff') || info.default_orchestrator?.planner_effort || 'xhigh',
-          executor_model: UI.drafts.get('sp:orchExecModel') || info.default_orchestrator?.executor_model || 'gemini-4-hydrogen',
+          executor_model: UI.drafts.get('sp:orchExecModel') || defaultAgyOrchestratorExecModel(agyNonOrch, info.default_orchestrator),
           executor_effort: UI.drafts.get('sp:orchExecEff') || info.default_orchestrator?.executor_effort || 'high',
         }
         : undefined;
@@ -3715,6 +3919,9 @@ function createSpawnModalView() {
               UI.spawnErr = '';
               loadModels(hr.id);
               loadTmuxSessions(hr.id);
+              const nextAvail = spawnableAgentsForHost(hr.id);
+              const effAg = (!nextAvail.includes(cur.agent) && nextAvail.length) ? nextAvail[0] : cur.agent;
+              if (effAg === 'codex') loadCodexDoctor(hr.id, { force: true });
               refreshSpawnModalInPlace();
             },
           }, dot, nameEl, rttEl);
@@ -3826,6 +4033,7 @@ function createSpawnModalView() {
               loadModels(nextHost);
               if (!S.tmuxSessionsByHost.has(nextHost)) loadTmuxSessions(nextHost);
             }
+            if (a === 'codex') loadCodexDoctor(nextHost, { force: true });
             refreshSpawnModalInPlace();
           },
         }, cSpec?.display_name || a);
@@ -3855,8 +4063,9 @@ function createSpawnModalView() {
     const curCodexApproval = ctx.agent === 'codex' ? (UI.drafts.get('sp:codexApproval') || '') : '';
     const curCodexSearch = ctx.agent === 'codex' && UI.drafts.get('sp:codexSearch') === '1';
     const cxDoc = ctx.agent === 'codex' ? S.codexDoctorByHost.get(ctx.targetHost) : null;
+    const cxDocFindings = Array.isArray(cxDoc?.findings) ? cxDoc.findings.map((f) => `${f.id}:${f.level}`).join(',') : '';
     const cxDocSig = ctx.agent === 'codex'
-      ? `${ctx.targetHost}:${S.codexDoctorLoading.has(ctx.targetHost) ? 1 : 0}:${cxDoc ? `${cxDoc.ok ? 1 : 0}:${cxDoc.warnings || 0}:${cxDoc.errors || 0}` : 'none'}`
+      ? `${ctx.targetHost}:${S.codexDoctorLoading.has(ctx.targetHost) ? 1 : 0}:${cxDoc ? `${cxDoc.ok ? 1 : 0}:${cxDoc.warnings || 0}:${cxDoc.errors || 0}:${cxDoc.fix_cmd || ''}:${cxDoc.error || ''}:${cxDocFindings}` : 'none'}`
       : '';
     const speedKeySig = (ctx.agent === 'agy' && ctx.isAgyOrch)
       ? `agy-orch|${lang}|${ctx.curSel}|${ctx.orchPlannerModel}|${ctx.orchPlannerEff}|${ctx.orchExecModel}|${ctx.orchExecEff}|${ctx.mInfo.models.length}`
@@ -4455,7 +4664,7 @@ function cleanupPartition(list) {
     if (s.state === 'idle' && canSuspendSession(s)) {
       allIdle.push(s);
       if (isAuto) autoIdle.push(s);
-    } else if (s.state === 'suspended' && canCloseSessionWindow(s)) {
+    } else if (s.state === 'suspended' && canCloseSessionWindow(s) && !s.rollover_to && Boolean(String(s.pane || '').trim())) {
       suspended.push(s);
     } else if (['working', 'starting', 'needs_permission', 'needs_input', 'error'].includes(s.state)) {
       workingCount++;
@@ -4470,7 +4679,7 @@ function computeCleanupModalSig() {
   const scopeKey = scope?.hostId ? `${scope.hostId}:${scope.group ?? '*'}` : 'all';
   const allActive = rootSessions().filter((s) => s.state !== 'ended');
   const sessSig = allActive
-    .map((s) => `${s.session_id}:${s.state}:${hostOf(s)}:${tmuxGroupOf(s)}:${isAutoSpawnedSession(s) ? 1 : 0}:${canSuspendSession(s) ? 1 : 0}:${canCloseSessionWindow(s) ? 1 : 0}`)
+    .map((s) => `${s.session_id}:${s.state}:${hostOf(s)}:${tmuxGroupOf(s)}:${isAutoSpawnedSession(s) ? 1 : 0}:${canSuspendSession(s) ? 1 : 0}:${canCloseSessionWindow(s) ? 1 : 0}:${s.rollover_to ? 1 : 0}:${s.pane ? 1 : 0}`)
     .sort()
     .join(',');
   return [
@@ -5512,9 +5721,12 @@ function buildAgyOrchestratorPanel({
 }) {
   const nonOrchModels = (mInfo?.models || []).filter((m) => !isAgyOrchestratorModel(m.id));
   const candidates = nonOrchModels.length ? nonOrchModels : [
-    { id: 'gemini-4-neon', label: 'Gemini 4 Neon', efforts: ['low', 'medium', 'high', 'xhigh'] },
-    { id: 'gemini-4-hydrogen', label: 'Gemini 4 Hydrogen', efforts: ['low', 'medium', 'high', 'xhigh'] },
-    { id: 'gemini-4-carbon', label: 'Gemini 4 Carbon', efforts: ['low', 'medium', 'high'] },
+    { id: 'gemini-4-neon', label: 'Gemini Neon', efforts: ['low', 'medium', 'high', 'xhigh'] },
+    { id: 'gemini-helium', label: 'Gemini Helium', efforts: ['low', 'medium', 'high', 'xhigh'] },
+    { id: 'gemini-4-hydrogen', label: 'Gemini Hydrogen', efforts: ['low', 'medium', 'high', 'xhigh'] },
+    { id: 'gemini-4-carbon', label: 'Gemini Carbon', efforts: ['low', 'medium', 'high'] },
+    { id: 'claude-opus-5-5', label: 'Claude Opus 5.5', efforts: ['low', 'medium', 'high'] },
+    { id: 'claude-sonnet-5-5', label: 'Claude Sonnet 5.5', efforts: ['low', 'medium', 'high'] },
   ];
   const clampEff = (modelId, curEff) => {
     const effs = effortsForModel({ models: candidates, efforts: mInfo?.efforts || ['low', 'medium', 'high'] }, modelId);
@@ -5776,12 +5988,15 @@ function modelSwitchModalBody() {
     });
   }
 
+  const fallbackOrchExec = ag === 'agy'
+    ? defaultAgyOrchestratorExecModel((mInfo.models || []).filter((m) => !isAgyOrchestratorModel(m.id)), mInfo.default_orchestrator)
+    : 'gemini-helium';
   let agentExtraPanel = null;
   if (isOrch) {
     const defOrch = mInfo.default_orchestrator || {};
     const pM = draft('ms:orchPlannerModel', defOrch.planner_model || 'gemini-4-neon');
     const pE = draft('ms:orchPlannerEff', defOrch.planner_effort || 'xhigh');
-    const eM = draft('ms:orchExecModel', defOrch.executor_model || 'gemini-4-hydrogen');
+    const eM = draft('ms:orchExecModel', fallbackOrchExec);
     const eE = draft('ms:orchExecEff', defOrch.executor_effort || 'high');
     agentExtraPanel = buildAgyOrchestratorPanel({
       mInfo,
@@ -5868,7 +6083,7 @@ function modelSwitchModalBody() {
       agy_orchestrator: isOrch ? {
         planner_model: draft('ms:orchPlannerModel', 'gemini-4-neon'),
         planner_effort: draft('ms:orchPlannerEff', 'xhigh'),
-        executor_model: draft('ms:orchExecModel', 'gemini-4-hydrogen'),
+        executor_model: draft('ms:orchExecModel', fallbackOrchExec),
         executor_effort: draft('ms:orchExecEff', 'high'),
       } : undefined,
       allow_fresh: allowFresh,

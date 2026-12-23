@@ -67,6 +67,7 @@ import {
   upsertSession,
   workspaceHash,
 } from './store.js';
+export { markPendingRewindHandoff };
 import { linkedDocsSig } from './linked_docs.js';
 import { applyTerminalFontConfig } from './terminal.js';
 
@@ -102,6 +103,20 @@ export function authHeaders() {
   return t ? { 'X-Starfane-Token': t } : {};
 }
 
+const urlEtags = new Map();
+const MAX_URL_ETAGS = 512;
+const NOT_MODIFIED = Symbol('NOT_MODIFIED');
+
+export function invalidateTranscriptEtag(sessionId) {
+  if (!sessionId) return;
+  const prefix = `/api/sessions/${enc(sessionId)}/transcript`;
+  for (const k of urlEtags.keys()) {
+    if (k === prefix || k.startsWith(`${prefix}?`)) {
+      urlEtags.delete(k);
+    }
+  }
+}
+
 export async function api(method, path, body, opts = {}) {
   const ctl = new AbortController();
   const extSig = opts?.signal;
@@ -116,6 +131,8 @@ export async function api(method, path, body, opts = {}) {
     ? opts.timeoutMs
     : REQUEST_TIMEOUT_MS;
   const timer = setTimeout(() => ctl.abort(), timeoutMs);
+  const useEtag = method === 'GET' && Boolean(opts?.useEtag);
+  const cachedEtag = useEtag && !opts?.forceBypassEtag ? urlEtags.get(path) : null;
   let res;
   try {
     res = await fetch(path, {
@@ -124,6 +141,7 @@ export async function api(method, path, body, opts = {}) {
       signal: ctl.signal,
       headers: {
         Accept: 'application/json',
+        ...(cachedEtag ? { 'If-None-Match': cachedEtag } : {}),
         ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}),
         ...authHeaders(),
       },
@@ -138,6 +156,9 @@ export async function api(method, path, body, opts = {}) {
     clearTimeout(timer);
     if (extSig && onExtAbort) extSig.removeEventListener('abort', onExtAbort);
   }
+  if (cachedEtag && res.status === 304) {
+    return NOT_MODIFIED;
+  }
   let env = null;
   try { env = await res.json(); } catch { env = null; }
   if (res.status === 401 || (res.status === 403 && S.authEnabled && env?.error?.code === 'unauthorized')) {
@@ -146,6 +167,16 @@ export async function api(method, path, body, opts = {}) {
   }
   if (!res.ok || !env || env.ok === false) {
     throw new ApiError(env?.error?.code || 'internal', env?.error?.message || `HTTP ${res.status}`, res.status);
+  }
+  if (useEtag) {
+    const nextEtag = res.headers?.get?.('etag') || res.headers?.get?.('ETag') || '';
+    if (nextEtag) {
+      if (urlEtags.size >= MAX_URL_ETAGS && !urlEtags.has(path)) {
+        const oldest = urlEtags.keys().next().value;
+        if (oldest !== undefined) urlEtags.delete(oldest);
+      }
+      urlEtags.set(path, nextEtag);
+    }
   }
   return env.data !== undefined ? env.data : env;
 }
@@ -177,11 +208,44 @@ export async function act(key, fn, ok) {
   }
 }
 
+const sessionHashCache = new WeakMap();
+
+function hashSessionPair(s) {
+  if (!s || typeof s !== 'object') return [0, 0];
+  const cached = sessionHashCache.get(s);
+  if (cached) return cached;
+  const raw = `${s.session_id}|${s.host_id || 'local'}|${s.host_display_name || ''}|${s.mux_kind || ''}|${s.state}|${s.state_since_ms || 0}|${s.tmux_label || ''}|${s.tmux_target || ''}|${s.pane || ''}|${s.model || ''}|${s.effort || ''}|${s.resume_id || ''}|${s.rollover_from || ''}|${s.rollover_to || ''}|${s.suspended_at_ms || 0}|${s.last_message || ''}|${s.last_error || ''}|${s.recovery?.status || ''}:${s.recovery?.attempt || 0}:${s.recovery?.max_retries || 0}:${s.recovery?.next_retry_ms || 0}:${s.recovery?.detail || ''}|${s.transcript_path || ''}|${s.last_event_ms || 0}|${s.subagent_count || 0}|${s.metrics?.context_used_pct ?? ''}|${s.metrics?.tps ?? ''}|${s.metrics?.ttft_ms ?? ''}|${s.metrics?.avg_ttft_ms ?? ''}|${s.metrics?.total_input_tokens ?? ''}|${s.metrics?.total_output_tokens ?? ''}|${s.metrics?.total_cache_read_tokens ?? ''}|${s.metrics?.recent_turn_count ?? s.metrics?.recent_turns?.length ?? 0}|${s.metrics?.recent_turns?.at(-1)?.ts_ms || 0}`;
+  let h1 = 2166136261;
+  let h2 = 0x811c9dc5 ^ 0x9e3779b9;
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw.charCodeAt(i);
+    h1 ^= ch;
+    h1 = Math.imul(h1, 16777619);
+    h2 ^= (ch + i);
+    h2 = Math.imul(h2, 2246822507);
+  }
+  const pair = [h1 >>> 0, h2 >>> 0];
+  sessionHashCache.set(s, pair);
+  return pair;
+}
+
 export function sessionsDiffSig(map) {
-  return [...map.values()]
-    .map((s) => `${s.session_id}|${s.host_id || 'local'}|${s.host_display_name || ''}|${s.mux_kind || ''}|${s.state}|${s.state_since_ms || 0}|${s.tmux_label || ''}|${s.tmux_target || ''}|${s.pane || ''}|${s.model || ''}|${s.effort || ''}|${s.resume_id || ''}|${s.suspended_at_ms || 0}|${s.last_message || ''}|${s.last_error || ''}|${s.recovery?.status || ''}:${s.recovery?.attempt || 0}:${s.recovery?.max_retries || 0}:${s.recovery?.next_retry_ms || 0}:${s.recovery?.detail || ''}|${s.transcript_path || ''}|${s.last_event_ms || 0}|${s.subagent_count || 0}|${s.metrics?.context_used_pct ?? ''}|${s.metrics?.tps ?? ''}|${s.metrics?.ttft_ms ?? ''}|${s.metrics?.avg_ttft_ms ?? ''}|${s.metrics?.total_input_tokens ?? ''}|${s.metrics?.total_output_tokens ?? ''}|${s.metrics?.total_cache_read_tokens ?? ''}|${s.metrics?.recent_turn_count ?? s.metrics?.recent_turns?.length ?? 0}|${s.metrics?.recent_turns?.at(-1)?.ts_ms || 0}`)
-    .sort()
-    .join('\n');
+  let xor1 = 0;
+  let xor2 = 0;
+  let sum1 = 0;
+  let sum2 = 0;
+  let mix = 0;
+  let count = 0;
+  for (const s of map.values()) {
+    const [h1, h2] = hashSessionPair(s);
+    xor1 = (xor1 ^ h1) >>> 0;
+    xor2 = (xor2 ^ h2) >>> 0;
+    sum1 = (sum1 + h1) >>> 0;
+    sum2 = (sum2 + h2) >>> 0;
+    mix = (mix + Math.imul(h1 ^ 0x9e3779b1, h2 | 1)) >>> 0;
+    count++;
+  }
+  return `${count}:${xor1.toString(16)}:${xor2.toString(16)}:${sum1.toString(16)}:${sum2.toString(16)}:${mix.toString(16)}`;
 }
 
 function hostsDiffSig(list) {
@@ -222,6 +286,7 @@ function hostBackupTriggerSig(hostsMapOrList, sessionsMap) {
 export function sessionNeedsLiveTail(s, tr) {
   if (!s) return false;
   if (['error', 'needs_permission', 'needs_input'].includes(s.state)) return true;
+  if (s.agent === 'dsh' && s.state === 'working') return true;
   if (!tr || tr.state !== 'ok' || tr.source !== 'transcript' || !tr.messages.length) return true;
   const r = tr.messages[tr.messages.length - 1]?.role;
   return r === 'user' || r === 'system';
@@ -239,7 +304,8 @@ export async function syncStateSilent({ refreshActive = false } = {}) {
   stateSyncPendingRefresh = false;
   try {
     const prevCur = currentSession();
-    const st = await api('GET', '/api/state');
+    const st = await api('GET', '/api/state', undefined, { useEtag: true });
+    if (st === NOT_MODIFIED) return;
     if (checkUiHash(st?.ui_hash)) return;
     if (typeof st?.uptime_ms === 'number') S.uptimeMs = st.uptime_ms;
     const prevSig = sessionsDiffSig(S.sessions);
@@ -316,11 +382,16 @@ export async function syncStateSilent({ refreshActive = false } = {}) {
     if (changed) {
       const stateChangedAt = Date.now();
       const stateChangedIds = [];
+      const autoCompactIds = [];
       for (const [id, s] of nextSessions.entries()) {
         const old = S.sessions.get(id);
         if (old && old.state !== s.state) {
           sessionStateChangedAt.set(id, stateChangedAt);
           stateChangedIds.push(id);
+          if (old.state === 'working' && s.state === 'idle' && S.autoCompactAgyOnIdle?.has(id)) {
+            S.autoCompactAgyOnIdle.delete(id);
+            autoCompactIds.push(id);
+          }
         }
       }
       S.sessions = nextSessions;
@@ -339,6 +410,9 @@ export async function syncStateSilent({ refreshActive = false } = {}) {
       if (Array.isArray(st.hosts)) upsertHosts(st.hosts);
       pickDefaultSession();
       APP.schedulePassive();
+      for (const id of autoCompactIds) {
+        queueMicrotask(() => compactAgyDbApi(id));
+      }
     }
     const nextBackupTrigSig = hostBackupTriggerSig(S.hosts, S.sessions);
     if (prevBackupTrigSig !== nextBackupTrigSig) {
@@ -463,6 +537,8 @@ const tmuxSessInFlight = new Set();
 const sessionPollAt = new Map();
 const sessionStateChangedAt = new Map();
 const postIdleTimers = new Map();
+const sessionOutputFallbackTimers = new Map();
+const SESSION_OUTPUT_FALLBACK_MS = 350;
 let lastSseConnectAt = 0;
 let uiReloading = false;
 let uiUpdateNotifiedHash = '';
@@ -1100,7 +1176,7 @@ export function loadSessionOutput(s, { silent = false, forcePreview = false, pre
   loadPreview(s.pane, { mode: pvMode, silent, prefetch, force });
 }
 
-export async function loadTranscript(sessionId, { silent = false, limit, all = false, prefetch = false, force = false } = {}) {
+export async function loadTranscript(sessionId, { silent = false, limit, all = false, prefetch = false, force = false, forceBypassEtag = false } = {}) {
   if (!sessionId) return;
   if ((silent || prefetch) && !force && trInFlight.has(sessionId)) {
     if (!prefetch) trPendingRefetch.add(sessionId);
@@ -1190,8 +1266,23 @@ export async function loadTranscript(sessionId, { silent = false, limit, all = f
   if (reqAbort) trAbortCtrls.set(sessionId, reqAbort);
   try {
     const q = effectiveAll ? { all: 1 } : { limit: lim };
-    const data = await api('GET', `/api/sessions/${enc(sessionId)}/transcript${qs(q)}`, undefined, reqAbort ? { signal: reqAbort.signal } : {});
+    if (force || forceBypassEtag) invalidateTranscriptEtag(sessionId);
+    const sendIfNoneMatch = Boolean(silent && !force && !forceBypassEtag && prev?.state === 'ok');
+    const reqOpts = {
+      ...(reqAbort ? { signal: reqAbort.signal } : {}),
+      useEtag: true,
+      forceBypassEtag: !sendIfNoneMatch,
+    };
+    const data = await api('GET', `/api/sessions/${enc(sessionId)}/transcript${qs(q)}`, undefined, reqOpts);
     if (trReqSeq.get(sessionId) !== seq) return;
+    if (data === NOT_MODIFIED) {
+      if (prev) {
+        prev.updatedMs = Date.now();
+        prev.staleErr = null;
+      }
+      if (currentSession()?.session_id === sessionId) APP.updateOutputClock(sessionId);
+      return;
+    }
     const latestPrev = S.transcripts.get(sessionId) || prev;
     const msgs = Array.isArray(data?.messages) ? data.messages : [];
     const rawLinkedDocs = Array.isArray(data?.linked_docs)
@@ -2009,9 +2100,21 @@ export async function resumeCodexThreadApi(payload) {
   }
 }
 
+const CODEX_DOCTOR_TTL_MS = 60_000;
+
+export function isCodexDoctorFresh(hostId = 'local', now = Date.now()) {
+  const hid = String(hostId || 'local').trim() || 'local';
+  if (!S.codexDoctorByHost.has(hid)) return false;
+  const ts = S.codexDoctorFetchedAt.get(hid) || 0;
+  return ts > 0 && (now - ts) < CODEX_DOCTOR_TTL_MS;
+}
+
 export async function loadCodexDoctor(hostId = 'local', { force = false } = {}) {
   const hid = String(hostId || 'local').trim() || 'local';
-  if (!force && (S.codexDoctorByHost.has(hid) || S.codexDoctorLoading.has(hid))) {
+  if (S.codexDoctorLoading.has(hid)) {
+    return S.codexDoctorByHost.get(hid);
+  }
+  if (!force && isCodexDoctorFresh(hid)) {
     return S.codexDoctorByHost.get(hid);
   }
   S.codexDoctorLoading.add(hid);
@@ -2019,9 +2122,11 @@ export async function loadCodexDoctor(hostId = 'local', { force = false } = {}) 
   try {
     const res = await api('GET', `/api/doctor/codex?host_id=${enc(hid)}`);
     S.codexDoctorByHost.set(hid, res);
+    S.codexDoctorFetchedAt.set(hid, Date.now());
     return res;
   } catch (e) {
     S.codexDoctorByHost.set(hid, { host_id: hid, ok: false, warnings: 0, errors: 1, error: errText(e), findings: [], fix_cmd: 'starfane install --agent codex' });
+    S.codexDoctorFetchedAt.set(hid, Date.now());
     return undefined;
   } finally {
     S.codexDoctorLoading.delete(hid);
@@ -2094,25 +2199,52 @@ export async function compactAgyDbApi(sessionId) {
   const sid = String(sessionId || '').trim();
   if (!sid) return undefined;
   const s = S.sessions.get(sid);
-  if (s && (s.state === 'working' || s.state === 'starting')) {
-    toast(L('会话正在运行，请先等待空闲或休眠后再压缩数据库（或直接发送 /compact）', 'Session is active — wait until idle or suspend before compacting DB (or send /compact)'), 'warn');
+  if (s && s.state === 'working') {
+    if (!S.autoCompactAgyOnIdle) S.autoCompactAgyOnIdle = new Set();
+    if (S.autoCompactAgyOnIdle.has(sid)) {
+      S.autoCompactAgyOnIdle.delete(sid);
+      toast(L('已取消空闲后自动压缩', 'Cancelled auto-compact on idle'), 'ok');
+      APP.patchTelemetryStrip(sid);
+      APP.rerender();
+      return { scheduled: false };
+    }
+    S.autoCompactAgyOnIdle.add(sid);
+    toast(
+      L('已预约：本轮对话结束进入空闲后将自动压缩释放数据库与进程内存', 'Scheduled: DB and process memory will auto-compact when this turn becomes idle'),
+      'ok',
+    );
+    APP.patchTelemetryStrip(sid);
+    APP.rerender();
+    return { scheduled: true };
+  }
+  if (s && s.state === 'starting') {
+    toast(L('会话正在启动，请稍候进入空闲后再压缩数据库', 'Session is starting — wait until idle before compacting DB'), 'warn');
     return undefined;
   }
   const busyKey = `compact-db:${sid}`;
   if (UI.busy.has(busyKey)) return undefined;
   UI.busy.add(busyKey);
+  toast(L('正在短暂休眠并压缩 AGY 数据库，完成后自动恢复会话…', 'Briefly suspending and compacting AGY DB; will auto-resume session…'), 'info');
   APP.schedule();
   try {
     const r = await api('POST', `/api/sessions/${enc(sid)}/compact-db`, {});
+    invalidateTranscriptEtag(sid);
+    if (r?.session) {
+      upsertSession(r.session);
+    }
     if (typeof r?.after_bytes === 'number' && r.after_bytes > 0) {
       S.agyDbSizes.set(sid, r.after_bytes);
       APP.patchTelemetryStrip(sid);
     }
+    const before = Number(r?.before_bytes) || 0;
+    const after = Number(r?.after_bytes) || 0;
+    const savedBytes = Math.max(0, before - after);
     const fmtMb = (b) => `${((Number(b) || 0) / (1024 * 1024)).toFixed(1)} MB`;
+    const resumedNote = r?.resumed ? L('（已原位自动恢复）', ' (resumed in-place)') : '';
     toast(
       L(
-        `AGY 数据库已压缩：${fmtMb(r?.before_bytes)} → ${fmtMb(r?.after_bytes)}（已自动保留备份）`,
-        `AGY DB compacted: ${fmtMb(r?.before_bytes)} → ${fmtMb(r?.after_bytes)} (backup preserved)`,
+        `AGY 数据库已压缩：${fmtMb(before)} → ${fmtMb(after)}，释放 ${fmtMb(savedBytes)}${resumedNote}`,
+        `AGY DB compacted: ${fmtMb(before)} → ${fmtMb(after)}, saved ${fmtMb(savedBytes)}${resumedNote}`,
       ),
       'ok',
     );
@@ -2673,6 +2805,11 @@ export function artifact(id) {
 function handleOutputEvent(d) {
   const sid = d?.session_id;
   if (!sid || typeof sid !== 'string') return false;
+  const pendingFb = sessionOutputFallbackTimers.get(sid);
+  if (pendingFb) {
+    clearTimeout(pendingFb);
+    sessionOutputFallbackTimers.delete(sid);
+  }
   const now = Date.now();
   let s = S.sessions.get(sid) || null;
   let metricsChanged = false;
@@ -2863,8 +3000,20 @@ function handleEvent(type, d) {
           clearTimeout(oldTimer);
           postIdleTimers.delete(sid);
         }
+        if (ns.state === 'ended') {
+          const oldFb = sessionOutputFallbackTimers.get(sid);
+          if (oldFb) {
+            clearTimeout(oldFb);
+            sessionOutputFallbackTimers.delete(sid);
+          }
+          invalidateTranscriptEtag(sid);
+        }
       }
       upsertSession(ns);
+      if (sid && prev && prev.state === 'working' && ns.state === 'idle' && S.autoCompactAgyOnIdle?.has(sid)) {
+        S.autoCompactAgyOnIdle.delete(sid);
+        queueMicrotask(() => compactAgyDbApi(sid));
+      }
       if (sid && prev && prev.state !== ns.state && hasOptimisticTurn(sid)) {
         reconcileOptimisticTurns(sid);
         if (sid === currentSession()?.session_id) APP.notifyOutputUpdated(sid);
@@ -2882,7 +3031,22 @@ function handleEvent(type, d) {
           || prev.recovery?.next_retry_ms !== ns.recovery?.next_retry_ms
           || prev.transcript_path !== ns.transcript_path
         ) {
-          loadSessionOutput(ns, { silent: true });
+          const curTr = S.transcripts.get(sid);
+          if (S.conn === 'live' && curTr?.state === 'ok') {
+            const oldFb = sessionOutputFallbackTimers.get(sid);
+            if (oldFb) clearTimeout(oldFb);
+            const fbTimer = setTimeout(() => {
+              sessionOutputFallbackTimers.delete(sid);
+              const latest = S.sessions.get(sid);
+              if (!latest || latest.state === 'ended' || document.hidden) return;
+              if (currentSession()?.session_id !== sid) return;
+              if (isHostOffline(hostOf(latest))) return;
+              loadSessionOutput(latest, { silent: true });
+            }, SESSION_OUTPUT_FALLBACK_MS);
+            sessionOutputFallbackTimers.set(sid, fbTimer);
+          } else {
+            loadSessionOutput(ns, { silent: true });
+          }
         }
         if (prev && ['working', 'starting'].includes(prev.state) && !['working', 'starting'].includes(ns.state)) {
           const timerId = setTimeout(() => {
@@ -3413,9 +3577,9 @@ export function refreshActiveOnResume() {
   }
 }
 
-const SSE_LIVE_BUSY_POLL_MS = 6000;
-const SSE_LIVE_IDLE_LOCAL_POLL_MS = 12000;
-const SSE_LIVE_IDLE_REMOTE_POLL_MS = 15000;
+const SSE_LIVE_BUSY_POLL_MS = 20_000;
+const SSE_LIVE_IDLE_LOCAL_POLL_MS = 45_000;
+const SSE_LIVE_IDLE_REMOTE_POLL_MS = 45_000;
 const IDLE_READING_POLL_MS = 12000;
 const REMOTE_BUSY_POLL_MIN_MS = 4500;
 const REMOTE_BUSY_POLL_MAX_MS = 10000;
@@ -4192,6 +4356,7 @@ export async function rewindSessionApi(sessionId, payload = {}) {
           }
         }
         S.transcripts.delete(sid);
+        invalidateTranscriptEtag(sid);
         loadTranscript(sid, { silent: false, force: true });
         const cur = S.sessions.get(sid);
         if (cur?.pane) {
@@ -4335,4 +4500,16 @@ export function startAgentUpgradeApi(payload) {
 
 export function getAgentUpgradeJobApi(jobId) {
   return api('GET', `/api/agents/upgrades/${enc(jobId)}`, undefined, { timeoutMs: 8000 });
+}
+
+export function rolloverPrepareApi(sid) {
+  return api('POST', `/api/sessions/${enc(String(sid || '').trim())}/rollover/prepare`, {});
+}
+
+export function rolloverRefineApi(sid, body = {}, { signal } = {}) {
+  return api('POST', `/api/sessions/${enc(String(sid || '').trim())}/rollover/refine`, body, signal ? { signal } : {});
+}
+
+export function rolloverExecuteApi(sid, body = {}) {
+  return api('POST', `/api/sessions/${enc(String(sid || '').trim())}/rollover`, body);
 }
