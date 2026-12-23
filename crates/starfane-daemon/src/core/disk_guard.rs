@@ -491,6 +491,54 @@ fn fmt_mib(bytes: u64) -> String {
     format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
 }
 
+/// Result returned by `Core::compact_agy_session_db`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct CompactAgyDbResult {
+    pub session_id: SessionId,
+    pub host_id: String,
+    pub conversation_id: String,
+    pub before_bytes: u64,
+    pub after_bytes: u64,
+    pub saved_bytes: u64,
+    pub output: String,
+    #[serde(default)]
+    pub resumed: bool,
+}
+
+/// Detect when `agy conversations compact` exited 0 without actually compacting because another
+/// live `agy` process held `<conv_id>.db` open.
+pub(crate) fn is_agy_compact_lock_skip(
+    combined: &str,
+    before_bytes: u64,
+    saved_bytes: u64,
+) -> bool {
+    if combined.contains("open in another process") {
+        return true;
+    }
+    saved_bytes == 0
+        && before_bytes >= 64 * 1024 * 1024
+        && (combined.contains("Skipping") || combined.contains("No conversations to compact"))
+}
+
+/// Return `true` if `~/.gemini/antigravity-cli/presence/<conv_id>.lock` is actively flock-held
+/// by a live process (`agy` leaves 0-byte `.lock` files on disk after exit, releasing `flock`).
+fn is_local_agy_presence_lock_held(home: &Path, conv_id: &str) -> bool {
+    is_valid_agy_conv_id(conv_id) && super::metrics::has_live_agy_presence_lock(home, conv_id)
+}
+
+async fn wait_for_local_agy_lock_release(home: &Path, conv_id: &str, timeout: Duration) {
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        if !is_local_agy_presence_lock_held(home, conv_id) {
+            return;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
 impl Core {
     pub(crate) fn disk_alerts_snapshot(&self) -> (Vec<DiskBurnAlert>, BTreeMap<SessionId, u64>) {
         let g = lock(&self.inner.disk_guard);
@@ -734,11 +782,14 @@ impl Core {
 
     /// Safely run `agy conversations compact --yes <conv_id>` for an idle or suspended AGY session
     /// (local or SSH host), refreshing its tracked `.db`+`.db-wal` size immediately.
+    ///
+    /// For live `Idle` sessions with an open tmux pane (which still hold SQLite locks), performs
+    /// an atomic `suspend -> wait lock release (up to 1.8s) -> compact -> always resume` sequence.
     pub async fn compact_agy_session_db(
         &self,
         session_id: &SessionId,
     ) -> Result<serde_json::Value, ApiError> {
-        let (host_id, conv_id, before_bytes) = {
+        let (host_id, conv_id, before_bytes, needs_suspend_resume) = {
             let st = lock(&self.inner.state);
             let s = st
                 .sessions
@@ -770,14 +821,34 @@ impl Core {
                 .agy_db_sizes
                 .get(session_id)
                 .copied();
-            (s.effective_host_id().to_string(), conv_id, prev)
+            let needs_suspend_resume = s.state == SessionState::Idle && s.pane.is_some();
+            (
+                s.effective_host_id().to_string(),
+                conv_id,
+                prev,
+                needs_suspend_resume,
+            )
         };
 
-        let (before_actual, after_actual, output) = if host_id == LOCAL_HOST_ID {
+        let mut did_suspend = false;
+        if needs_suspend_resume {
+            self.suspend_session(session_id, false).await?;
+            did_suspend = true;
+            if host_id == LOCAL_HOST_ID {
+                if let Some(home) = self.effective_home_dir() {
+                    wait_for_local_agy_lock_release(&home, &conv_id, Duration::from_millis(1_800))
+                        .await;
+                }
+            } else {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+        }
+
+        let compact_result: Result<(u64, u64, String), ApiError> = if host_id == LOCAL_HOST_ID {
             let agy_bin = self.inner.cfg.agent_bin(AgentKind::Agy);
             let home = self.effective_home_dir();
             let cid = conv_id.clone();
-            tokio::task::spawn_blocking(move || -> Result<(u64, u64, String), ApiError> {
+            match tokio::task::spawn_blocking(move || -> Result<(u64, u64, String), ApiError> {
                 let before = home
                     .as_deref()
                     .and_then(|h| stat_local_agy_db_bytes(h, &cid))
@@ -812,17 +883,58 @@ impl Core {
                     .as_deref()
                     .and_then(|h| stat_local_agy_db_bytes(h, &cid))
                     .unwrap_or(before);
+                let saved = before.saturating_sub(after);
+                if is_agy_compact_lock_skip(&combined, before, saved) {
+                    return Err(ApiError::new(
+                        ErrorCode::Conflict,
+                        "AGY 数据库仍被活跃进程占用，压缩未执行",
+                    ));
+                }
                 Ok((before, after, combined))
             })
             .await
-            .map_err(|e| ApiError::internal(format!("compact join: {e}")))??
+            {
+                Ok(res) => res,
+                Err(e) => Err(ApiError::internal(format!("compact join: {e}"))),
+            }
         } else {
             let hid = HostId::new(&host_id);
-            let provider = self
-                .remote_node(&hid)
-                .ok_or_else(|| ApiError::not_found(format!("host {host_id}")))?;
-            provider.compact_agy_conversation(&conv_id).await?
+            match self.remote_node(&hid) {
+                Some(provider) => match provider.compact_agy_conversation(&conv_id).await {
+                    Ok((before, after, combined)) => {
+                        let saved = before.saturating_sub(after);
+                        if is_agy_compact_lock_skip(&combined, before, saved) {
+                            Err(ApiError::new(
+                                ErrorCode::Conflict,
+                                "AGY 数据库仍被活跃进程占用，压缩未执行",
+                            ))
+                        } else {
+                            Ok((before, after, combined))
+                        }
+                    }
+                    Err(e) => Err(e),
+                },
+                None => Err(ApiError::not_found(format!("host {host_id}"))),
+            }
         };
+
+        // Finalizer: ALWAYS attempt to resume a session we suspended, even when compact failed.
+        let resumed = if did_suspend {
+            match self.resume_session(session_id).await {
+                Ok(_) => true,
+                Err(e) => {
+                    log::warn!(
+                        "compact_agy_session_db: auto-resume failed for {session_id}: {}",
+                        e.message
+                    );
+                    false
+                }
+            }
+        } else {
+            false
+        };
+
+        let (before_actual, after_actual, output) = compact_result?;
 
         let (alerts, agy_db_sizes) = {
             let mut g = lock(&self.inner.disk_guard);
@@ -837,15 +949,17 @@ impl Core {
             agy_db_sizes,
         });
 
-        Ok(serde_json::json!({
-            "session_id": session_id,
-            "host_id": host_id,
-            "conversation_id": conv_id,
-            "before_bytes": before_actual,
-            "after_bytes": after_actual,
-            "saved_bytes": before_actual.saturating_sub(after_actual),
-            "output": output,
-        }))
+        let result = CompactAgyDbResult {
+            session_id: session_id.clone(),
+            host_id,
+            conversation_id: conv_id,
+            before_bytes: before_actual,
+            after_bytes: after_actual,
+            saved_bytes: before_actual.saturating_sub(after_actual),
+            output,
+            resumed,
+        };
+        serde_json::to_value(result).map_err(|e| ApiError::internal(format!("serialize: {e}")))
     }
 }
 
@@ -959,5 +1073,83 @@ TASK\t86fb4e44-53af-4234-977f-c96b9e91e3a1\tnot-a-task.txt\t9999999\t1797261000\
         assert_eq!(parsed.task_logs.len(), 1);
         assert_eq!(parsed.task_logs[0].file_name, "task-73.log");
         assert_eq!(parsed.task_logs[0].size_bytes, 2_099_269);
+    }
+
+    #[test]
+    fn detects_agy_compact_lock_skip_and_resumed_default() {
+        assert!(is_agy_compact_lock_skip(
+            "No conversations to compact. Skipping 1 conversation(s) open in another process.",
+            426_737_664,
+            0
+        ));
+        assert!(is_agy_compact_lock_skip(
+            "Skipping 1 conversation(s)",
+            128 * 1024 * 1024,
+            0
+        ));
+        assert!(is_agy_compact_lock_skip(
+            "No conversations to compact.",
+            64 * 1024 * 1024,
+            0
+        ));
+        assert!(!is_agy_compact_lock_skip(
+            "No conversations to compact.",
+            16 * 1024 * 1024,
+            0
+        ));
+        assert!(!is_agy_compact_lock_skip(
+            "Compacted 1 conversation(s).",
+            426_737_664,
+            200_000_000
+        ));
+        assert!(!is_agy_compact_lock_skip(
+            "Skipping 1 conversation(s)",
+            426_737_664,
+            1024
+        ));
+
+        let legacy_json = r#"{
+            "session_id": "conv-1",
+            "host_id": "local",
+            "conversation_id": "conv-1",
+            "before_bytes": 100,
+            "after_bytes": 80,
+            "saved_bytes": 20,
+            "output": "ok"
+        }"#;
+        let parsed: CompactAgyDbResult = serde_json::from_str(legacy_json).unwrap();
+        assert!(!parsed.resumed);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn presence_lock_probe_distinguishes_held_flock_from_stale_file() {
+        use std::os::unix::io::AsRawFd;
+
+        let home = std::env::temp_dir().join(format!(
+            "starfane-dg-lock-{}",
+            starfane_proto::id::new_id("T")
+        ));
+        let presence = home.join(".gemini/antigravity-cli/presence");
+        std::fs::create_dir_all(&presence).unwrap();
+        let cid = "11111111-2222-3333-4444-555555555555";
+        let lock_file = presence.join(format!("{cid}.lock"));
+        std::fs::write(&lock_file, b"").unwrap();
+
+        // Stale 0-byte lock file without flock is NOT held.
+        assert!(!is_local_agy_presence_lock_held(&home, cid));
+
+        let held = std::fs::File::open(&lock_file).unwrap();
+        let rc = unsafe { libc::flock(held.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        assert_eq!(rc, 0);
+        assert!(is_local_agy_presence_lock_held(&home, cid));
+
+        unsafe {
+            libc::flock(held.as_raw_fd(), libc::LOCK_UN);
+        }
+        drop(held);
+        assert!(!is_local_agy_presence_lock_held(&home, cid));
+
+        let _ = std::fs::remove_dir_all(&home);
     }
 }

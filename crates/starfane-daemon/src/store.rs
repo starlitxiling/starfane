@@ -23,6 +23,8 @@ const ONE_HOUR_MS: u64 = 3_600_000;
 pub const INPUTS_MAX_AGE_MS: u64 = 14 * DAY_MS;
 pub const INPUTS_MAX_BYTES: u64 = 50 * 1024 * 1024;
 const LEGACY_EVENTS_MAX_AGE_MS: u64 = 14 * DAY_MS;
+const WAL_PASSIVE_CHECKPOINT_BYTES: u64 = 4 * 1024 * 1024;
+const WAL_PASSIVE_CHECKPOINT_INTERVAL_MS: u64 = 5 * 60_000;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct StoreMaintenanceReport {
@@ -38,6 +40,7 @@ pub struct Store {
     pub state_dir: PathBuf,
     db: Arc<Mutex<Option<Arc<SqliteDb>>>>,
     audit_migrated: Arc<AtomicBool>,
+    last_wal_checkpoint_ms: Arc<AtomicU64>,
 }
 
 impl Store {
@@ -46,6 +49,7 @@ impl Store {
             state_dir,
             db: Arc::new(Mutex::new(None)),
             audit_migrated: Arc::new(AtomicBool::new(false)),
+            last_wal_checkpoint_ms: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -128,7 +132,9 @@ impl Store {
     }
 
     pub(crate) fn save_state_snapshot(&self, snap: &PersistentStateSnapshot) -> io::Result<()> {
-        self.db()?.save_state_snapshot(snap)
+        self.db()?.save_state_snapshot(snap)?;
+        self.maybe_passive_wal_checkpoint();
+        Ok(())
     }
 
     /// Query the persisted state string (`"idle"`, `"ended"`, etc.) for `session_id` in `starfane.db`.
@@ -317,12 +323,82 @@ impl Store {
 
     /// Persist normalized hook event into SQLite `events` table.
     pub fn append_event(&self, ev: &NormalizedEvent) -> io::Result<()> {
-        self.db()?.append_event(ev)
+        self.db()?.append_event(ev)?;
+        self.maybe_passive_wal_checkpoint();
+        Ok(())
     }
 
     /// Persist a batch of normalized hook events inside one SQLite transaction.
     pub fn append_events_batch(&self, events: &[NormalizedEvent]) -> io::Result<()> {
-        self.db()?.append_events_batch(events)
+        self.db()?.append_events_batch(events)?;
+        self.maybe_passive_wal_checkpoint();
+        Ok(())
+    }
+
+    fn maybe_passive_wal_checkpoint(&self) {
+        self.maybe_passive_wal_checkpoint_at(
+            starfane_proto::id::now_ms(),
+            WAL_PASSIVE_CHECKPOINT_BYTES,
+            WAL_PASSIVE_CHECKPOINT_INTERVAL_MS,
+        );
+    }
+
+    fn maybe_passive_wal_checkpoint_at(
+        &self,
+        now_ms: u64,
+        min_wal_bytes: u64,
+        min_interval_ms: u64,
+    ) -> bool {
+        let last = self.last_wal_checkpoint_ms.load(Ordering::Relaxed);
+        if last != 0 && now_ms.saturating_sub(last) < min_interval_ms {
+            return false;
+        }
+        if self
+            .last_wal_checkpoint_ms
+            .compare_exchange(last, now_ms, Ordering::AcqRel, Ordering::Relaxed)
+            .is_err()
+        {
+            return false;
+        }
+        let db_path = self.db_path();
+        let mut wal_os = db_path.as_os_str().to_os_string();
+        wal_os.push("-wal");
+        let wal_len = fs::metadata(Path::new(&wal_os))
+            .map(|m| m.len())
+            .unwrap_or(0);
+        if wal_len <= min_wal_bytes {
+            return false;
+        }
+        let flags =
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let conn = match rusqlite::Connection::open_with_flags(&db_path, flags) {
+            Ok(c) => c,
+            Err(e) => {
+                log::debug!("passive WAL checkpoint open skipped: {e}");
+                return false;
+            }
+        };
+        let _ = conn.busy_timeout(std::time::Duration::from_millis(50));
+        match conn.query_row("PRAGMA wal_checkpoint(PASSIVE);", [], |r| {
+            Ok((
+                r.get::<_, i64>(0).unwrap_or(0),
+                r.get::<_, i64>(1).unwrap_or(0),
+                r.get::<_, i64>(2).unwrap_or(0),
+            ))
+        }) {
+            Ok((busy, log_frames, checkpointed)) => {
+                log::debug!(
+                    "passive WAL checkpoint on {} ({} B): busy={busy} log={log_frames} checkpointed={checkpointed}",
+                    db_path.display(),
+                    wal_len
+                );
+                true
+            }
+            Err(e) => {
+                log::debug!("passive WAL checkpoint failed: {e}");
+                false
+            }
+        }
     }
 
     pub fn append_audit(&self, entry: &serde_json::Value) -> io::Result<()> {
@@ -813,6 +889,58 @@ mod tests {
         assert_eq!(removed2, 1);
         assert!(!newer_over_cap.exists());
         assert!(recent_big.exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn maybe_passive_wal_checkpoint_respects_size_and_interval_throttle() {
+        let dir = tmp_dir("wal-ckpt");
+        let store = Store::new(dir.clone());
+        store.ensure_dirs().unwrap();
+        let mut wal_os = store.db_path().as_os_str().to_os_string();
+        wal_os.push("-wal");
+        let wal_path = PathBuf::from(wal_os);
+
+        // First call at t=1000 with threshold above the initial schema WAL does not checkpoint
+        // but records the check timestamp.
+        let init_wal_len = fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0);
+        let high_threshold = init_wal_len.max(WAL_PASSIVE_CHECKPOINT_BYTES);
+        assert!(!store.maybe_passive_wal_checkpoint_at(1_000, high_threshold, 5 * 60_000));
+        // Within throttle interval (<5 min), skipped even if threshold lowered to 0.
+        assert!(!store.maybe_passive_wal_checkpoint_at(1_000 + 60_000, 0, 5 * 60_000));
+
+        // Write a non-empty WAL directly via SqliteDb (bypassing wall-clock checkpoint),
+        // then trigger past the 5-minute virtual throttle interval.
+        let ev = starfane_proto::NormalizedEvent {
+            v: 1,
+            id: starfane_proto::EventId::new("ev-wal-1"),
+            ts_ms: 1_000,
+            agent: AgentKind::Claude,
+            custom_agent: None,
+            kind: starfane_proto::EventKind::TurnComplete,
+            confidence: starfane_proto::Confidence::Exact,
+            session_id: starfane_proto::SessionId::new("s1"),
+            subagent_id: None,
+            pane: Some(starfane_proto::PaneId::new("%1")),
+            cwd: Some("/tmp".into()),
+            model: None,
+            native_event: "Stop".into(),
+            transcript_path: None,
+            bind_token: None,
+            detail: starfane_proto::EventDetail {
+                last_message: Some("x".repeat(4096)),
+                ..Default::default()
+            },
+        };
+        store.db().unwrap().append_event(&ev).unwrap();
+        let wal_len = fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0);
+        if wal_len > 0 {
+            assert!(store.maybe_passive_wal_checkpoint_at(
+                1_000 + 5 * 60_000,
+                wal_len.saturating_sub(1),
+                5 * 60_000
+            ));
+        }
         fs::remove_dir_all(dir).unwrap();
     }
 }
