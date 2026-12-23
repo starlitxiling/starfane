@@ -390,9 +390,9 @@ fn check_codex_trust_and_notify(env: &DoctorEnv, findings: &mut Vec<DoctorFindin
             id: "codex.mcp_env_vars".into(),
             agent: Some(AgentKind::Codex),
             level: Level::Warn,
-            message: "[mcp_servers.starfane] in config.toml is missing TMUX/ZELLIJ entries in env_vars".into(),
+            message: "[mcp_servers.starfane] in config.toml is missing TMUX/ZELLIJ/STARFANE_BIND entries in env_vars (auto-injected by Starfane on launch)".into(),
             fix_hint: Some(
-                "add `env_vars = [\"TMUX_PANE\", \"TMUX\", \"ZELLIJ_PANE_ID\", \"ZELLIJ_SESSION_NAME\", \"STARFANE_BIND\"]` under [mcp_servers.starfane]".into(),
+                "run `starfane install --agent codex` (or add `env_vars = [\"TMUX_PANE\", \"TMUX\", \"ZELLIJ_PANE_ID\", \"ZELLIJ_SESSION_NAME\", \"STARFANE_BIND\"]` under [mcp_servers.starfane])".into(),
             ),
         });
     } else if cfg
@@ -647,12 +647,46 @@ args = ["mcp"]
             starfane_bin: PathBuf::from("starfane"),
         };
         let findings = codex_doctor_checks(&env);
-        assert!(findings
+        let env_finding = findings
             .iter()
-            .any(|f| f.id == "codex.mcp_env_vars" && f.level == Level::Warn));
+            .find(|f| f.id == "codex.mcp_env_vars")
+            .expect("expected codex.mcp_env_vars finding");
+        assert_eq!(env_finding.level, Level::Warn);
+        assert!(env_finding
+            .fix_hint
+            .as_deref()
+            .unwrap_or("")
+            .contains("starfane install --agent codex"));
         assert!(findings
             .iter()
             .any(|f| f.id == "hooks.codex" && f.level == Level::Warn));
+
+        // Running `starfane install --agent codex` fixes BOTH hooks.codex and codex.mcp_env_vars!
+        let plan = crate::install::install_plan(
+            AgentKind::Codex,
+            &home,
+            &crate::install::InstallOptions {
+                scope: Scope::User,
+                dry_run: false,
+                starfane_bin: PathBuf::from("/usr/local/bin/starfane"),
+                agy_permission_heuristic: false,
+                register_mcp: false,
+            },
+        )
+        .unwrap();
+        crate::install::apply_plan(&plan, &home.join("backups")).unwrap();
+
+        let after_findings = codex_doctor_checks(&DoctorEnv {
+            home: home.clone(),
+            path_var: String::new(),
+            starfane_bin: PathBuf::from("/usr/local/bin/starfane"),
+        });
+        assert!(after_findings
+            .iter()
+            .any(|f| f.id == "codex.mcp_env_vars" && f.level == Level::Ok));
+        assert!(after_findings
+            .iter()
+            .any(|f| f.id == "hooks.codex" && f.level == Level::Ok));
 
         let _ = fs::remove_dir_all(&home);
     }

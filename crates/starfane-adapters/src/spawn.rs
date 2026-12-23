@@ -186,8 +186,41 @@ pub fn is_fixed_effort_agy_model(model: &str) -> bool {
     model.to_ascii_lowercase().contains("orchestrator")
 }
 
-/// Normalize display/status-bar AGY model names (notably `"Orchestrator (Neon)"` /
-/// `"Orchestrator · gemini-4-neon"`) into canonical CLI model IDs accepted by `agy`.
+fn parse_parenthesized_agy_effort(raw: &str) -> (&str, Option<&'static str>) {
+    let trimmed = raw.trim();
+    if let Some(open) = trimmed.rfind('(') {
+        if let Some(inner) = trimmed[open + 1..].strip_suffix(')') {
+            let eff = match inner.trim().to_ascii_lowercase().as_str() {
+                "low" => Some("low"),
+                "medium" => Some("medium"),
+                "high" => Some("high"),
+                "xhigh" | "x-high" => Some("xhigh"),
+                "max" => Some("max"),
+                _ => None,
+            };
+            if let Some(e) = eff {
+                let base = trimmed[..open].trim();
+                if !base.is_empty() {
+                    return (base, Some(e));
+                }
+            }
+        }
+    }
+    (trimmed, None)
+}
+
+fn default_agy_model_effort(base_id: &str) -> Option<&'static str> {
+    match base_id.trim().to_ascii_lowercase().as_str() {
+        "gemini-helium" | "gemini-4-hydrogen" | "gemini-4-argon" | "claude-opus-5-5"
+        | "claude-sonnet-5-5" => Some("high"),
+        "gemini-4-neon" | "gemini-4-carbon" => Some("medium"),
+        _ => None,
+    }
+}
+
+/// Normalize display/status-bar AGY model names (including `"Orchestrator (Neon)"`,
+/// `"Orchestrator · gemini-4-neon"`, `"Gemini Helium"`, `"Gemini Neon (High)"`, and legacy
+/// `"Gemini 4 Neon (High)"`) into canonical CLI model IDs accepted by `agy`.
 pub fn normalize_agy_model_id_for_cli(raw: &str) -> String {
     let t = raw.trim();
     if t.is_empty() {
@@ -215,6 +248,44 @@ pub fn normalize_agy_model_id_for_cli(raw: &str) -> String {
             return "gemini-pro-orchestrator".to_string();
         }
         return "gemini-pro-orchestrator-neon".to_string();
+    }
+
+    let (base_raw, paren_eff) = parse_parenthesized_agy_effort(t);
+    let base_collapsed = base_raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    let base_lower = base_collapsed.to_ascii_lowercase();
+    let mapped_base: Option<&str> = match base_lower.as_str() {
+        "gemini helium" | "gemini 4 helium" | "gemini-4-helium" => Some("gemini-helium"),
+        "gemini neon" | "gemini 4 neon" => Some("gemini-4-neon"),
+        "gemini carbon" | "gemini 4 carbon" => Some("gemini-4-carbon"),
+        "gemini hydrogen" | "gemini 4 hydrogen" => Some("gemini-4-hydrogen"),
+        "gemini argon" | "gemini 4 argon" => Some("gemini-4-argon"),
+        "gemini 3.8 flash" => Some("gemini-3.8-flash"),
+        "gemini 3.7 flash" => Some("gemini-3.7-flash"),
+        "gemini 3.6 flash" => Some("gemini-3.6-flash"),
+        "gemini 3.1 pro" => Some("gemini-3.1-pro"),
+        "claude opus 5.5" | "claude-opus-5.5" => Some("claude-opus-5-5"),
+        "claude sonnet 5.5" | "claude-sonnet-5.5" => Some("claude-sonnet-5-5"),
+        "gpt-oss 120b" => Some("gpt-oss-120b"),
+        _ => None,
+    };
+    if let Some(canon_base) = mapped_base {
+        return match paren_eff {
+            Some(eff) => format!("{canon_base}-{eff}"),
+            None => canon_base.to_string(),
+        };
+    }
+    if let Some(rest) = base_lower.strip_prefix("gemini-4-helium-") {
+        return format!("gemini-helium-{rest}");
+    }
+    if let Some(eff) = paren_eff {
+        let bl = base_raw.to_ascii_lowercase();
+        let has_suffix = ["-low", "-medium", "-high", "-xhigh", "-max"]
+            .iter()
+            .any(|s| bl.ends_with(s) && base_raw.len() > s.len());
+        if has_suffix {
+            return base_raw.to_string();
+        }
+        return format!("{base_raw}-{eff}");
     }
     t.to_string()
 }
@@ -247,29 +318,35 @@ pub fn format_agy_effort_display(effort: &str) -> &'static str {
     }
 }
 
-/// Format an AGY `(model_id, effort)` pair into its exact display label
-/// (e.g. `("gemini-4-neon", Some("xhigh"))` -> `"Gemini 4 Neon (XHigh)"`).
+/// Format an AGY `(model_id, effort)` pair into its exact AGY 1.6.2 display label
+/// (e.g. `("gemini-4-neon", Some("xhigh"))` -> `"Gemini Neon (XHigh)"`,
+/// `("gemini-helium", Some("high"))` -> `"Gemini Helium (High)"`).
 pub fn format_agy_model_display_label(model_id: &str, effort: Option<&str>) -> String {
     let trimmed = model_id.trim();
     if is_fixed_effort_agy_model(trimmed) {
         return agy_orchestrator_display_label(trimmed);
     }
-    let lower = trimmed.to_ascii_lowercase();
-    let mut base = trimmed;
+    let norm = normalize_agy_model_id_for_cli(trimmed);
+    let lower = norm.to_ascii_lowercase();
+    let mut base = norm.as_str();
     let mut inferred_eff: Option<&str> = None;
     for suffix in ["-low", "-medium", "-high", "-xhigh", "-max"] {
-        if lower.ends_with(suffix) && trimmed.len() > suffix.len() {
-            base = &trimmed[..trimmed.len() - suffix.len()];
+        if lower.ends_with(suffix) && norm.len() > suffix.len() {
+            base = &norm[..norm.len() - suffix.len()];
             inferred_eff = Some(&suffix[1..]);
             break;
         }
     }
     let base_label = match base.to_ascii_lowercase().as_str() {
-        "gemini-4-neon" => "Gemini 4 Neon".to_string(),
-        "gemini-4-carbon" => "Gemini 4 Carbon".to_string(),
-        "gemini-4-argon" => "Gemini 4 Argon".to_string(),
-        "gemini-4-hydrogen" => "Gemini 4 Hydrogen".to_string(),
+        "gemini-4-neon" => "Gemini Neon".to_string(),
+        "gemini-4-carbon" => "Gemini Carbon".to_string(),
+        "gemini-helium" | "gemini-4-helium" => "Gemini Helium".to_string(),
+        "gemini-4-hydrogen" => "Gemini Hydrogen".to_string(),
+        "gemini-4-argon" => "Gemini Argon".to_string(),
         "gemini-3.8-flash" => "Gemini 3.8 Flash".to_string(),
+        "gemini-3.7-flash" => "Gemini 3.7 Flash".to_string(),
+        "gemini-3.6-flash" => "Gemini 3.6 Flash".to_string(),
+        "gemini-3.1-pro" => "Gemini 3.1 Pro".to_string(),
         "claude-opus-5-5" | "claude-opus-5.5" => "Claude Opus 5.5".to_string(),
         "claude-sonnet-5-5" | "claude-sonnet-5.5" => "Claude Sonnet 5.5".to_string(),
         "gpt-oss-120b" => "GPT-OSS 120B".to_string(),
@@ -304,20 +381,38 @@ pub fn build_agy_orchestrator_settings_json(
             "invalid AGY orchestrator executor_model {em:?}"
         )));
     }
+    let pm_norm = normalize_agy_model_id_for_cli(pm);
+    let em_norm = normalize_agy_model_id_for_cli(em);
     let planner = orch
         .planner_label
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string)
-        .unwrap_or_else(|| format_agy_model_display_label(pm, orch.planner_effort.as_deref()));
+        .unwrap_or_else(|| {
+            let eff = orch
+                .planner_effort
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or_else(|| default_agy_model_effort(&pm_norm));
+            format_agy_model_display_label(&pm_norm, eff)
+        });
     let executor = orch
         .executor_label
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string)
-        .unwrap_or_else(|| format_agy_model_display_label(em, orch.executor_effort.as_deref()));
+        .unwrap_or_else(|| {
+            let eff = orch
+                .executor_effort
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or_else(|| default_agy_model_effort(&em_norm));
+            format_agy_model_display_label(&em_norm, eff)
+        });
     let model_label = agy_orchestrator_display_label(model);
     Ok(serde_json::json!({
         "model": model_label,
@@ -1077,7 +1172,7 @@ mod tests {
                 planner_model: "gemini-4-neon".into(),
                 planner_effort: Some("xhigh".into()),
                 planner_label: None,
-                executor_model: "gemini-4-hydrogen".into(),
+                executor_model: "gemini-helium".into(),
                 executor_effort: Some("high".into()),
                 executor_label: None,
             }),
@@ -1098,11 +1193,11 @@ mod tests {
         assert_eq!(parsed_settings["model"], "Orchestrator (Neon)");
         assert_eq!(
             parsed_settings["orchestrator"]["planner"],
-            "Gemini 4 Neon (XHigh)"
+            "Gemini Neon (XHigh)"
         );
         assert_eq!(
             parsed_settings["orchestrator"]["executor"],
-            "Gemini 4 Hydrogen (High)"
+            "Gemini Helium (High)"
         );
 
         assert!(build_resume_cmd(&ResumeRequest {
@@ -1255,15 +1350,63 @@ mod tests {
             "gemini-pro-orchestrator-neon"
         );
         assert_eq!(
+            normalize_agy_model_id_for_cli("Orchestrator · Gemini Carbon"),
+            "gemini-pro-orchestrator"
+        );
+        assert_eq!(
+            normalize_agy_model_id_for_cli("Gemini Helium"),
+            "gemini-helium"
+        );
+        assert_eq!(
+            normalize_agy_model_id_for_cli("Gemini Helium (High)"),
+            "gemini-helium-high"
+        );
+        assert_eq!(
+            normalize_agy_model_id_for_cli("Gemini 4 Neon (High)"),
+            "gemini-4-neon-high"
+        );
+        assert_eq!(
+            normalize_agy_model_id_for_cli("Gemini Carbon (Medium)"),
+            "gemini-4-carbon-medium"
+        );
+        assert_eq!(
+            resolve_agy_model_id("gemini-helium", Some(Effort::High)),
+            "gemini-helium-high"
+        );
+        assert_eq!(
+            resolve_agy_model_id("Gemini Helium (Low)", Some(Effort::Xhigh)),
+            "gemini-helium-xhigh"
+        );
+        assert_eq!(
+            resolve_agy_model_id("Gemini 4 Neon (High)", None),
+            "gemini-4-neon-high"
+        );
+        assert_eq!(
             format_agy_model_display_label("gemini-4-neon", Some("xhigh")),
-            "Gemini 4 Neon (XHigh)"
+            "Gemini Neon (XHigh)"
+        );
+        assert_eq!(
+            format_agy_model_display_label("Gemini 4 Neon (XHigh)", None),
+            "Gemini Neon (XHigh)"
+        );
+        assert_eq!(
+            format_agy_model_display_label("gemini-helium", Some("high")),
+            "Gemini Helium (High)"
+        );
+        assert_eq!(
+            format_agy_model_display_label("gemini-4-hydrogen", Some("high")),
+            "Gemini Hydrogen (High)"
+        );
+        assert_eq!(
+            format_agy_model_display_label("gemini-4-argon", Some("high")),
+            "Gemini Argon (High)"
         );
         let orch = AgyOrchestratorConfig {
             planner_model: "gemini-4-neon".into(),
             planner_effort: Some("xhigh".into()),
             planner_label: None,
-            executor_model: "gemini-4-hydrogen".into(),
-            executor_effort: Some("high".into()),
+            executor_model: "gemini-helium".into(),
+            executor_effort: None,
             executor_label: None,
         };
         let mut extra = Vec::new();
@@ -1278,10 +1421,28 @@ mod tests {
         assert_eq!(extra[0], "--settings");
         let parsed: serde_json::Value = serde_json::from_str(&extra[1]).unwrap();
         assert_eq!(parsed["model"], "Orchestrator (Neon)");
-        assert_eq!(parsed["orchestrator"]["planner"], "Gemini 4 Neon (XHigh)");
+        assert_eq!(parsed["orchestrator"]["planner"], "Gemini Neon (XHigh)");
+        assert_eq!(parsed["orchestrator"]["executor"], "Gemini Helium (High)");
+        let orch_hydrogen = AgyOrchestratorConfig {
+            planner_model: "Gemini 4 Neon (XHigh)".into(),
+            planner_effort: None,
+            planner_label: None,
+            executor_model: "gemini-4-hydrogen".into(),
+            executor_effort: Some("high".into()),
+            executor_label: None,
+        };
+        let hydrogen_json: serde_json::Value = serde_json::from_str(
+            &build_agy_orchestrator_settings_json("gemini-pro-orchestrator-neon", &orch_hydrogen)
+                .unwrap(),
+        )
+        .unwrap();
         assert_eq!(
-            parsed["orchestrator"]["executor"],
-            "Gemini 4 Hydrogen (High)"
+            hydrogen_json["orchestrator"]["planner"],
+            "Gemini Neon (XHigh)"
+        );
+        assert_eq!(
+            hydrogen_json["orchestrator"]["executor"],
+            "Gemini Hydrogen (High)"
         );
         // Idempotent when --settings already present.
         push_agy_orchestrator_settings_arg(

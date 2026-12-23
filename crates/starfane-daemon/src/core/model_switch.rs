@@ -113,6 +113,26 @@ fn agy_base_model_id(raw: &str) -> String {
     lower
 }
 
+fn validate_model_id_for_agent(
+    agent: AgentKind,
+    custom_agent: Option<&str>,
+    model: &str,
+) -> Result<(), ApiError> {
+    if custom_agent.is_some() {
+        return Ok(());
+    }
+    if agent == AgentKind::Dsh {
+        // Support `<provider>/<model>` (e.g. `sbtunnel/deepseek-v4-pro`) while rejecting
+        // empty slash segments (`/foo`, `foo/`, `foo//bar`).
+        if model.starts_with('/') || model.ends_with('/') || model.contains("//") {
+            return Err(ApiError::bad_request(format!(
+                "invalid dsh model identifier {model:?}"
+            )));
+        }
+    }
+    Ok(())
+}
+
 fn normalize_effort_token_for_agent(
     agent: AgentKind,
     custom_agent: Option<&str>,
@@ -126,6 +146,9 @@ fn normalize_effort_token_for_agent(
     }
     if agent == AgentKind::Agy && custom_agent.is_none() && clean.eq_ignore_ascii_case("fixed") {
         return Ok(Some("fixed".to_string()));
+    }
+    if agent == AgentKind::Codex && custom_agent.is_none() && clean.eq_ignore_ascii_case("none") {
+        return Ok(Some("none".to_string()));
     }
     let parsed = Effort::parse(&clean)
         .ok_or_else(|| ApiError::bad_request(format!("invalid effort {clean:?}")))?;
@@ -606,6 +629,9 @@ impl Core {
             rec_snap.custom_agent.as_deref(),
             req.effort.as_deref(),
         )?;
+        if let Some(ref m) = req_model_clean {
+            validate_model_id_for_agent(rec_snap.agent, rec_snap.custom_agent.as_deref(), m)?;
+        }
 
         if req.agy_orchestrator.is_some()
             && (rec_snap.agent != AgentKind::Agy || rec_snap.custom_agent.is_some())
@@ -1257,6 +1283,8 @@ mod tests {
             recovery: None,
             service_tier: None,
             agy_orchestrator: None,
+            rollover_from: None,
+            rollover_to: None,
         }
     }
 
@@ -1399,6 +1427,10 @@ mod tests {
             let mut cx = mk_session("s-cx-susp", AgentKind::Codex, SessionState::Suspended);
             cx.pane = None;
             st.sessions.insert(SessionId::new("s-cx-susp"), cx);
+
+            let mut dsh = mk_session("s-dsh-susp", AgentKind::Dsh, SessionState::Suspended);
+            dsh.pane = None;
+            st.sessions.insert(SessionId::new("s-dsh-susp"), dsh);
         }
 
         let res = core
@@ -1431,11 +1463,68 @@ mod tests {
         );
         assert_eq!(res.session.effort.as_deref(), Some("fixed"));
         let orch = res.session.agy_orchestrator.as_ref().unwrap();
-        assert_eq!(orch.planner_label.as_deref(), Some("Gemini 4 Neon (XHigh)"));
+        assert_eq!(orch.planner_label.as_deref(), Some("Gemini Neon (XHigh)"));
         assert_eq!(
             orch.executor_label.as_deref(),
-            Some("Gemini 4 Hydrogen (High)")
+            Some("Gemini Hydrogen (High)")
         );
+
+        let helium_res = core
+            .switch_session_model(
+                &SessionId::new("s-susp"),
+                SwitchModelRequest {
+                    model: Some("gemini-helium".into()),
+                    effort: Some("high".into()),
+                    service_tier: None,
+                    agy_orchestrator: None,
+                    allow_fresh: false,
+                    save_global_default: false,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            helium_res.session.model.as_deref(),
+            Some("gemini-helium-high")
+        );
+        assert_eq!(helium_res.session.effort.as_deref(), Some("high"));
+
+        let dsh_res = core
+            .switch_session_model(
+                &SessionId::new("s-dsh-susp"),
+                SwitchModelRequest {
+                    model: Some("sbtunnel/deepseek-v4-pro".into()),
+                    effort: Some("off".into()),
+                    service_tier: None,
+                    agy_orchestrator: None,
+                    allow_fresh: false,
+                    save_global_default: false,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(dsh_res.mode, "suspended_config");
+        assert_eq!(
+            dsh_res.session.model.as_deref(),
+            Some("sbtunnel/deepseek-v4-pro")
+        );
+        assert_eq!(dsh_res.session.effort.as_deref(), Some("off"));
+
+        let dsh_bad = core
+            .switch_session_model(
+                &SessionId::new("s-dsh-susp"),
+                SwitchModelRequest {
+                    model: Some("sbtunnel/".into()),
+                    effort: None,
+                    service_tier: None,
+                    agy_orchestrator: None,
+                    allow_fresh: false,
+                    save_global_default: false,
+                },
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(dsh_bad.code, ErrorCode::BadRequest);
 
         let cx_res = core
             .switch_session_model(
@@ -1502,11 +1591,15 @@ mod tests {
         assert_eq!(saved["trustedWorkspaces"][0], "/Users/test/proj");
         assert_eq!(saved["verbosity"], "high");
         assert_eq!(saved["model"], "Orchestrator (Neon)");
-        assert_eq!(saved["orchestrator"]["planner"], "Gemini 4 Neon (XHigh)");
-        assert_eq!(
-            saved["orchestrator"]["executor"],
-            "Gemini 4 Hydrogen (High)"
-        );
+        assert_eq!(saved["orchestrator"]["planner"], "Gemini Neon (XHigh)");
+        assert_eq!(saved["orchestrator"]["executor"], "Gemini Hydrogen (High)");
+
+        save_agy_global_settings(&home, "gemini-helium", Some("high"), None, &catalog.models)
+            .unwrap();
+        let saved_helium: Value =
+            serde_json::from_str(&std::fs::read_to_string(dir.join("settings.json")).unwrap())
+                .unwrap();
+        assert_eq!(saved_helium["model"], "Gemini Helium (High)");
 
         let _ = std::fs::remove_dir_all(&home);
     }

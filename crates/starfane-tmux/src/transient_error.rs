@@ -524,19 +524,26 @@ pub fn detect_tail_active_busy(agent: AgentKind, tail: &str) -> bool {
         if has_braille_status {
             return true;
         }
-        // Ignore interactive selection footers like `Enter to submit · Esc to cancel`.
+        // Ignore interactive selection/permission footers like `Enter to submit · Esc to cancel`
+        // or `↑/↓ Navigate · Enter / 1-3 to confirm · Esc to cancel`.
         if (lower.contains("esc to cancel") || lower.contains("esc cancel"))
             && !(lower.contains("enter to submit")
                 || lower.contains("enter submit")
+                || lower.contains("enter to confirm")
+                || lower.contains("enter confirm")
+                || lower.contains("to confirm")
+                || lower.contains("enter to select")
                 || lower.contains("space to toggle"))
         {
             return true;
         }
         [
             "esc to interrupt",
+            "esc / ctrl+c to cancel",
             "ctrl+c to interrupt",
             "compacting conversation",
             "loading...",
+            "thinking…",
             "generating...",
             "retrying in ",
         ]
@@ -550,9 +557,21 @@ fn is_active_busy_or_retrying_line(line: &str) -> bool {
         return true;
     }
     let lower = line.to_ascii_lowercase();
+    if (lower.contains("esc to cancel") || lower.contains("esc cancel"))
+        && (lower.contains("enter to submit")
+            || lower.contains("enter submit")
+            || lower.contains("enter to confirm")
+            || lower.contains("enter confirm")
+            || lower.contains("to confirm")
+            || lower.contains("enter to select")
+            || lower.contains("space to toggle"))
+    {
+        return false;
+    }
     [
         "esc to interrupt",
         "esc to cancel",
+        "esc / ctrl+c to cancel",
         "ctrl+c to interrupt",
         "reconnecting",
         "retrying in",
@@ -560,6 +579,7 @@ fn is_active_busy_or_retrying_line(line: &str) -> bool {
         "loading...",
         "reading file...",
         "thinking...",
+        "thinking…",
         "working...",
         "generating...",
     ]
@@ -654,12 +674,15 @@ fn is_wrapped_tui_footer_line(non_empty: &[&str], line_idx: usize) -> bool {
             || lower == "· medium"
             || lower == "· low"
             || lower == "· xhigh"
+            || lower == "· max"
             || lower == "· fixed"
             || lower.contains("/tasks")
+            || lower.contains("/agents")
             || lower.contains(" · high")
             || lower.contains(" · medium")
             || lower.contains(" · low")
             || lower.contains(" · xhigh")
+            || lower.contains(" · max")
             || lower.contains(" · fixed"))
 }
 
@@ -695,14 +718,17 @@ fn is_known_tui_footer_chrome(line: &str) -> bool {
     {
         return true;
     }
-    // AGY background task status bar (`● [16:54:05] /path/cmd running` / `... · 1 task(s) · /tasks`)
+    // AGY background task & subagent status bar (`● [16:54:05] /path/cmd running` / `... · 1 task(s) · /tasks` / `... · 3 subagents · /agents`)
     if ((stripped.starts_with("● [") || stripped.starts_with("• ["))
         && (lower.ends_with(" running") || lower.contains(" running ·")))
         || lower.contains("task(s) · /tasks")
+        || lower.contains("subagent · /agents")
+        || lower.contains("subagents · /agents")
+        || lower.contains("subagent(s) · /agents")
     {
         return true;
     }
-    // Wrapped standalone AGY/Claude/Codex model & mode footer line (`auto · Gemini 4 Neon · high`)
+    // Wrapped standalone AGY/Claude/Codex model & mode footer line (`auto · Gemini Carbon · high · 3 subagents · /agents`)
     stripped.chars().count() <= 140
         && stripped.contains(" · ")
         && ((lower.starts_with("auto · ")
@@ -716,8 +742,11 @@ fn is_known_tui_footer_chrome(line: &str) -> bool {
                     || lower.ends_with(" · medium")
                     || lower.ends_with(" · low")
                     || lower.ends_with(" · xhigh")
+                    || lower.ends_with(" · max")
                     || lower.ends_with(" · fixed")
-                    || lower.contains("/tasks"))))
+                    || lower.contains(" · max")
+                    || lower.contains("/tasks")
+                    || lower.contains("/agents"))))
 }
 
 /// Inspect whether `line` is an input prompt for `agent`:
@@ -1191,5 +1220,47 @@ Error ID: 12345678-1111-2222-3333-444455556666
             detect_tail_transient_error(AgentKind::Agy, normal_prose),
             None
         );
+    }
+
+    #[test]
+    fn recognizes_agy_1_6_2_helium_subagents_and_max_footer_chrome() {
+        let agy_subagents_tail = "\
+△ UNAUTHENTICATED (code 401): Request had invalid authentication credentials.
+Error ID: 55555555-4d7a-4218-a45d-18ce7aec6b3d-9999
+────────────────────────────────────────────────────────────────────────────────
+>
+────────────────────────────────────────────────────────────────────────────────
+? for shortcuts                  auto · Gemini Carbon · high · 3 subagents · /agents
+";
+        let det = detect_tail_transient_error(AgentKind::Agy, agy_subagents_tail)
+            .expect("expected AGY 401 detection above /agents footer");
+        assert_eq!(det.kind, TransientErrorKind::TransientAuth401);
+        assert!(check_tail_idle_for_recovery_continue(AgentKind::Agy, agy_subagents_tail).is_ok());
+
+        let wrapped_helium_and_max = "\
+⚠ NOT_FOUND (code 404): Requested entity was not found.
+Error ID: 77777777-556d-4d25-b77e-fbabfefef331-2222
+────────────────────────────────────────
+>
+────────────────────────────────────────
+? for shortcuts            Gemini Helium · high
+· 4 subagents · /agents · max
+";
+        let det_wrapped = detect_tail_transient_error(AgentKind::Agy, wrapped_helium_and_max)
+            .expect("expected AGY 404 detection through wrapped Helium + /agents + max footer");
+        assert_eq!(det_wrapped.kind, TransientErrorKind::TransientNotFound404);
+        assert!(
+            check_tail_idle_for_recovery_continue(AgentKind::Agy, wrapped_helium_and_max).is_ok()
+        );
+
+        // DSH ephemeral spinner marks tail as busy; permission confirmation footer does not.
+        assert!(detect_tail_active_busy(
+            AgentKind::Dsh,
+            "● bash(cargo test)\n⠋ Thinking… (Esc / Ctrl+C to cancel)\n"
+        ));
+        assert!(!detect_tail_active_busy(
+            AgentKind::Dsh,
+            "Permission\nRequesting permission for: bash(rm -rf tmp)\nDo you want to proceed?\n❯ 1. Yes, allow once\n  2. No, deny\n↑/↓ Navigate · Enter / 1-2 to confirm · Esc to cancel\n"
+        ));
     }
 }

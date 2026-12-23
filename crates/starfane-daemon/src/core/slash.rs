@@ -361,14 +361,42 @@ pub fn native_commands_for_lang(agent: AgentKind, is_en: bool) -> Vec<SlashComma
                     agent,
                     "/model",
                     "[model]",
-                    "Switch DeepSeek Harness model",
+                    "Inspect or switch DeepSeek Harness model",
                     false,
                 ),
                 native(
                     agent,
                     "/effort",
                     "[off|low|high|max]",
-                    "Adjust reasoning effort",
+                    "Inspect or adjust reasoning effort",
+                    false,
+                ),
+                native(
+                    agent,
+                    "/status",
+                    "",
+                    "Show active session, model, and effort status",
+                    false,
+                ),
+                native(
+                    agent,
+                    "/new",
+                    "",
+                    "Start a fresh DSH ACP conversation session",
+                    false,
+                ),
+                native(
+                    agent,
+                    "/clear",
+                    "",
+                    "Clear current DSH conversation context",
+                    false,
+                ),
+                native(
+                    agent,
+                    "/help",
+                    "",
+                    "Show DSH bridge slash command help",
                     false,
                 ),
                 native(agent, "/exit", "", "Close interactive ACP session", false),
@@ -433,16 +461,20 @@ pub fn native_commands_for_lang(agent: AgentKind, is_en: bool) -> Vec<SlashComma
                 agent,
                 "/model",
                 "[模型]",
-                "切换 DeepSeek Harness 模型",
+                "查看或切换 DeepSeek Harness 模型",
                 false,
             ),
             native(
                 agent,
                 "/effort",
                 "[级别]",
-                "调整推理思考强度（off|low|high|max）",
+                "查看或调整思考强度（off|low|high|max）",
                 false,
             ),
+            native(agent, "/status", "", "查看当前会话、模型与推理状态", false),
+            native(agent, "/new", "", "开启全新 DSH ACP 会话", false),
+            native(agent, "/clear", "", "清空当前 DSH 对话上下文", false),
+            native(agent, "/help", "", "查看 DSH 桥接命令帮助", false),
             native(agent, "/exit", "", "结束当前 DSH ACP 交互会话", false),
         ],
         AgentKind::Shell => Vec::new(),
@@ -1029,6 +1061,29 @@ mod tests {
         assert_eq!(drawer_en.action.as_deref(), Some("open_drawer"));
         assert_eq!(native_commands(AgentKind::Agy).len(), 9);
         assert_eq!(starfane_commands().len(), 6);
+
+        let dsh_zh = build_catalog(Some(AgentKind::Dsh), scanned, false);
+        for expected in [
+            "/model", "/effort", "/status", "/new", "/clear", "/help", "/exit",
+        ] {
+            assert!(
+                dsh_zh
+                    .commands
+                    .iter()
+                    .any(|c| c.cmd == expected && c.group == "native"),
+                "missing DSH native command {expected}"
+            );
+        }
+        assert!(
+            !dsh_zh.commands.iter().any(|c| c.cmd == "/compact"),
+            "DSH catalog must not advertise unsupported /compact"
+        );
+        let dsh_en = build_catalog(Some(AgentKind::Dsh), scanned, true);
+        assert!(dsh_en
+            .commands
+            .iter()
+            .filter(|c| c.group != "skill")
+            .all(|c| c.desc.is_ascii() && c.args_hint.is_ascii()));
 
         // Add a new skill on disk and confirm 60s TTL cache serves the cached snapshot without re-scanning.
         fs::create_dir_all(root.join(".codex/skills/fresh-skill")).unwrap();

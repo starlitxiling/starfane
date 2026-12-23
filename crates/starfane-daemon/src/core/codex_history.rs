@@ -113,13 +113,19 @@ pub(crate) fn build_codex_doctor_response(
 ) -> CodexDoctorResponse {
     let warnings = findings.iter().filter(|f| f.level == "warn").count();
     let errors = findings.iter().filter(|f| f.level == "error").count();
+    let trimmed_host = host_id.trim();
+    let fix_cmd = if !trimmed_host.is_empty() && trimmed_host != LOCAL_HOST_ID {
+        format!("ssh {trimmed_host} 'starfane install --agent codex'")
+    } else {
+        "starfane install --agent codex".to_string()
+    };
     CodexDoctorResponse {
         host_id: host_id.to_string(),
         ok: warnings == 0 && errors == 0,
         warnings,
         errors,
         findings,
-        fix_cmd: "starfane install --agent codex".to_string(),
+        fix_cmd,
     }
 }
 
@@ -947,6 +953,8 @@ impl Core {
             recovery: None,
             service_tier: service_tier.clone(),
             agy_orchestrator: None,
+            rollover_from: None,
+            rollover_to: None,
         };
         {
             let mut dc = lock(&self.inner.discovery_cache);
@@ -1021,7 +1029,11 @@ impl Core {
             ));
         }
         if matches!(provider.kind(), HostKind::Peer | HostKind::Ssh) {
-            return provider.codex_doctor().await;
+            let mut resp = provider.codex_doctor().await?;
+            if host != LOCAL_HOST_ID && resp.fix_cmd == "starfane install --agent codex" {
+                resp.fix_cmd = format!("ssh {host} 'starfane install --agent codex'");
+            }
+            return Ok(resp);
         }
         Ok(build_codex_doctor_response(&host, Vec::new()))
     }
@@ -1110,6 +1122,14 @@ args = ["mcp"]
             "/Users/me/.codex/hooks.json",
         );
         assert!(!rep.ok);
+        assert_eq!(
+            rep.fix_cmd,
+            "ssh mac-xiling 'starfane install --agent codex'"
+        );
+        assert_eq!(
+            build_codex_doctor_response(LOCAL_HOST_ID, Vec::new()).fix_cmd,
+            "starfane install --agent codex"
+        );
         assert!(rep
             .findings
             .iter()

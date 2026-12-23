@@ -1,7 +1,8 @@
 //! Non-invasive, reversible hook + MCP install/uninstall planner and applier (contracts §3 & §3.1).
 //!
 //! Hard invariants:
-//! - Never touch `~/.codex/config.toml` (preserves user `notify`, Computer Use, etc.).
+//! - Never clobber user `notify`, `[hooks.state]`, or Computer Use settings in `~/.codex/config.toml`
+//!   (only idempotently upserts `env_vars` under an existing `[mcp_servers.starfane]` table).
 //! - Preserve every non-starfane hook entry (e.g., `PostToolUse` `fix-after-edit.sh`).
 //! - Backup every modified file before atomic write, re-parse after write, rollback on failure.
 
@@ -221,6 +222,21 @@ pub fn install_plan(
         }
     }
 
+    if agent == AgentKind::Codex && opts.scope == Scope::User {
+        let codex_cfg_path = home.join(".codex").join("config.toml");
+        if let Some(cfg_before) = read_optional_text(&codex_cfg_path)? {
+            if let Some(cfg_after) = upsert_codex_mcp_env_vars_toml(&cfg_before) {
+                if cfg_after != cfg_before {
+                    file_changes.push(FileChange {
+                        path: codex_cfg_path,
+                        before: Some(cfg_before),
+                        after: Some(cfg_after),
+                    });
+                }
+            }
+        }
+    }
+
     let commands = if opts.register_mcp {
         vec![mcp_add_command(agent, &opts.scope, &opts.starfane_bin)]
     } else {
@@ -235,8 +251,8 @@ pub fn install_plan(
                 .to_string(),
         );
         notes.push(
-            "Optional for multi-pane Codex MCP: add `env_vars = [\"TMUX_PANE\", \"TMUX\", \"ZELLIJ_PANE_ID\", \"ZELLIJ_SESSION_NAME\"]` \
-             under `[mcp_servers.starfane]` in ~/.codex/config.toml (starfane also falls back to PID-tree pane resolution automatically)."
+            "Starfane automatically forwards `TMUX_PANE`, `TMUX`, `ZELLIJ_PANE_ID`, `ZELLIJ_SESSION_NAME`, and `STARFANE_BIND` \
+             into `[mcp_servers.starfane]` `env_vars` (and injects a `-c` fallback on launch)."
                 .to_string(),
         );
     }
@@ -405,6 +421,40 @@ pub fn apply_plan(plan: &InstallPlan, backups_root: &Path) -> Result<PathBuf, Ad
         }
     }
 
+    // `codex mcp add starfane -- ...` writes/overwrites `[mcp_servers.starfane]` without `env_vars`.
+    // Ensure `[mcp_servers.starfane]` retains `env_vars` immediately after `codex mcp add` finishes.
+    if plan.agent == AgentKind::Codex
+        && plan.commands.iter().any(|c| {
+            c.first().map(String::as_str) == Some("codex")
+                && c.get(2).map(String::as_str) == Some("add")
+        })
+    {
+        if let Some(codex_cfg_path) = infer_codex_config_toml_for_plan(plan) {
+            if let Some(raw_cfg) = read_optional_text(&codex_cfg_path)? {
+                if let Some(updated_cfg) = upsert_codex_mcp_env_vars_toml(&raw_cfg) {
+                    if updated_cfg != raw_cfg {
+                        let already_backed_up = backups.iter().any(|(p, _)| p == &codex_cfg_path);
+                        if !already_backed_up && codex_cfg_path.exists() {
+                            let rel = codex_cfg_path.strip_prefix("/").unwrap_or(&codex_cfg_path);
+                            let dst = backup_dir.join(rel);
+                            if let Some(parent) = dst.parent() {
+                                fs::create_dir_all(parent)
+                                    .map_err(|e| AdapterError::io(parent.to_path_buf(), e))?;
+                            }
+                            fs::copy(&codex_cfg_path, &dst)
+                                .map_err(|e| AdapterError::io(codex_cfg_path.clone(), e))?;
+                        }
+                        apply_single_change(&FileChange {
+                            path: codex_cfg_path,
+                            before: Some(raw_cfg),
+                            after: Some(updated_cfg),
+                        })?;
+                    }
+                }
+            }
+        }
+    }
+
     Ok(backup_dir)
 }
 
@@ -435,12 +485,17 @@ fn apply_single_change(change: &FileChange) -> Result<(), AdapterError> {
             fs::rename(&tmp_path, &change.path)
                 .map_err(|e| AdapterError::io(change.path.clone(), e))?;
 
-            // Read back written file to guarantee integrity (parse JSON when applicable).
+            // Read back written file to guarantee integrity (parse JSON/TOML when applicable).
             let reread = fs::read_to_string(&change.path)
                 .map_err(|e| AdapterError::io(change.path.clone(), e))?;
-            if change.path.extension().and_then(|e| e.to_str()) == Some("json") {
+            let ext = change.path.extension().and_then(|e| e.to_str());
+            if ext == Some("json") {
                 let _: Value = serde_json::from_str(&reread)
                     .map_err(|e| AdapterError::json(change.path.clone(), e))?;
+            } else if ext == Some("toml") {
+                if reread != *content || reread.parse::<toml::Table>().is_err() {
+                    return Err(AdapterError::io(change.path.clone(), io_mismatch_error()));
+                }
             } else if reread != *content {
                 return Err(AdapterError::io(change.path.clone(), io_mismatch_error()));
             }
@@ -796,6 +851,424 @@ fn mcp_remove_command(agent: AgentKind, scope: &Scope) -> Vec<String> {
     }
 }
 
+fn infer_codex_config_toml_for_plan(plan: &InstallPlan) -> Option<PathBuf> {
+    for fc in &plan.file_changes {
+        if fc.path.file_name().and_then(|n| n.to_str()) == Some("config.toml") {
+            return Some(fc.path.clone());
+        }
+        if let Some(parent) = fc.path.parent() {
+            if parent.file_name().and_then(|n| n.to_str()) == Some(".codex") {
+                return Some(parent.join("config.toml"));
+            }
+        }
+    }
+    if let Some(codex_home) = std::env::var_os("CODEX_HOME").filter(|s| !s.is_empty()) {
+        return Some(PathBuf::from(codex_home).join("config.toml"));
+    }
+    std::env::var_os("HOME")
+        .filter(|s| !s.is_empty())
+        .map(|h| PathBuf::from(h).join(".codex").join("config.toml"))
+}
+
+fn merged_codex_mcp_env_vars(table: &toml::Table) -> Option<Vec<String>> {
+    let starfane = table
+        .get("mcp_servers")
+        .and_then(toml::Value::as_table)?
+        .get("starfane")
+        .and_then(toml::Value::as_table)?;
+    let has_command = starfane
+        .get("command")
+        .and_then(toml::Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty());
+    if !has_command {
+        return None;
+    }
+    let mut vars: Vec<String> = starfane
+        .get("env_vars")
+        .and_then(toml::Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(toml::Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut added = false;
+    for key in crate::trust::CODEX_MCP_ENV_VARS {
+        if !vars.iter().any(|v| v == key) {
+            vars.push(key.to_string());
+            added = true;
+        }
+    }
+    added.then_some(vars)
+}
+
+fn format_toml_string_array(items: &[String]) -> String {
+    let parts: Vec<String> = items
+        .iter()
+        .map(|s| toml::Value::String(s.clone()).to_string())
+        .collect();
+    format!("[{}]", parts.join(", "))
+}
+
+/// Strip `# ...` TOML comment outside single/double-quoted strings on a single line.
+fn strip_toml_line_comment(line: &str) -> &str {
+    let bytes = line.as_bytes();
+    let mut i = 0usize;
+    let mut in_dq = false;
+    let mut in_sq = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_dq {
+            if b == b'\\' {
+                i += 2;
+                continue;
+            }
+            if b == b'"' {
+                in_dq = false;
+            }
+        } else if in_sq {
+            if b == b'\'' {
+                in_sq = false;
+            }
+        } else {
+            match b {
+                b'"' => in_dq = true,
+                b'\'' => in_sq = true,
+                b'#' => return &line[..i],
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    line
+}
+
+fn parse_toml_table_header_segments(uncommented: &str) -> Option<Vec<String>> {
+    let t = uncommented.trim();
+    if !t.starts_with('[') || !t.ends_with(']') {
+        return None;
+    }
+    let inner = if t.starts_with("[[") && t.ends_with("]]") && t.len() >= 4 {
+        t[2..t.len() - 2].trim()
+    } else {
+        t[1..t.len() - 1].trim()
+    };
+    if inner.is_empty() {
+        return None;
+    }
+    let mut segs = Vec::new();
+    let mut cur = String::new();
+    let mut chars = inner.chars().peekable();
+    let mut in_dq = false;
+    let mut in_sq = false;
+    while let Some(c) = chars.next() {
+        if in_dq {
+            if c == '\\' {
+                if let Some(nc) = chars.next() {
+                    cur.push(nc);
+                }
+            } else if c == '"' {
+                in_dq = false;
+            } else {
+                cur.push(c);
+            }
+        } else if in_sq {
+            if c == '\'' {
+                in_sq = false;
+            } else {
+                cur.push(c);
+            }
+        } else {
+            match c {
+                '"' => in_dq = true,
+                '\'' => in_sq = true,
+                '.' => {
+                    segs.push(cur.trim().to_string());
+                    cur.clear();
+                }
+                _ => cur.push(c),
+            }
+        }
+    }
+    if in_dq || in_sq {
+        return None;
+    }
+    segs.push(cur.trim().to_string());
+    Some(segs)
+}
+
+/// Advance bracket/brace/multiline-string depth across a single line so array lines starting
+/// with `[` (like `notify = [\n  "[foo]",\n]`) are never mistaken for TOML table headers.
+fn advance_toml_container_state(
+    line: &str,
+    bracket_depth: &mut i32,
+    in_ml_dq: &mut bool,
+    in_ml_sq: &mut bool,
+) {
+    let bytes = line.as_bytes();
+    let mut i = 0usize;
+    let mut in_dq = false;
+    let mut in_sq = false;
+    while i < bytes.len() {
+        if *in_ml_dq {
+            if bytes[i] == b'\\' {
+                i += 2;
+                continue;
+            }
+            if i + 3 <= bytes.len() && &bytes[i..i + 3] == b"\"\"\"" {
+                *in_ml_dq = false;
+                i += 3;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        if *in_ml_sq {
+            if i + 3 <= bytes.len() && &bytes[i..i + 3] == b"'''" {
+                *in_ml_sq = false;
+                i += 3;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        if in_dq {
+            if bytes[i] == b'\\' {
+                i += 2;
+                continue;
+            }
+            if bytes[i] == b'"' {
+                in_dq = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_sq {
+            if bytes[i] == b'\'' {
+                in_sq = false;
+            }
+            i += 1;
+            continue;
+        }
+        if i + 3 <= bytes.len() && &bytes[i..i + 3] == b"\"\"\"" {
+            *in_ml_dq = true;
+            i += 3;
+            continue;
+        }
+        if i + 3 <= bytes.len() && &bytes[i..i + 3] == b"'''" {
+            *in_ml_sq = true;
+            i += 3;
+            continue;
+        }
+        match bytes[i] {
+            b'"' => in_dq = true,
+            b'\'' => in_sq = true,
+            b'#' => break,
+            b'[' | b'{' => *bracket_depth += 1,
+            b']' | b'}' => *bracket_depth = (*bracket_depth - 1).max(0),
+            _ => {}
+        }
+        i += 1;
+    }
+}
+
+/// Replace `[...]` starting at `open_bracket_byte` inside `raw` with `replacement_array`,
+/// returning `Some(new_raw)` while preserving everything before `[` and after matching `]`.
+fn replace_bracketed_array_at(
+    raw: &str,
+    open_bracket_byte: usize,
+    replacement_array: &str,
+) -> Option<String> {
+    let bytes = raw.as_bytes();
+    if bytes.get(open_bracket_byte) != Some(&b'[') {
+        return None;
+    }
+    let mut i = open_bracket_byte;
+    let mut depth = 0i32;
+    let mut in_dq = false;
+    let mut in_sq = false;
+    let mut in_comment = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_comment {
+            if b == b'\n' {
+                in_comment = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_dq {
+            if b == b'\\' {
+                i += 2;
+                continue;
+            }
+            if b == b'"' {
+                in_dq = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_sq {
+            if b == b'\'' {
+                in_sq = false;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'"' => in_dq = true,
+            b'\'' => in_sq = true,
+            b'#' => in_comment = true,
+            b'[' => depth += 1,
+            b']' => {
+                depth -= 1;
+                if depth == 0 {
+                    let mut out = String::with_capacity(raw.len() + replacement_array.len());
+                    out.push_str(&raw[..open_bracket_byte]);
+                    out.push_str(replacement_array);
+                    out.push_str(&raw[i + 1..]);
+                    return Some(out);
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Losslessly upsert `env_vars` under an existing `[mcp_servers.starfane]` table in a Codex
+/// `config.toml` string, preserving all comments, blank lines, `notify`, and `[hooks.state]`.
+///
+/// Verified post-hoc against `toml::Table` equality so non-target keys can never be altered.
+pub(crate) fn upsert_codex_mcp_env_vars_toml(raw: &str) -> Option<String> {
+    let mut expected_table: toml::Table = raw.parse().ok()?;
+    let merged_vars = merged_codex_mcp_env_vars(&expected_table)?;
+    let formatted_arr = format_toml_string_array(&merged_vars);
+    let nl = if raw.contains("\r\n") { "\r\n" } else { "\n" };
+
+    // Build line spans `(start_byte, end_byte_excl_nl, end_byte_incl_nl)` for exact byte surgery.
+    let mut spans: Vec<(usize, usize, usize)> = Vec::new();
+    let bytes = raw.as_bytes();
+    let mut line_start = 0usize;
+    let mut idx = 0usize;
+    while idx < bytes.len() {
+        if bytes[idx] == b'\n' {
+            let excl = if idx > line_start && bytes[idx - 1] == b'\r' {
+                idx - 1
+            } else {
+                idx
+            };
+            spans.push((line_start, excl, idx + 1));
+            line_start = idx + 1;
+        }
+        idx += 1;
+    }
+    if line_start < bytes.len() {
+        spans.push((line_start, bytes.len(), bytes.len()));
+    }
+
+    let mut bracket_depth = 0i32;
+    let mut in_ml_dq = false;
+    let mut in_ml_sq = false;
+    let mut section_header_line: Option<usize> = None;
+    let mut section_end_line: usize = spans.len();
+
+    for (li, &(s, e, _)) in spans.iter().enumerate() {
+        let line = &raw[s..e];
+        let at_top_level = bracket_depth == 0 && !in_ml_dq && !in_ml_sq;
+        let uncommented = strip_toml_line_comment(line);
+        if at_top_level {
+            if let Some(segs) = parse_toml_table_header_segments(uncommented) {
+                if let Some(_hdr) = section_header_line {
+                    section_end_line = li;
+                    break;
+                }
+                if segs.len() == 2 && segs[0] == "mcp_servers" && segs[1] == "starfane" {
+                    section_header_line = Some(li);
+                    continue;
+                }
+            }
+        }
+        advance_toml_container_state(line, &mut bracket_depth, &mut in_ml_dq, &mut in_ml_sq);
+    }
+
+    let candidate = if let Some(hdr_idx) = section_header_line {
+        // Scan inside `[mcp_servers.starfane]` (`hdr_idx + 1 .. section_end_line`).
+        let mut inner_depth = 0i32;
+        let mut inner_ml_dq = false;
+        let mut inner_ml_sq = false;
+        let mut env_vars_bracket_offset: Option<usize> = None;
+        let mut last_kv_end_incl_nl: usize = spans[hdr_idx].2;
+        let mut last_kv_had_nl = spans[hdr_idx].2 > spans[hdr_idx].1;
+
+        for &(s, e, e_nl) in &spans[hdr_idx + 1..section_end_line] {
+            let line = &raw[s..e];
+            let at_entry_top = inner_depth == 0 && !inner_ml_dq && !inner_ml_sq;
+            let uncommented = strip_toml_line_comment(line);
+            if at_entry_top && !uncommented.trim().is_empty() {
+                if let Some((lhs, rhs)) = uncommented.split_once('=') {
+                    let key = lhs.trim().trim_matches('"').trim_matches('\'');
+                    if key == "env_vars" {
+                        let rhs_offset_in_line = uncommented.len() - rhs.len();
+                        if let Some(rel_br) = rhs.find('[') {
+                            env_vars_bracket_offset = Some(s + rhs_offset_in_line + rel_br);
+                            break;
+                        }
+                    }
+                }
+            }
+            let prev_depth = inner_depth;
+            let prev_dq = inner_ml_dq;
+            let prev_sq = inner_ml_sq;
+            advance_toml_container_state(
+                line,
+                &mut inner_depth,
+                &mut inner_ml_dq,
+                &mut inner_ml_sq,
+            );
+            if !uncommented.trim().is_empty() || prev_depth > 0 || prev_dq || prev_sq {
+                last_kv_end_incl_nl = e_nl;
+                last_kv_had_nl = e_nl > e;
+            }
+        }
+
+        if let Some(open_br) = env_vars_bracket_offset {
+            replace_bracketed_array_at(raw, open_br, &formatted_arr)?
+        } else {
+            let mut out = String::with_capacity(raw.len() + formatted_arr.len() + 24);
+            out.push_str(&raw[..last_kv_end_incl_nl]);
+            if !last_kv_had_nl {
+                out.push_str(nl);
+            }
+            out.push_str(&format!("env_vars = {formatted_arr}{nl}"));
+            out.push_str(&raw[last_kv_end_incl_nl..]);
+            out
+        }
+    } else {
+        return None;
+    };
+
+    // Strict AST verification: parse modified TOML and assert ONLY `mcp_servers.starfane.env_vars` changed.
+    let parsed_after: toml::Table = candidate.parse().ok()?;
+    if crate::trust::codex_mcp_env_vars_override_from_toml(&candidate).is_some() {
+        return None;
+    }
+    expected_table
+        .get_mut("mcp_servers")
+        .and_then(toml::Value::as_table_mut)?
+        .get_mut("starfane")
+        .and_then(toml::Value::as_table_mut)?
+        .insert(
+            "env_vars".to_string(),
+            toml::Value::Array(merged_vars.into_iter().map(toml::Value::String).collect()),
+        );
+    (parsed_after == expected_table).then_some(candidate)
+}
+
 #[cfg(test)]
 mod tests {
     use super::STARFANE_COLLAB_BLOCK;
@@ -888,5 +1361,58 @@ mod tests {
         assert!(!restored.contains(super::AGY_DISK_GUARD_BEGIN));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn codex_install_losslessly_upserts_mcp_env_vars_preserving_comments_and_notify() {
+        let original = r#"# User top comment
+model = "gpt-6.3-astra"
+model_catalog_json = "cc-switch-model-catalog.json"
+notify = [
+    "[not-a-section]",
+    "turn-ended",
+]
+
+[mcp_servers.starfane] # managed by cc-switch
+command = "/Users/xiling/.local/bin/starfane"
+args = ["mcp", "--agent", "codex"]
+env_vars = [
+    "CUSTOM_TOKEN", # keep custom entry
+]
+
+[hooks.state."/Users/xiling/.codex/hooks.json:stop:0:0"]
+trusted_hash = "sha256:cafebabe"
+"#;
+        let updated = super::upsert_codex_mcp_env_vars_toml(original)
+            .expect("expected lossless env_vars upsert");
+        assert!(updated.contains("# User top comment"));
+        assert!(updated.contains("model_catalog_json = \"cc-switch-model-catalog.json\""));
+        assert!(updated.contains("\"[not-a-section]\""));
+        assert!(updated.contains("[mcp_servers.starfane] # managed by cc-switch"));
+        assert!(updated.contains(
+            "env_vars = [\"CUSTOM_TOKEN\", \"TMUX_PANE\", \"TMUX\", \"ZELLIJ_PANE_ID\", \"ZELLIJ_SESSION_NAME\", \"STARFANE_BIND\"]"
+        ));
+        assert!(updated.contains("trusted_hash = \"sha256:cafebabe\""));
+        // Idempotent second pass returns None.
+        assert_eq!(super::upsert_codex_mcp_env_vars_toml(&updated), None);
+
+        // Also test insertion when `env_vars` key was completely absent.
+        let without_key = r#"model = "gpt-6.3-astra"
+
+[mcp_servers.starfane]
+command = "starfane"
+args = ["mcp"]
+
+# Trailing comment before projects
+[projects."/Users/xiling/Work"]
+trust_level = "trusted"
+"#;
+        let inserted = super::upsert_codex_mcp_env_vars_toml(without_key)
+            .expect("expected env_vars insertion");
+        assert!(inserted.contains("# Trailing comment before projects"));
+        assert!(inserted.contains(
+            "env_vars = [\"TMUX_PANE\", \"TMUX\", \"ZELLIJ_PANE_ID\", \"ZELLIJ_SESSION_NAME\", \"STARFANE_BIND\"]\n\n# Trailing comment before projects"
+        ));
+        assert_eq!(super::upsert_codex_mcp_env_vars_toml(&inserted), None);
     }
 }
