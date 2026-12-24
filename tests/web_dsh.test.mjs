@@ -753,9 +753,18 @@ test('DSH ACP image fallback, soft-wrapped prompt joining, 0-msg optimistic reco
   const fs = await import('node:fs');
   const os = await import('node:os');
   const path = await import('node:path');
-  const { buildPromptBlocks, isAcpImageUnsupportedError } = await import('../crates/starfane-daemon/src/dsh_bridge.mjs');
+  const {
+    buildPromptBlocks,
+    isAcpImageUnsupportedError,
+    DSH_ACP_VISION_PATCH_YAML,
+    hasExplicitAcpIdPatch,
+  } = await import('../crates/starfane-daemon/src/dsh_bridge.mjs');
   const { parseTerminalTurns } = await import('../web/js/terminal.js');
   const { addOptimisticTurn, updateOptimisticTurnStatus, hasOptimisticTurn, pvKeyOf } = await import('../web/js/store.js');
+
+  assert.ok(DSH_ACP_VISION_PATCH_YAML.includes('model: deepseek-flash'));
+  assert.equal(hasExplicitAcpIdPatch('- id: acp\n  config:\n'), true);
+  assert.equal(hasExplicitAcpIdPatch('- id: llm-pi-ai\n  config:\n'), false);
 
   // 1. DSH ACP image capability fallback
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sf-dsh-img-'));
