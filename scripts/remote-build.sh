@@ -392,10 +392,10 @@ install_from_remote() {
   echo "==> Downloading binary from $HOST:$remote_path ..."
   scp -q "${SSH_OPTS[@]}" "$HOST:$remote_path" "$tmp_bin"
   chmod 755 "$tmp_bin"
+  "$REPO_ROOT/scripts/codesign-macos.sh" "$tmp_bin"
   "$tmp_bin" --version >/dev/null
   mv -f "$tmp_bin" "$dest"
   trap - RETURN
-  "$REPO_ROOT/scripts/codesign-macos.sh" "$dest"
   echo "==> Installed standalone binary: $dest ($("$dest" --version))"
 }
 
@@ -403,8 +403,13 @@ restart_local_service() {
   local bin_path="$1"
   local plist="$HOME/Library/LaunchAgents/io.starfane.daemon.plist"
   if [[ "$(uname -s)" == "Darwin" && -f "$plist" ]]; then
-    echo "==> Reloading macOS LaunchAgent via $bin_path service install ..."
-    "$bin_path" service install
+    if "$bin_path" service --help 2>/dev/null | grep -qE '(^|[[:space:]])restart([[:space:]]|$)'; then
+      echo "==> Restarting macOS LaunchAgent via $bin_path service restart ..."
+      "$bin_path" service restart
+    else
+      echo "==> Reloading macOS LaunchAgent via $bin_path service install (legacy binary) ..."
+      "$bin_path" service install
+    fi
   else
     echo "==> Restarting daemon via $bin_path daemon --detach --restart ..."
     "$bin_path" daemon --detach --restart

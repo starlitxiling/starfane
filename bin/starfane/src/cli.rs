@@ -42,7 +42,7 @@ enum Cmd {
     },
     /// Run the control-plane daemon.
     Daemon(DaemonArgs),
-    /// Install, uninstall, or inspect OS auto-start daemon service (launchd / systemd).
+    /// Install, restart, uninstall, or inspect OS auto-start daemon service (launchd / systemd).
     Service {
         #[command(subcommand)]
         cmd: ServiceCmd,
@@ -131,6 +131,8 @@ struct MigrateArgs {
 enum ServiceCmd {
     /// Install and start the OS auto-start service (`launchd` on macOS / `systemd --user` on Linux).
     Install,
+    /// Restart the installed OS auto-start service without rewriting its unit/plist.
+    Restart,
     /// Stop and remove the OS auto-start service.
     Uninstall,
     /// Inspect OS auto-start service registration and daemon health.
@@ -355,6 +357,7 @@ pub fn run() -> i32 {
         Cmd::Service { cmd } => {
             let action = match cmd {
                 ServiceCmd::Install => crate::service::ServiceAction::Install,
+                ServiceCmd::Restart => crate::service::ServiceAction::Restart,
                 ServiceCmd::Uninstall => crate::service::ServiceAction::Uninstall,
                 ServiceCmd::Status => crate::service::ServiceAction::Status,
             };
@@ -2517,6 +2520,15 @@ mod tests {
             c3.command,
             Cmd::Service {
                 cmd: ServiceCmd::Status
+            }
+        ));
+
+        let c4 = Cli::try_parse_from(["starfane", "service", "restart", "--json"]).unwrap();
+        assert!(c4.json);
+        assert!(matches!(
+            c4.command,
+            Cmd::Service {
+                cmd: ServiceCmd::Restart
             }
         ));
 

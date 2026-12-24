@@ -12,11 +12,72 @@ use starfane_proto::{is_valid_custom_agent_id, AgentKind};
 use std::io::Write;
 
 fn main() {
+    #[cfg(target_os = "macos")]
+    maybe_exec_macos_launchd_target();
+
     let args: Vec<String> = std::env::args().collect();
     if args.get(1).map(String::as_str) == Some("emit") {
         std::process::exit(emit_main(&args[2..]));
     }
     std::process::exit(cli::run());
+}
+
+/// When launched via the immutable macOS LaunchAgent trampoline, immediately
+/// strip `STARFANE_LAUNCHD_TARGET` and `execve` the updated target binary in place
+/// so `launchd`'s BTM `LWCR` only ever sees the unchanged trampoline.
+#[cfg(target_os = "macos")]
+fn maybe_exec_macos_launchd_target() {
+    use std::os::unix::fs::MetadataExt;
+    use std::os::unix::process::CommandExt;
+
+    let Some(target) = std::env::var_os("STARFANE_LAUNCHD_TARGET") else {
+        return;
+    };
+    if target.is_empty() {
+        return;
+    }
+    // Clear immediately so neither fallback paths nor child processes inherit it.
+    std::env::remove_var("STARFANE_LAUNCHD_TARGET");
+
+    let target_path = std::path::PathBuf::from(target);
+    let target_meta = match std::fs::metadata(&target_path) {
+        Ok(m) => m,
+        Err(e) => {
+            eprintln!(
+                "starfane: warning: STARFANE_LAUNCHD_TARGET {} unavailable: {e}",
+                target_path.display()
+            );
+            return;
+        }
+    };
+    if !target_meta.is_file() || (target_meta.mode() & 0o111 == 0) {
+        eprintln!(
+            "starfane: warning: STARFANE_LAUNCHD_TARGET {} is not an executable file",
+            target_path.display()
+        );
+        return;
+    }
+    let self_meta = match std::env::current_exe().and_then(std::fs::metadata) {
+        Ok(m) => m,
+        Err(e) => {
+            eprintln!(
+                "starfane: warning: failed to inspect current executable for STARFANE_LAUNCHD_TARGET: {e}"
+            );
+            return;
+        }
+    };
+    if self_meta.dev() == target_meta.dev() && self_meta.ino() == target_meta.ino() {
+        return;
+    }
+
+    let err = std::process::Command::new(&target_path)
+        .env_remove("STARFANE_LAUNCHD_TARGET")
+        .args(std::env::args_os().skip(1))
+        .exec();
+    eprintln!(
+        "starfane: warning: failed to exec STARFANE_LAUNCHD_TARGET {}: {err}",
+        target_path.display()
+    );
 }
 
 /// `starfane emit --agent <a> [--event <E>]` — never fails the host agent.

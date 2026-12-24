@@ -145,8 +145,10 @@ if [[ "$run_conclusion" != "success" ]]; then
 fi
 
 TMP_DIR="$(mktemp -d)"
+TMP_BIN=""
 cleanup() {
   rm -rf "$TMP_DIR"
+  [[ -z "$TMP_BIN" ]] || rm -f "$TMP_BIN"
 }
 trap cleanup EXIT
 
@@ -188,17 +190,23 @@ mkdir -p "$DEST_DIR"
 TMP_BIN="$DEST_DIR/.$(basename "$DEST").ci.$$"
 cp "$BIN_SRC" "$TMP_BIN"
 chmod 755 "$TMP_BIN"
+"$SCRIPT_DIR/codesign-macos.sh" "$TMP_BIN"
 "$TMP_BIN" --version >/dev/null
 mv -f "$TMP_BIN" "$DEST"
-"$SCRIPT_DIR/codesign-macos.sh" "$DEST"
+TMP_BIN=""
 echo "==> Installed standalone binary: $DEST ($("$DEST" --version))"
 echo "    CI run: $run_url"
 
 if [[ "$RESTART" -eq 1 ]]; then
   plist="$HOME/Library/LaunchAgents/io.starfane.daemon.plist"
   if [[ "$(uname -s)" == "Darwin" && -f "$plist" ]]; then
-    echo "==> Reloading macOS LaunchAgent via $DEST service install ..."
-    "$DEST" service install
+    if "$DEST" service --help 2>/dev/null | grep -qE '(^|[[:space:]])restart([[:space:]]|$)'; then
+      echo "==> Restarting macOS LaunchAgent via $DEST service restart ..."
+      "$DEST" service restart
+    else
+      echo "==> Reloading macOS LaunchAgent via $DEST service install (legacy binary) ..."
+      "$DEST" service install
+    fi
   else
     echo "==> Restarting daemon via $DEST daemon --detach --restart ..."
     "$DEST" daemon --detach --restart

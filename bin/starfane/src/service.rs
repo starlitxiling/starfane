@@ -1,4 +1,4 @@
-//! OS auto-start service lifecycle (`starfane service install|uninstall|status`).
+//! OS auto-start service lifecycle (`starfane service install|restart|uninstall|status`).
 //!
 //! Manages a macOS user `LaunchAgent` (`~/Library/LaunchAgents/io.starfane.daemon.plist`)
 //! or a Linux `systemd --user` unit (`~/.config/systemd/user/starfane.service`) using only
@@ -24,6 +24,10 @@ const MACOS_LABEL: &str = "io.starfane.daemon";
 const MACOS_CODESIGN_IDENTIFIER: &str = "io.starfane.cli";
 #[cfg(any(target_os = "macos", test))]
 const MACOS_DEFAULT_SIGNER: &str = "Starfane Local Signer";
+#[cfg(any(target_os = "macos", test))]
+const MACOS_LAUNCHD_TARGET_ENV: &str = "STARFANE_LAUNCHD_TARGET";
+#[cfg(any(target_os = "macos", test))]
+const MACOS_TRAMPOLINE_MARKER: &str = "trampoline.v1";
 #[cfg(target_os = "linux")]
 const LINUX_UNIT_NAME: &str = "starfane.service";
 
@@ -53,6 +57,7 @@ const POLL_INTERVAL: Duration = Duration::from_millis(25);
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ServiceAction {
     Install,
+    Restart,
     Uninstall,
     Status,
 }
@@ -61,13 +66,14 @@ impl ServiceAction {
     fn as_str(self) -> &'static str {
         match self {
             ServiceAction::Install => "install",
+            ServiceAction::Restart => "restart",
             ServiceAction::Uninstall => "uninstall",
             ServiceAction::Status => "status",
         }
     }
 }
 
-/// Entry point for `starfane service <install|uninstall|status> [--json]`.
+/// Entry point for `starfane service <install|restart|uninstall|status> [--json]`.
 pub fn run_service(action: ServiceAction, json: bool) -> i32 {
     match execute_service(action) {
         Ok(report) => {
@@ -151,9 +157,14 @@ impl ServiceReport {
     fn format_human(&self, action: ServiceAction) -> String {
         let mut lines = Vec::new();
         match action {
-            ServiceAction::Install => {
+            ServiceAction::Install | ServiceAction::Restart => {
+                let verb = if action == ServiceAction::Install {
+                    "installed"
+                } else {
+                    "restarted"
+                };
                 lines.push(format!(
-                    "starfane service installed ({}: {})",
+                    "starfane service {verb} ({}: {})",
                     self.manager, self.unit_name
                 ));
                 lines.push(format!("  file:   {}", self.service_file.display()));
@@ -861,15 +872,28 @@ fn wait_for_daemon_ready(socket_path: &Path, stderr_log: Option<&Path>) -> Resul
     ))
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
 type TempFileValidator<'a> = &'a dyn Fn(&Path) -> Result<(), String>;
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(unix)]
+const UNIX_EXDEV: i32 = 18;
+
+/// Atomically write `contents` with mode `0644`.
+///
+/// Returns `Ok(false)` without touching disk or `mtime` if `dest` already has identical bytes.
+/// When `stage_dir` is provided, temp files are created there so directories watched by `smd`
+/// (such as `~/Library/LaunchAgents`) never see hidden `.tmp` files; falls back to `dest.parent()`
+/// only on `EXDEV`.
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
 fn write_file_0644_atomic(
     dest: &Path,
     contents: &str,
+    stage_dir: Option<&Path>,
     validate_tmp: Option<TempFileValidator<'_>>,
-) -> Result<(), String> {
+) -> Result<bool, String> {
+    if fs::read_to_string(dest).ok().as_deref() == Some(contents) {
+        return Ok(false);
+    }
     let parent = dest
         .parent()
         .ok_or_else(|| format!("invalid destination path {}", dest.display()))?;
@@ -878,7 +902,14 @@ fn write_file_0644_atomic(
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("service");
-    let tmp_path = parent.join(format!(".{file_name}.tmp.{}", std::process::id()));
+    let tmp_name = format!(".{file_name}.tmp.{}", std::process::id());
+    let primary_dir = match stage_dir {
+        Some(dir) if fs::create_dir_all(dir).is_ok() => dir,
+        _ => parent,
+    };
+    let tmp_path = primary_dir.join(&tmp_name);
+    let sibling_tmp = parent.join(&tmp_name);
+    let mut created_sibling = false;
 
     let write_res: Result<(), String> = (|| {
         let mut f = fs::File::create(&tmp_path)
@@ -893,15 +924,49 @@ fn write_file_0644_atomic(
         if let Some(check) = validate_tmp {
             check(&tmp_path)?;
         }
-        fs::rename(&tmp_path, dest)
-            .map_err(|e| format!("rename {} -> {}: {e}", tmp_path.display(), dest.display()))?;
-        Ok(())
+        match fs::rename(&tmp_path, dest) {
+            Ok(()) => Ok(()),
+            #[cfg(unix)]
+            Err(e) if primary_dir != parent && e.raw_os_error() == Some(UNIX_EXDEV) => {
+                created_sibling = true;
+                fs::copy(&tmp_path, &sibling_tmp).map_err(|ce| {
+                    format!(
+                        "copy {} -> {}: {ce}",
+                        tmp_path.display(),
+                        sibling_tmp.display()
+                    )
+                })?;
+                let sf = fs::File::open(&sibling_tmp)
+                    .map_err(|oe| format!("open {}: {oe}", sibling_tmp.display()))?;
+                sf.sync_all()
+                    .map_err(|se| format!("sync {}: {se}", sibling_tmp.display()))?;
+                fs::set_permissions(&sibling_tmp, fs::Permissions::from_mode(0o644))
+                    .map_err(|pe| format!("chmod 0644 {}: {pe}", sibling_tmp.display()))?;
+                fs::rename(&sibling_tmp, dest).map_err(|re| {
+                    format!(
+                        "rename {} -> {}: {re}",
+                        sibling_tmp.display(),
+                        dest.display()
+                    )
+                })?;
+                let _ = fs::remove_file(&tmp_path);
+                Ok(())
+            }
+            Err(e) => Err(format!(
+                "rename {} -> {}: {e}",
+                tmp_path.display(),
+                dest.display()
+            )),
+        }
     })();
 
     if write_res.is_err() {
         let _ = fs::remove_file(&tmp_path);
+        if created_sibling {
+            let _ = fs::remove_file(&sibling_tmp);
+        }
     }
-    write_res
+    write_res.map(|()| true)
 }
 
 // ---------------------------------------------------------------------------
@@ -1019,6 +1084,44 @@ fn launchctl_bootout(service_target: &str) -> Result<bool, String> {
         "launchctl bootout {service_target} failed ({}): {}",
         out.status,
         stderr.trim()
+    ))
+}
+
+#[cfg(target_os = "macos")]
+fn launchctl_kickstart(service_target: &str) -> Result<(), String> {
+    let out = Command::new("launchctl")
+        .args(["kickstart", "-k", service_target])
+        .output()
+        .map_err(|e| format!("run launchctl kickstart: {e}"))?;
+    if out.status.success() {
+        return Ok(());
+    }
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    Err(format!(
+        "launchctl kickstart -k {service_target} failed ({}): {}",
+        out.status,
+        stderr.trim()
+    ))
+}
+
+#[cfg(target_os = "macos")]
+fn launchctl_bootstrap(domain_target: &str, plist_path: &Path) -> Result<(), String> {
+    let boot = Command::new("launchctl")
+        .arg("bootstrap")
+        .arg(domain_target)
+        .arg(plist_path)
+        .output()
+        .map_err(|e| format!("run launchctl bootstrap: {e}"))?;
+    if boot.status.success() {
+        return Ok(());
+    }
+    let err_txt = String::from_utf8_lossy(&boot.stderr);
+    Err(format!(
+        "launchctl bootstrap {} {} failed ({}): {}",
+        domain_target,
+        plist_path.display(),
+        boot.status,
+        err_txt.trim()
     ))
 }
 
@@ -1303,6 +1406,71 @@ pub(crate) fn doctor_macos_codesign(
     format_macos_codesign_finding(&target_bin, &status)
 }
 
+#[cfg(any(target_os = "macos", test))]
+fn macos_plist_uses_trampoline(plist_contents: &str, launcher_bin: &Path) -> bool {
+    let launcher_escaped = xml_escape(&launcher_bin.to_string_lossy());
+    let target_key = format!("<key>{MACOS_LAUNCHD_TARGET_ENV}</key>");
+    plist_contents.contains(&target_key)
+        && plist_contents.contains(&format!("<string>{launcher_escaped}</string>"))
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn trampoline_matches_real_identity(
+    trampoline_status: &MacosCodesignStatus,
+    real_status: &MacosCodesignStatus,
+) -> bool {
+    match (trampoline_status, real_status) {
+        (
+            MacosCodesignStatus::Persistent {
+                identifier: ti,
+                authority: ta,
+                team_id: tt,
+            },
+            MacosCodesignStatus::Persistent {
+                identifier: ri,
+                authority: ra,
+                team_id: rt,
+            },
+        ) => ti == ri && ta == ra && tt == rt,
+        // When `real_bin` is not persistently signed, keep an already-valid trampoline untouched
+        // so deploys never churn its CDHash/LWCR.
+        (
+            MacosCodesignStatus::Persistent { .. } | MacosCodesignStatus::Adhoc,
+            MacosCodesignStatus::Adhoc
+            | MacosCodesignStatus::Unsigned
+            | MacosCodesignStatus::Unknown(_),
+        ) => true,
+        _ => false,
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn verify_macos_codesign(bin: &Path) -> Result<(), String> {
+    let out = Command::new("codesign")
+        .args(["--verify", "--verbose=1"])
+        .arg(bin)
+        .output()
+        .map_err(|e| format!("failed to execute codesign --verify: {e}"))?;
+    if out.status.success() {
+        return Ok(());
+    }
+    Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
+}
+
+#[cfg(target_os = "macos")]
+fn resolve_macos_autosign_identity() -> (Option<String>, Option<String>) {
+    let env_id = std::env::var("STARFANE_CODESIGN_IDENTITY").ok();
+    let find_out = match Command::new("security")
+        .args(["find-identity", "-v", "-p", "codesigning"])
+        .output()
+    {
+        Ok(o) => String::from_utf8_lossy(&o.stdout).into_owned(),
+        Err(_) => String::new(),
+    };
+    let sign_spec = parse_codesign_identity_for_autosign(env_id.as_deref(), &find_out);
+    (env_id, sign_spec)
+}
+
 #[cfg(target_os = "macos")]
 fn maybe_autosign_macos_service_bin(bin_path: &Path) {
     let real_bin = if fs::symlink_metadata(bin_path).is_ok_and(|m| m.file_type().is_symlink()) {
@@ -1316,15 +1484,7 @@ fn maybe_autosign_macos_service_bin(bin_path: &Path) {
         MacosCodesignStatus::Adhoc | MacosCodesignStatus::Unsigned => {}
     }
 
-    let env_id = std::env::var("STARFANE_CODESIGN_IDENTITY").ok();
-    let find_out = match Command::new("security")
-        .args(["find-identity", "-v", "-p", "codesigning"])
-        .output()
-    {
-        Ok(o) => String::from_utf8_lossy(&o.stdout).into_owned(),
-        Err(_) => String::new(),
-    };
-    let Some(sign_spec) = parse_codesign_identity_for_autosign(env_id.as_deref(), &find_out) else {
+    let (env_id, Some(sign_spec)) = resolve_macos_autosign_identity() else {
         return;
     };
 
@@ -1373,16 +1533,8 @@ fn maybe_autosign_macos_service_bin(bin_path: &Path) {
         }
     }
 
-    let verify_res = Command::new("codesign")
-        .args(["--verify", "--verbose=1"])
-        .arg(&tmp_bin)
-        .output();
-    if !matches!(&verify_res, Ok(out) if out.status.success()) {
+    if let Err(detail) = verify_macos_codesign(&tmp_bin) {
         let _ = fs::remove_file(&tmp_bin);
-        let detail = match verify_res {
-            Ok(out) => String::from_utf8_lossy(&out.stderr).trim().to_string(),
-            Err(e) => e.to_string(),
-        };
         eprintln!(
             "starfane service install: warning: codesign verify failed for {}: {detail}",
             real_bin.display()
@@ -1411,6 +1563,88 @@ fn maybe_autosign_macos_service_bin(bin_path: &Path) {
     );
 }
 
+/// Ensure the immutable signed macOS LaunchAgent trampoline exists at
+/// `<state_dir>/launchd/starfane`.
+///
+/// The basename stays `starfane` so macOS Login Items keeps displaying `"starfane"`.
+/// Once valid and matching `real_bin`'s persistent signing identity, the trampoline is
+/// NEVER overwritten on subsequent deploys (0 writes, 0 `mtime` change, 0 `CDHash`/`LWCR` change).
+#[cfg(target_os = "macos")]
+fn ensure_macos_launchd_trampoline(state_dir: &Path, real_bin: &Path) -> Result<PathBuf, String> {
+    maybe_autosign_macos_service_bin(real_bin);
+
+    let launchd_dir = state_dir.join("launchd");
+    let trampoline = launchd_dir.join("starfane");
+    let marker = launchd_dir.join(MACOS_TRAMPOLINE_MARKER);
+
+    if is_executable_file(&trampoline)
+        && marker.is_file()
+        && verify_macos_codesign(&trampoline).is_ok()
+    {
+        let tramp_status = inspect_macos_codesign(&trampoline);
+        let real_status = inspect_macos_codesign(real_bin);
+        if trampoline_matches_real_identity(&tramp_status, &real_status) {
+            return Ok(trampoline);
+        }
+    }
+
+    fs::create_dir_all(&launchd_dir)
+        .map_err(|e| format!("create {}: {e}", launchd_dir.display()))?;
+    let tmp_bin = launchd_dir.join(format!(".starfane.tmp.{}", std::process::id()));
+
+    let res: Result<(), String> = (|| {
+        fs::copy(real_bin, &tmp_bin).map_err(|e| {
+            format!(
+                "copy trampoline {} -> {}: {e}",
+                real_bin.display(),
+                tmp_bin.display()
+            )
+        })?;
+        fs::set_permissions(&tmp_bin, fs::Permissions::from_mode(0o755))
+            .map_err(|e| format!("chmod 0755 {}: {e}", tmp_bin.display()))?;
+
+        let (_, sign_spec) = resolve_macos_autosign_identity();
+        let sign_target = sign_spec.as_deref().unwrap_or("-");
+        let sign_out = Command::new("codesign")
+            .args([
+                "--force",
+                "--sign",
+                sign_target,
+                "--identifier",
+                MACOS_CODESIGN_IDENTIFIER,
+            ])
+            .arg(&tmp_bin)
+            .output()
+            .map_err(|e| format!("run codesign for trampoline: {e}"))?;
+        if !sign_out.status.success() {
+            let err_txt = String::from_utf8_lossy(&sign_out.stderr);
+            return Err(format!(
+                "codesign trampoline {} failed ({}): {}",
+                tmp_bin.display(),
+                sign_out.status,
+                err_txt.trim()
+            ));
+        }
+
+        verify_macos_codesign(&tmp_bin)
+            .map_err(|detail| format!("codesign verify trampoline failed: {detail}"))?;
+        fs::rename(&tmp_bin, &trampoline).map_err(|e| {
+            format!(
+                "rename {} -> {}: {e}",
+                tmp_bin.display(),
+                trampoline.display()
+            )
+        })?;
+        write_file_0644_atomic(&marker, "v1\n", Some(&launchd_dir), None)?;
+        Ok(())
+    })();
+
+    if res.is_err() {
+        let _ = fs::remove_file(&tmp_bin);
+    }
+    res.map(|()| trampoline)
+}
+
 #[cfg(target_os = "macos")]
 fn execute_macos(action: ServiceAction) -> Result<ServiceReport, String> {
     let home = home_dir()?;
@@ -1431,43 +1665,53 @@ fn execute_macos(action: ServiceAction) -> Result<ServiceReport, String> {
         ServiceAction::Install => {
             fs::create_dir_all(&state_dir)
                 .map_err(|e| format!("create {}: {e}", state_dir.display()))?;
-            let bin_path = resolve_service_bin(&home)?;
+            let real_bin = resolve_service_bin(&home)?;
+            let launcher_bin = ensure_macos_launchd_trampoline(&state_dir, &real_bin)?;
             let path_env = build_service_path(&home);
-            let service_env = collect_service_env();
-            let plist = render_macos_plist(&bin_path, &home, &state_dir, &path_env, &service_env);
-            write_file_0644_atomic(&plist_path, &plist, Some(&validate_plist_with_plutil))?;
-            validate_plist_with_plutil(&plist_path)?;
+            let mut service_env = collect_service_env();
+            service_env.push((
+                MACOS_LAUNCHD_TARGET_ENV.to_string(),
+                real_bin.to_string_lossy().into_owned(),
+            ));
+            let plist =
+                render_macos_plist(&launcher_bin, &home, &state_dir, &path_env, &service_env);
+            let plist_changed = write_file_0644_atomic(
+                &plist_path,
+                &plist,
+                Some(&state_dir),
+                Some(&validate_plist_with_plutil),
+            )?;
+            let loaded_before = inspect_launchd(&service_target).loaded;
 
-            let unloaded_existing = launchctl_bootout(&service_target)?;
-            if unloaded_existing {
-                let wait_gone = Instant::now() + Duration::from_secs(2);
-                while Instant::now() < wait_gone && inspect_launchd(&service_target).loaded {
-                    std::thread::sleep(POLL_INTERVAL);
+            if !plist_changed && loaded_before {
+                stop_existing_daemon(&socket_path, &pid_path)?;
+                if let Err(kick_err) = launchctl_kickstart(&service_target) {
+                    if !inspect_launchd(&service_target).loaded {
+                        let _ = Command::new("launchctl")
+                            .args(["enable", &service_target])
+                            .output();
+                        launchctl_bootstrap(&domain_target, &plist_path)?;
+                    } else {
+                        return Err(kick_err);
+                    }
                 }
-            }
+            } else {
+                if plist_changed {
+                    validate_plist_with_plutil(&plist_path)?;
+                }
+                let unloaded_existing = launchctl_bootout(&service_target)?;
+                if unloaded_existing {
+                    let wait_gone = Instant::now() + Duration::from_secs(2);
+                    while Instant::now() < wait_gone && inspect_launchd(&service_target).loaded {
+                        std::thread::sleep(POLL_INTERVAL);
+                    }
+                }
 
-            stop_existing_daemon(&socket_path, &pid_path)?;
-            maybe_autosign_macos_service_bin(&bin_path);
-
-            let _ = Command::new("launchctl")
-                .args(["enable", &service_target])
-                .output();
-
-            let boot = Command::new("launchctl")
-                .arg("bootstrap")
-                .arg(&domain_target)
-                .arg(&plist_path)
-                .output()
-                .map_err(|e| format!("run launchctl bootstrap: {e}"))?;
-            if !boot.status.success() {
-                let err_txt = String::from_utf8_lossy(&boot.stderr);
-                return Err(format!(
-                    "launchctl bootstrap {} {} failed ({}): {}",
-                    domain_target,
-                    plist_path.display(),
-                    boot.status,
-                    err_txt.trim()
-                ));
+                stop_existing_daemon(&socket_path, &pid_path)?;
+                let _ = Command::new("launchctl")
+                    .args(["enable", &service_target])
+                    .output();
+                launchctl_bootstrap(&domain_target, &plist_path)?;
             }
 
             wait_for_daemon_ready(&socket_path, Some(&stderr_log))?;
@@ -1491,7 +1735,67 @@ fn execute_macos(action: ServiceAction) -> Result<ServiceReport, String> {
                 socket_path,
                 socket_reachable,
                 health_ok,
-                bin_path: Some(bin_path),
+                bin_path: Some(real_bin),
+                stdout_log: Some(stdout_log),
+                stderr_log: Some(stderr_log),
+                removed: false,
+            })
+        }
+        ServiceAction::Restart => {
+            let real_bin = resolve_service_bin(&home)?;
+            maybe_autosign_macos_service_bin(&real_bin);
+
+            let launchd_dir = state_dir.join("launchd");
+            let launcher_bin = launchd_dir.join("starfane");
+            let marker_path = launchd_dir.join(MACOS_TRAMPOLINE_MARKER);
+            let plist_ready = fs::read_to_string(&plist_path)
+                .ok()
+                .is_some_and(|raw| macos_plist_uses_trampoline(&raw, &launcher_bin));
+            if !plist_ready || !marker_path.is_file() || !is_executable_file(&launcher_bin) {
+                return execute_macos(ServiceAction::Install);
+            }
+
+            stop_existing_daemon(&socket_path, &pid_path)?;
+            if inspect_launchd(&service_target).loaded {
+                if let Err(kick_err) = launchctl_kickstart(&service_target) {
+                    if !inspect_launchd(&service_target).loaded {
+                        let _ = Command::new("launchctl")
+                            .args(["enable", &service_target])
+                            .output();
+                        launchctl_bootstrap(&domain_target, &plist_path)?;
+                    } else {
+                        return Err(kick_err);
+                    }
+                }
+            } else {
+                let _ = Command::new("launchctl")
+                    .args(["enable", &service_target])
+                    .output();
+                launchctl_bootstrap(&domain_target, &plist_path)?;
+            }
+
+            wait_for_daemon_ready(&socket_path, Some(&stderr_log))?;
+            let inspect = inspect_launchd(&service_target);
+            let daemon_pid = read_daemon_pid(&pid_path);
+            let daemon_pid_alive = daemon_pid.is_some_and(unix_pid_alive);
+            let (socket_reachable, health_ok) = probe_socket_and_health(&socket_path);
+
+            Ok(ServiceReport {
+                platform: "macos",
+                manager: "launchd",
+                unit_name: MACOS_LABEL.into(),
+                service_file: plist_path,
+                installed: true,
+                loaded: inspect.loaded,
+                running: inspect.running || health_ok,
+                service_state: inspect.state,
+                service_pid: inspect.pid.or(daemon_pid.filter(|_| daemon_pid_alive)),
+                daemon_pid,
+                daemon_pid_alive,
+                socket_path,
+                socket_reachable,
+                health_ok,
+                bin_path: Some(real_bin),
                 stdout_log: Some(stdout_log),
                 stderr_log: Some(stderr_log),
                 removed: false,
@@ -1510,6 +1814,7 @@ fn execute_macos(action: ServiceAction) -> Result<ServiceReport, String> {
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
                 Err(e) => return Err(format!("remove {}: {e}", plist_path.display())),
             };
+            let _ = fs::remove_dir_all(state_dir.join("launchd"));
             let inspect = inspect_launchd(&service_target);
             let daemon_pid = read_daemon_pid(&pid_path);
             let daemon_pid_alive = daemon_pid.is_some_and(unix_pid_alive);
@@ -1698,7 +2003,7 @@ fn execute_linux(action: ServiceAction) -> Result<ServiceReport, String> {
             let path_env = build_service_path(&home);
             let service_env = collect_service_env();
             let unit = render_systemd_unit(&bin_path, &home, &path_env, &service_env);
-            write_file_0644_atomic(&unit_path, &unit, None)?;
+            let _ = write_file_0644_atomic(&unit_path, &unit, None, None)?;
 
             let _ = Command::new("systemctl")
                 .args(["--user", "stop", LINUX_UNIT_NAME])
@@ -1729,6 +2034,41 @@ fn execute_linux(action: ServiceAction) -> Result<ServiceReport, String> {
                 socket_reachable,
                 health_ok,
                 bin_path: Some(bin_path),
+                stdout_log: None,
+                stderr_log: None,
+                removed: false,
+            })
+        }
+        ServiceAction::Restart => {
+            if !unit_path.is_file() {
+                return execute_linux(ServiceAction::Install);
+            }
+            stop_existing_daemon(&socket_path, &pid_path)?;
+            run_systemctl(&["--user", "restart", LINUX_UNIT_NAME])?;
+
+            wait_for_daemon_ready(&socket_path, None)?;
+            let inspect = inspect_systemd();
+            let daemon_pid = read_daemon_pid(&pid_path);
+            let daemon_pid_alive = daemon_pid.is_some_and(unix_pid_alive);
+            let (socket_reachable, health_ok) = probe_socket_and_health(&socket_path);
+            let bin_path = resolve_service_bin(&home).ok();
+
+            Ok(ServiceReport {
+                platform: "linux",
+                manager: "systemd",
+                unit_name: LINUX_UNIT_NAME.into(),
+                service_file: unit_path,
+                installed: true,
+                loaded: inspect.loaded,
+                running: inspect.running || health_ok,
+                service_state: inspect.state,
+                service_pid: inspect.pid.or(daemon_pid.filter(|_| daemon_pid_alive)),
+                daemon_pid,
+                daemon_pid_alive,
+                socket_path,
+                socket_reachable,
+                health_ok,
+                bin_path,
                 stdout_log: None,
                 stderr_log: None,
                 removed: false,
@@ -2210,5 +2550,140 @@ Internal requirements count=1 size=92
             parse_codesign_identity_for_autosign(None, valid_duplicate).as_deref(),
             Some("4A1B2C3D4E5F60718293A4B5C6D7E8F901234567")
         );
+    }
+
+    #[test]
+    fn write_file_0644_atomic_is_idempotent_and_stages_outside_dest_dir() {
+        let tmp = make_temp_dir("atomic_idempotent");
+        let dest_dir = tmp.join("LaunchAgents");
+        let stage_dir = tmp.join("state");
+        fs::create_dir_all(&dest_dir).unwrap();
+        let dest = dest_dir.join("io.starfane.daemon.plist");
+
+        let first = write_file_0644_atomic(&dest, "v1\n", Some(&stage_dir), None).unwrap();
+        assert!(first);
+        assert_eq!(fs::read_to_string(&dest).unwrap(), "v1\n");
+        let mtime1 = fs::metadata(&dest).unwrap().modified().unwrap();
+
+        let second = write_file_0644_atomic(&dest, "v1\n", Some(&stage_dir), None).unwrap();
+        assert!(!second);
+        let mtime2 = fs::metadata(&dest).unwrap().modified().unwrap();
+        assert_eq!(mtime1, mtime2);
+
+        let err = write_file_0644_atomic(
+            &dest,
+            "bad\n",
+            Some(&stage_dir),
+            Some(&|_p| Err("lint rejected".into())),
+        );
+        assert!(err.is_err());
+        assert_eq!(fs::read_to_string(&dest).unwrap(), "v1\n");
+
+        let dest_entries: Vec<_> = fs::read_dir(&dest_dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(dest_entries, vec!["io.starfane.daemon.plist"]);
+        assert_eq!(fs::read_dir(&stage_dir).unwrap().count(), 0);
+
+        let third = write_file_0644_atomic(&dest, "v2\n", Some(&stage_dir), None).unwrap();
+        assert!(third);
+        assert_eq!(fs::read_to_string(&dest).unwrap(), "v2\n");
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn macos_plist_trampoline_detection_and_identity_matching() {
+        let launcher = Path::new("/Users/demo/.local/state/starfane/launchd/starfane");
+        let real = Path::new("/Users/demo/.local/bin/starfane");
+        let legacy = render_macos_plist(
+            real,
+            Path::new("/Users/demo"),
+            Path::new("/Users/demo/.local/state/starfane"),
+            "/usr/bin:/bin",
+            &[],
+        );
+        assert!(!macos_plist_uses_trampoline(&legacy, launcher));
+
+        let tramp_plist = render_macos_plist(
+            launcher,
+            Path::new("/Users/demo"),
+            Path::new("/Users/demo/.local/state/starfane"),
+            "/usr/bin:/bin",
+            &[(
+                MACOS_LAUNCHD_TARGET_ENV.into(),
+                real.to_string_lossy().into_owned(),
+            )],
+        );
+        assert!(tramp_plist.contains("<key>STARFANE_LAUNCHD_TARGET</key>"));
+        assert!(tramp_plist.contains("<string>/Users/demo/.local/bin/starfane</string>"));
+        assert!(macos_plist_uses_trampoline(&tramp_plist, launcher));
+
+        let p_a = MacosCodesignStatus::Persistent {
+            identifier: Some("io.starfane.cli".into()),
+            authority: Some("Starfane Local Signer".into()),
+            team_id: None,
+        };
+        let p_b = MacosCodesignStatus::Persistent {
+            identifier: Some("io.starfane.cli".into()),
+            authority: Some("Developer ID Application: Demo".into()),
+            team_id: Some("TEAM123".into()),
+        };
+        assert!(trampoline_matches_real_identity(&p_a, &p_a));
+        assert!(!trampoline_matches_real_identity(&p_a, &p_b));
+        assert!(!trampoline_matches_real_identity(
+            &MacosCodesignStatus::Adhoc,
+            &p_a
+        ));
+        assert!(trampoline_matches_real_identity(
+            &MacosCodesignStatus::Adhoc,
+            &MacosCodesignStatus::Adhoc
+        ));
+        assert!(trampoline_matches_real_identity(
+            &p_a,
+            &MacosCodesignStatus::Unsigned
+        ));
+        assert!(!trampoline_matches_real_identity(
+            &MacosCodesignStatus::Unsigned,
+            &MacosCodesignStatus::Unsigned
+        ));
+    }
+
+    #[test]
+    fn service_action_restart_formats_json_and_human() {
+        assert_eq!(ServiceAction::Restart.as_str(), "restart");
+        let rep = ServiceReport {
+            platform: "macos",
+            manager: "launchd",
+            unit_name: MACOS_LABEL.into(),
+            service_file: PathBuf::from(
+                "/Users/demo/Library/LaunchAgents/io.starfane.daemon.plist",
+            ),
+            installed: true,
+            loaded: true,
+            running: true,
+            service_state: "running".into(),
+            service_pid: Some(1234),
+            daemon_pid: Some(1234),
+            daemon_pid_alive: true,
+            socket_path: PathBuf::from("/Users/demo/.local/state/starfane/starfaned.sock"),
+            socket_reachable: true,
+            health_ok: true,
+            bin_path: Some(PathBuf::from("/Users/demo/.local/bin/starfane")),
+            stdout_log: Some(PathBuf::from(
+                "/Users/demo/.local/state/starfane/launchd.stdout.log",
+            )),
+            stderr_log: Some(PathBuf::from(
+                "/Users/demo/.local/state/starfane/launchd.stderr.log",
+            )),
+            removed: false,
+        };
+        let j = rep.to_json(ServiceAction::Restart);
+        assert_eq!(j["action"], "restart");
+        assert_eq!(j["ok"], true);
+        let h = rep.format_human(ServiceAction::Restart);
+        assert!(h.starts_with("starfane service restarted (launchd: io.starfane.daemon)"));
+        assert!(h.contains("bin:    /Users/demo/.local/bin/starfane"));
     }
 }
