@@ -2385,9 +2385,9 @@ export function clearPendingRewindHandoff(sess) {
 export function migrateSessionSelection(oldId, newId) {
   if (!oldId || !newId || oldId === newId) return;
   if (UI.selSession === oldId) UI.selSession = newId;
-  if (UI.arg === oldId) {
+  if (UI.arg === oldId || UI.selSession === newId) {
     UI.arg = newId;
-    if (UI.view === 'workspace') history.replaceState(null, '', workspaceHash(newId));
+    if (UI.view === 'workspace') history.replaceState(null, '', workspaceHash(newId, UI.focusMode));
   }
   const dkOld = `ws:msg:${oldId}`;
   const dkNew = `ws:msg:${newId}`;
@@ -2494,9 +2494,15 @@ export function upsertSession(s) {
   if (!s || !s.session_id) return;
   const prev = S.sessions.get(s.session_id);
   const merged = preserveHydratedMetrics(prev, s);
-  if (!merged.is_subagent && !merged.discovered_only && merged.pane && merged.state !== 'ended') {
+  const mergedIsLegacyTmuxId = /(?:^|:)tmux-%\d+$/.test(merged.session_id);
+  if (!merged.is_subagent && merged.pane && merged.state !== 'ended' && (!merged.discovered_only || !mergedIsLegacyTmuxId)) {
     for (const [oldId, old] of S.sessions.entries()) {
-      if (oldId !== merged.session_id && old.discovered_only && old.pane === merged.pane) {
+      const oldIsLegacyTmuxId = /(?:^|:)tmux-%\d+$/.test(oldId);
+      if (
+        oldId !== merged.session_id
+        && old.pane === merged.pane
+        && ((!merged.discovered_only && old.discovered_only) || (!mergedIsLegacyTmuxId && oldIsLegacyTmuxId))
+      ) {
         S.sessions.delete(oldId);
         migrateSessionSelection(oldId, merged.session_id);
       }
@@ -2557,8 +2563,12 @@ export function hydrateSessions(list) {
   const prevSel = UI.selSession;
   if (prevSel && !next.has(prevSel)) {
     const oldRec = S.sessions.get(prevSel);
-    const owner = oldRec?.pane ? livePaneOwner.get(oldRec.pane) : null;
-    if (owner && next.has(owner)) migrateSessionSelection(prevSel, owner);
+    const repl = oldRec?.pane
+      ? (livePaneOwner.get(oldRec.pane)
+        || [...next.values()].find((x) => !x.is_subagent && x.state !== 'ended' && x.pane === oldRec.pane)?.session_id
+        || null)
+      : null;
+    if (repl && next.has(repl)) migrateSessionSelection(prevSel, repl);
     else UI.selSession = null;
   }
   S.sessions = next;
@@ -2585,9 +2595,16 @@ export function upsertHosts(list) {
 
 export function pickDefaultSession() {
   const prevSid = UI.selSession;
+  const cur = UI.selSession ? S.sessions.get(UI.selSession) : null;
+  if (cur && (UI.showEnded || cur.state !== 'ended')) {
+    if (UI.view === 'workspace' && UI.arg && UI.arg !== cur.session_id) {
+      UI.arg = cur.session_id;
+    }
+    return;
+  }
   if (UI.view === 'workspace' && UI.arg && S.sessions.has(UI.arg)) {
     const target = S.sessions.get(UI.arg);
-    if (target) {
+    if (target && (UI.showEnded || target.state !== 'ended')) {
       if (UI.selSession !== target.session_id) {
         onLeaveSession(prevSid, target.session_id);
         UI.selSession = target.session_id;
@@ -2596,13 +2613,12 @@ export function pickDefaultSession() {
       return;
     }
   }
-  const cur = UI.selSession ? S.sessions.get(UI.selSession) : null;
-  if (cur && (UI.showEnded || cur.state !== 'ended')) return;
   const live = rootSessions();
   const first = live.find(isTmuxSession) || live[0];
   if (first) {
     onLeaveSession(prevSid, first.session_id);
     UI.selSession = first.session_id;
+    if (UI.view === 'workspace') UI.arg = first.session_id;
     APP.loadSessionOutput(first, { silent: false });
   } else {
     onLeaveSession(prevSid, null);

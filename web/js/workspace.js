@@ -3989,6 +3989,37 @@ function reconcileSidebarItem(W, s, group, splitWindowKeys, curId, lang, seenIte
   return entry.rootEl;
 }
 
+function parseSidebarWindowOrder(s) {
+  const tier = s.state === 'ended' ? 2 : (s.state === 'suspended' ? 1 : 0);
+  const tgt = String(s.tmux_target || '');
+  const m = tgt.match(/(?:^|:)(\d+)(?:\.(\d+))?$/);
+  if (m) {
+    return {
+      tier,
+      hasWin: true,
+      win: Number.parseInt(m[1], 10),
+      pane: m[2] != null ? Number.parseInt(m[2], 10) : 0,
+    };
+  }
+  return { tier, hasWin: false, win: Number.MAX_SAFE_INTEGER, pane: 0 };
+}
+
+function sortSidebarGroupItems(list) {
+  if (list.length <= 1) return list;
+  return [...list].sort((a, b) => {
+    const oa = parseSidebarWindowOrder(a);
+    const ob = parseSidebarWindowOrder(b);
+    if (oa.tier !== ob.tier) return oa.tier - ob.tier;
+    if (oa.hasWin && ob.hasWin) {
+      if (oa.win !== ob.win) return oa.win - ob.win;
+      if (oa.pane !== ob.pane) return oa.pane - ob.pane;
+    } else if (oa.hasWin !== ob.hasWin) {
+      return oa.hasWin ? -1 : 1;
+    }
+    return String(a.session_id || '').localeCompare(String(b.session_id || ''));
+  });
+}
+
 function reconcileSidebarGroup(W, hbId, g, list, isCollapsed, activeRootId, curId, splitWindowKeys, lang, seenGroupKeys, seenItemIds, seenSubIds) {
   const cKey = hbId === 'local' ? g : `${hbId}:${g}`;
   seenGroupKeys.add(cKey);
@@ -4077,7 +4108,8 @@ function reconcileSidebarGroup(W, hbId, g, list, isCollapsed, activeRootId, curI
   if (!isCollapsed) {
     entry.bodyEl.classList.remove('ws-hidden');
     if (list.length) {
-      const itemEls = list.map((s) => reconcileSidebarItem(W, s, g, splitWindowKeys, curId, lang, seenItemIds, seenSubIds));
+      const orderedList = sortSidebarGroupItems(list);
+      const itemEls = orderedList.map((s) => reconcileSidebarItem(W, s, g, splitWindowKeys, curId, lang, seenItemIds, seenSubIds));
       reconcileKeyed(entry.bodyEl, itemEls);
     } else {
       const emptyTxt = L('暂无窗口 / 窗格', 'No windows or panes');
@@ -4389,9 +4421,9 @@ function reconcileSidebarHost(W, hb, q, activeRootId, curId, splitWindowKeys, la
       if (b[0] === NON_TMUX_GROUP) return -1;
       if (isBottomAgentGroup(a[0]) && !isBottomAgentGroup(b[0])) return 1;
       if (isBottomAgentGroup(b[0]) && !isBottomAgentGroup(a[0])) return -1;
-      const pa = a[1].length ? Math.min(...a[1].map((s) => STATE_PRIO[s.state] ?? 5)) : 99;
-      const pb = b[1].length ? Math.min(...b[1].map((s) => STATE_PRIO[s.state] ?? 5)) : 99;
-      return pa - pb || a[0].localeCompare(b[0]);
+      const emptyA = a[1].length === 0 ? 1 : 0;
+      const emptyB = b[1].length === 0 ? 1 : 0;
+      return emptyA - emptyB || a[0].localeCompare(b[0]);
     });
     if (sortedGroups.length) {
       const canFoldSuspGroups = !q && !UI.showAllSuspended;
@@ -4717,6 +4749,9 @@ export function createWorkspaceShell() {
       renderAttachBar(sid);
       UI.forceScrollBottomSid = sid;
       notifyOutputUpdated(sid);
+      if (typeof window !== 'undefined' && window.innerWidth > 768) {
+        ta.focus({ preventScroll: true });
+      }
     } else {
       UI.drafts.set(dk, rawBefore);
     }

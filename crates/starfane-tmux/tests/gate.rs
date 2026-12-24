@@ -1977,6 +1977,59 @@ fn claude_placeholder_prompt_and_adaptive_settle_and_stuck_detection() {
         1,
         "[图片: /tmp/a.png]你先看看这个会话"
     ));
+
+    // Exact live `%73` reproduction: immediately after Enter, `dsh-bridge.mjs` / `dsh-session`
+    // renders `\r\x1b[K⠋ Thinking… (Esc / Ctrl+C to cancel)` on the row directly below
+    // `❯ <submitted_prompt>` (no blank separator line!), or wraps `[thought]` / `●` / `⎿` lines.
+    // None of those post-submit states may ever falsely report `is_paste_stuck_in_prompt == true`.
+    let spinner_dsh = "\
+[deepseek-harness] session=dd133784-5d76-4625-941c-246210102f46 model=deepseek-v4.1-flash-1214 effort=default cwd=/Users/xiling/Work/Einsia\n\
+[deepseek-harness] permissions=danger-full-access | commands: /help, /status, /model [id], /effort [lvl], /new, /clear, /exit\n\
+\n\
+❯ 我已经装好了gmail，你看看然后再试试\n\
+⠋ Thinking… (Esc / Ctrl+C to cancel)";
+    assert!(!is_paste_stuck_in_prompt(
+        AgentKind::Dsh,
+        pre_dsh,
+        spinner_dsh,
+        4,
+        "我已经装好了gmail，你看看然后再试试"
+    ));
+
+    // Wrapped `[thought]` continuation line where cursor sits on the wrapped plain-text line
+    // (`r into Claude app.`) below `[thought]` without an intervening blank line above `[thought]`.
+    let wrapped_thought_dsh = "\
+[deepseek-harness] session=dd133784 model=deepseek-v4.1-flash-1214\n\
+❯ 我已经装好了gmail，你看看然后再试试\n\
+[thought] The user installed Gmail themselves. Let me check the emulator state and enter\n\
+into Claude app.";
+    assert!(!is_paste_stuck_in_prompt(
+        AgentKind::Dsh,
+        pre_dsh,
+        wrapped_thought_dsh,
+        3,
+        "我已经装好了gmail，你看看然后再试试"
+    ));
+
+    // Tool call + tool result (`⎿ [completed] ...`) + active spinner directly below prompt.
+    let tool_dsh = "\
+[deepseek-harness] session=dd133784 model=deepseek-v4.1-flash-1214\n\
+❯ 我已经装好了gmail，你看看然后再试试\n\
+● bash(adb devices)\n\
+  ⎿ [completed] emulator-5554 device\n\
+⠴ Thinking… (Esc / Ctrl+C to cancel)";
+    for cy in [2u32, 3, 4] {
+        assert!(
+            !is_paste_stuck_in_prompt(
+                AgentKind::Dsh,
+                pre_dsh,
+                tool_dsh,
+                cy,
+                "我已经装好了gmail，你看看然后再试试"
+            ),
+            "cy={cy} falsely reported stuck"
+        );
+    }
 }
 
 #[test]
@@ -2440,4 +2493,228 @@ fn gate_allows_inactive_sibling_split_pane_when_not_synchronized() {
         "> ",
     );
     assert_eq!(r_active.failed_checks(), vec![GateCheck::UserInactive]);
+}
+
+#[test]
+fn dst_gate_focus_safety_and_dsh_post_submit_invariants() {
+    struct SplitMix64(u64);
+    impl SplitMix64 {
+        fn next_u64(&mut self) -> u64 {
+            self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = self.0;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^ (z >> 31)
+        }
+        fn gen_range(&mut self, upper: usize) -> usize {
+            (self.next_u64() as usize) % upper
+        }
+    }
+
+    const SPINNERS: [char; 10] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
+    const PAYLOADS: [&str; 5] = [
+        "我已经装好了gmail，你看看然后再试试",
+        "继续排查 mac-xiling 的 session.lock\n顺便看下日志",
+        "check status",
+        "[图片: /Users/xiling/.cache/starfane/inputs/a.png] 看看这张图",
+        "先跑测试再汇报结果",
+    ];
+    let cfg = GateConfig::default();
+    let pre_dsh = "[deepseek-harness] session=dd133784 model=deepseek-v4.1-flash-1214\n❯ ";
+
+    for seed in 0..64u64 {
+        let mut rng = SplitMix64(0xD540_6A7E_0000_0000 ^ seed);
+        let mut now_s = 10_000u64;
+        let mut trace: Vec<String> = Vec::new();
+
+        for step in 0..80usize {
+            now_s += (rng.gen_range(25) as u64) + 1;
+            let payload = PAYLOADS[rng.gen_range(PAYLOADS.len())];
+            let mut p = pane("%73");
+            p.session_name = "zyj".to_string();
+            p.pane_active = rng.gen_range(4) != 0;
+            p.window_active = rng.gen_range(4) != 0;
+            p.synchronized = rng.gen_range(16) == 0;
+            p.in_mode = rng.gen_range(16) == 0;
+
+            let has_human = rng.gen_range(3) == 0;
+            p.session_attached = u32::from(has_human);
+            let human_age = rng.gen_range(30) as u64;
+            let clients = if has_human {
+                vec![client("zyj", now_s.saturating_sub(human_age))]
+            } else {
+                Vec::new()
+            };
+
+            // Invariant 1: Focus safety — whenever `is_user_watching` is true, gate MUST reject
+            // with `GateCheck::UserInactive` (zero accidental injection into an actively watched pane).
+            let watching =
+                starfane_tmux::is_user_watching(&p, &clients, now_s, cfg.user_inactive_secs);
+            let gate_rep = check_injection_gate(
+                &p,
+                &clients,
+                SessionState::Idle,
+                AgentKind::Dsh,
+                "❯ ",
+                &cfg,
+                now_s,
+            );
+            trace.push(format!(
+                "step={step} now={now_s} watch={watching} sync={} mode={} passed={}",
+                p.synchronized, p.in_mode, gate_rep.passed
+            ));
+            if trace.len() > 8 {
+                trace.remove(0);
+            }
+            if watching {
+                assert!(
+                    !gate_rep.passed && gate_rep.failed_checks().contains(&GateCheck::UserInactive),
+                    "DST focus safety violated: seed={seed} step={step} trace={trace:?} rep={gate_rep:?}"
+                );
+            }
+
+            // Invariant 2: DSH post-submit cursor transition deterministic classification:
+            // - Unsubmitted single/multi-line draft with cursor on draft line -> stuck == true
+            // - Any submitted state (blank row, Braille spinner, `[thought]` + wrapped lines,
+            //   `● tool(...)`, `⎿ [completed]`, `[permission]`) -> stuck == false.
+            let scenario = rng.gen_range(7);
+            let echoed = payload;
+            let echo_lines = echoed.lines().count() as u32;
+            match scenario {
+                0 => {
+                    // Unsubmitted draft: cursor sits on the last line of the pasted draft.
+                    let screen = format!("[deepseek-harness] session=dd133784\n❯ {echoed}");
+                    let cy = 1 + echo_lines.saturating_sub(1);
+                    let stuck =
+                        is_paste_stuck_in_prompt(AgentKind::Dsh, pre_dsh, &screen, cy, payload);
+                    assert!(
+                        stuck,
+                        "DST missed unsubmitted DSH draft: seed={seed} step={step} cy={cy} payload={payload:?} trace={trace:?}"
+                    );
+                }
+                1 => {
+                    // Submitted -> immediate Braille spinner line (exact `%73` failure mode).
+                    let sp = SPINNERS[rng.gen_range(SPINNERS.len())];
+                    let screen = format!(
+                        "[deepseek-harness] session=dd133784\n❯ {echoed}\n{sp} Thinking… (Esc / Ctrl+C to cancel)"
+                    );
+                    let cy = 1 + echo_lines;
+                    let stuck =
+                        is_paste_stuck_in_prompt(AgentKind::Dsh, pre_dsh, &screen, cy, payload);
+                    assert!(
+                        !stuck,
+                        "DST false Unconfirmed on DSH spinner: seed={seed} step={step} cy={cy} screen={screen:?} trace={trace:?}"
+                    );
+                }
+                2 => {
+                    // Submitted -> multi-line wrapped `[thought]` with cursor on continuation line.
+                    let screen = format!(
+                        "[deepseek-harness] session=dd133784\n❯ {echoed}\n[thought] first thought line\nwrapped continuation without prefix"
+                    );
+                    let cy = 1 + echo_lines + 1;
+                    let stuck =
+                        is_paste_stuck_in_prompt(AgentKind::Dsh, pre_dsh, &screen, cy, payload);
+                    assert!(
+                        !stuck,
+                        "DST false Unconfirmed on wrapped DSH thought: seed={seed} step={step} cy={cy} trace={trace:?}"
+                    );
+                }
+                3 => {
+                    // Submitted -> `● tool(...)` and `⎿ [completed] ...`
+                    let screen = format!(
+                        "[deepseek-harness] session=dd133784\n❯ {echoed}\n● bash(ls -la)\n  ⎿ [completed] total 8"
+                    );
+                    let cy = 1 + echo_lines + (rng.gen_range(2) as u32);
+                    let stuck =
+                        is_paste_stuck_in_prompt(AgentKind::Dsh, pre_dsh, &screen, cy, payload);
+                    assert!(
+                        !stuck,
+                        "DST false Unconfirmed on DSH tool output: seed={seed} step={step} cy={cy} trace={trace:?}"
+                    );
+                }
+                4 => {
+                    // Submitted -> cursor scrolled to trailing blank row (`cy >= lines.len()`).
+                    let screen = format!("[deepseek-harness] session=dd133784\n❯ {echoed}");
+                    let cy = 1 + echo_lines;
+                    let stuck =
+                        is_paste_stuck_in_prompt(AgentKind::Dsh, pre_dsh, &screen, cy, payload);
+                    assert!(
+                        !stuck,
+                        "DST false Unconfirmed on DSH bottom blank scroll: seed={seed} step={step} cy={cy} trace={trace:?}"
+                    );
+                }
+                5 => {
+                    // Submitted -> permission block opened.
+                    let screen = format!(
+                        "[deepseek-harness] session=dd133784\n❯ {echoed}\n────────────────────────────────────────\nPermission\nRequesting permission for: bash"
+                    );
+                    let cy = 1 + echo_lines + 2;
+                    let stuck =
+                        is_paste_stuck_in_prompt(AgentKind::Dsh, pre_dsh, &screen, cy, payload);
+                    assert!(
+                        !stuck,
+                        "DST false Unconfirmed on DSH permission dialog: seed={seed} step={step} cy={cy} trace={trace:?}"
+                    );
+                }
+                _ => {
+                    // Submitted -> `[dsh] turn error: ...` or `^C [cancelling turn]`.
+                    let screen = format!(
+                        "[deepseek-harness] session=dd133784\n❯ {echoed}\n^C [cancelling turn]"
+                    );
+                    let cy = 1 + echo_lines;
+                    let stuck =
+                        is_paste_stuck_in_prompt(AgentKind::Dsh, pre_dsh, &screen, cy, payload);
+                    assert!(
+                        !stuck,
+                        "DST false Unconfirmed on DSH cancel line: seed={seed} step={step} cy={cy} trace={trace:?}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn agy_long_chinese_soft_wrapped_prompt_detected_stuck_even_across_narrow_wraps() {
+    let pre = "这样发出去既给足了方案，又把边界立得非常清楚。\n──────────────────────────────\n>\n──────────────────────────────\n\nauto · Gemini Neon · high";
+    let msg = "先按照1定了，想想我们要实现什么吧，然后他们数据保存路径这块，记住我们走离线，然后会需要放一个触发开始的接口给他们（结束状态这块可能也要考虑一下，这个你参考一下trigger的离线吧，记住也要pull一下最新的仓库，可能有的仓库是有更新的)，然后上传这块他们是很多的小文件，为了日后可能兼容他们的日志，这块我们针对小文件专门做一个打包上传再解压的这种比较好吧，然后这里也得做好传输校验，传输fallback这种";
+
+    // 1. Exact 5-row wrapped AGY prompt box from live `%52` screenshot (cursor parked on footer row 8).
+    let post_wrapped = "这样发出去既给足了方案，又把边界立得非常清楚。\n\
+──────────────────────────────\n\
+> 先按照1定了，想想我们要实现什么吧，然后他们数据保存路径这块，记住我们走离线，然后会需要放一个触发开始的接口给他们（结束\n\
+状态这块可能也要考\n\
+  虑一下，这个你参考一下trigger的离线吧，记住也要pull一下最新的仓库，可能有的仓库是有更新的)，然后上传这块他们是很多的\n\
+小文件，为了日后可能\n\
+  兼容他们的日志，这块我们针对小文件专门做一个打包上传再解压的这种比较好吧，然后这里也得做好传输校验，传输fallback这种\n\
+──────────────────────────────\n\
+\n\
+auto · Gemini Neon · high";
+    assert!(
+        is_paste_stuck_in_prompt(AgentKind::Agy, pre, post_wrapped, 9, msg),
+        "wrapped multi-row AGY paste must be detected as stuck even when cursor sits on footer"
+    );
+
+    // 2. Narrow 14-char column wrap splitting right inside BOTH the 24-char head and tail needles!
+    let post_narrow = "前文\n\
+────────────────────\n\
+> 先按照1定了，想想\n\
+  我们要实现什么吧，\n\
+  然后他们数据保存路\n\
+  径这块，传输校验，\n\
+  传输fallback\n\
+  这种\n\
+────────────────────\n\
+auto · Gemini Neon · high";
+    assert!(
+        is_paste_stuck_in_prompt(AgentKind::Agy, pre, post_narrow, 5, msg),
+        "whitespace-compact needle match must catch soft wraps inside 24-char head/tail needles"
+    );
+
+    // 3. Adaptive settle scales up for 242-char CJK paste (726 UTF-8 bytes > 250ms base).
+    let settle = adaptive_paste_settle_ms(250, msg);
+    assert!(
+        settle >= 350,
+        "expected >=350ms settle for 726-byte CJK paste, got {settle}"
+    );
 }

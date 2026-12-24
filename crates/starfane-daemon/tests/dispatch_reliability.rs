@@ -921,3 +921,100 @@ async fn auto_spawned_session_suppresses_no_tool_call_turn_complete_and_keeps_es
     srv.abort();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn interactive_dispatch_catches_delayed_tui_paste_render_and_retries_enter() {
+    let dir = std::env::temp_dir().join(format!("starfane-delayed-ink-{}", id::new_id("T")));
+    std::fs::create_dir_all(&dir).unwrap();
+    let enter_count_file = dir.join("enters");
+    let post_probe_file = dir.join("probes");
+    std::fs::write(&enter_count_file, "0").unwrap();
+    std::fs::write(&post_probe_file, "0").unwrap();
+
+    let fake_tmux = dir.join("fake-tmux.sh");
+    let pane_row = fake_pane_line("%52", 0, 0, 0, 3);
+    std::fs::write(
+        &fake_tmux,
+        format!(
+            r#"#!/bin/bash
+set -e
+CNT_FILE="{cnt}"
+PROBE_FILE="{probes}"
+case "$1" in
+  list-panes)
+    printf '%s\n' '{pane}'
+    ;;
+  load-buffer|paste-buffer)
+    cat >/dev/null 2>&1 || true
+    exit 0
+    ;;
+  send-keys)
+    n=$(cat "$CNT_FILE")
+    n=$((n + 1))
+    echo "$n" > "$CNT_FILE"
+    ;;
+  capture-pane)
+    n=$(cat "$CNT_FILE")
+    if [ "$n" -eq 0 ]; then
+      printf '前一条回复\n────────────────────\n>\n────────────────────\nauto · Gemini Neon · high\n'
+    elif [ "$n" -eq 1 ]; then
+      p=$(cat "$PROBE_FILE")
+      p=$((p + 1))
+      echo "$p" > "$PROBE_FILE"
+      if [ "$p" -eq 1 ]; then
+        # Attempt 0 (220ms): lagging Node/Ink event loop has NOT rendered the paste yet
+        # (screen still identical to pre_screen)!
+        printf '前一条回复\n────────────────────\n>\n────────────────────\nauto · Gemini Neon · high\n'
+      else
+        # Attempt 1 (+260ms): Ink finally renders the paste into `>`, having swallowed 1st C-m!
+        printf '前一条回复\n────────────────────\n> 先按照1定了，想想我们要实现什么吧，传输fallback这种\n────────────────────\nauto · Gemini Neon · high\n'
+      fi
+    else
+      # After retry Enter (`n >= 2`), prompt submits cleanly!
+      printf '> 先按照1定了，想想我们要实现什么吧，传输fallback这种\n────────────────────\n>\n────────────────────\nesc to cancel · auto · Gemini Neon · high\n'
+    fi
+    ;;
+esac
+exit 0
+"#,
+            cnt = enter_count_file.display(),
+            probes = post_probe_file.display(),
+            pane = pane_row
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake_tmux, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let env = make_env(&fake_tmux.to_string_lossy(), None, 10);
+    env.core
+        .ingest(emit_agy_stop("%52", "agy-delayed-paste", &env.repo))
+        .await;
+
+    let rep: DeliveryReport = serde_json::from_value(
+        env.core
+            .handle(DaemonCommand::Dispatch {
+                target: DispatchTarget::Session {
+                    id: SessionId::new("agy-delayed-paste"),
+                },
+                text: "先按照1定了，想想我们要实现什么吧，传输fallback这种".into(),
+                attachments: Vec::new(),
+                allow: Vec::new(),
+                interactive: true,
+            })
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(rep.status, DeliveryStatus::Delivered, "{rep:?}");
+    let enters: u32 = std::fs::read_to_string(&enter_count_file)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    assert_eq!(
+        enters, 2,
+        "must not bail out on unchanged attempt-0 screen; must catch delayed paste render on attempt 1 and retry Enter"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

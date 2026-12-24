@@ -1069,6 +1069,39 @@ impl Core {
                 if settle_ms > 0 {
                     tokio::time::sleep(Duration::from_millis(settle_ms)).await;
                 }
+                // When injecting into an idle TUI (`settle_ms >= 100`), verify that the TUI's
+                // event loop has actually consumed and rendered the bracketed paste out of stdin
+                // before sending `C-m` — preventing `\x1b[200~...\x1b[201~` and `\r` from
+                // coalescing into one delayed `stdin.read()` chunk (which Ink swallows).
+                if settle_ms >= 100
+                    && tui_agent.is_some()
+                    && !was_working
+                    && !pre_screen.trim().is_empty()
+                {
+                    let pre_trimmed = pre_screen.trim();
+                    let mut waited_for_echo = false;
+                    for _ in 0..2 {
+                        let core_mid = self.clone();
+                        let pane_mid = pane.clone();
+                        let mid_screen = tokio::task::spawn_blocking(move || {
+                            core_mid
+                                .inner
+                                .mux
+                                .capture_visible_screen(&pane_mid)
+                                .unwrap_or_default()
+                        })
+                        .await
+                        .unwrap_or_default();
+                        if !mid_screen.trim().is_empty() && mid_screen.trim() != pre_trimmed {
+                            break;
+                        }
+                        waited_for_echo = true;
+                        tokio::time::sleep(Duration::from_millis(150)).await;
+                    }
+                    if waited_for_echo {
+                        tokio::time::sleep(Duration::from_millis(80)).await;
+                    }
+                }
                 let core_enter = self.clone();
                 let pane_for_enter = pane.clone();
                 tokio::task::spawn_blocking(move || {
@@ -1250,6 +1283,17 @@ impl Core {
                 clean_text,
             );
             if !stuck {
+                if !was_working
+                    && attempt + 1 < observe_windows.len()
+                    && !post_screen.trim().is_empty()
+                    && post_screen.trim() == pre_screen.trim()
+                {
+                    // Visible screen has not changed by a single character since before paste
+                    // (neither submitted user turn/spinner nor echoed prompt draft). Keep observing
+                    // the next window so a lagging Node/Ink TUI that renders the paste late with a
+                    // swallowed `C-m` is still caught and retried!
+                    continue;
+                }
                 return Ok(InteractiveVerify::Proceed);
             }
 

@@ -1695,13 +1695,14 @@ pub fn adaptive_paste_settle_ms(base_ms: u64, text: &str) -> u64 {
         return 0;
     }
     let chars = text.chars().count() as u64;
+    let effective_units = chars.max((text.len() as u64) / 2);
     let newlines = text.bytes().filter(|&b| b == b'\n').count() as u64;
     let mut extra = 0u64;
     if newlines > 0 {
         extra += 150 + newlines.saturating_sub(1).min(10) * 20;
     }
-    if chars > 160 {
-        extra += ((chars - 160) / 200).min(6) * 50;
+    if effective_units > 120 {
+        extra += (effective_units - 120).div_ceil(160).min(6) * 55;
     }
     let cap = base_ms.max(900);
     base_ms.saturating_add(extra).min(cap)
@@ -1756,9 +1757,39 @@ fn is_tui_footer_hint(lower: &str, trimmed: &str) -> bool {
         || lower.contains("context left")
         || lower.contains("esc to interrupt")
         || lower.contains("esc to cancel")
+        || lower.contains("esc / ctrl+c to cancel")
+        || lower.contains("ctrl+c to cancel")
         || lower.contains("ctrl+c to interrupt")
         || lower.contains("shift+tab")
         || lower.ends_with(" · /tasks")
+}
+
+/// True when `trimmed` is a post-submit DSH terminal bridge status, spinner, tool, or stream line
+/// (`⠋ Thinking…`, `[thought]`, `●`, `⎿`, `[dsh]`, `[permission]`, etc.) rather than user draft text.
+fn is_dsh_non_prompt_output_line(trimmed: &str) -> bool {
+    if trimmed.is_empty() {
+        return false;
+    }
+    if trimmed
+        .chars()
+        .next()
+        .is_some_and(|c| ('\u{2801}'..='\u{28FF}').contains(&c))
+    {
+        return true;
+    }
+    trimmed.starts_with("[thought]")
+        || trimmed.starts_with("[deepseek-harness]")
+        || trimmed.starts_with("[dsh]")
+        || trimmed.starts_with("[error]")
+        || trimmed.starts_with("[permission]")
+        || trimmed == "Permission"
+        || trimmed.starts_with("Requesting permission for:")
+        || trimmed.starts_with("(press Ctrl+C")
+        || trimmed.starts_with("^C [cancelling")
+        || trimmed.starts_with("Esc [cancelling")
+        || trimmed.starts_with('●')
+        || trimmed.starts_with('•')
+        || trimmed.starts_with('⎿')
 }
 
 /// Strip the leading TUI prompt marker from the first line of an extracted input box and
@@ -1822,16 +1853,11 @@ fn extract_active_input_box_at_cursor(
     let cy = (cursor_y as usize).min(lines.len().saturating_sub(1));
     if agent == AgentKind::Dsh {
         let cur = lines[cy].trim();
-        // Cooked-mode DSH has no horizontal TUI dividers: once Enter is accepted, the cursor
-        // moves onto a blank line or streaming output (`[thought]`, `● tool`, etc.) while the
-        // submitted `❯ <prompt>` remains echoed above. Never walk past a blank/output line!
-        if cur.is_empty()
-            || cur.starts_with("[thought]")
-            || cur.starts_with("[deepseek-harness]")
-            || cur.starts_with("[error]")
-            || cur.starts_with('●')
-            || cur.starts_with('•')
-        {
+        // Cooked/raw-bridge DSH has no horizontal TUI dividers: once Enter is accepted, the cursor
+        // moves onto a blank line, ephemeral Braille spinner (`⠋ Thinking… (Esc / Ctrl+C to cancel)`),
+        // or streaming output (`[thought]`, `● tool`, `⎿ result`, etc.) while the submitted
+        // `❯ <prompt>` remains echoed directly above. Never walk past a blank/output line!
+        if cur.is_empty() || is_dsh_non_prompt_output_line(cur) {
             return None;
         }
     }
@@ -1844,8 +1870,13 @@ fn extract_active_input_box_at_cursor(
             break;
         }
         let trimmed = line.trim();
-        if agent == AgentKind::Dsh && i < cy && trimmed.is_empty() {
-            break;
+        if agent == AgentKind::Dsh {
+            if i < cy && trimmed.is_empty() {
+                break;
+            }
+            if is_dsh_non_prompt_output_line(trimmed) {
+                return None;
+            }
         }
         let lower = trimmed.to_ascii_lowercase();
         if is_tui_footer_hint(&lower, trimmed) {
@@ -1891,7 +1922,7 @@ fn extract_prompt_box_from_screen(agent: AgentKind, screen: &str) -> Option<Stri
             continue;
         }
         let has_top_divider = (i.saturating_sub(2)..i).any(|k| is_tui_divider_line(lines[k]));
-        let end_probe = (i + 7).min(lines.len());
+        let end_probe = (i + 18).min(lines.len());
         let has_bottom_divider = ((i + 1)..end_probe).any(|k| is_tui_divider_line(lines[k]));
         if has_top_divider || has_bottom_divider {
             found_idx = Some(i);
@@ -2095,14 +2126,25 @@ pub fn is_paste_stuck_in_prompt(
         return false;
     }
     let pre_body = strip_prompt_prefix_body(agent, &pre_box);
+    let post_body_compact: String = post_body.chars().filter(|c| !c.is_whitespace()).collect();
+    let pre_body_compact: String = pre_body.chars().filter(|c| !c.is_whitespace()).collect();
 
     for needle in paste_needles(pasted_text) {
         if needle.chars().count() < 3 {
             if (post_body == needle || post_body.ends_with(&needle)) && pre_body != post_body {
                 return true;
             }
-        } else if post_body.contains(&needle) && !pre_body.contains(&needle) {
-            return true;
+        } else {
+            if post_body.contains(&needle) && !pre_body.contains(&needle) {
+                return true;
+            }
+            let needle_compact: String = needle.chars().filter(|c| !c.is_whitespace()).collect();
+            if needle_compact.chars().count() >= 4
+                && post_body_compact.contains(&needle_compact)
+                && !pre_body_compact.contains(&needle_compact)
+            {
+                return true;
+            }
         }
     }
     false

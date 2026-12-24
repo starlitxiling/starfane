@@ -5983,6 +5983,26 @@ printf 'STATUS:OK:%s:%s\nPOST_META:%s\n__SF_PRE__\n%s\n__SF_PRE_END__\n__SF_POST
         )
     }
 
+    fn build_post_observe_only_script(&self, local_pane: &PaneId, observe_sec: &str) -> String {
+        let tmux_cmd = self.tmux_cmd_prefix();
+        let pane_q = shell_single_quote(local_pane.as_str());
+        format!(
+            r##"{bootstrap}
+SF_TAB=$(printf '\t')
+PANE={pane_q}
+sleep {observe_sec} 2>/dev/null || true
+POST_META=$({tmux} display-message -p -t "$PANE" "#{{pane_dead}}${{SF_TAB}}#{{pane_in_mode}}${{SF_TAB}}#{{cursor_y}}" 2>/dev/null || printf 'MISSING')
+POST=$({tmux} capture-pane -p -t "$PANE" 2>/dev/null; printf x)
+POST=${{POST%x}}
+printf 'POST_META:%s\n__SF_POST__\n%s\n__SF_POST_END__\n' "$POST_META" "$POST"
+"##,
+            bootstrap = REMOTE_PATH_BOOTSTRAP,
+            pane_q = pane_q,
+            observe_sec = observe_sec,
+            tmux = tmux_cmd,
+        )
+    }
+
     fn build_enter_retry_script(
         &self,
         local_pane: &PaneId,
@@ -10880,6 +10900,55 @@ printf 'OK:%s:%s\n' "{cols}" "{out_h}"
                             post_cursor_y,
                             &clean_text,
                         );
+                        // If the remote TUI has not rendered any screen change yet at `post_check_ms`
+                        // (`post_screen == pre_screen`), observe once more after 240ms (without
+                        // pressing `C-m` yet) so a delayed paste render with a swallowed Enter is caught.
+                        if !stuck
+                            && !post_screen.trim().is_empty()
+                            && post_screen.trim() == pre_screen.trim()
+                        {
+                            let obs_script =
+                                self.build_post_observe_only_script(local_pane, "0.24");
+                            if let Ok(obs_bytes) = self
+                                .conduit_pool
+                                .exec_bytes(
+                                    ConduitLane::ControlFast,
+                                    &obs_script,
+                                    None,
+                                    self.transport.timeout(),
+                                )
+                                .await
+                            {
+                                let obs_out = obs_bytes.into_utf8_lossy();
+                                if obs_out.success {
+                                    let obs_clean = obs_out.stdout.replace("\r\n", "\n");
+                                    let obs_meta = obs_clean
+                                        .lines()
+                                        .find_map(|l| l.strip_prefix("POST_META:"))
+                                        .unwrap_or("MISSING");
+                                    if let Some((o_dead, o_mode, o_cy)) = parse_post_meta(obs_meta)
+                                    {
+                                        if !o_dead && !o_mode {
+                                            post_cursor_y = o_cy;
+                                            post_screen = extract_marked_block(
+                                                &obs_clean,
+                                                "__SF_POST__",
+                                                "__SF_POST_END__",
+                                            )
+                                            .unwrap_or("")
+                                            .to_string();
+                                            stuck = is_paste_stuck_in_prompt(
+                                                a,
+                                                &pre_screen,
+                                                &post_screen,
+                                                post_cursor_y,
+                                                &clean_text,
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                        }
                         let mut retried = false;
                         if stuck {
                             const RETRY_SCHEDULE: [(&str, &str); 2] =
