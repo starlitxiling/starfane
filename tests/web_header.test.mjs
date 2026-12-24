@@ -74,11 +74,51 @@ class FakeNode {
     this.dispatchEvent({ type: 'click', stopPropagation() {}, preventDefault() {} });
   }
   appendChild(child) {
+    if (child && typeof child === 'object') child.parentNode = this;
     this.children.push(child);
     return child;
   }
+  append(...kids) {
+    for (const k of kids) if (k != null) this.appendChild(k);
+  }
+  removeChild(child) {
+    const i = this.children.indexOf(child);
+    if (i >= 0) this.children.splice(i, 1);
+    return child;
+  }
+  insertBefore(child, ref) {
+    if (child && typeof child === 'object') child.parentNode = this;
+    const prev = this.children.indexOf(child);
+    if (prev >= 0) this.children.splice(prev, 1);
+    const idx = ref ? this.children.indexOf(ref) : -1;
+    if (idx >= 0) this.children.splice(idx, 0, child);
+    else this.children.push(child);
+    return child;
+  }
+  get firstChild() { return this.children[0] || null; }
+  get childNodes() { return this.children; }
+  get nextSibling() {
+    const p = this.parentNode;
+    if (!p) return null;
+    const i = p.children.indexOf(this);
+    return i >= 0 ? (p.children[i + 1] || null) : null;
+  }
   replaceChildren(...kids) {
     this.children = kids.filter((k) => k != null);
+    for (const k of this.children) {
+      if (k && typeof k === 'object') k.parentNode = this;
+    }
+  }
+  getBoundingClientRect() { return { top: 0, bottom: 0, left: 0, right: 0, width: 0, height: 0 }; }
+  focus() {}
+  blur() {}
+  contains(node) {
+    let cur = node;
+    while (cur) {
+      if (cur === this) return true;
+      cur = cur.parentNode;
+    }
+    return false;
   }
   querySelector(sel) {
     for (const c of this.children) {
@@ -121,26 +161,40 @@ globalThis.localStorage = memStorage();
 globalThis.sessionStorage = memStorage();
 globalThis.document = {
   hidden: false,
+  activeElement: null,
   documentElement: {
     lang: 'zh-CN',
     dataset: { lang: 'zh' },
     style: { setProperty() {}, removeProperty() {}, getPropertyValue: () => '' },
+    classList: new FakeNode(1, 'html').classList,
   },
   createElement: (tag) => new FakeNode(1, tag),
+  createElementNS: (_ns, tag) => new FakeNode(1, tag),
   createTextNode: (txt) => {
     const n = new FakeNode(3);
     n.nodeValue = String(txt ?? '');
     return n;
   },
+  addEventListener: () => {},
+  removeEventListener: () => {},
   querySelector: () => null,
+  querySelectorAll: () => [],
 };
 globalThis.window = {
+  innerWidth: 1440,
+  innerHeight: 900,
   screen: { width: 1440, height: 900 },
   devicePixelRatio: 2,
   location: { search: '', hash: '#/workspace', hostname: '127.0.0.1' },
   matchMedia: () => ({ matches: false, addEventListener: () => {} }),
+  requestAnimationFrame: () => 0,
+  cancelAnimationFrame: () => {},
+  addEventListener: () => {},
+  removeEventListener: () => {},
   APP: { openSession: () => {} },
 };
+globalThis.requestAnimationFrame = globalThis.window.requestAnimationFrame;
+globalThis.cancelAnimationFrame = globalThis.window.cancelAnimationFrame;
 
 const {
   APP,
@@ -156,6 +210,7 @@ const {
 const { setLang } = await import('../web/js/i18n.js');
 const { buildTelemetryStrip, patchTelemetryStripEl } = await import('../web/js/dom.js');
 const { buildSessionLineagePills } = await import('../web/js/rollover.js');
+const { createWorkspaceShell, patchWorkspace } = await import('../web/js/workspace.js');
 
 APP.loadSessionOutput = () => {};
 APP.rerender = () => {};
@@ -387,4 +442,72 @@ test('popover usage button opens usage modal', () => {
   assert.ok(usageBtn);
   usageBtn.click();
   assert.equal(UI.modal, 'usage');
+});
+
+test('sidebar card rollover button gates eligibility and calls openRolloverModal without opening session', () => {
+  setLang('zh');
+  resetStore();
+
+  const opened = [];
+  const rolledOver = [];
+  const origOpenSession = APP.openSession;
+  const origOpenRollover = APP.openRolloverModal;
+  APP.openSession = (sid) => opened.push(sid);
+  APP.openRolloverModal = (sid) => rolledOver.push(sid);
+
+  try {
+    UI.showEnded = true;
+    UI.collapsedHosts.clear();
+    UI.collapsedGroups.clear();
+    const sessions = [
+      { session_id: 'agy-root', host_id: 'local', agent: 'agy', state: 'idle', pane: '%1', tmux_target: 'proj:1.0', last_event_ms: 400 },
+      { session_id: 'shell-root', host_id: 'local', agent: 'shell', state: 'idle', pane: '%2', tmux_target: 'proj:2.0', last_event_ms: 300 },
+      { session_id: 'ended-root', host_id: 'local', agent: 'claude', state: 'ended', pane: '', tmux_target: 'proj:3.0', last_event_ms: 200 },
+      { session_id: 'sub-1', host_id: 'local', agent: 'claude', state: 'idle', is_subagent: true, parent_session_id: 'agy-root', last_event_ms: 100 },
+    ];
+    hydrateSessions(sessions);
+    UI.selSession = 'agy-root';
+
+    const W = createWorkspaceShell();
+    patchWorkspace(W);
+
+    const agyBtn = W.sideList.querySelector('[data-rollover-sid="agy-root"]');
+    const shellBtn = W.sideList.querySelector('[data-rollover-sid="shell-root"]');
+    const endedBtn = W.sideList.querySelector('[data-rollover-sid="ended-root"]');
+    const subBtn = W.sideList.querySelector('[data-rollover-sid="sub-1"]');
+
+    // Phase-3 header assertions: no ⋯ menu, 休眠 in tools cluster, ⇄ outside with touch-only class, direct 详情 button
+    assert.equal(W.headEl.querySelector('.ws-head-more'), null);
+    const toolsEl = W.headEl.querySelector('.ws-head-tools');
+    assert.ok(toolsEl);
+    assert.ok(toolsEl.querySelector('.ws-head-susp-btn'));
+    assert.equal(toolsEl.querySelector('.ws-rollover-btn'), null);
+    const touchRollover = W.headEl.querySelector('.ws-rollover-btn');
+    assert.ok(touchRollover);
+    assert.equal(touchRollover.classList.contains('ws-head-touch-only'), true);
+    assert.ok(W.headEl.querySelector('.ws-head-info-btn'));
+    assert.ok(W.headEl.querySelector('.ws-ico-desk'));
+
+    assert.ok(agyBtn);
+    assert.ok(shellBtn);
+    assert.ok(endedBtn);
+    assert.equal(subBtn, null);
+
+    assert.equal(agyBtn.classList.contains('ws-hidden'), false);
+    assert.equal(shellBtn.classList.contains('ws-hidden'), true);
+    assert.equal(endedBtn.classList.contains('ws-hidden'), true);
+
+    let stopped = false;
+    agyBtn.dispatchEvent({
+      type: 'click',
+      stopPropagation() { stopped = true; },
+      preventDefault() {},
+    });
+    assert.equal(stopped, true);
+    assert.deepEqual(rolledOver, ['agy-root']);
+    assert.deepEqual(opened, []);
+  } finally {
+    APP.openSession = origOpenSession;
+    APP.openRolloverModal = origOpenRollover;
+  }
 });

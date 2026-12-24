@@ -197,8 +197,8 @@ import {
   shortDocTitle,
 } from './linked_docs.js';
 import { interactivePromptStateFor, isInteractivePromptSession, renderInteractivePromptBar } from './views.js';
-import { buildGitDiffHeaderButton, gitDiffIconSvg, openGitDiffModal } from './git_diff.js';
-import { buildPortsHeaderControl, maybeAutoProbeSessionPorts, portsPlugIconSvg, togglePortsPopover } from './ports_popover.js';
+import { buildGitDiffHeaderButton } from './git_diff.js';
+import { buildPortsHeaderControl, maybeAutoProbeSessionPorts } from './ports_popover.js';
 import {
   buildSessionLineagePills,
   buildTimelineLineageBanner,
@@ -440,26 +440,6 @@ function inspectorPanelIcon(size = 14) {
   ]);
 }
 
-function modelSlidersIcon(size = 14) {
-  return wsSvg({
-    class: 'ws-head-ico',
-    viewBox: '0 0 20 20',
-    width: String(size),
-    height: String(size),
-    fill: 'none',
-    stroke: 'currentColor',
-    'stroke-width': '1.85',
-    'stroke-linecap': 'round',
-    'stroke-linejoin': 'round',
-    'aria-hidden': 'true',
-  }, [
-    ['line', { x1: 3, y1: 6.5, x2: 17, y2: 6.5 }],
-    ['line', { x1: 3, y1: 13.5, x2: 17, y2: 13.5 }],
-    ['circle', { cx: 7, cy: 6.5, r: 2, fill: 'var(--surface)' }],
-    ['circle', { cx: 13, cy: 13.5, r: 2, fill: 'var(--surface)' }],
-  ]);
-}
-
 function suspendMoonIcon(size = 14) {
   return wsSvg({
     class: 'ws-head-ico',
@@ -475,122 +455,6 @@ function suspendMoonIcon(size = 14) {
   }, [
     ['path', { d: 'M15.8 11.9A6.5 6.5 0 0 1 8.1 4.2a6.5 6.5 0 1 0 7.7 7.7Z' }],
   ]);
-}
-
-let headMenuOpenSid = '';
-let headMenuDismissBound = false;
-
-function setHeadMenuOpen(sid) {
-  headMenuOpenSid = sid || '';
-  const wrap = UI.wsShell?.headEl?.querySelector('.ws-head-more');
-  if (!wrap) return;
-  const open = Boolean(headMenuOpenSid) && wrap.dataset.sid === headMenuOpenSid;
-  wrap.classList.toggle('is-open', open);
-  wrap.querySelector('.ws-head-more-btn')?.setAttribute('aria-expanded', open ? 'true' : 'false');
-}
-
-function ensureHeadMenuDismiss() {
-  if (headMenuDismissBound || typeof document === 'undefined' || typeof document.addEventListener !== 'function') return;
-  headMenuDismissBound = true;
-  document.addEventListener('pointerdown', (e) => {
-    if (!headMenuOpenSid) return;
-    if (typeof Element !== 'undefined' && e.target instanceof Element && e.target.closest('.ws-head-more')) return;
-    setHeadMenuOpen('');
-  });
-  document.addEventListener('keydown', (e) => {
-    if (e.key === 'Escape' && headMenuOpenSid) {
-      e.stopPropagation();
-      const trigger = UI.wsShell?.headEl?.querySelector('.ws-head-more-btn');
-      setHeadMenuOpen('');
-      trigger?.focus?.();
-    }
-  });
-}
-
-function buildSessionHeadMenu(s, { effectiveMode, canSusp, suspBusy, canSwitchModel, modelLabel, canRollover }) {
-  ensureHeadMenuDismiss();
-  const sid = s.session_id;
-  if (headMenuOpenSid && headMenuOpenSid !== sid) headMenuOpenSid = '';
-  const open = headMenuOpenSid === sid;
-  const item = (action, ico, lbl, sub, run, { cls = '', disabled = false } = {}) => h('button', {
-    type: 'button',
-    role: 'menuitem',
-    class: `theme-opt ws-hm-item${cls ? ` ${cls}` : ''}`,
-    'data-action': action,
-    disabled,
-    onclick: () => {
-      setHeadMenuOpen('');
-      run();
-    },
-  },
-  span('theme-opt-ico', ico),
-  h('span', { class: 'theme-opt-txt' },
-    span('theme-opt-lbl', lbl),
-    sub ? span('theme-opt-sub', sub) : null));
-
-  const newTabHref = workspaceHash(sid, true, effectiveMode === 'raw' && s.agent !== 'shell' ? 'raw' : '');
-  const mirrorItems = [
-    item('hm-git-diff', gitDiffIconSvg(14), 'Git Diff', L('查看改动与行内批注', 'Review changes and comments'), () => openGitDiffModal(sid)),
-    (!s.is_subagent && s.agent !== 'shell')
-      ? item('hm-rewind', rewindHistoryIcon(14), L('回溯', 'Rewind'), L('按轮次预览改动或回退对话', 'Preview changes or rewind turns'), () => APP.openRewindModal(sid))
-      : null,
-    canRollover
-      ? item('hm-rollover', span(null, '⇄'), L('接力新开', 'Rollover Fresh'), L('提炼上下文开启干净新会话', 'Distill context into a clean session'), () => APP.openRolloverModal(sid))
-      : null,
-    item('hm-ports', portsPlugIconSvg(14), L('端口', 'Ports'), L('查看本地监听端口与预览', 'Inspect listening ports and previews'), () => togglePortsPopover(sid)),
-  ].filter(Boolean);
-
-  const items = [
-    h('div', { class: 'theme-pop-head' }, L('会话操作', 'Session actions')),
-    item('hm-details', inspectorPanelIcon(14), L('会话详情', 'Session details'), L('检查抽屉：终端 / 性能与上下文 / 元数据', 'Inspector drawer: terminal / metrics / metadata'), () => APP.openDrawer('session', { sessionId: sid })),
-    canSwitchModel
-      ? item('hm-model', modelSlidersIcon(14), L('切换模型与思考强度', 'Switch model & effort'), modelLabel || '', () => openModelSwitchModal(sid))
-      : null,
-    !UI.focusMode
-      ? h('a', {
-        role: 'menuitem',
-        class: 'theme-opt ws-hm-item',
-        'data-action': 'hm-newtab',
-        href: newTabHref,
-        target: '_blank',
-        rel: 'noopener',
-        onclick: () => setHeadMenuOpen(''),
-      },
-      span('theme-opt-ico', openNewTabIcon(14)),
-      h('span', { class: 'theme-opt-txt' },
-        span('theme-opt-lbl', L('新标签页打开', 'Open in new tab')),
-        span('theme-opt-sub', L('专注模式打开此会话', 'Open this session in focus mode'))))
-      : null,
-    h('div', { class: 'ws-hm-mirror' },
-      h('div', { class: 'theme-pop-sep', role: 'separator' }),
-      ...mirrorItems),
-    canSusp
-      ? [
-        h('div', { class: 'theme-pop-sep', role: 'separator' }),
-        item(
-          'hm-suspend',
-          suspendMoonIcon(14),
-          suspBusy ? L('休眠中…', 'Suspending…') : L('休眠', 'Suspend'),
-          L('结束 Agent 进程释放 CPU/内存，可原位唤醒', 'Exit agent process to free CPU/RAM while keeping pane resumable'),
-          () => suspendSessionApi(sid),
-          { cls: 'is-warn', disabled: suspBusy },
-        ),
-      ]
-      : null,
-  ];
-
-  return h('div', { class: `ws-head-more${open ? ' is-open' : ''}`, 'data-sid': sid },
-    h('button', {
-      type: 'button',
-      class: 'btn sm ws-head-more-btn',
-      'data-action': 'session-menu',
-      'aria-haspopup': 'menu',
-      'aria-expanded': open ? 'true' : 'false',
-      'aria-label': L('会话操作', 'Session actions'),
-      title: L('会话操作：详情 / 新标签页 / 切换模型 / 休眠', 'Session actions: details / new tab / model / suspend'),
-      onclick: () => setHeadMenuOpen(headMenuOpenSid === sid ? '' : sid),
-    }, infoDotsIcon()),
-    h('div', { class: 'theme-pop ws-hm-pop', role: 'menu', 'aria-label': L('会话操作', 'Session actions') }, items));
 }
 
 function buildFocusModeHeaderButton() {
@@ -3754,6 +3618,16 @@ function createSidebarItemEntry(W, s) {
     },
   }, topRow, subRow, modelEl, metricsEl, msgEl);
 
+  const rolloverBtn = h('button', {
+    type: 'button',
+    class: 'ws-item-rollover ws-hidden',
+    'data-rollover-sid': s.session_id,
+    onclick: (e) => {
+      e.stopPropagation();
+      APP.openRolloverModal(entry.sess.session_id);
+    },
+  }, span('ws-item-rollover-ico', '⇄'));
+
   const newTabBtn = h('a', {
     class: 'ws-item-newtab',
     href: workspaceHash(s.session_id, true),
@@ -3775,7 +3649,7 @@ function createSidebarItemEntry(W, s) {
     },
   }, closeCrossIcon());
 
-  const actionsEl = h('div', { class: 'ws-item-actions' }, newTabBtn, closeBtn);
+  const actionsEl = h('div', { class: 'ws-item-actions' }, rolloverBtn, newTabBtn, closeBtn);
   const wrapEl = h('div', { class: 'ws-item-wrap' }, cardBtn, actionsEl);
 
   const subToggleBtn = h('button', {
@@ -3797,6 +3671,7 @@ function createSidebarItemEntry(W, s) {
     wrapEl,
     cardBtn,
     actionsEl,
+    rolloverBtn,
     newTabBtn,
     closeBtn,
     dotEl,
@@ -4047,6 +3922,19 @@ function reconcileSidebarItem(W, s, group, splitWindowKeys, curId, lang, seenIte
       if (entry.msgEl.textContent !== s.last_message) entry.msgEl.textContent = s.last_message;
     } else {
       entry.msgEl.classList.add('ws-hidden');
+    }
+
+    const canRoll = canRolloverSession(s);
+    entry.rolloverBtn.classList.toggle('ws-hidden', !canRoll);
+    if (canRoll) {
+      const rollTip = L(
+        `接力新开 ${sessionLabel(s)}：提炼上下文并在干净的新会话中继续`,
+        `Rollover ${sessionLabel(s)}: distill context into a clean new session`,
+      );
+      if (entry.rolloverBtn.title !== rollTip) {
+        entry.rolloverBtn.title = rollTip;
+        entry.rolloverBtn.setAttribute('aria-label', rollTip);
+      }
     }
 
     const newTabHref = workspaceHash(s.session_id, true);
@@ -4637,13 +4525,14 @@ export function createWorkspaceShell() {
           btn(L('整理', 'Clean'), { cls: 'sm ghost ws-clean-btn', title: L('批量休眠空闲会话、清理已休眠占位与配置防爆策略', 'Batch suspend idle sessions, clean up suspended windows, and configure safeguards'), onclick: () => APP.openCleanupModal() }),
           btn([span('ws-new-desk', L('+ 新建交互会话', '+ New Session')), span('ws-new-mob', L('+ 新建', '+ New'))], { cls: 'sm', title: L('在 tmux 中新开 claude / codex / agy / dsh 交互会话（快捷键 n）', 'Spawn interactive claude / codex / agy / dsh session in tmux (shortcut n)'), onclick: () => APP.openSpawnModal() }),
           sideCloseBtn)),
-      h('div', { class: 'ws-search-row' }, sideSearch, searchModeToggle, sideToggleSlot),
+      h('div', { class: 'ws-search-row' }, sideSearch, searchModeToggle),
       sideFtCtaSlot,
-      h('div', { class: 'row ws-side-filter-row' },
-        sideChips,
-        h('div', { class: 'row-nowrap ws-side-filter-toggles' },
+      h('div', { class: 'row ws-side-filter-row' }, sideChips),
+      h('div', { class: 'ws-side-opts-row' },
+        h('div', { class: 'ws-side-opts-l' },
           sideSuspBtn,
-          h('label', { class: 'row muted ws-side-ended-lbl', style: 'font-size:12px;cursor:pointer' }, sideShowEnded, L('含已结束', 'Show ended'))))),
+          h('label', { class: 'ws-side-ended-lbl' }, sideShowEnded, L('含已结束', 'Show ended'))),
+        sideToggleSlot)),
     sideList,
     sideFoot);
 
@@ -5892,13 +5781,25 @@ export function patchWorkspace(W) {
         onclick: () => resumeSessionApi(s.session_id),
       })
       : null;
+    const suspBtn = canSusp && !canWake
+      ? btn([suspendMoonIcon(14), span('ws-lbl-desk', L('休眠', 'Suspend'))], {
+        cls: 'sm ws-head-susp-btn',
+        busyKey: `suspend:${s.session_id}`,
+        title: L('休眠：结束 Agent 进程释放 CPU/内存，保留终端窗口可原位唤醒', 'Suspend: exit agent process to free CPU/RAM; pane stays resumable'),
+        onclick: () => suspendSessionApi(s.session_id),
+      })
+      : null;
+    if (suspBtn) {
+      suspBtn.setAttribute('data-action', 'suspend');
+      suspBtn.setAttribute('aria-label', L('休眠', 'Suspend'));
+    }
     const detailsBtn = h('button', {
       type: 'button',
       class: 'btn sm ws-head-info-btn',
       'aria-label': L('会话详情', 'Session details'),
       title: L('展开右侧检查抽屉（切到终端 / 刷新 / 性能与上下文 / 元数据）', 'Open inspector drawer (terminal / refresh / metrics / metadata)'),
       onclick: () => APP.openDrawer('session', { sessionId: s.session_id }),
-    }, span('ws-lbl-desk', L('详情', 'Details')), span('ws-lbl-mob', L('详情', 'Info')), span('ws-ico-mob', infoDotsIcon()));
+    }, span('ws-ico-desk', inspectorPanelIcon(14)), span('ws-lbl-desk', L('详情', 'Details')), span('ws-lbl-mob', L('详情', 'Info')), span('ws-ico-mob', infoDotsIcon()));
     const deskPane = paneBadge ? span('tag host-pfx ws-head-desk-item', paneBadge) : null;
     const deskAgent = agentTag(s.agent);
     deskAgent.classList.add('ws-head-desk-item');
@@ -5978,34 +5879,27 @@ export function patchWorkspace(W) {
         h('div', { class: 'ws-head-tools', role: 'group', 'aria-label': L('会话工具', 'Session tools') },
           buildGitDiffHeaderButton(s),
           buildRewindHeaderButton(s),
-          canRollover
-            ? h('button', {
-              type: 'button',
-              class: 'btn sm ws-rollover-btn',
-              'data-action': 'rollover',
-              'data-sid': s.session_id,
-              'aria-label': L('接力新开', 'Rollover Fresh'),
-              title: L('接力新开：提炼上下文并在干净的新会话中继续', 'Rollover Fresh: distill context into a clean new session'),
-              onclick: () => APP.openRolloverModal(s.session_id),
-            },
-            span('ws-rollover-btn-ico', '⇄'),
-            span('ws-rollover-btn-label', L('接力新开', 'Rollover Fresh')))
-            : null,
+          suspBtn,
           buildPortsHeaderControl(s)),
+        canRollover
+          ? h('button', {
+            type: 'button',
+            class: 'btn sm ws-rollover-btn ws-head-touch-only',
+            'data-action': 'rollover',
+            'data-sid': s.session_id,
+            'aria-label': L('接力新开', 'Rollover Fresh'),
+            title: L('接力新开：提炼上下文并在干净的新会话中继续', 'Rollover Fresh: distill context into a clean new session'),
+            onclick: () => APP.openRolloverModal(s.session_id),
+          },
+          span('ws-rollover-btn-ico', '⇄'),
+          span('ws-rollover-btn-label', L('接力新开', 'Rollover Fresh')))
+          : null,
         viewToggle,
         mobModeBtn,
         wakeBtn,
-        detailsBtn,
         h('div', { class: 'ws-head-focus-grp' },
           buildFocusModeHeaderButton()),
-        buildSessionHeadMenu(s, {
-          effectiveMode,
-          canSusp,
-          suspBusy,
-          canSwitchModel,
-          modelLabel: modelDisp.label || meLabel,
-          canRollover,
-        })),
+        detailsBtn),
     );
   } else if (W.telSig !== nextTelSig) {
     patchTelemetryStrip(s.session_id);
