@@ -10577,6 +10577,7 @@ printf 'OK:%s:%s\n' "{cols}" "{out_h}"
                     next_before: None,
                     metrics: info.metrics,
                     linked_docs: Vec::new(),
+                    user_prompts: Vec::new(),
                 });
             }
             RemoteTranscriptMirror::validate_remote_transcript_path(

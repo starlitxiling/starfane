@@ -913,30 +913,56 @@ const promptCache = new Map();
 function collectUserPromptsCached(s) {
   if (!s || s.agent === 'shell') return { prompts: [], sig: 'empty' };
   const tr = S.transcripts.get(s.session_id);
-  const useTr = tr?.state === 'ok' && tr.source === 'transcript' && tr.messages.length > 0;
+  const useTr = tr?.state === 'ok' && tr.source === 'transcript' && (tr.messages.length > 0 || (tr.userPrompts?.length || 0) > 0);
   const pv = !useTr && s.pane ? S.previews.get(pvKeyOf(s.pane)) : null;
+  const serverPromptsKey = useTr && Array.isArray(tr.userPrompts)
+    ? `${tr.userPrompts.length}:${tr.userPrompts.at(-1)?.seq ?? -1}`
+    : '';
   const cacheKey = useTr
-    ? `tr:${s.session_id}:${tr.hash}:${getLang()}`
+    ? `tr:${s.session_id}:${tr.hash}:${serverPromptsKey}:${getLang()}`
     : `pv:${s.session_id}:${pv?.hash || ''}:${getLang()}`;
   const hit = promptCache.get(cacheKey);
   if (hit) return hit;
 
-  let msgs = [];
-  if (useTr) msgs = tr.messages;
-  else if (pv?.text?.trim()) msgs = parseTerminalTurnsCached(pv.text, pv.hash, s.agent);
-
   const out = [];
   let uIdx = 0;
   const sigParts = [];
-  for (let i = 0; i < msgs.length; i++) {
-    const m = msgs[i];
-    if (m.role !== 'user') continue;
-    if (isSystemWakePrompt(m)) continue;
-    const preview = String(m.text || '').replace(/\s+/g, ' ').trim();
-    uIdx++;
-    const txt = preview || L('（空消息）', '(empty message)');
-    out.push({ idx: uIdx, text: txt, ts_ms: m.ts_ms || null });
-    sigParts.push(`${uIdx}:${m.ts_ms || 0}:${hashStr(txt)}`);
+  if (useTr) {
+    const startSeq = Number.isFinite(tr.startSeq) ? tr.startSeq : 0;
+    if (Array.isArray(tr.userPrompts) && startSeq > 0) {
+      for (let i = 0; i < tr.userPrompts.length; i++) {
+        const p = tr.userPrompts[i];
+        if (!p || !Number.isFinite(p.seq) || p.seq >= startSeq) continue;
+        if (isSystemWakePrompt(p.text || '')) continue;
+        uIdx++;
+        const preview = String(p.text || '').replace(/\s+/g, ' ').trim();
+        const txt = preview || L('（空消息）', '(empty message)');
+        out.push({ idx: uIdx, seq: p.seq, text: txt, ts_ms: p.ts_ms || null });
+        sigParts.push(`${uIdx}:${p.seq}:${p.ts_ms || 0}:${hashStr(txt)}`);
+      }
+    }
+    const msgs = tr.messages || [];
+    for (let i = 0; i < msgs.length; i++) {
+      const m = msgs[i];
+      if (m.role !== 'user' || isSystemWakePrompt(m)) continue;
+      uIdx++;
+      const seq = startSeq + i;
+      const preview = String(m.text || '').replace(/\s+/g, ' ').trim();
+      const txt = preview || L('（空消息）', '(empty message)');
+      out.push({ idx: uIdx, seq, text: txt, ts_ms: m.ts_ms || null });
+      sigParts.push(`${uIdx}:${seq}:${m.ts_ms || 0}:${hashStr(txt)}`);
+    }
+  } else if (pv?.text?.trim()) {
+    const msgs = parseTerminalTurnsCached(pv.text, pv.hash, s.agent);
+    for (let i = 0; i < msgs.length; i++) {
+      const m = msgs[i];
+      if (m.role !== 'user' || isSystemWakePrompt(m)) continue;
+      uIdx++;
+      const preview = String(m.text || '').replace(/\s+/g, ' ').trim();
+      const txt = preview || L('（空消息）', '(empty message)');
+      out.push({ idx: uIdx, seq: i, text: txt, ts_ms: m.ts_ms || null });
+      sigParts.push(`${uIdx}:${m.ts_ms || 0}:${hashStr(txt)}`);
+    }
   }
   const entry = { prompts: out, sig: `${out.length}:${hashStr(sigParts.join('|'))}` };
   if (promptCache.size >= 16) {
@@ -2720,7 +2746,16 @@ function reconcileTimelineChunks(tv, s, tr) {
   const cardCtxSig = `${ctx.canQuoteBase ? 1 : 0}|${sessionAgentId(s)}|${UI.showSystemWakes ? 1 : 0}|${lang}`;
   const chunkSpecs = new Map();
   const chunkOrder = [];
-  let uIdx = 0;
+  let baseUserIdx = 0;
+  if (startSeq > 0 && Array.isArray(tr.userPrompts)) {
+    for (let i = 0; i < tr.userPrompts.length; i++) {
+      const p = tr.userPrompts[i];
+      if (p && Number.isFinite(p.seq) && p.seq < startSeq && !isSystemWakePrompt(p.text || '')) {
+        baseUserIdx++;
+      }
+    }
+  }
+  let uIdx = baseUserIdx;
   for (let i = 0; i < n; i++) {
     const msg = list[i];
     const isWake = isSystemWakePrompt(msg);
@@ -3675,16 +3710,33 @@ export function scrollToTimelineElement(target, { align = 'start', flash = true,
   return true;
 }
 
-export function jumpToPrompt(userIdx) {
-  UI.jumpLockUntil = Date.now() + 1400;
+export async function jumpToPrompt(userIdx) {
+  const numIdx = Number(userIdx);
+  UI.jumpLockUntil = Date.now() + 1800;
   if (UI.outputMode !== 'reading') {
     UI.outputMode = 'reading';
     APP.rerender();
   }
-  if (UI.wsShell?.rail) setOutlineActive(UI.wsShell.rail, userIdx);
+  if (UI.wsShell?.rail) setOutlineActive(UI.wsShell.rail, numIdx);
   else {
     for (const it of document.querySelectorAll('.outline-item[data-turn-idx]')) {
-      it.classList.toggle('active', it.dataset.turnIdx === String(userIdx));
+      it.classList.toggle('active', it.dataset.turnIdx === String(numIdx));
+    }
+  }
+  const s = currentSession();
+  if (s) {
+    const tr = S.transcripts.get(s.session_id);
+    const hit = collectUserPrompts(s).find((p) => p.idx === numIdx);
+    if (hit && Number.isFinite(hit.seq) && tr?.state === 'ok' && tr.hasMore && hit.seq < (tr.startSeq || 0)) {
+      const gap = (tr.startSeq || 0) - hit.seq;
+      try {
+        if (gap <= 360) {
+          await loadEarlierTranscript(s.session_id, gap + 20);
+        } else {
+          await loadAllTranscript(s.session_id);
+        }
+      } catch { /* fallback to best-effort DOM locate */ }
+      UI.jumpLockUntil = Date.now() + 1600;
     }
   }
   const tryLocate = (attempt = 0) => {
@@ -3693,7 +3745,7 @@ export function jumpToPrompt(userIdx) {
       const order = vp._tv.chunkOrder;
       for (let i = 0; i < order.length; i++) {
         const entry = vp._tv.chunkMap.get(order[i]);
-        if (entry && entry.userTurnIdxs?.includes(userIdx)) {
+        if (entry && entry.userTurnIdxs?.includes(numIdx)) {
           if (i > 0) hydrateChunkNow(vp._tv.chunkMap.get(order[i - 1]));
           hydrateChunkNow(entry);
           break;
@@ -3701,9 +3753,9 @@ export function jumpToPrompt(userIdx) {
       }
     }
     const scope = vp || document;
-    const target = scope.querySelector(`#turn-u-${userIdx}`) || document.getElementById(`turn-u-${userIdx}`);
+    const target = scope.querySelector(`#turn-u-${numIdx}`) || document.getElementById(`turn-u-${numIdx}`);
     if (target && target.isConnected) {
-      scrollToTimelineElement(target, { align: 'start', flash: true, activeUserIdx: userIdx });
+      scrollToTimelineElement(target, { align: 'start', flash: true, activeUserIdx: numIdx });
       return;
     }
     if (attempt < 6) {

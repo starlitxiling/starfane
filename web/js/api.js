@@ -42,6 +42,7 @@ import {
   hostStatusLabel,
   hydrateSessions,
   isRemoteWebClient,
+  isSystemWakePrompt,
   markPendingRewindHandoff,
   migrateSessionSelection,
   pickDefaultSession,
@@ -286,7 +287,7 @@ function hostBackupTriggerSig(hostsMapOrList, sessionsMap) {
 export function sessionNeedsLiveTail(s, tr) {
   if (!s) return false;
   if (['error', 'needs_permission', 'needs_input'].includes(s.state)) return true;
-  if (s.agent === 'dsh' && s.state === 'working') return true;
+  if (s.agent === 'dsh' && (s.state === 'working' || hasOptimisticTurn(s.session_id))) return true;
   if (!tr || tr.state !== 'ok' || tr.source !== 'transcript' || !tr.messages.length) return true;
   const r = tr.messages[tr.messages.length - 1]?.role;
   return r === 'user' || r === 'system';
@@ -1290,6 +1291,8 @@ export async function loadTranscript(sessionId, { silent = false, limit, all = f
       : (Array.isArray(data?.feishu_docs) ? data.feishu_docs : null);
     const hasServerLinkedDocs = Array.isArray(rawLinkedDocs);
     const linkedDocs = hasServerLinkedDocs ? rawLinkedDocs : [];
+    const hasServerUserPrompts = Array.isArray(data?.user_prompts);
+    const userPrompts = hasServerUserPrompts ? data.user_prompts : null;
     const source = data?.source === 'transcript' && msgs.length > 0 ? 'transcript' : 'none';
     const hasMore = Boolean(data?.has_more);
     const totalMessages = Number.isFinite(data?.total_messages) ? data.total_messages : msgs.length;
@@ -1333,9 +1336,13 @@ export async function loadTranscript(sessionId, { silent = false, limit, all = f
           const docsChanged = linkedDocsSig(prev.linkedDocs) !== linkedDocsSig(nextDocs)
             || Boolean(prev.hasServerLinkedDocs) !== hasServerLinkedDocs
             || (hasServerLinkedDocs && prev.linkedDocsBaseLen !== totalMessages);
+          const nextPrompts = hasServerUserPrompts ? userPrompts : (prev.userPrompts || null);
+          const promptsChanged = (prev.userPrompts?.length || 0) !== (nextPrompts?.length || 0)
+            || (nextPrompts?.at(-1)?.seq ?? -1) !== (prev.userPrompts?.at(-1)?.seq ?? -1);
           prev.updatedMs = now;
           prev.staleErr = null;
           prev.linkedDocs = nextDocs;
+          prev.userPrompts = nextPrompts;
           prev.hasServerLinkedDocs = hasServerLinkedDocs;
           if (hasServerLinkedDocs) prev.linkedDocsBaseLen = totalMessages;
           if (typeof data?.live_tail === 'string') {
@@ -1343,7 +1350,7 @@ export async function loadTranscript(sessionId, { silent = false, limit, all = f
             prev.liveTailUpdatedMs = liveTailUpdatedMs;
           }
           const optChanged = reconcileOptimisticTurns(sessionId, prev);
-          if (hadStale || optChanged || tailChanged || docsChanged) {
+          if (hadStale || optChanged || tailChanged || docsChanged || promptsChanged) {
             if (!prefetch || isActive) APP.notifyOutputUpdated(sessionId);
           } else if (isActive) {
             APP.updateOutputClock(sessionId);
@@ -1362,6 +1369,7 @@ export async function loadTranscript(sessionId, { silent = false, limit, all = f
           transcriptPath: data?.transcript_path || prev.transcriptPath || null,
           messages: merged,
           linkedDocs: hasServerLinkedDocs ? linkedDocs : (prev.linkedDocs || []),
+          userPrompts: hasServerUserPrompts ? userPrompts : (prev.userPrompts || null),
           hasServerLinkedDocs: hasServerLinkedDocs || Boolean(prev.hasServerLinkedDocs),
           linkedDocsBaseLen: hasServerLinkedDocs ? totalMessages : (prev.linkedDocsBaseLen ?? null),
           hasMore: mergedHasMore,
@@ -1402,13 +1410,16 @@ export async function loadTranscript(sessionId, { silent = false, limit, all = f
 
     const nextHash = hashTranscriptPayload(source, startSeq, totalMessages, hasMore, msgs);
     const docsChanged = linkedDocsSig(latestPrev?.linkedDocs) !== linkedDocsSig(linkedDocs);
-    const changed = !latestPrev || latestPrev.state !== 'ok' || latestPrev.hash !== nextHash || docsChanged || Boolean(latestPrev.autoPollPaused) || Boolean(latestPrev.staleErr);
+    const promptsChanged = (latestPrev?.userPrompts?.length || 0) !== (userPrompts?.length || 0)
+      || (userPrompts?.at(-1)?.seq ?? -1) !== (latestPrev?.userPrompts?.at(-1)?.seq ?? -1);
+    const changed = !latestPrev || latestPrev.state !== 'ok' || latestPrev.hash !== nextHash || docsChanged || promptsChanged || Boolean(latestPrev.autoPollPaused) || Boolean(latestPrev.staleErr);
     const nextEntry = {
       state: 'ok',
       source,
       transcriptPath: data?.transcript_path || null,
       messages: msgs,
       linkedDocs,
+      userPrompts,
       hasServerLinkedDocs,
       linkedDocsBaseLen: hasServerLinkedDocs ? totalMessages : null,
       hasMore,
@@ -1430,6 +1441,28 @@ export async function loadTranscript(sessionId, { silent = false, limit, all = f
     };
     setTranscriptEntry(sessionId, nextEntry);
     const optChanged = reconcileOptimisticTurns(sessionId, nextEntry);
+    // If a single multi-step CoT/tool turn exceeded the initial 60-message tail window so the
+    // loaded tail contains zero real user prompts, automatically backfill back to the latest user
+    // prompt (when within 200 steps) so the active turn's question card is visible right above its steps.
+    if (
+      !prefetch
+      && !effectiveAll
+      && hasMore
+      && Array.isArray(userPrompts)
+      && userPrompts.length > 0
+      && !msgs.some((m) => m?.role === 'user' && !isSystemWakePrompt(m))
+    ) {
+      const lastPromptSeq = userPrompts[userPrompts.length - 1]?.seq;
+      if (Number.isFinite(lastPromptSeq) && lastPromptSeq < startSeq && (startSeq - lastPromptSeq) <= 200) {
+        const needStep = (startSeq - lastPromptSeq) + 2;
+        queueMicrotask(() => {
+          const curTr = S.transcripts.get(sessionId);
+          if (currentSession()?.session_id === sessionId && curTr?.hasMore && (curTr.startSeq || 0) > lastPromptSeq) {
+            loadEarlierTranscript(sessionId, needStep);
+          }
+        });
+      }
+    }
     if (changed || optChanged) {
       if (!prefetch || isActive) APP.notifyOutputUpdated(sessionId);
     } else {
@@ -1508,6 +1541,7 @@ export async function loadEarlierTranscript(sessionId, step = TRANSCRIPT_PAGE_ST
       : (Array.isArray(data?.feishu_docs) ? data.feishu_docs : null);
     const hasServerLinkedDocs = Array.isArray(rawLinkedDocs);
     const linkedDocs = hasServerLinkedDocs ? rawLinkedDocs : (prev.linkedDocs || []);
+    const userPrompts = Array.isArray(data?.user_prompts) ? data.user_prompts : (prev.userPrompts || null);
     const hasMore = Boolean(data?.has_more);
     const totalMessages = Number.isFinite(data?.total_messages) ? Math.max(prev.totalMessages, data.total_messages) : merged.length;
     const serverTotal = Number.isFinite(data?.total_messages) ? data.total_messages : totalMessages;
@@ -1519,6 +1553,7 @@ export async function loadEarlierTranscript(sessionId, step = TRANSCRIPT_PAGE_ST
       ...prev,
       messages: merged,
       linkedDocs,
+      userPrompts,
       hasServerLinkedDocs: hasServerLinkedDocs || Boolean(prev.hasServerLinkedDocs),
       linkedDocsBaseLen: hasServerLinkedDocs ? serverTotal : (prev.linkedDocsBaseLen ?? null),
       hasMore,
@@ -2856,10 +2891,43 @@ function handleOutputEvent(d) {
         if (!cur.explicitAll) {
           const cap = Math.max(COMPACT_TRANSCRIPT_THRESHOLD, UI.trLimit.get(sid) || TRANSCRIPT_LIMIT);
           if (nextMsgs.length > cap) {
-            const drop = nextMsgs.length - cap;
-            nextMsgs = nextMsgs.slice(drop);
-            nextStartSeq += drop;
+            let drop = nextMsgs.length - cap;
+            // Keep at least the latest real user prompt inside the live window during long CoT/tool turns.
+            let lastUserPos = -1;
+            for (let k = nextMsgs.length - 1; k >= 0; k--) {
+              if (nextMsgs[k]?.role === 'user' && !isSystemWakePrompt(nextMsgs[k])) {
+                lastUserPos = k;
+                break;
+              }
+            }
+            if (lastUserPos >= 0 && lastUserPos < drop && (nextMsgs.length - lastUserPos) <= 260) {
+              drop = lastUserPos;
+            }
+            if (drop > 0) {
+              nextMsgs = nextMsgs.slice(drop);
+              nextStartSeq += drop;
+            }
           }
+        }
+        let nextUserPrompts = cur.userPrompts || null;
+        if (Array.isArray(nextUserPrompts) && Array.isArray(d.appended_messages) && Number.isFinite(d.start_seq)) {
+          let basePrompts = nextUserPrompts.filter((p) => p.seq < d.start_seq);
+          let changedPrompts = basePrompts.length !== nextUserPrompts.length;
+          let nextIdx = basePrompts.length ? basePrompts[basePrompts.length - 1].idx : 0;
+          for (let k = 0; k < d.appended_messages.length; k++) {
+            const m = d.appended_messages[k];
+            if (m?.role === 'user' && !isSystemWakePrompt(m)) {
+              nextIdx++;
+              basePrompts = [...basePrompts, {
+                idx: nextIdx,
+                seq: d.start_seq + k,
+                text: String(m.text || '').replace(/\s+/g, ' ').trim().slice(0, 240),
+                ts_ms: m.ts_ms || null,
+              }];
+              changedPrompts = true;
+            }
+          }
+          if (changedPrompts) nextUserPrompts = basePrompts;
         }
         const nextHasMore = nextStartSeq > 0;
         const nextTotal = isAuthoritativeTail
@@ -2873,6 +2941,7 @@ function handleOutputEvent(d) {
           state: 'ok',
           source: 'transcript',
           messages: nextMsgs,
+          userPrompts: nextUserPrompts,
           hasMore: nextHasMore,
           totalMessages: nextTotal,
           startSeq: nextStartSeq,

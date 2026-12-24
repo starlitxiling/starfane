@@ -201,6 +201,18 @@ pub fn hash_transcript_message(msg: &TranscriptMessage) -> u64 {
     h
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TranscriptUserPrompt {
+    /// 1-based user prompt index across the entire transcript (`#1..#N`).
+    pub idx: usize,
+    /// 0-based message index (`seq`) inside the full transcript (`0..total_messages`).
+    pub seq: usize,
+    /// Single-line whitespace-collapsed preview for the prompt outline rail.
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ts_ms: Option<u64>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TranscriptResponse {
     /// `"transcript"` when backed by a readable JSONL transcript file, `"none"` otherwise.
@@ -222,6 +234,10 @@ pub struct TranscriptResponse {
     pub metrics: Option<SessionMetrics>,
     #[serde(default)]
     pub linked_docs: Vec<LinkedDocRef>,
+    /// Full-conversation user prompt outline (`#1..#N`) so the Prompt Outline rail stays
+    /// populated even when a single turn has more than `limit` intermediate CoT/tool steps.
+    #[serde(default)]
+    pub user_prompts: Vec<TranscriptUserPrompt>,
 }
 
 impl TranscriptResponse {
@@ -236,6 +252,7 @@ impl TranscriptResponse {
             next_before: None,
             metrics,
             linked_docs: Vec::new(),
+            user_prompts: Vec::new(),
         }
     }
 }
@@ -1765,6 +1782,31 @@ impl TranscriptIndex {
             )
         };
 
+        let mut user_prompts = Vec::new();
+        let mut prompt_idx = 0usize;
+        for (seq, turn) in self.turns[..cap_turns].iter().enumerate() {
+            if turn.msg.role != TranscriptRole::User {
+                continue;
+            }
+            if is_system_wake_user_text(&turn.msg.text) {
+                continue;
+            }
+            prompt_idx += 1;
+            let collapsed: String = turn
+                .msg
+                .text
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ");
+            let preview = truncate_utf8(&collapsed, 240);
+            user_prompts.push(TranscriptUserPrompt {
+                idx: prompt_idx,
+                seq,
+                text: preview,
+                ts_ms: turn.msg.ts_ms,
+            });
+        }
+
         (
             TranscriptResponse {
                 source: "transcript".to_string(),
@@ -1776,6 +1818,7 @@ impl TranscriptIndex {
                 next_before: has_more.then_some(start_seq),
                 metrics,
                 linked_docs,
+                user_prompts,
             },
             parsed_metrics,
         )
@@ -2810,6 +2853,85 @@ fn should_clear_pending_rewind_cut<'a>(
     false
 }
 
+fn contains_ascii_word(haystack: &str, needle: &str) -> bool {
+    let hb = haystack.as_bytes();
+    let nb = needle.as_bytes();
+    if nb.is_empty() || hb.len() < nb.len() {
+        return false;
+    }
+    let is_word = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let mut start = 0usize;
+    while let Some(rel) = haystack[start..].find(needle) {
+        let pos = start + rel;
+        let end = pos + nb.len();
+        let prev_ok = pos == 0 || !is_word(hb[pos - 1]);
+        let next_ok = end == hb.len() || !is_word(hb[end]);
+        if prev_ok && next_ok {
+            return true;
+        }
+        start = pos + 1;
+    }
+    false
+}
+
+pub(crate) fn is_system_wake_user_text(raw: &str) -> bool {
+    let collapsed: String = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.is_empty() {
+        return false;
+    }
+    let after_slash = if let Some(rest) = collapsed.strip_prefix('/') {
+        let mut ws_idx = None;
+        for (idx, c) in rest.char_indices() {
+            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                continue;
+            }
+            if c == ' ' {
+                ws_idx = Some(idx + 1);
+            }
+            break;
+        }
+        ws_idx
+            .map(|i| rest[i..].trim_start())
+            .unwrap_or(collapsed.as_str())
+    } else {
+        collapsed.as_str()
+    };
+    if let Some(body) = after_slash
+        .get(..9)
+        .filter(|pfx| pfx.eq_ignore_ascii_case("starfane:"))
+        .map(|_| after_slash[9..].trim_start())
+    {
+        let has_mcp_kw = [
+            "read_inbox",
+            "ack_handoff",
+            "submit_review",
+            "submit_triage",
+            "submit_falsifier_verdict",
+            "report_milestone",
+        ]
+        .iter()
+        .any(|kw| contains_ascii_word(after_slash, kw));
+        if has_mcp_kw
+            || body.starts_with('【')
+            || after_slash.contains("新消息（M-")
+            || (after_slash.contains("来自 ") && after_slash.contains(" 的交接（H-"))
+            || after_slash.contains("请验收")
+            || after_slash.contains("待证伪")
+            || after_slash.contains("任务 ")
+            || after_slash.contains("Stage ")
+        {
+            return true;
+        }
+    }
+    collapsed.starts_with("[后台任务")
+        || collapsed.starts_with("[Swarm 通知]")
+        || (collapsed.starts_with("[来自 ")
+            && collapsed
+                .find(']')
+                .is_some_and(|end| collapsed[..=end].ends_with(" 消息]")))
+        || collapsed.starts_with("Task id \"")
+}
+
 fn apply_pending_cut_or_repaginate(
     mut resp: TranscriptResponse,
     query: &TranscriptQuery,
@@ -2820,6 +2942,7 @@ fn apply_pending_cut_or_repaginate(
         resp.messages.truncate(keep_local);
         resp.total_messages = resp.start_seq + resp.messages.len();
         resp.linked_docs.clear();
+        resp.user_prompts.retain(|p| p.seq < cap);
     }
     let end_abs = query
         .before
@@ -6610,6 +6733,29 @@ not valid json at all
         assert_eq!(s3.kind, Some(TranscriptMessageKind::Final));
         assert_eq!(s3.model.as_deref(), Some("kimi-k3.1-pro"));
         assert_eq!(s3.effort.as_deref(), Some("medium"));
+
+        // Even when a tail slice (`limit = 3`) starts after the last user message (`start_seq = 3`),
+        // `user_prompts` still preserves the full conversation's user prompt outline (`#1`)!
+        let tail_only_asst = idx.slice_page(Path::new(""), TranscriptQuery::tail(3), None, 0);
+        assert_eq!(tail_only_asst.start_seq, 3);
+        assert!(tail_only_asst
+            .messages
+            .iter()
+            .all(|m| m.role != TranscriptRole::User));
+        assert_eq!(tail_only_asst.user_prompts.len(), 1);
+        assert_eq!(tail_only_asst.user_prompts[0].idx, 1);
+        assert_eq!(tail_only_asst.user_prompts[0].seq, 0);
+        assert!(tail_only_asst.user_prompts[0]
+            .text
+            .contains("帮我看下这个报错"));
+
+        // Regression: UTF-8 multi-byte characters spanning byte offset 9 must never panic.
+        assert!(!is_system_wake_user_text(
+            "1 个早班（2 小时）：~220 段 = 660 个小文件"
+        ));
+        assert!(is_system_wake_user_text(
+            "starfane: 【任务交接】请调用 read_inbox 查看"
+        ));
     }
 
     #[test]
