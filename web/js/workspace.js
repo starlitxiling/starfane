@@ -4498,8 +4498,10 @@ function reconcileSidebarGroup(W, hbId, g, list, isCollapsed, activeRootId, curI
   entry.g = g;
 
   const hasSel = list.some((s) => s.session_id === activeRootId);
-  const attnSess = list.find((s) => ['needs_permission', 'needs_input', 'error'].includes(s.state))
-    || list.find((s) => s.state === 'working');
+  const attnSess = g === NON_TMUX_GROUP
+    ? null
+    : (list.find((s) => ['needs_permission', 'needs_input', 'error'].includes(s.state))
+      || list.find((s) => s.state === 'working'));
   const activeList = list.filter((s) => s.state !== 'ended');
   const suspCount = activeList.filter((s) => s.state === 'suspended').length;
   const allSuspended = activeList.length > 0 && suspCount === activeList.length;
@@ -6534,7 +6536,11 @@ export function patchWorkspace(W) {
 
   const readOnlyMsg = s.is_subagent
     ? L('只读子会话 · 无法直接在此发送消息，请返回主会话操作', 'Read-only subagent · Cannot dispatch directly here; return to parent session')
-    : (s.state === 'ended' ? L('该会话已结束 · 请切换至活跃会话发送指令', 'Session has ended · Switch to an active session to send messages') : '');
+    : (s.state === 'ended'
+      ? L('该会话已结束 · 请切换至活跃会话发送指令', 'Session has ended · Switch to an active session to send messages')
+      : (!s.pane
+        ? L('非 tmux / 桌面后台会话 · 当前仅只读展示，请在原客户端中继续操作', 'Non-tmux / desktop session · Read-only view; continue in the native client')
+        : ''));
   if (readOnlyMsg) {
     C.readonlyHint.textContent = readOnlyMsg;
     C.readonlyHint.classList.remove('ws-hidden');

@@ -113,6 +113,17 @@ impl Core {
         let is_reply_waiter =
             notice_kind == NoticeKind::TurnComplete && self.has_feishu_reply_waiter(session);
         let is_p2p_fallback = self.is_p2p_fallback_session(session);
+        // Non-tmux / paneless background sessions (e.g. Codex.app / DeepSeek Harness.app Desktop
+        // threads or standalone non-tmux CLI runs) stay quiet unless explicitly bound to a
+        // pipeline stage, Feishu reply waiter, or P2P fallback binding.
+        if super::state::is_non_tmux_background_session(session)
+            && stage.is_none()
+            && session.stage.is_none()
+            && !is_p2p_fallback
+            && !is_reply_waiter
+        {
+            return;
+        }
         // Agent-launched sessions (`auto_spawned` / `starfane-sessions`) stay quiet on routine
         // turn completions while still escalating explicit human blocks/errors and Feishu replies.
         if notice_kind == NoticeKind::TurnComplete
@@ -220,6 +231,12 @@ impl Core {
         bypass_cooldown: bool,
     ) {
         if session.is_subagent {
+            return;
+        }
+        if super::state::is_non_tmux_background_session(session)
+            && session.stage.is_none()
+            && !self.is_p2p_fallback_session(session)
+        {
             return;
         }
         if !bypass_cooldown && self.in_cooldown(&session.session_id, EventKind::Error) {
@@ -616,7 +633,10 @@ impl Core {
             return None;
         }
         let mut st = lock(&self.inner.state);
-        if st.is_session_auto_spawned(&session) && !st.is_p2p_fallback_session(&session) {
+        if (st.is_session_auto_spawned(&session)
+            || (super::state::is_non_tmux_background_session(&session) && session.stage.is_none()))
+            && !st.is_p2p_fallback_session(&session)
+        {
             return None;
         }
         if session.state_since_ms > 0
@@ -737,7 +757,9 @@ impl Core {
                 let st = lock(&self.inner.state);
                 let cur = st.sessions.get(&sid).cloned();
                 let suppress = cur.as_ref().is_some_and(|c| {
-                    st.is_session_auto_spawned(c) && !st.is_p2p_fallback_session(c)
+                    (st.is_session_auto_spawned(c)
+                        || (super::state::is_non_tmux_background_session(c) && c.stage.is_none()))
+                        && !st.is_p2p_fallback_session(c)
                 });
                 (cur, suppress)
             };
@@ -804,6 +826,9 @@ impl Core {
                 .cloned();
             let Some(cur) = current else { return };
             if cur.is_subagent
+                || (super::state::is_non_tmux_background_session(&cur)
+                    && cur.stage.is_none()
+                    && !core.is_p2p_fallback_session(&cur))
                 || cur.state != session.state
                 || cur.state_since_ms != session.state_since_ms
             {
@@ -1357,6 +1382,8 @@ mod tests {
     async fn heuristic_turn_complete_is_suppressed_from_feishu_away_queue() {
         let dir = std::env::temp_dir().join(format!("starfane-router-heur-{}", id::new_id("T")));
         let mut cfg = StarfaneConfig::default();
+        cfg.paths.tmux = "/usr/bin/false".into();
+        cfg.zellij.enabled = false;
         cfg.feishu.enabled = true;
         cfg.notify.away_digest_after_secs = 600;
         let core = Core::new(&DaemonConfig {
@@ -1369,7 +1396,7 @@ mod tests {
         .unwrap();
 
         let s_legacy = mk_session("tmux-%9991", Some("%9991"), Some("prome-a"), "/tmp/a");
-        let s_real = mk_session("real-uuid-1", None, Some("prome-b"), "/tmp/b");
+        let s_real = mk_session("real-uuid-1", Some("%9992"), Some("prome-b"), "/tmp/b");
         {
             let mut st = super::super::lock(&core.inner.state);
             st.sessions
@@ -1424,6 +1451,8 @@ mod tests {
         let dir1 =
             std::env::temp_dir().join(format!("starfane-router-digest1-{}", id::new_id("T")));
         let mut cfg = StarfaneConfig::default();
+        cfg.paths.tmux = "/usr/bin/false".into();
+        cfg.zellij.enabled = false;
         cfg.feishu.enabled = true;
         cfg.notify.away_digest_after_secs = 600;
         let core1 = Core::new(&DaemonConfig {
@@ -1456,7 +1485,7 @@ mod tests {
         };
 
         // Case 1: Single idle session -> emits 1 individual card keeping `reply_session`.
-        let s1 = mk_session("real-1", None, Some("win-1"), "/tmp/p1");
+        let s1 = mk_session("real-1", Some("%9801"), Some("win-1"), "/tmp/p1");
         super::super::lock(&core1.inner.state)
             .sessions
             .insert(s1.session_id.clone(), s1.clone());
@@ -1477,7 +1506,7 @@ mod tests {
             let sid = SessionId::new(format!("real-{i}"));
             let mut s = mk_session(
                 sid.as_str(),
-                None,
+                Some(&format!("%980{i}")),
                 Some(&format!("win-{i}")),
                 &format!("/tmp/p{i}"),
             );
@@ -1526,7 +1555,7 @@ mod tests {
             let sid = SessionId::new(format!("burst-{i}"));
             let mut s = mk_session(
                 sid.as_str(),
-                None,
+                Some(&format!("%981{i}")),
                 Some(&format!("win-b{i}")),
                 &format!("/tmp/b{i}"),
             );
@@ -1876,11 +1905,11 @@ esac
             detail: EventDetail::default(),
         };
 
-        let mut s_a = mk_session("dead-a", None, Some("win-a"), "/tmp/da");
+        let mut s_a = mk_session("dead-a", Some("%9821"), Some("win-a"), "/tmp/da");
         s_a.state_since_ms = 1_000;
-        let mut s_b = mk_session("dead-b", None, Some("win-b"), "/tmp/db");
+        let mut s_b = mk_session("dead-b", Some("%9822"), Some("win-b"), "/tmp/db");
         s_b.state_since_ms = 2_000;
-        let mut s_c = mk_session("dead-c", None, Some("win-c"), "/tmp/dc");
+        let mut s_c = mk_session("dead-c", Some("%9823"), Some("win-c"), "/tmp/dc");
         s_c.state_since_ms = 3_000;
         {
             let mut st = super::super::lock(&core.inner.state);
@@ -1991,7 +2020,7 @@ esac
         .unwrap();
         let mut rx = core.take_notice_rx().unwrap();
 
-        let mut s = mk_session("seen-1", None, Some("win-seen"), "/tmp/seen");
+        let mut s = mk_session("seen-1", Some("%9831"), Some("win-seen"), "/tmp/seen");
         s.state = SessionState::Idle;
         s.state_since_ms = 1_000;
         super::super::lock(&core.inner.state)
@@ -3141,6 +3170,179 @@ esac
         .await;
         let root_err = rx.try_recv().expect("root session Error must still notify");
         assert_eq!(root_err.kind, NoticeKind::Error);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn non_tmux_background_sessions_suppress_all_notifications_and_attention() {
+        let dir = std::env::temp_dir().join(format!("starfane-router-nontmux-{}", id::new_id("T")));
+        let mut cfg = StarfaneConfig::default();
+        cfg.paths.tmux = "/usr/bin/false".into();
+        cfg.zellij.enabled = false;
+        cfg.feishu.enabled = true;
+        cfg.notify.away_digest_after_secs = 0;
+        cfg.notify.cooldown_secs = 0;
+        let core = Core::new(&DaemonConfig {
+            socket: dir.join("starfane.sock"),
+            state_dir: dir.join("state"),
+            web_dir: None,
+            config: cfg,
+            foreground: true,
+        })
+        .unwrap();
+        let mut rx = core.take_notice_rx().unwrap();
+
+        let mk_ev = |sid: &SessionId,
+                     pane: Option<&str>,
+                     kind: EventKind,
+                     native_event: &str,
+                     msg: &str| NormalizedEvent {
+            v: PROTO_VERSION,
+            id: EventId::new(id::new_id("E")),
+            ts_ms: id::now_ms(),
+            agent: AgentKind::Codex,
+            custom_agent: None,
+            kind,
+            confidence: Confidence::Exact,
+            session_id: sid.clone(),
+            subagent_id: None,
+            pane: pane.map(PaneId::new),
+            cwd: Some("/Users/demo/Documents/Codex/2026-12-24/new-chat-7".into()),
+            model: Some("gpt-6.3-astra".into()),
+            native_event: native_event.into(),
+            transcript_path: None,
+            bind_token: None,
+            detail: EventDetail {
+                last_message: Some(msg.to_string()),
+                error: (kind == EventKind::Error).then(|| msg.to_string()),
+                ..EventDetail::default()
+            },
+        };
+
+        // 1. Codex Desktop / non-tmux background session (pane: None, tmux_target: None).
+        let mut s_desktop = mk_session(
+            "01a2a6c4-cb81-7212-9c79-5bea4005ee9d",
+            None,
+            None,
+            "/Users/demo/Documents/Codex/2026-12-24/new-chat-7",
+        );
+        s_desktop.state = SessionState::NeedsPermission;
+
+        // 2. Real tmux session as positive control.
+        let mut s_tmux = mk_session("tmux-codex-1", Some("%42"), Some("dev-api"), "/tmp/api");
+        s_tmux.discovered_only = false;
+        s_tmux.state = SessionState::NeedsPermission;
+
+        {
+            let mut st = super::super::lock(&core.inner.state);
+            st.sessions
+                .insert(s_desktop.session_id.clone(), s_desktop.clone());
+            st.sessions
+                .insert(s_tmux.session_id.clone(), s_tmux.clone());
+        }
+
+        // Attention (Web Inbox) must ignore non-tmux background session while keeping real tmux session.
+        let att = core.snapshot().attention;
+        assert!(
+            !att.iter()
+                .any(|a| a.session_id.as_ref() == Some(&s_desktop.session_id)),
+            "non-tmux background session must not surface in attention: {att:?}"
+        );
+        assert!(
+            att.iter()
+                .any(|a| a.session_id.as_ref() == Some(&s_tmux.session_id)),
+            "real tmux blocked session must still surface in attention"
+        );
+
+        // TurnComplete, NeedsPermission, NeedsInput, Error, recovery alerts, and away digest must all emit 0 notices.
+        for (kind, native, msg) in [
+            (
+                EventKind::NeedsPermission,
+                "PermissionRequest",
+                "Approve exec?",
+            ),
+            (EventKind::NeedsInput, "Notification", "Need input"),
+            (EventKind::Error, "StopFailure", "Transient failure"),
+            (EventKind::TurnComplete, "Stop", "Turn done"),
+        ] {
+            core.on_session_event(
+                &s_desktop,
+                &mk_ev(&s_desktop.session_id, None, kind, native, msg),
+                None,
+                false,
+            )
+            .await;
+        }
+        let err_ev = mk_ev(
+            &s_desktop.session_id,
+            None,
+            EventKind::Error,
+            "StopFailure",
+            "API error",
+        );
+        core.notify_recovery_alert(&s_desktop, &err_ev, Some("retry skipped"), true)
+            .await;
+
+        let away_notice = build_notice_with_output(
+            NoticeKind::TurnComplete,
+            &s_desktop,
+            &mk_ev(
+                &s_desktop.session_id,
+                None,
+                EventKind::TurnComplete,
+                "Stop",
+                "desktop idle",
+            ),
+            Some("desktop idle"),
+        );
+        assert!(core
+            .enqueue_away_turn_complete_at(s_desktop.clone(), away_notice, 1_000, 0)
+            .is_none());
+        core.flush_away_digest().await;
+        assert!(
+            rx.try_recv().is_err(),
+            "non-tmux background session must never emit outbound notifications"
+        );
+
+        // Positive control: explicit Feishu reply waiter on a session still delivers 1 round-trip reply.
+        core.mark_feishu_reply_waiter(Some(&s_desktop.session_id), None);
+        core.on_session_event(
+            &s_desktop,
+            &mk_ev(
+                &s_desktop.session_id,
+                None,
+                EventKind::TurnComplete,
+                "Stop",
+                "explicit reply",
+            ),
+            None,
+            false,
+        )
+        .await;
+        let waiter_notice = rx
+            .try_recv()
+            .expect("explicit Feishu reply waiter must still deliver");
+        assert!(waiter_notice.body_md.contains("explicit reply"));
+
+        // Positive control: real tmux session NeedsPermission still notifies.
+        core.on_session_event(
+            &s_tmux,
+            &mk_ev(
+                &s_tmux.session_id,
+                Some("%42"),
+                EventKind::NeedsPermission,
+                "PermissionRequest",
+                "Approve bash?",
+            ),
+            None,
+            false,
+        )
+        .await;
+        let tmux_perm = rx
+            .try_recv()
+            .expect("real tmux NeedsPermission must still notify");
+        assert_eq!(tmux_perm.kind, NoticeKind::Blocked);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

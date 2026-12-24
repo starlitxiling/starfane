@@ -17,8 +17,24 @@ struct Applied {
     bound_now: Option<BindPurpose>,
 }
 
+fn has_codex_memories_segment(norm: &str) -> bool {
+    let mut rest = norm;
+    while let Some(idx) = rest.find("/.codex/memories") {
+        let after = &rest[idx + "/.codex/memories".len()..];
+        if after.is_empty()
+            || after.starts_with('/')
+            || after.starts_with('_')
+            || after.starts_with('-')
+        {
+            return true;
+        }
+        rest = &rest[idx + "/.codex/".len()..];
+    }
+    false
+}
+
 /// True when a Codex hook event or persisted record belongs to Codex's internal background
-/// memory-consolidation worker (`~/.codex/memories`) or ephemeral rootless probe (`cwd="/"`).
+/// memory-consolidation worker (`~/.codex/memories*`, e.g. `memories_v2`) or ephemeral rootless probe (`cwd="/"`).
 pub(crate) fn is_codex_memory_task(
     agent: AgentKind,
     cwd: Option<&str>,
@@ -32,14 +48,14 @@ pub(crate) fn is_codex_memory_task(
     }
     let cwd_hit = cwd.is_some_and(|c| {
         let norm = c.replace('\\', "/");
-        norm.ends_with("/.codex/memories") || norm.contains("/.codex/memories/")
+        has_codex_memories_segment(&norm)
     });
     if cwd_hit {
         return true;
     }
     transcript_path.is_some_and(|p| {
         let norm = p.replace('\\', "/");
-        norm.contains("/.codex/memories/")
+        has_codex_memories_segment(&norm)
             || (norm.contains("/.codex/") && norm.contains("memory_summary"))
     })
 }
@@ -163,7 +179,7 @@ impl Core {
         if let Some((session, is_sub)) = applied.route {
             let route_ev = applied.route_event.as_ref().unwrap_or(&ev);
             let mut handled_transient = false;
-            if !is_sub && route_ev.kind == EventKind::Error {
+            if !is_sub && route_ev.kind == EventKind::Error && session.pane.is_some() {
                 if let Some(detected) = route_ev
                     .detail
                     .error
@@ -2232,5 +2248,39 @@ mod tests {
         );
         assert_eq!(st.sessions[&real].effort.as_deref(), Some("fixed"));
         assert_eq!(st.sessions[&real].agy_orchestrator, Some(orch));
+    }
+
+    #[test]
+    fn codex_memory_task_matches_memories_and_memories_v2_variants() {
+        assert!(is_codex_memory_task(
+            AgentKind::Codex,
+            Some("/Users/wujie/.codex/memories"),
+            None
+        ));
+        assert!(is_codex_memory_task(
+            AgentKind::Codex,
+            Some("/Users/wujie/.codex/memories_v2"),
+            None
+        ));
+        assert!(is_codex_memory_task(
+            AgentKind::Codex,
+            Some("/Users/wujie/.codex/memories_v2/stage"),
+            None
+        ));
+        assert!(is_codex_memory_task(
+            AgentKind::Codex,
+            Some("/Users/wujie/Work/app"),
+            Some("/Users/wujie/.codex/memories_v2/rollout-1.jsonl")
+        ));
+        assert!(!is_codex_memory_task(
+            AgentKind::Codex,
+            Some("/Users/wujie/Documents/Codex/2026-12-24/memories_project"),
+            None
+        ));
+        assert!(!is_codex_memory_task(
+            AgentKind::Claude,
+            Some("/Users/wujie/.codex/memories_v2"),
+            None
+        ));
     }
 }

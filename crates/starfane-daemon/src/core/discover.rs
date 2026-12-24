@@ -1101,13 +1101,36 @@ pub(crate) fn reconcile_discovered_panes_with_restarts(
                     updated.push(rec.clone());
                     changed = true;
                 }
-            } else if rec.tmux_target.is_some()
-                || rec.tmux_label.is_some()
-                || rec.pane_resolution != PaneResolution::Unknown
-            {
-                super::state::clear_tmux_binding(rec);
-                updated.push(rec.clone());
-                changed = true;
+            } else {
+                let mut rec_changed = false;
+                if rec.tmux_target.is_some()
+                    || rec.tmux_label.is_some()
+                    || rec.pane_resolution != PaneResolution::Unknown
+                {
+                    super::state::clear_tmux_binding(rec);
+                    rec_changed = true;
+                }
+                if rec.stage.is_none()
+                    && matches!(
+                        rec.state,
+                        SessionState::NeedsPermission
+                            | SessionState::NeedsInput
+                            | SessionState::Working
+                            | SessionState::Starting
+                    )
+                {
+                    let last_act = rec.last_event_ms.max(rec.state_since_ms);
+                    if now_ms.saturating_sub(last_act) > 300_000 {
+                        rec.state = SessionState::Idle;
+                        rec.last_error = None;
+                        rec.state_since_ms = now_ms;
+                        rec_changed = true;
+                    }
+                }
+                if rec_changed {
+                    updated.push(rec.clone());
+                    changed = true;
+                }
             }
         }
     }
@@ -1657,6 +1680,25 @@ fn apply_computed_root_metrics(
     } else {
         item.output_delta
     };
+    if effective_output_delta.is_some() && rec.pane.is_none() {
+        rec.last_event_ms = rec.last_event_ms.max(poll_now);
+    }
+    if matches!(
+        rec.state,
+        SessionState::NeedsPermission | SessionState::NeedsInput
+    ) && !starfane_tmux::is_heuristic_interactive_prompt_reason(rec.last_error.as_deref())
+        && rec.active_subagents == 0
+        && poll_now.saturating_sub(rec.state_since_ms) >= 1_500
+        && effective_output_delta
+            .as_ref()
+            .is_some_and(|d| !d.appended_messages.is_empty() || d.dirty)
+    {
+        rec.state = SessionState::Working;
+        rec.last_error = None;
+        rec.state_since_ms = poll_now;
+        rec.last_event_ms = rec.last_event_ms.max(poll_now);
+        metrics_updated.push(rec.clone());
+    }
     if effective_output_delta.is_some() || item.live_tail.is_some() {
         let (start_seq, total_messages, appended_messages, delta_dirty) =
             match effective_output_delta {
@@ -1802,6 +1844,20 @@ pub(crate) fn apply_hooked_pane_interactive_prompt(
             rec.state_since_ms = now_ms;
             rec.last_event_ms = now_ms;
         }
+        return Some((rec.clone(), None));
+    }
+
+    if matches!(
+        rec.state,
+        SessionState::NeedsPermission | SessionState::NeedsInput
+    ) && rec.active_subagents == 0
+        && now_ms.saturating_sub(rec.state_since_ms) >= 1_500
+        && starfane_tmux::detect_tail_active_busy(rec.agent, tail)
+    {
+        rec.state = SessionState::Working;
+        rec.last_error = None;
+        rec.state_since_ms = now_ms;
+        rec.last_event_ms = rec.last_event_ms.max(now_ms);
         return Some((rec.clone(), None));
     }
 
@@ -3569,6 +3625,7 @@ impl Core {
             for s in latest_by_sid.into_iter().rev() {
                 self.publish_session(s);
             }
+            self.refresh_attention();
         }
 
         for push in output_pushes {
@@ -3935,6 +3992,27 @@ impl Core {
                         updated.push(rec.clone());
                     }
                 }
+                // Retire deleted or empty paneless local DSH desktop records from state.
+                let stale_local_dsh: Vec<SessionId> = st
+                    .sessions
+                    .iter()
+                    .filter(|(_, s)| {
+                        s.is_local_host()
+                            && s.agent == AgentKind::Dsh
+                            && s.discovered_only
+                            && s.pane.is_none()
+                            && s.state != SessionState::Ended
+                            && !valid_desktop_sids.contains(s.session_id.as_str())
+                    })
+                    .map(|(sid, _)| sid.clone())
+                    .collect();
+                for sid in stale_local_dsh {
+                    if let Some(mut gone) = st.sessions.remove(&sid) {
+                        gone.state = SessionState::Ended;
+                        gone.last_event_ms = poll_now;
+                        updated.push(gone);
+                    }
+                }
             }
             (!updated.is_empty()).then_some(updated)
         })
@@ -4013,27 +4091,6 @@ impl Core {
                 dc.codex_subagent_roots_sig = roots_sig;
                 if has_working_codex_sub {
                     dc.codex_subagent_last_active_poll_ms = poll_now;
-                }
-                // Retire deleted or empty paneless local DSH desktop records from state.
-                let stale_local_dsh: Vec<SessionId> = st
-                    .sessions
-                    .iter()
-                    .filter(|(_, s)| {
-                        s.is_local_host()
-                            && s.agent == AgentKind::Dsh
-                            && s.discovered_only
-                            && s.pane.is_none()
-                            && s.state != SessionState::Ended
-                            && !valid_desktop_sids.contains(s.session_id.as_str())
-                    })
-                    .map(|(sid, _)| sid.clone())
-                    .collect();
-                for sid in stale_local_dsh {
-                    if let Some(mut gone) = st.sessions.remove(&sid) {
-                        gone.state = SessionState::Ended;
-                        gone.last_event_ms = poll_now;
-                        updated.push(gone);
-                    }
                 }
             }
 

@@ -2304,7 +2304,7 @@ export function inboxItems() {
     if (p.status === 'blocked') add('blocked', { pid: p.id, title: L(`流程阻塞：${p.goal}`, `Pipeline blocked: ${p.goal}`), since: p.updated_ms });
   }
   for (const s of S.sessions.values()) {
-    if (!s.is_subagent && ['needs_permission', 'needs_input', 'error'].includes(s.state)) {
+    if (!s.is_subagent && (isTmuxSession(s) || s.stage) && ['needs_permission', 'needs_input', 'error'].includes(s.state)) {
       add('session_alert', { sid: s.session_id, title: `${sessionLabel(s)} · ${stateText(s.state)}`, since: s.state_since_ms });
     }
   }

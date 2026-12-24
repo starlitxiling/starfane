@@ -6527,6 +6527,9 @@ pub(crate) fn compute_attention(st: &State) -> Vec<AttentionItem> {
         if s.is_subagent {
             continue;
         }
+        if state::is_non_tmux_background_session(s) && s.stage.is_none() {
+            continue;
+        }
         let label = match s.state {
             SessionState::NeedsPermission => "等待审批",
             SessionState::NeedsInput => "等待输入",

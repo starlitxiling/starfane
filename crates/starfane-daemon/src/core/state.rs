@@ -358,6 +358,12 @@ pub(crate) struct PersistentStateSnapshot {
     pub pending_rewind_cuts: BTreeMap<SessionId, PendingRewindCut>,
 }
 
+/// True when `session` is not attached to any tmux/zellij terminal pane or target
+/// (e.g. Desktop app threads like Codex.app / DeepSeek Harness.app, or standalone non-tmux CLI runs).
+pub(crate) fn is_non_tmux_background_session(session: &SessionRecord) -> bool {
+    session.pane.is_none() && session.tmux_target.is_none()
+}
+
 /// True when `session` resides in the dedicated agent auto-spawn tmux/zellij group (`starfane-sessions`).
 pub(crate) fn is_in_auto_spawn_tmux_session(session: &SessionRecord) -> bool {
     let auto_sess = starfane_tmux::DEFAULT_AGENT_AUTO_SESSION;

@@ -121,7 +121,7 @@ export function promptPreviewSourceFor(s) {
 }
 
 export function interactivePromptStateFor(s) {
-  if (!s || s.is_subagent || s.state === 'ended' || s.state === 'suspended') {
+  if (!s || s.is_subagent || !s.pane || s.state === 'ended' || s.state === 'suspended') {
     return { show: false, pvSrc: { text: '', hash: '' }, parsed: null };
   }
   const pvSrc = promptPreviewSourceFor(s);
@@ -793,7 +793,7 @@ function inboxCard(it) {
         btn(L('在会话对话中打开', 'Open in Workspace'), { cls: 'sm', onclick: () => APP.openSession(s.session_id) }),
         s.pane ? focusBtn(s.session_id) : null,
         (s.state === 'error' || s.last_error) ? btn(L('清除异常状态', 'Clear error state'), { cls: 'sm danger', busyKey: `ack:${s.session_id}`, onclick: () => APP.ackSessionError(s) }) : null),
-      quickDispatchRow(`inb:${s.session_id}`, { type: 'session', id: s.session_id }),
+      s.pane ? quickDispatchRow(`inb:${s.session_id}`, { type: 'session', id: s.session_id }) : null,
     ];
   } else if (p) {
     const st = activeStage(p);
