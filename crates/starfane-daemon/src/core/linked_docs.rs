@@ -1449,6 +1449,7 @@ mod tests {
         TranscriptMessage {
             role,
             text: text.into(),
+            thought: None,
             ts_ms: Some(1000),
             tools: Vec::new(),
             kind,
@@ -1497,6 +1498,7 @@ mod tests {
                        ~~~\nhttps://acme.feishu.cn/wiki/TildeFence12345\n~~~"
                     .into(),
                 ts_ms: Some(2000),
+                thought: None,
                 tools: vec!["run_command https://acme.feishu.cn/docx/ToolOnly123456".into()],
                 kind: Some(TranscriptMessageKind::Final),
                 delegation: None,

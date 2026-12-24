@@ -1535,25 +1535,31 @@ function buildDelegationPill(kind) {
     label);
 }
 
-function classifyCollapsibleAssistant(msg, hasLaterAssistantInTurn) {
+function classifyCollapsibleAssistant(msg, hasLaterAssistantInTurn, isActiveDshTurn = false) {
   if (!msg || msg.role !== 'assistant') return null;
-  const raw = String(msg.text || '');
-  if (!raw.trim()) return null;
-  const lines = raw.replace(/\r\n?/g, '\n').split('\n').length;
-  const chars = raw.length;
+  if (isActiveDshTurn && !hasLaterAssistantInTurn) return null;
+  const rawText = String(msg.text || '');
+  const rawThought = String(msg.thought || '');
+  const primary = rawText.trim() ? rawText : rawThought;
+  if (!primary.trim()) return null;
+  const combined = rawText.trim() && rawThought.trim() ? `${rawThought}\n${rawText}` : primary;
+  const lines = combined.replace(/\r\n?/g, '\n').split('\n').length;
+  const chars = combined.length;
   const kind = msg.kind || '';
-  if (kind === 'plan') return { tag: L('执行计划', 'Plan'), lines };
+  if (kind === 'plan') return { tag: L('执行计划', 'Plan'), lines, previewSource: primary };
   if (kind === 'agent_message') {
-    return { tag: raw.trimStart().startsWith('[群组消息]') ? L('群组消息', 'Group Message') : L('代理通信', 'Agent Message'), lines };
+    return { tag: rawText.trimStart().startsWith('[群组消息]') ? L('群组消息', 'Group Message') : L('代理通信', 'Agent Message'), lines, previewSource: primary };
   }
   if (kind === 'final') return null;
+  const isThoughtStep = Boolean(rawThought.trim()) && !rawText.trim();
+  const midTag = isThoughtStep ? L('思考过程', 'Thought') : L('过程输出', 'Intermediate');
   if (kind === 'intermediate') {
-    return lines >= INTERMEDIATE_COLLAPSE_LINES || chars >= INTERMEDIATE_COLLAPSE_CHARS
-      ? { tag: L('过程输出', 'Intermediate'), lines }
+    return (isThoughtStep && hasLaterAssistantInTurn) || lines >= INTERMEDIATE_COLLAPSE_LINES || chars >= INTERMEDIATE_COLLAPSE_CHARS
+      ? { tag: midTag, lines, previewSource: rawThought.trim() ? rawThought : primary }
       : null;
   }
   if (hasLaterAssistantInTurn && (lines >= LEGACY_MID_COLLAPSE_LINES || chars >= LEGACY_MID_COLLAPSE_CHARS)) {
-    return { tag: L('过程输出', 'Intermediate'), lines };
+    return { tag: midTag, lines, previewSource: rawThought.trim() ? rawThought : primary };
   }
   return null;
 }
@@ -1584,7 +1590,44 @@ function summarizeCollapsePreview(rawText) {
   return cleaned[0];
 }
 
-function renderMessageCard(s, msg, absSeq, userIdx = null, hasLaterAssistantInTurn = false, ctx = null) {
+function buildCotBlock(sessionId, cotKey, thoughtText, defaultOpen) {
+  const clean = String(thoughtText || '').trim();
+  if (!clean) return null;
+  const lineCount = clean.replace(/\r\n?/g, '\n').split('\n').length;
+  const closedKey = `cot-closed:${cotKey}`;
+  const isOpen = defaultOpen ? !UI.open.has(closedKey) : UI.open.has(cotKey);
+  let bodyRendered = false;
+  const bodyEl = h('div', { class: 'dsh-stream-thought-body' });
+  const hydrateCot = () => {
+    if (bodyRendered) return;
+    bodyRendered = true;
+    bodyEl.appendChild(renderMarkdown(clean));
+  };
+  if (isOpen) hydrateCot();
+  const summaryEl = h('summary', { class: 'msg-mid-summary' },
+    span('msg-mid-tag', L('思考过程', 'Thought')),
+    span('msg-mid-preview trunc grow', summarizeCollapsePreview(clean)),
+    span('msg-mid-meta tabular', L(`${lineCount} 行`, `${lineCount} lines`)));
+  const detailsEl = h('details', {
+    class: 'dsh-stream-thought msg-cot-block',
+    'data-k': defaultOpen ? null : cotKey,
+    open: isOpen,
+  }, summaryEl, bodyEl);
+  detailsEl.addEventListener('toggle', () => {
+    if (detailsEl.open) {
+      hydrateCot();
+      if (defaultOpen) UI.open.delete(closedKey);
+      else UI.open.add(cotKey);
+    } else if (defaultOpen) {
+      UI.open.add(closedKey);
+    } else {
+      UI.open.delete(cotKey);
+    }
+  });
+  return detailsEl;
+}
+
+function renderMessageCard(s, msg, absSeq, userIdx = null, hasLaterAssistantInTurn = false, ctx = null, isActiveDshTurn = false) {
   if (msg.role === 'system' || isSystemWakePrompt(msg)) {
     const sysKey = `sys:${s.session_id}:${absSeq}:${msg.ts_ms || 0}`;
     const rawSysText = isSystemWakePrompt(msg)
@@ -1622,7 +1665,9 @@ function renderMessageCard(s, msg, absSeq, userIdx = null, hasLaterAssistantInTu
   const agCls = s.custom_agent ? 'custom' : (s.agent || 'x');
   const meLabel = ctx ? ctx.meLabel : modelEffortLabel(s.model, s.effort);
   const cardMeLabel = msg.model ? modelEffortLabel(msg.model, msg.effort) : meLabel;
-  const canQuote = !isUser && Boolean(msg.text && msg.text.trim()) && (ctx ? ctx.canQuoteBase : (!s.is_subagent && s.state !== 'ended'));
+  const rawThought = !isUser && typeof msg.thought === 'string' ? msg.thought.trim() : '';
+  const hasSpokenText = Boolean(msg.text && msg.text.trim());
+  const canQuote = !isUser && (hasSpokenText || Boolean(rawThought)) && (ctx ? ctx.canQuoteBase : (!s.is_subagent && s.state !== 'ended'));
   let cardEl;
   const makeQuoteBtn = () => (canQuote ? h('button', {
     type: 'button',
@@ -1636,15 +1681,16 @@ function renderMessageCard(s, msg, absSeq, userIdx = null, hasLaterAssistantInTu
         const rng = sel.getRangeAt(0);
         if (cardEl.contains(rng.commonAncestorContainer)) rawSel = sel.toString().trim();
       }
-      quoteReplyToComposer(s.session_id, rawSel || msg.text);
+      quoteReplyToComposer(s.session_id, rawSel || (hasSpokenText ? msg.text : rawThought));
     },
   }, L('引用', 'Quote')) : null);
 
   const delegation = isUser ? null : delegationKindOf(msg);
   const delCls = delegation ? ` is-delegation is-delegation-${delegation}` : '';
-  const collapsible = classifyCollapsibleAssistant(msg, hasLaterAssistantInTurn);
+  const collapsible = classifyCollapsibleAssistant(msg, hasLaterAssistantInTurn, isActiveDshTurn);
   if (collapsible) {
-    const midKey = `mid:${s.session_id}:${msg.ts_ms || absSeq}:${hashStr(String(msg.text || '').slice(0, 120))}`;
+    const previewSrc = collapsible.previewSource || msg.text || rawThought || '';
+    const midKey = `mid:${s.session_id}:${msg.ts_ms || absSeq}:${hashStr(String(previewSrc).slice(0, 120))}`;
     const metaText = L(`${collapsible.lines} 行${tools.length ? ` · ${tools.length} 工具` : ''}`, `${collapsible.lines} lines${tools.length ? ` · ${tools.length} tool${tools.length === 1 ? '' : 's'}` : ''}`);
     const initiallyOpen = UI.open.has(midKey);
     const bodyEl = h('div', { class: 'msg-mid-body' });
@@ -1652,7 +1698,7 @@ function renderMessageCard(s, msg, absSeq, userIdx = null, hasLaterAssistantInTu
     const summaryEl = h('summary', { class: 'msg-mid-summary' },
       h('i', { class: `dot ${delegation ? 'msg-delegation-dot' : `agent-dot-${s.agent || 'x'}`}` }),
       span('msg-mid-tag', collapsible.tag),
-      span('msg-mid-preview trunc grow', summarizeCollapsePreview(msg.text)),
+      span('msg-mid-preview trunc grow', summarizeCollapsePreview(previewSrc)),
       span('msg-mid-meta tabular', metaText),
       msg.ts_ms ? span('tabular dim', clock(msg.ts_ms)) : null);
     const detailsEl = h('details', { class: 'msg-mid-details', 'data-k': midKey, open: initiallyOpen },
@@ -1677,8 +1723,16 @@ function renderMessageCard(s, msg, absSeq, userIdx = null, hasLaterAssistantInTu
             cardMeLabel ? span('mono muted', cardMeLabel) : null,
             buildDelegationPill(delegation)),
           h('span', { class: 'row' }, makeQuoteBtn())),
-        renderMarkdown(msg.text),
       );
+      if (rawThought && hasSpokenText) {
+        const innerCot = buildCotBlock(s.session_id, `cot:${s.session_id}:${absSeq}:${msg.ts_ms || 0}`, rawThought, true);
+        if (innerCot) bodyEl.appendChild(innerCot);
+      } else if (rawThought) {
+        bodyEl.appendChild(renderMarkdown(rawThought));
+      }
+      if (hasSpokenText) {
+        bodyEl.appendChild(renderMarkdown(msg.text));
+      }
       if (tools.length) {
         bodyEl.appendChild(h('details', { class: 'msg-tools', 'data-k': tKey, open: UI.open.has(tKey) },
           h('summary', null, L(`调用了 ${tools.length} 个工具`, `Used ${tools.length} tool${tools.length === 1 ? '' : 's'}`)),
@@ -1703,6 +1757,14 @@ function renderMessageCard(s, msg, absSeq, userIdx = null, hasLaterAssistantInTu
   const sessionMeSlot = (!isUser && !msg.model)
     ? h('span', { class: 'mono muted msg-model-lbl', hidden: !meLabel }, meLabel || '')
     : null;
+  const cotEl = rawThought
+    ? buildCotBlock(
+      s.session_id,
+      `cot:${s.session_id}:${absSeq}:${msg.ts_ms || 0}`,
+      rawThought,
+      isActiveDshTurn || !hasSpokenText,
+    )
+    : null;
   cardEl = h('article', {
     class: `msg-card ${isUser ? 'user' : 'assistant'}${delCls}`,
     id: isUser && userIdx != null ? `turn-u-${userIdx}` : null,
@@ -1718,7 +1780,8 @@ function renderMessageCard(s, msg, absSeq, userIdx = null, hasLaterAssistantInTu
         sessionMeSlot || (cardMeLabel ? span('mono muted msg-model-lbl', cardMeLabel) : null),
         buildDelegationPill(delegation)),
     h('span', { class: 'row' }, makeQuoteBtn(), msg.ts_ms ? span('tabular dim', clock(msg.ts_ms)) : null)),
-  msg.text
+  cotEl,
+  hasSpokenText
     ? renderMarkdown(msg.text, isUser && s.agent !== 'shell' ? { slashCommand: true } : null)
     : (delegation
       ? h('div', { class: 'msg-delegation-pending' },
@@ -1726,7 +1789,7 @@ function renderMessageCard(s, msg, absSeq, userIdx = null, hasLaterAssistantInTu
         delegation === 'swarm'
           ? L('已派发 Swarm 协作任务，正在后台执行…', 'Delegated to Swarm worker, running in background…')
           : L('已派发子代理，正在后台执行…', 'Delegated to subagent, running in background…'))
-      : (tools.length ? h('div', { class: 'muted', style: 'font-size:13px' }, L('正在调用工具…', 'Calling tools…')) : null)),
+      : (!cotEl && tools.length ? h('div', { class: 'muted', style: 'font-size:13px' }, L('正在调用工具…', 'Calling tools…')) : null)),
   tools.length ? h('details', { class: 'msg-tools', 'data-k': tKey, open: UI.open.has(tKey) },
     h('summary', null, L(`调用了 ${tools.length} 个工具`, `Used ${tools.length} tool${tools.length === 1 ? '' : 's'}`)),
     h('div', { class: 'msg-tool-list' }, tools.map((t) => span('tag mono', t)))) : null);
@@ -1745,7 +1808,7 @@ function estimateChunkHeightPx(specs) {
   let sum = 24;
   for (let i = 0; i < specs.length; i++) {
     const m = specs[i].msg;
-    const len = String(m?.text || '').length;
+    const len = String(m?.text || m?.thought || '').length;
     sum += 120 + Math.min(1400, Math.ceil(len / 55) * 22) + (m?.tools?.length ? 60 : 0);
   }
   return Math.max(240, Math.min(8000, sum));
@@ -1808,16 +1871,19 @@ function parkActiveTimelineView(vp) {
 
 function renderTimelineCards(s, list, startSeq = 0) {
   const hasLaterAssistant = new Array(list.length).fill(false);
-  let seenAssistantWithText = false;
+  let seenAssistantWithContent = false;
+  let lastUserIdx = -1;
   for (let i = list.length - 1; i >= 0; i--) {
     const m = list[i];
     if (m.role === 'user') {
-      seenAssistantWithText = false;
+      if (lastUserIdx < 0 && !isSystemWakePrompt(m)) lastUserIdx = i;
+      seenAssistantWithContent = false;
     } else if (m.role === 'assistant') {
-      hasLaterAssistant[i] = seenAssistantWithText;
-      if (String(m.text || '').trim()) seenAssistantWithText = true;
+      hasLaterAssistant[i] = seenAssistantWithContent;
+      if (String(m.text || '').trim() || String(m.thought || '').trim()) seenAssistantWithContent = true;
     }
   }
+  const dshWorking = s.agent === 'dsh' && s.state === 'working';
   const ctx = {
     agentName: agentDisplayName(s),
     meLabel: modelEffortLabel(s.model, s.effort),
@@ -1830,6 +1896,7 @@ function renderTimelineCards(s, list, startSeq = 0) {
     const isWake = isSystemWakePrompt(msg);
     if (isWake && !UI.showSystemWakes) continue;
     const userIdx = (msg.role === 'user' && !isWake) ? ++uIdx : null;
+    const isActiveDshTurn = dshWorking && msg.role === 'assistant' && idx > lastUserIdx;
     outCards.push(renderMessageCard(
       s,
       msg,
@@ -1837,6 +1904,7 @@ function renderTimelineCards(s, list, startSeq = 0) {
       userIdx,
       hasLaterAssistant[idx],
       ctx,
+      isActiveDshTurn,
     ));
   }
   return outCards;
@@ -1893,15 +1961,67 @@ function optimisticTurnsFor(sid) {
   return (sid && UI.optimisticTurns.get(sid)) || [];
 }
 
+function detectOptimisticDshTurnError(sid, entry) {
+  const s = S.sessions.get(sid);
+  if (!s || s.agent !== 'dsh' || entry?.status !== 'sent') return '';
+  const tr = S.transcripts.get(sid);
+  const pv = s.pane ? S.previews.get(pvKeyOf(s.pane, pvModeOf(s.pane))) : null;
+  const { rawText } = resolveLiveTailSource(s, tr, pv);
+  if (!rawText) return '';
+  const lines = formatTerminalText(rawText).replace(/\r\n?/g, '\n').split('\n');
+  let endIdx = lines.length - 1;
+  while (endIdx >= 0 && (!lines[endIdx].trim() || /^\s*❯\s*$/.test(lines[endIdx]))) endIdx--;
+  if (endIdx < 0) return '';
+  let promptIdx = -1;
+  let promptFirst = '';
+  for (let i = endIdx; i >= 0; i--) {
+    const m = lines[i].match(/^\s*❯\s+(.+)$/);
+    if (m && !isTuiMenuSelectionLine(lines, i, m[1])) {
+      promptIdx = i;
+      promptFirst = m[1].trim();
+      break;
+    }
+  }
+  if (promptIdx < 0) return '';
+  const after = lines.slice(promptIdx + 1, endIdx + 1);
+  // If normal assistant speech/tools appeared after this prompt without an error at the end, ignore.
+  for (let i = after.length - 1; i >= 0; i--) {
+    const trimmed = after[i].trim();
+    if (!trimmed) continue;
+    const em = trimmed.match(/^\[dsh\]\s*(?:turn\s+)?error:\s*(.+)$/i);
+    if (!em) return '';
+    const plainOpt = normalizeTurnText(String(entry.text || '').replace(/\[(?:图片|粘贴|Image|Paste)\s*#\d+\]/gi, '')).trim();
+    const promptNorm = normalizeTurnText(promptFirst);
+    const hasImgAtt = Array.isArray(entry.attachments) && entry.attachments.some((a) => a?.kind === 'image');
+    if (
+      !plainOpt
+      || promptNorm.includes(plainOpt.slice(0, Math.min(10, plainOpt.length)))
+      || (hasImgAtt && /\[(?:图片|Image)\s*:/i.test(promptFirst))
+    ) {
+      return em[1].trim();
+    }
+    return '';
+  }
+  return '';
+}
+
+function isOptimisticSessionActivelyRunning(s) {
+  return Boolean(s && ['working', 'starting', 'needs_permission', 'needs_input'].includes(s.state));
+}
+
 function optimisticSigOf(sid, lang) {
   const list = optimisticTurnsFor(sid);
   if (!list.length) return '';
-  const isWorking = S.sessions.get(sid)?.state === 'working';
+  const s = S.sessions.get(sid);
+  const isActive = isOptimisticSessionActivelyRunning(s);
   const now = Date.now();
-  return `${lang}:${isWorking ? 1 : 0}:${list.map((o) => {
+  return `${lang}:${isActive ? 1 : 0}:${list.map((o) => {
     const isSlash = /^\s*\/[a-z0-9_:-]+(?:\s|$)/i.test(o.text || '');
-    const showResend = !isSlash && o.status === 'sent' && !isWorking && Boolean(o.idle_since_ms) && (now - o.idle_since_ms) >= 15000;
-    return `${o.nonce}:${o.status}:${o.sent_while_working ? 1 : 0}:${showResend ? 1 : 0}`;
+    const dshErr = o.status === 'sent' ? detectOptimisticDshTurnError(sid, o) : '';
+    const idleAge = o.status === 'sent' && !isActive ? (now - (o.idle_since_ms || o.created_ms || now)) : 0;
+    const isStalled = o.status === 'sent' && !isActive && !dshErr && idleAge >= 6000;
+    const showResend = Boolean(dshErr) || (!isSlash && isStalled);
+    return `${o.nonce}:${o.status}:${o.sent_while_working ? 1 : 0}:${isStalled ? 1 : 0}:${showResend ? 1 : 0}:${hashStr(dshErr)}`;
   }).join(',')}`;
 }
 
@@ -1930,25 +2050,36 @@ function restoreOptimisticToComposer(sid, removed) {
 }
 
 function renderOptimisticCard(sid, entry) {
-  const isWorking = S.sessions.get(sid)?.state === 'working';
+  const s = S.sessions.get(sid);
+  const isActive = isOptimisticSessionActivelyRunning(s);
   const isSending = entry.status === 'sending';
+  const dshErr = !isSending ? detectOptimisticDshTurnError(sid, entry) : '';
+  const idleAge = !isSending && !isActive ? (Date.now() - (entry.idle_since_ms || entry.created_ms || Date.now())) : 0;
+  const isStalledIdle = !isSending && !isActive && !dshErr && idleAge >= 6000;
+  const chipTone = isSending ? 'is-sending' : (dshErr ? 'is-err' : (isStalledIdle ? 'is-warn' : 'is-sent'));
   const statusLabel = isSending
     ? L('发送中…', 'Sending…')
-    : (isWorking && entry.sent_while_working
-      ? L('已发往终端 · 等待当前轮处理', 'Sent to terminal · Waiting for turn')
-      : L('已送达 · 思考中…', 'Delivered · Thinking…'));
+    : (dshErr
+      ? L('终端已收到 · 执行报错（未入记录）', 'Received by terminal · Turn failed')
+      : (isActive
+        ? (entry.sent_while_working
+          ? L('已送达终端 · 排队等待当前轮处理', 'Delivered · Queued for current turn')
+          : L('已送达终端 · 思考中…', 'Delivered · Thinking…'))
+        : (isStalledIdle
+          ? L('已送达终端 · 暂未写入新回复', 'Delivered · No new reply recorded yet')
+          : L('已送达终端 · 等待模型启动…', 'Delivered · Waiting for model…'))));
   const isSlash = /^\s*\/[a-z0-9_:-]+(?:\s|$)/i.test(entry.text || '');
-  const showResend = !isSlash && !isSending && !isWorking && Boolean(entry.idle_since_ms) && (Date.now() - entry.idle_since_ms) >= 15000;
+  const showResend = Boolean(dshErr) || (!isSlash && isStalledIdle);
   const atts = Array.isArray(entry.attachments) ? entry.attachments : [];
   return h('article', {
-    class: `msg-card user is-optimistic is-opt-${entry.status}`,
+    class: `msg-card user is-optimistic is-opt-${entry.status}${dshErr ? ' is-opt-err' : ''}`,
     'data-opt-nonce': entry.nonce,
   },
   h('div', { class: 'msg-head' },
     h('span', { class: 'row' },
       span('msg-user-tag', L('你', 'You')),
-      h('span', { class: `msg-opt-chip${isSending ? ' is-sending' : ' is-sent'}` },
-        h('i', { class: `msg-opt-dot${isSending ? ' is-sending' : ' is-sent'}`, 'aria-hidden': 'true' }),
+      h('span', { class: `msg-opt-chip ${chipTone}` },
+        h('i', { class: `msg-opt-dot ${chipTone}`, 'aria-hidden': 'true' }),
         statusLabel),
       showResend ? h('button', {
         type: 'button',
@@ -1961,9 +2092,21 @@ function renderOptimisticCard(sid, entry) {
           notifyOutputUpdated(sid);
           APP.schedule();
         },
-      }, L('未入记录？重发', 'Not seen · Resend')) : null),
+      }, dshErr ? L('恢复到输入框重发', 'Restore & Resend') : L('未入记录？重发', 'Not seen · Resend')) : null,
+      dshErr ? h('button', {
+        type: 'button',
+        class: 'msg-opt-dismiss',
+        title: L('关闭此条未入记录的提示卡片', 'Dismiss this unrecorded card'),
+        onclick: () => {
+          if (!removeOptimisticTurn(sid, entry.nonce)) return;
+          notifyOutputUpdated(sid);
+          APP.schedule();
+        },
+      }, L('关闭', 'Dismiss')) : null),
     entry.created_ms ? span('tabular dim', clock(entry.created_ms)) : null),
   entry.text ? renderMarkdown(entry.text, { slashCommand: true }) : null,
+  dshErr ? h('div', { class: 'msg-opt-err-note' },
+    L(`⚠️ DSH 返回错误：${dshErr}`, `⚠️ DSH returned an error: ${dshErr}`)) : null,
   atts.length ? h('div', { class: 'msg-opt-atts' }, atts.map((a) => span(
     'tag mono',
     a.token || a.title || (a.kind === 'image' ? L('图片', 'Image') : L('粘贴片段', 'Paste')),
@@ -1983,9 +2126,10 @@ function resolveLiveTailSource(s, tr, pv) {
   const sseTail = trTail && mapTail
     ? (trTail.updatedMs >= mapTail.updatedMs ? trTail : mapTail)
     : (trTail || mapTail);
+  const paneWidth = pv?.paneWidth || 0;
   const useSse = Boolean(sseTail && typeof sseTail.text === 'string' && (!pv?.text || sseTail.updatedMs >= (pv.updatedMs || 0)));
-  if (useSse) return { rawText: sseTail.text, hashPart: `sse:${sseTail.hash}` };
-  return { rawText: pv?.text || '', hashPart: pv?.hash || '' };
+  if (useSse) return { rawText: sseTail.text, hashPart: `sse:${sseTail.hash}`, paneWidth };
+  return { rawText: pv?.text || '', hashPart: pv?.hash || '', paneWidth };
 }
 
 const DSH_STREAM_MARKER_RE = /^(?:\[thought\]\s?|●(?:\s|$)|\s*⎿(?:\s|$)|\s*[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]\s*Thinking|\[(?:dsh|deepseek-harness|permission)\]|Permission\s*$|Requesting permission for:|\^C\b)/i;
@@ -1993,8 +2137,117 @@ const DSH_SPINNER_RE = /^\s*[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]\s*Thinking(?:…|\.
 const DSH_PERM_START_RE = /^(?:\[permission\]\s+Allow\b|Permission\s*$|Requesting permission for:)/i;
 const DSH_TOOL_CALL_RE = /^●\s+([a-zA-Z0-9_.:/-]+\(.*\))\s*$/;
 
-function extractDshStreamingPreview(s, tr, rawTailText) {
-  if (!s || s.agent !== 'dsh' || s.custom_agent || s.state !== 'working') return null;
+function terminalCharCols(cp) {
+  if (!cp || cp < 0x20 || (cp >= 0x0300 && cp <= 0x036f)) return 0;
+  return (cp >= 0x1100 && (
+    cp <= 0x115f || cp === 0x2329 || cp === 0x232a
+    || (cp >= 0x2e80 && cp <= 0xa4cf && cp !== 0x303f)
+    || (cp >= 0xac00 && cp <= 0xd7a3)
+    || (cp >= 0xf900 && cp <= 0xfaff)
+    || (cp >= 0xfe10 && cp <= 0xfe19)
+    || (cp >= 0xfe30 && cp <= 0xfe6f)
+    || (cp >= 0xff00 && cp <= 0xff60)
+    || (cp >= 0xffe0 && cp <= 0xffe6)
+    || cp >= 0x1f300
+  )) ? 2 : 1;
+}
+
+function terminalLineCols(line) {
+  let cols = 0;
+  for (const ch of String(line || '')) {
+    cols += terminalCharCols(ch.codePointAt(0) || 0);
+  }
+  return cols;
+}
+
+function inferDshWrapCols(rawLines, paneWidth = 0) {
+  let maxCols = 0;
+  const widths = new Array(rawLines.length);
+  for (let i = 0; i < rawLines.length; i++) {
+    const w = terminalLineCols(rawLines[i]);
+    widths[i] = w;
+    if (w > maxCols) maxCols = w;
+  }
+  if (Number.isFinite(paneWidth) && paneWidth >= 40) {
+    const pw = Math.round(paneWidth);
+    return maxCols > pw + 2 ? 0 : pw;
+  }
+  if (maxCols < 78 || maxCols > 240) return 0;
+  let edgeHits = 0;
+  for (let i = 0; i < widths.length; i++) {
+    if (widths[i] >= maxCols - 1) edgeHits++;
+  }
+  return edgeHits >= 2 ? maxCols : 0;
+}
+
+function unwrapDshProseEntries(entries, wrapCols) {
+  if (!entries.length) return '';
+  if (!wrapCols || wrapCols < 40) return entries.map((e) => e.text).join('\n').trim();
+  const out = [entries[0].text];
+  let prevRawCols = entries[0].rawCols;
+  let inFence = /^\s*```/.test(entries[0].text);
+  for (let i = 1; i < entries.length; i++) {
+    const cur = entries[i];
+    const curText = cur.text;
+    const isFence = /^\s*```/.test(curText);
+    const isExplicitBlock = /^(?:#{1,6}\s|[-*+]\s|\d+\.\s|>\s|\|)/.test(curText);
+    const canJoin = !inFence
+      && !isFence
+      && prevRawCols >= wrapCols - 1
+      && curText.trim().length > 0
+      && !(prevRawCols === wrapCols - 1 && isExplicitBlock)
+      && !/^(?:```|#{1,6}\s)/.test(curText);
+    if (canJoin) {
+      const firstCols = terminalCharCols(curText.codePointAt(0) || 0);
+      const prevOut = out[out.length - 1];
+      if (prevRawCols === wrapCols - 1 && firstCols === 1 && !/^\s/.test(curText) && !/\s$/.test(prevOut)) {
+        out[out.length - 1] = `${prevOut} ${curText}`;
+      } else {
+        out[out.length - 1] = `${prevOut}${curText}`;
+      }
+    } else {
+      out.push(curText);
+    }
+    prevRawCols = cur.rawCols;
+    if (isFence) inFence = !inFence;
+  }
+  return out.join('\n').trim();
+}
+
+function compactDshMatchKey(str) {
+  return String(str || '').replace(/\s+/g, '').toLowerCase();
+}
+
+function dshTextMatchesCommitted(stepKey, committedKey, allowSuffix) {
+  if (!stepKey && !committedKey) return 'both_empty';
+  if (!stepKey || !committedKey) return false;
+  if (stepKey === committedKey) return true;
+  const minLen = Math.min(stepKey.length, committedKey.length);
+  if (minLen >= 16 && (committedKey.includes(stepKey) || stepKey.includes(committedKey))) return true;
+  if (allowSuffix && stepKey.length >= 10 && committedKey.endsWith(stepKey)) return true;
+  return false;
+}
+
+function dshStepMatchesCommitted(step, cm, isSlicedFirstStep) {
+  const sT = compactDshMatchKey(step.thoughtText);
+  const cT = compactDshMatchKey(cm?.thought);
+  const sA = compactDshMatchKey(step.answerText);
+  const cA = compactDshMatchKey(cm?.text);
+  if (!sT && !sA) return false;
+  if (isSlicedFirstStep && sT && !sA && !cT && cA) {
+    return dshTextMatchesCommitted(sT, cA, true) === true;
+  }
+  const tOk = sT
+    ? (dshTextMatchesCommitted(sT, cT, isSlicedFirstStep) === true
+      || (!cT && isSlicedFirstStep && dshTextMatchesCommitted(sT, cA, true) === true))
+    : true;
+  const aOk = sA ? dshTextMatchesCommitted(sA, cA, isSlicedFirstStep && !sT) === true : true;
+  return tOk && aOk;
+}
+
+function extractDshStreamingPreview(s, tr, rawTailText, paneWidth = 0) {
+  const hasOpt = s ? hasOptimisticTurn(s.session_id) : false;
+  if (!s || s.agent !== 'dsh' || s.custom_agent || (s.state !== 'working' && !hasOpt)) return null;
   if (!rawTailText) return null;
   const formatted = formatTerminalText(rawTailText);
   if (!formatted.trim()) return null;
@@ -2003,6 +2256,8 @@ function extractDshStreamingPreview(s, tr, rawTailText) {
   while (endIdx >= 0 && !rawLines[endIdx].trim()) endIdx--;
   if (endIdx < 0) return null;
   if (/^\s*❯\s*$/.test(rawLines[endIdx])) return null;
+
+  const wrapCols = inferDshWrapCols(rawLines, paneWidth);
 
   let promptIdx = -1;
   let promptLine1 = '';
@@ -2013,6 +2268,15 @@ function extractDshStreamingPreview(s, tr, rawTailText) {
     promptIdx = i;
     promptLine1 = String(m[1] || '').trim();
     break;
+  }
+
+  if (s.state !== 'working' && hasOpt) {
+    // Before session state flips to `working`, only preview if the tail matches the newly sent prompt or active spinner.
+    const bottomTrimmed = rawLines[endIdx].trim();
+    const optList = optimisticTurnsFor(s.session_id);
+    const latestOptNorm = optList.length ? normalizeTurnText(optList[optList.length - 1]?.text || '') : '';
+    const promptMatchesOpt = Boolean(promptLine1 && latestOptNorm && latestOptNorm.startsWith(normalizeTurnText(promptLine1)));
+    if (!promptMatchesOpt && !DSH_SPINNER_RE.test(bottomTrimmed)) return null;
   }
 
   const promptEchoLines = promptLine1 ? [promptLine1] : [];
@@ -2037,7 +2301,7 @@ function extractDshStreamingPreview(s, tr, rawTailText) {
     && tr.source === 'transcript'
     && Array.isArray(tr.messages)
     && tr.messages.length > 0
-    && !hasOptimisticTurn(s.session_id)
+    && !hasOpt
   ) {
     let lastUserIdx = -1;
     for (let i = tr.messages.length - 1; i >= 0; i--) {
@@ -2049,25 +2313,31 @@ function extractDshStreamingPreview(s, tr, rawTailText) {
     if (lastUserIdx >= 0) {
       committedAsst = tr.messages.slice(lastUserIdx + 1).filter((m) => m?.role === 'assistant');
     }
-    const committedToolCount = committedAsst.reduce(
-      (acc, m) => acc + (Array.isArray(m.tools) ? m.tools.length : 0),
-      0,
-    );
-    if (committedToolCount > 0 && promptIdx >= 0) {
-      const toolOutIdxs = [];
-      for (let i = 0; i < bodyLines.length; i++) {
-        if (/^\s*⎿(?:\s|$)/.test(bodyLines[i])) toolOutIdxs.push(i);
-      }
-      if (toolOutIdxs.length > 0) {
-        const skipPast = toolOutIdxs[Math.min(committedToolCount, toolOutIdxs.length) - 1];
-        bodyLines = bodyLines.slice(skipPast + 1);
-      }
-    }
   }
 
-  const thoughtLines = [];
-  const answerLines = [];
-  const tools = [];
+  const steps = [];
+  let curStep = { thoughtParts: [], answerEntries: [], tools: [], toolOutputs: [] };
+  let curThoughtEntries = [];
+  const flushThoughtSegment = () => {
+    if (!curThoughtEntries.length) return;
+    const seg = unwrapDshProseEntries(curThoughtEntries, wrapCols);
+    curThoughtEntries = [];
+    if (seg) curStep.thoughtParts.push(seg);
+  };
+  const flushStep = () => {
+    flushThoughtSegment();
+    const stepThought = curStep.thoughtParts.join('\n\n').trim();
+    const stepAnswer = unwrapDshProseEntries(curStep.answerEntries, wrapCols);
+    if (stepThought || stepAnswer || curStep.tools.length || curStep.toolOutputs.length) {
+      steps.push({
+        thoughtText: stepThought,
+        answerText: stepAnswer,
+        tools: curStep.tools,
+        toolOutputs: curStep.toolOutputs,
+      });
+    }
+    curStep = { thoughtParts: [], answerEntries: [], tools: [], toolOutputs: [] };
+  };
   let sawSpinner = false;
   let section = 'none';
 
@@ -2088,61 +2358,137 @@ function extractDshStreamingPreview(s, tr, rawTailText) {
       continue;
     }
     if (DSH_PERM_START_RE.test(trimmed)) break;
-    if (/^(?:\^C\s*\[cancelling turn\]|\[deepseek-harness\]\s+)/i.test(trimmed)) continue;
+    if (/^(?:\^C\s*\[cancelling turn\]|Esc\s*\[cancelling turn\]|\[deepseek-harness\]\s+)/i.test(trimmed)) continue;
+    const dshTurnErr = trimmed.match(/^\[dsh\]\s*(?:turn\s+)?error:\s*(.+)$/i);
+    if (dshTurnErr) {
+      flushThoughtSegment();
+      section = 'answer';
+      curStep.answerEntries.push({
+        text: L(`> ⚠️ **DSH 执行错误**：${dshTurnErr[1].trim()}`, `> ⚠️ **DSH turn error**: ${dshTurnErr[1].trim()}`),
+        rawCols: 0,
+      });
+      continue;
+    }
+    const rawCols = wrapCols ? terminalLineCols(line) : 0;
     if (/^\[thought\](?:\s|$)/.test(line)) {
+      flushThoughtSegment();
+      if (curStep.tools.length || curStep.toolOutputs.length || curStep.answerEntries.length) {
+        flushStep();
+      }
       section = 'thought';
-      thoughtLines.push(line.replace(/^\[thought\]\s?/, ''));
+      curThoughtEntries.push({ text: line.replace(/^\[thought\]\s?/, ''), rawCols });
       continue;
     }
     if (/^\s*⎿(?:\s|$)/.test(line)) {
+      flushThoughtSegment();
       section = 'tool';
+      const outDesc = trimmed.replace(/^⎿\s*/, '').trim();
+      if (outDesc) curStep.toolOutputs.push(outDesc);
       continue;
     }
     if (/^●(?:\s|$)/.test(line)) {
+      flushThoughtSegment();
       const nextLine = findNextContentLine(i);
       const isToolCall = (nextLine !== null && /^\s*⎿(?:\s|$)/.test(nextLine))
         || (nextLine === null && DSH_TOOL_CALL_RE.test(trimmed));
       if (isToolCall) {
         const toolDesc = trimmed.replace(/^●\s+/, '').trim();
-        if (toolDesc) tools.push(toolDesc);
+        if (toolDesc) curStep.tools.push(toolDesc);
         section = 'tool';
         continue;
       }
+      if (curStep.tools.length || curStep.toolOutputs.length) {
+        flushStep();
+      }
       section = 'answer';
-      answerLines.push(line.replace(/^●\s?/, ''));
+      curStep.answerEntries.push({ text: line.replace(/^●\s?/, ''), rawCols });
       continue;
     }
     if (section === 'thought') {
-      thoughtLines.push(line);
+      curThoughtEntries.push({ text: line, rawCols });
     } else if (section === 'answer') {
-      answerLines.push(line);
+      curStep.answerEntries.push({ text: line, rawCols });
     } else if (section === 'none' && promptIdx < 0 && trimmed) {
-      section = 'answer';
-      answerLines.push(line);
+      // In DSH bridges, spoken responses always carry `● `; unprefixed top-of-window lines when
+      // `❯` scrolled off are sliced `[thought]` continuations and must not leak as answer prose.
+      section = 'thought';
+      curThoughtEntries.push({ text: line, rawCols });
+    }
+  }
+  flushStep();
+
+  let activeSteps = steps;
+  if (committedAsst.length > 0 && activeSteps.length > 0) {
+    let lastMatchedIdx = -1;
+    let matchedCi = -1;
+    const minCi = Math.max(0, committedAsst.length - 16);
+    for (let si = activeSteps.length - 1; si >= 0 && lastMatchedIdx < 0; si--) {
+      const isSlicedFirst = promptIdx < 0 && si === 0;
+      for (let ci = committedAsst.length - 1; ci >= minCi; ci--) {
+        if (dshStepMatchesCommitted(activeSteps[si], committedAsst[ci], isSlicedFirst)) {
+          lastMatchedIdx = si;
+          matchedCi = ci;
+          break;
+        }
+      }
+    }
+    // Advance past any immediately following pure tool-only committed steps.
+    while (
+      lastMatchedIdx >= 0
+      && lastMatchedIdx + 1 < activeSteps.length
+      && matchedCi + 1 < committedAsst.length
+    ) {
+      const nextStep = activeSteps[lastMatchedIdx + 1];
+      const nextCm = committedAsst[matchedCi + 1];
+      if (!nextStep.thoughtText && !nextStep.answerText && !nextCm?.thought && !nextCm?.text && (nextCm?.tools?.length || 0) > 0) {
+        lastMatchedIdx++;
+        matchedCi++;
+      } else {
+        break;
+      }
+    }
+    // If prompt scrolled off and `activeSteps[0]` is a completed orphan tool-output tail whose
+    // `[thought]` scrolled off above line 0, drop that completed tool tail.
+    if (
+      lastMatchedIdx < 0
+      && promptIdx < 0
+      && !activeSteps[0].thoughtText
+      && !activeSteps[0].answerText
+      && activeSteps[0].toolOutputs.length >= activeSteps[0].tools.length
+      && (committedAsst[committedAsst.length - 1]?.tools?.length || 0) > 0
+    ) {
+      lastMatchedIdx = 0;
+    }
+    if (lastMatchedIdx >= 0) {
+      const matchedStep = activeSteps[lastMatchedIdx];
+      const hasInFlightTool = lastMatchedIdx === activeSteps.length - 1
+        && matchedStep.tools.length > matchedStep.toolOutputs.length;
+      if (hasInFlightTool) {
+        activeSteps = [{
+          thoughtText: '',
+          answerText: '',
+          tools: matchedStep.tools.slice(matchedStep.toolOutputs.length),
+          toolOutputs: [],
+        }];
+      } else {
+        activeSteps = activeSteps.slice(lastMatchedIdx + 1);
+      }
     }
   }
 
-  const thoughtText = thoughtLines.join('\n').trim();
-  const answerText = answerLines.join('\n').trim();
+  const thoughtText = activeSteps.map((st) => st.thoughtText).filter(Boolean).join('\n\n').trim();
+  const answerText = activeSteps.map((st) => st.answerText).filter(Boolean).join('\n\n').trim();
+  const tools = activeSteps.flatMap((st) => st.tools);
+  const toolOutputs = activeSteps.flatMap((st) => st.toolOutputs).slice(-6);
   const promptText = promptEchoLines.join('\n').trim();
 
-  if (committedAsst.length > 0) {
-    const lastAsst = committedAsst[committedAsst.length - 1];
-    const lastNorm = normalizeTurnText(lastAsst?.text || '');
-    if (answerText && lastNorm && lastNorm === normalizeTurnText(answerText) && !tools.length) {
-      return null;
-    }
-    if (!answerText && !tools.length && thoughtText && lastNorm && lastNorm === normalizeTurnText(thoughtText)) {
-      return null;
-    }
-  }
-
   if (!thoughtText && !answerText && !tools.length) {
-    if (sawSpinner && !hasOptimisticTurn(s.session_id)) {
+    if (sawSpinner) {
       return {
         thoughtText: '',
         answerText: '',
         tools: [],
+        toolOutputs: [],
         thinkingOnly: true,
         promptText,
         sig: `spin:${getLang()}`,
@@ -2155,9 +2501,10 @@ function extractDshStreamingPreview(s, tr, rawTailText) {
     thoughtText,
     answerText,
     tools,
+    toolOutputs,
     thinkingOnly: false,
     promptText,
-    sig: `${hashStr(thoughtText)}:${hashStr(answerText)}:${hashStr(tools.join('|'))}:${getLang()}`,
+    sig: `${hashStr(thoughtText)}:${hashStr(answerText)}:${hashStr(tools.join('|'))}:${hashStr(toolOutputs.join('|'))}:${getLang()}`,
   };
 }
 
@@ -2171,13 +2518,16 @@ function renderDshStreamingCard(s, preview) {
       : (preview.tools.length ? L('工具执行中…', 'Running tools…') : L('思考推理中…', 'Reasoning…')));
   let thoughtEl = null;
   if (preview.thoughtText) {
-    const thoughtKey = `dsh-thought:${s.session_id}`;
+    const closedKey = `dsh-thought-closed:${s.session_id}`;
     const lineCount = preview.thoughtText.split('\n').length;
-    const isOpen = UI.open.has(thoughtKey) || !preview.answerText;
+    const isOpen = !UI.open.has(closedKey);
     thoughtEl = h('details', {
       class: 'dsh-stream-thought',
-      'data-k': thoughtKey,
       open: isOpen,
+      ontoggle: (ev) => {
+        if (ev.currentTarget.open) UI.open.delete(closedKey);
+        else UI.open.add(closedKey);
+      },
     },
     h('summary', { class: 'msg-mid-summary' },
       span('msg-mid-tag', L('思考过程', 'Thought')),
@@ -2185,6 +2535,7 @@ function renderDshStreamingCard(s, preview) {
       span('msg-mid-meta tabular', L(`${lineCount} 行`, `${lineCount} lines`))),
     h('div', { class: 'dsh-stream-thought-body' }, renderMarkdown(preview.thoughtText)));
   }
+  const toolOuts = Array.isArray(preview.toolOutputs) ? preview.toolOutputs : [];
   return h('article', {
     class: 'msg-card assistant is-dsh-streaming',
     'data-dsh-stream': '1',
@@ -2205,6 +2556,9 @@ function renderDshStreamingCard(s, preview) {
       : null),
   preview.tools.length
     ? h('div', { class: 'msg-tool-list', style: 'margin-top:10px' }, preview.tools.map((t) => span('tag mono', t)))
+    : null,
+  toolOuts.length
+    ? h('div', { class: 'dsh-tool-step-out mono muted' }, toolOuts.map((o) => h('div', { class: 'trunc' }, `⎿ ${o}`)))
     : null);
 }
 
@@ -2252,6 +2606,7 @@ function createTimelineView(sid) {
     tailPre: null,
     pendingTailText: null,
     prevAutoOpenTail: false,
+    tailProgrammaticOpen: null,
   };
 }
 
@@ -2274,7 +2629,7 @@ function hydrateChunkSpecs(entry, specs, s, ctx) {
         cardEl._sessionMeSlot.hidden = !wantMe;
       }
     } else {
-      cardEl = renderMessageCard(s, sp.msg, sp.absSeq, sp.userIdx, sp.hasLater, ctx);
+      cardEl = renderMessageCard(s, sp.msg, sp.absSeq, sp.userIdx, sp.hasLater, ctx, Boolean(sp.isActiveDshTurn));
       cardEl._cardSig = sp.cardSig;
       cardEl._absSeq = sp.absSeq;
       cardEl._userIdx = sp.userIdx;
@@ -2343,16 +2698,19 @@ function reconcileTimelineChunks(tv, s, tr) {
   const startSeq = Number.isFinite(tr.startSeq) ? tr.startSeq : 0;
   const n = list.length;
   const hasLaterAssistant = new Array(n).fill(false);
-  let seenAssistantWithText = false;
+  let seenAssistantWithContent = false;
+  let lastUserIdx = -1;
   for (let i = n - 1; i >= 0; i--) {
     const m = list[i];
     if (m.role === 'user') {
-      seenAssistantWithText = false;
+      if (lastUserIdx < 0 && !isSystemWakePrompt(m)) lastUserIdx = i;
+      seenAssistantWithContent = false;
     } else if (m.role === 'assistant') {
-      hasLaterAssistant[i] = seenAssistantWithText;
-      if (String(m.text || '').trim()) seenAssistantWithText = true;
+      hasLaterAssistant[i] = seenAssistantWithContent;
+      if (String(m.text || '').trim() || String(m.thought || '').trim()) seenAssistantWithContent = true;
     }
   }
+  const dshWorking = s.agent === 'dsh' && s.state === 'working';
   const ctx = {
     agentName: agentDisplayName(s),
     meLabel: modelEffortLabel(s.model, s.effort),
@@ -2377,9 +2735,10 @@ function reconcileTimelineChunks(tv, s, tr) {
     }
     const userIdx = (msg.role === 'user' && !isWake) ? ++uIdx : null;
     const hasLater = hasLaterAssistant[i];
-    const effectiveHasLater = msg.role === 'assistant' && !msg.kind && hasLater;
-    const cardSig = `${hashMessage(msg)}|${delegationKindOf(msg) || ''}|${effectiveHasLater ? 1 : 0}|${cardCtxSig}`;
-    arr.push({ absSeq, msg, userIdx, hasLater, cardSig });
+    const isActiveDshTurn = dshWorking && msg.role === 'assistant' && i > lastUserIdx;
+    const effectiveHasLater = msg.role === 'assistant' && (!msg.kind || Boolean(msg.thought)) && hasLater;
+    const cardSig = `${hashMessage(msg)}|${delegationKindOf(msg) || ''}|${effectiveHasLater ? 1 : 0}|${isActiveDshTurn ? 1 : 0}|${cardCtxSig}`;
+    arr.push({ absSeq, msg, userIdx, hasLater, isActiveDshTurn, cardSig });
   }
 
   for (const [cid, entry] of [...tv.chunkMap.entries()]) {
@@ -2462,6 +2821,7 @@ function patchLiveTail(tv, s, rawTailText, autoOpenTail, tailSig) {
       tv.tailPre = null;
       tv.pendingTailText = null;
       tv.tailKey = '';
+      tv.tailProgrammaticOpen = null;
     }
     tv.prevAutoOpenTail = autoOpenTail;
     return;
@@ -2473,7 +2833,13 @@ function patchLiveTail(tv, s, rawTailText, autoOpenTail, tailSig) {
   if (tv.tailDetails && tv.tailKey === tailKey && tv.tailDetails.isConnected) {
     // In-place patch: skip DOM text mutation when collapsed until user opens <details>.
     if (tv.tailSummary.textContent !== summaryLabel) tv.tailSummary.textContent = summaryLabel;
-    if (autoOpenTail && !tv.prevAutoOpenTail && !tv.tailDetails.open) tv.tailDetails.open = true;
+    if (autoOpenTail && !tv.prevAutoOpenTail && !tv.tailDetails.open) {
+      tv.tailProgrammaticOpen = true;
+      tv.tailDetails.open = true;
+    } else if (!autoOpenTail && !UI.open.has(tailKey) && tv.tailDetails.open) {
+      tv.tailProgrammaticOpen = false;
+      tv.tailDetails.open = false;
+    }
     if (tv.tailDetails.open) {
       tv.pendingTailText = null;
       if (tv.tailPre.textContent !== tailText) tv.tailPre.textContent = tailText;
@@ -2483,18 +2849,30 @@ function patchLiveTail(tv, s, rawTailText, autoOpenTail, tailSig) {
     tv.prevAutoOpenTail = autoOpenTail;
     return;
   }
-  const openInit = UI.open.has(tailKey) || autoOpenTail;
+  const userForcedOpen = UI.open.has(tailKey);
+  const openInit = userForcedOpen || autoOpenTail;
   const summaryEl = h('summary', null, summaryLabel);
   const preEl = h('pre', { class: 'term-pre' }, openInit ? tailText : '');
   const detailsEl = h('details', {
     class: 'live-tail',
-    'data-k': tailKey,
     open: openInit,
   }, summaryEl, preEl);
+  tv.tailProgrammaticOpen = openInit ? true : null;
   detailsEl.addEventListener('toggle', () => {
     if (detailsEl.open && tv.pendingTailText != null && tv.tailPre === preEl) {
       preEl.textContent = tv.pendingTailText;
       tv.pendingTailText = null;
+    }
+    if (tv.tailProgrammaticOpen === detailsEl.open) {
+      tv.tailProgrammaticOpen = null;
+      return;
+    }
+    tv.tailProgrammaticOpen = null;
+    if (detailsEl.open) {
+      UI.open.add(tailKey);
+      if (s.pane) loadPreview(s.pane, { mode: pvModeOf(s.pane), silent: true });
+    } else {
+      UI.open.delete(tailKey);
     }
   });
   tv.tailSlot.replaceChildren(detailsEl);
@@ -2533,7 +2911,7 @@ function computeNonTranscriptSig(s, mode, pane, curPvMode, pv, tr, glyphSig, err
 }
 
 function reconcileFallbackTerminalOptimistic(s, tr, pv) {
-  if (!s || (tr?.state === 'ok' && tr.source === 'transcript')) return false;
+  if (!s || (tr?.state === 'ok' && tr.source === 'transcript' && Array.isArray(tr.messages) && tr.messages.length > 0)) return false;
   if (!pv?.text?.trim() || !hasOptimisticTurn(s.session_id)) return false;
   const turns = parseTerminalTurnsCached(pv.text, pv.hash, s.agent);
   if (!turns.length) return false;
@@ -2636,7 +3014,7 @@ export function buildOutputBody(s) {
     reconcileTimelineChunks(tv, s, tr);
     if (optCards.length) tv.optimisticSlot.replaceChildren(...optCards);
     const tailSrc = resolveLiveTailSource(s, tr, pv);
-    const dshPreview = extractDshStreamingPreview(s, tr, tailSrc.rawText);
+    const dshPreview = extractDshStreamingPreview(s, tr, tailSrc.rawText, tailSrc.paneWidth);
     const streamSig = dshPreview ? `${dshPreview.sig}:${s.model || ''}:${s.effort || ''}` : '';
     patchDshStreamSlot(tv, s, dshPreview, streamSig);
     const autoOpenTail = sessionNeedsLiveTail(s, tr) && !dshPreview;
@@ -2649,7 +3027,7 @@ export function buildOutputBody(s) {
   }
 
   const nonTrTailSrc = resolveLiveTailSource(s, tr, pv);
-  const nonTrDshPreview = extractDshStreamingPreview(s, tr, nonTrTailSrc.rawText);
+  const nonTrDshPreview = extractDshStreamingPreview(s, tr, nonTrTailSrc.rawText, nonTrTailSrc.paneWidth);
   if (nonTrDshPreview) {
     clearPendingRewindHandoff(s);
     const streamSig = `${nonTrDshPreview.sig}:${s.model || ''}:${s.effort || ''}`;
@@ -2805,21 +3183,22 @@ function syncOutputViewport(vp, s) {
     vp._rv = null;
     clearPendingRewindHandoff(s);
     const tailSrc = resolveLiveTailSource(s, tr, pv);
-    const dshPreview = extractDshStreamingPreview(s, tr, tailSrc.rawText);
+    const dshPreview = extractDshStreamingPreview(s, tr, tailSrc.rawText, tailSrc.paneWidth);
     const streamSig = dshPreview ? `${dshPreview.sig}:${s.model || ''}:${s.effort || ''}` : '';
     const autoOpenTail = sessionNeedsLiveTail(s, tr) && !dshPreview;
     const tailOpen = UI.open.has(`tail:${s.session_id}`) || autoOpenTail;
     const staleErr = tr.staleErr || (tailOpen ? (pv?.staleErr || '') : '');
     const errSig = `${baseErrSig}:${hashStr(staleErr)}`;
     const tailSig = `${tailSrc.hashPart}:${glyphSig}:${autoOpenTail ? 1 : 0}:${paneDisplayId(s)}:${lang}`;
-    const historySig = `${tr.startSeq}:${tr.totalMessages}:${tr.messages.length}:${tr.hasMore ? 1 : 0}:${tr.explicitAll ? 1 : 0}:${tr.autoPollPaused ? 1 : 0}:${tr.latestTotalMessages || 0}:${UI.busy.has(`trmore:${s.session_id}`) ? 1 : 0}:${UI.busy.has(`trall:${s.session_id}`) ? 1 : 0}:${UI.showSystemWakes ? 1 : 0}:${lang}`;
+    const historySig = `${tr.startSeq}:${tr.totalMessages}:${tr.messages.length}:${tr.userPrompts?.length || 0}:${tr.hasMore ? 1 : 0}:${tr.explicitAll ? 1 : 0}:${tr.autoPollPaused ? 1 : 0}:${tr.latestTotalMessages || 0}:${UI.busy.has(`trmore:${s.session_id}`) ? 1 : 0}:${UI.busy.has(`trall:${s.session_id}`) ? 1 : 0}:${UI.showSystemWakes ? 1 : 0}:${lang}`;
     const lineageSig = `${computeSessionLineageSig(s)}:${lang}`;
     let delSig = '';
     for (let i = 0; i < tr.messages.length; i++) {
       const dk = tr.messages[i]?.delegation;
       if (dk) delSig += `${i}:${dk},`;
     }
-    const messagesSig = `${s.session_id}:${s.agent}:${s.model || ''}:${s.effort || ''}:${s.is_subagent ? 1 : 0}:${s.state === 'ended' ? 1 : 0}:${tr.hash}:${delSig}:${UI.showSystemWakes ? 1 : 0}:${lang}`;
+    const dshWorkingBit = s.agent === 'dsh' && s.state === 'working' ? 1 : 0;
+    const messagesSig = `${s.session_id}:${s.agent}:${s.model || ''}:${s.effort || ''}:${s.is_subagent ? 1 : 0}:${s.state === 'ended' ? 1 : 0}:${dshWorkingBit}:${tr.hash}:${tr.userPrompts?.length || 0}:${delSig}:${UI.showSystemWakes ? 1 : 0}:${lang}`;
     const fullSig = `read:tr:${lineageSig}:${messagesSig}:${optSig}:${streamSig}`;
     const renderAlertNodes = () => [
       sessionAlertBanner(s),
@@ -3004,8 +3383,9 @@ function syncOutputViewport(vp, s) {
   }
   const staleSig = pv?.staleErr ? hashStr(pv.staleErr) : '';
   const rawBusySig = mode === 'raw' ? `${UI.busy.has(`key:${s.session_id}`) ? 1 : 0}` : '';
-  const nonTrDshPreview = mode === 'reading'
-    ? extractDshStreamingPreview(s, tr, resolveLiveTailSource(s, tr, pv).rawText)
+  const nonTrTail = mode === 'reading' ? resolveLiveTailSource(s, tr, pv) : null;
+  const nonTrDshPreview = nonTrTail
+    ? extractDshStreamingPreview(s, tr, nonTrTail.rawText, nonTrTail.paneWidth)
     : null;
   const nonTrDshSig = nonTrDshPreview ? `${nonTrDshPreview.sig}:${s.model || ''}:${s.effort || ''}` : '';
   const nextSig = computeNonTranscriptSig(s, mode, pane, curPvMode, pv, tr, glyphSig, baseErrSig, optSig, nonTrDshSig, lang)
@@ -4641,7 +5021,42 @@ export function createWorkspaceShell() {
   const renderDeliveryAlert = (sess) => {
     const sid = sess?.session_id || comp.sid;
     const s = sess || (sid ? S.sessions.get(sid) : null);
-    const issue = sid ? composerDeliveryIssues.get(sid) : null;
+    let issue = sid ? composerDeliveryIssues.get(sid) : null;
+    if (issue && issue.status === 'unconfirmed' && issue.sentNorm && sid) {
+      const tr = S.transcripts.get(sid);
+      if (tr?.state === 'ok' && Array.isArray(tr.messages) && tr.messages.length) {
+        const startSeq = Number.isFinite(tr.startSeq) ? tr.startSeq : 0;
+        const floor = Number.isFinite(issue.anchorTotal) ? issue.anchorTotal : 0;
+        let landed = false;
+        for (let i = tr.messages.length - 1; i >= 0; i--) {
+          if (startSeq + i < floor) break;
+          const m = tr.messages[i];
+          if (m?.role === 'user' && normalizeTurnText(m.text || '') === issue.sentNorm) {
+            landed = true;
+            break;
+          }
+        }
+        if (landed) {
+          const prevRaw = issue.rawBefore;
+          composerDeliveryIssues.delete(sid);
+          issue = null;
+          const dk = `ws:msg:${sid}`;
+          if (typeof prevRaw === 'string' && prevRaw) {
+            if (comp.sid === sid && ta.value === prevRaw) {
+              UI.drafts.delete(dk);
+              UI.composerExpanded = false;
+              ta.value = '';
+              ta.style.height = 'auto';
+              autoGrow(ta);
+              syncTaMetrics();
+              comp.lastSel = { sid, start: 0, end: 0 };
+            } else if (UI.drafts.get(dk) === prevRaw) {
+              UI.drafts.delete(dk);
+            }
+          }
+        }
+      }
+    }
     const lang = getLang();
     const busy = sid ? UI.busy.has(`send:${sid}`) : false;
     const visible = Boolean(issue && UI.composerMode === 'direct' && s && !s.is_subagent && s.state !== 'ended');
@@ -4816,11 +5231,18 @@ export function createWorkspaceShell() {
         // NEVER silently wipe composer draft or attachments when delivery failed, queued, or unconfirmed.
         rollbackOptimistic();
         if (!useOptimistic && !UI.drafts.has(dk) && rawBefore) UI.drafts.set(dk, rawBefore);
+        const anchorTr = S.transcripts.get(sid);
+        const anchorTotal = Number.isFinite(anchorTr?.totalMessages)
+          ? Math.max(0, anchorTr.totalMessages - 1)
+          : 0;
         composerDeliveryIssues.set(sid, {
           status: r?.status || 'failed',
           reason: describeDeliveryIssue(r),
           report: r,
           ts: Date.now(),
+          sentNorm: text ? normalizeTurnText(text) : '',
+          rawBefore,
+          anchorTotal,
         });
         renderDeliveryAlert(S.sessions.get(sid) || s);
         if (comp.sid === sid) {
@@ -4867,9 +5289,15 @@ export function createWorkspaceShell() {
           ? Math.max(0, Math.min(300, Math.round(hRec.rtt_ms)))
           : 0;
         if (useOptimistic && optNonce && S.conn === 'live') {
+          if (s.agent === 'dsh') {
+            setTimeout(() => {
+              const cur = S.sessions.get(sid) || s;
+              if (cur?.pane) loadPreview(cur.pane, { mode: pvModeOf(cur.pane), silent: true, force: true });
+            }, 350 + rttShift);
+          }
           const checkIfPending = () => {
-            if (hasOptimisticTurn(sid, optNonce)) {
-              const latest = S.sessions.get(sid) || s;
+            const latest = S.sessions.get(sid) || s;
+            if (hasOptimisticTurn(sid, optNonce) || (latest?.agent === 'dsh' && latest?.state === 'working')) {
               loadSessionOutput(latest, { silent: true });
             }
           };

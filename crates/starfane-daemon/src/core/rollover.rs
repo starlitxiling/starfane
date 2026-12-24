@@ -1663,6 +1663,7 @@ mod tests {
             TranscriptMessage {
                 role: TranscriptRole::User,
                 text: "Implement Session Rollover with in-place respawn".into(),
+                thought: None,
                 ts_ms: Some(1),
                 tools: vec![],
                 kind: None,
@@ -1673,6 +1674,7 @@ mod tests {
             TranscriptMessage {
                 role: TranscriptRole::Assistant,
                 text: "reading files...".into(),
+                thought: None,
                 ts_ms: Some(2),
                 tools: vec!["read_file".into()],
                 kind: Some(TranscriptMessageKind::Intermediate),
@@ -1683,6 +1685,7 @@ mod tests {
             TranscriptMessage {
                 role: TranscriptRole::User,
                 text: "Add lineage pills in workspace header".into(),
+                thought: None,
                 ts_ms: Some(3),
                 tools: vec![],
                 kind: None,
@@ -1693,6 +1696,7 @@ mod tests {
             TranscriptMessage {
                 role: TranscriptRole::Assistant,
                 text: "Completed Session Rollover core engine and guards.".into(),
+                thought: None,
                 ts_ms: Some(4),
                 tools: vec![],
                 kind: Some(TranscriptMessageKind::Final),

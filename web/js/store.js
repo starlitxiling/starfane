@@ -769,7 +769,7 @@ export const MAX_CACHED_LIVE_TAILS = 24;
 export const COMPACT_TRANSCRIPT_THRESHOLD = 120;
 const OPTIMISTIC_EXPIRE_MS = 45000;
 const OPTIMISTIC_SLASH_IDLE_EXPIRE_MS = 6000;
-const OPTIMISTIC_RESEND_HINT_MS = 15000;
+const OPTIMISTIC_RESEND_HINT_MS = 6000;
 const LONG_PASTE_CHAR_THRESHOLD = 2400;
 const LONG_PASTE_LINE_THRESHOLD = 40;
 const HEAVY_PREVIEW_CHAR_LIMIT = 512 * 1024;
@@ -1321,7 +1321,8 @@ export function hashMessage(msg) {
   if (typeof msg._h === 'string' && msg._h) return msg._h;
   const tools = Array.isArray(msg.tools) && msg.tools.length ? msg.tools.join(',') : '';
   const txt = String(msg.text || '');
-  const h = hashStr(`${msg.role || ''}|${msg.kind || ''}|${msg.ts_ms || 0}|${msg.delegation || ''}|${tools}|${txt.length}|${txt}`);
+  const thought = String(msg.thought || '');
+  const h = hashStr(`${msg.role || ''}|${msg.kind || ''}|${msg.ts_ms || 0}|${msg.delegation || ''}|${tools}|${thought.length}|${thought}|${txt.length}|${txt}`);
   try {
     Object.defineProperty(msg, '_h', { value: h, configurable: true, enumerable: false });
   } catch {
@@ -1704,6 +1705,9 @@ function rawTmuxGroupOfActive(s) {
 export function tmuxGroupOf(s) {
   const hasPane = Boolean(s?.pane && String(s.pane).trim());
   if (s?.state !== 'ended' && !hasPane) {
+    if (s?.agent === 'dsh' && s?.discovered_only && !s?.tmux_target && !s?.rollover_to) {
+      return NON_TMUX_GROUP;
+    }
     if (s?.state === 'suspended' && s?.tmux_label && String(s.tmux_label).trim()) {
       const hid = s.host_id ? String(s.host_id).trim() : 'local';
       const rawLabel = String(s.tmux_label).trim();

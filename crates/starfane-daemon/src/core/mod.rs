@@ -3741,8 +3741,26 @@ impl Core {
 
             // Transition previously live remote sessions that disappeared from a HEALTHY host.
             // Skipped for partial dirty-pane push snapshots so non-dirty sibling sessions remain live.
-            // Preserve `SessionState::Suspended` SSH sessions while their remote pane stays alive!
+            // Preserve `SessionState::Suspended` SSH sessions while their remote pane stays alive,
+            // EXCEPT paneless discovered Desktop archives whose `resume_id` / `transcript_path`
+            // has now been claimed by a live pane-backed session on the same host.
             if !is_partial {
+                let mut pane_claimed_resume_ids: HashSet<String> = HashSet::new();
+                let mut pane_claimed_transcripts: HashSet<String> = HashSet::new();
+                for ls in st.sessions.values() {
+                    if ls.effective_host_id() == hid.as_str()
+                        && ls.state != SessionState::Ended
+                        && ls.pane.is_some()
+                        && live_ids.contains(&ls.session_id)
+                    {
+                        if let Some(ref rid) = ls.resume_id {
+                            pane_claimed_resume_ids.insert(rid.clone());
+                        }
+                        if let Some(ref tp) = ls.transcript_path {
+                            pane_claimed_transcripts.insert(tp.clone());
+                        }
+                    }
+                }
                 let gone: Vec<SessionId> = st
                     .sessions
                     .iter()
@@ -3753,8 +3771,19 @@ impl Core {
                         {
                             return false;
                         }
+                        let claimed_by_live_pane = s.pane.is_none()
+                            && s.discovered_only
+                            && s.rollover_to.is_none()
+                            && (s
+                                .resume_id
+                                .as_deref()
+                                .is_some_and(|r| pane_claimed_resume_ids.contains(r))
+                                || s.transcript_path
+                                    .as_deref()
+                                    .is_some_and(|t| pane_claimed_transcripts.contains(t)));
                         if kind == HostKind::Ssh
                             && s.state == SessionState::Suspended
+                            && !claimed_by_live_pane
                             && (s
                                 .pane
                                 .as_ref()
@@ -6440,7 +6469,7 @@ pub(crate) fn make_output_event(
         }
     };
     let final_tail =
-        live_tail.map(|t| starfane_tmux::trim_and_cap_tail(&t, 20, MAX_INLINE_LIVE_TAIL_BYTES));
+        live_tail.map(|t| starfane_tmux::trim_and_cap_tail(&t, 48, MAX_INLINE_LIVE_TAIL_BYTES));
     DaemonEvent::Output {
         seq,
         session_id,

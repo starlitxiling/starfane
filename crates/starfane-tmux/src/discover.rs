@@ -218,7 +218,15 @@ impl Tmux {
         let clamped = lines.clamp(MIN_CAPTURE_LINES, MAX_CAPTURE_LINES);
         let start = format!("-{clamped}");
         let raw = self.run(
-            &["capture-pane", "-p", "-t", pane_id.as_str(), "-S", &start],
+            &[
+                "capture-pane",
+                "-p",
+                "-J",
+                "-t",
+                pane_id.as_str(),
+                "-S",
+                &start,
+            ],
             None,
         )?;
         Ok(trim_and_cap_tail(&raw, clamped, MAX_CAPTURE_BYTES))
@@ -257,6 +265,7 @@ impl Tmux {
             args.extend([
                 "capture-pane".into(),
                 "-p".into(),
+                "-J".into(),
                 "-t".into(),
                 pid.as_str().to_string(),
                 "-S".into(),

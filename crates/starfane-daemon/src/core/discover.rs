@@ -3812,10 +3812,16 @@ impl Core {
 
             {
                 let mut st = lock(&core.inner.state);
+                let mut valid_desktop_sids: HashSet<String> = HashSet::new();
                 for (path, _, _, meta_opt) in parsed_list {
                     let Some(meta) = meta_opt else {
                         continue;
                     };
+                    // Skip untouched 0-message empty Desktop sessions (`dsh-xxxxxxxx` blank tabs).
+                    if meta.title.is_none() && meta.last_message.is_none() {
+                        continue;
+                    }
+                    valid_desktop_sids.insert(meta.session_id.clone());
                     let tp_str = path.to_string_lossy().into_owned();
                     // Never overwrite a live pane-bound or already-hooked session with the same ID or transcript path.
                     let already_live = st.sessions.values().any(|s| {
@@ -4007,6 +4013,27 @@ impl Core {
                 dc.codex_subagent_roots_sig = roots_sig;
                 if has_working_codex_sub {
                     dc.codex_subagent_last_active_poll_ms = poll_now;
+                }
+                // Retire deleted or empty paneless local DSH desktop records from state.
+                let stale_local_dsh: Vec<SessionId> = st
+                    .sessions
+                    .iter()
+                    .filter(|(_, s)| {
+                        s.is_local_host()
+                            && s.agent == AgentKind::Dsh
+                            && s.discovered_only
+                            && s.pane.is_none()
+                            && s.state != SessionState::Ended
+                            && !valid_desktop_sids.contains(s.session_id.as_str())
+                    })
+                    .map(|(sid, _)| sid.clone())
+                    .collect();
+                for sid in stale_local_dsh {
+                    if let Some(mut gone) = st.sessions.remove(&sid) {
+                        gone.state = SessionState::Ended;
+                        gone.last_event_ms = poll_now;
+                        updated.push(gone);
+                    }
                 }
             }
 
@@ -6861,12 +6888,20 @@ impl Core {
             let provider = self
                 .remote_node(&host_id)
                 .ok_or_else(|| ApiError::not_found(format!("unknown remote host {host_id}")))?;
-            let (target_sess, base_win) = parse_tmux_session_and_window(
-                rec_snapshot.tmux_label.as_deref(),
-                rec_snapshot.tmux_target.as_deref(),
-                &[],
-                rec_snapshot.agent,
-            );
+            let (target_sess, base_win) =
+                if rec_snapshot.tmux_target.is_none() && rec_snapshot.agent == AgentKind::Dsh {
+                    (
+                        starfane_tmux::DEFAULT_DETACHED_SESSION.to_string(),
+                        sanitize_dsh_takeover_window_name(rec_snapshot.tmux_label.as_deref()),
+                    )
+                } else {
+                    parse_tmux_session_and_window(
+                        rec_snapshot.tmux_label.as_deref(),
+                        rec_snapshot.tmux_target.as_deref(),
+                        &[],
+                        rec_snapshot.agent,
+                    )
+                };
             let win_name = if rec_snapshot.rollover_to.is_some() {
                 format!("{base_win}-prev")
             } else {
@@ -6897,23 +6932,31 @@ impl Core {
                 .await
                 .unwrap_or_default()
             };
-            let (target_sess, base_win) =
-                if rec_snapshot.tmux_label.is_some() || rec_snapshot.tmux_target.is_some() {
-                    parse_tmux_session_and_window(
-                        rec_snapshot.tmux_label.as_deref(),
-                        rec_snapshot.tmux_target.as_deref(),
-                        &known_sessions,
-                        rec_snapshot.agent,
-                    )
+            let (target_sess, base_win) = if rec_snapshot.tmux_target.is_none()
+                && rec_snapshot.agent == AgentKind::Dsh
+                && rec_snapshot.discovered_only
+            {
+                let fallback_sess = Self::resolve_default_tmux_session(None, false)?;
+                (
+                    fallback_sess,
+                    sanitize_dsh_takeover_window_name(rec_snapshot.tmux_label.as_deref()),
+                )
+            } else if rec_snapshot.tmux_label.is_some() || rec_snapshot.tmux_target.is_some() {
+                parse_tmux_session_and_window(
+                    rec_snapshot.tmux_label.as_deref(),
+                    rec_snapshot.tmux_target.as_deref(),
+                    &known_sessions,
+                    rec_snapshot.agent,
+                )
+            } else {
+                let fallback_sess = Self::resolve_default_tmux_session(None, false)?;
+                let fallback_win = if rec_snapshot.agent == AgentKind::Dsh {
+                    "dsh-takeover".to_string()
                 } else {
-                    let fallback_sess = Self::resolve_default_tmux_session(None, false)?;
-                    let fallback_win = if rec_snapshot.agent == AgentKind::Dsh {
-                        "dsh-takeover".to_string()
-                    } else {
-                        rec_snapshot.agent.as_str().to_string()
-                    };
-                    (fallback_sess, fallback_win)
+                    rec_snapshot.agent.as_str().to_string()
                 };
+                (fallback_sess, fallback_win)
+            };
             let desired_win = if rec_snapshot.rollover_to.is_some() {
                 format!("{base_win}-prev")
             } else {
@@ -7140,6 +7183,41 @@ pub(crate) fn collect_sync_ids_to_pause_on_suspend(
         .filter(|rec| !crate::sync::is_shared_sync_endpoint(&live_others, rec))
         .map(|rec| rec.id.clone())
         .collect()
+}
+
+pub(crate) fn sanitize_dsh_takeover_window_name(raw_label: Option<&str>) -> String {
+    let Some(raw) = raw_label.map(str::trim).filter(|s| !s.is_empty()) else {
+        return "dsh-takeover".to_string();
+    };
+    let mut out = String::new();
+    let mut last_dash = false;
+    for ch in raw.chars() {
+        if ch.is_control() || matches!(ch, ':' | '.' | '/' | '\\' | '[' | ']' | '\'' | '"') {
+            if !out.is_empty() && !last_dash {
+                out.push('-');
+                last_dash = true;
+            }
+            continue;
+        }
+        if ch.is_whitespace() || ch == '-' {
+            if !out.is_empty() && !last_dash {
+                out.push('-');
+                last_dash = true;
+            }
+            continue;
+        }
+        out.push(ch);
+        last_dash = false;
+        if out.chars().count() >= 28 {
+            break;
+        }
+    }
+    let clean = out.trim_matches('-');
+    if clean.is_empty() {
+        "dsh-takeover".to_string()
+    } else {
+        clean.to_string()
+    }
 }
 
 pub(crate) fn parse_tmux_session_and_window(

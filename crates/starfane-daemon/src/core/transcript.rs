@@ -110,6 +110,8 @@ pub struct TranscriptMessage {
     pub role: TranscriptRole,
     pub text: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thought: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ts_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tools: Vec<String>,
@@ -186,7 +188,7 @@ pub fn hash_transcript_message(msg: &TranscriptMessage) -> u64 {
 
     fnv_bytes(&mut h, &(msg.text.len() as u64).to_le_bytes());
     fnv_bytes(&mut h, msg.text.as_bytes());
-    for opt in [&msg.model, &msg.effort] {
+    for opt in [&msg.model, &msg.effort, &msg.thought] {
         match opt {
             None => fnv_bytes(&mut h, &[0u8]),
             Some(s) => {
@@ -727,7 +729,15 @@ impl TranscriptIndex {
 
     fn push_std_turn(&mut self, msg: TranscriptMessage) {
         if let Some(last) = self.turns.last_mut() {
+            let same_thought = match (&last.msg.thought, &msg.thought) {
+                (None, None) => true,
+                (Some(a), Some(b)) => {
+                    a == b || normalize_ws_for_dedup(a) == normalize_ws_for_dedup(b)
+                }
+                _ => false,
+            };
             let same_text = last.msg.role == msg.role
+                && same_thought
                 && (last.msg.text == msg.text
                     || normalize_ws_for_dedup(&last.msg.text) == normalize_ws_for_dedup(&msg.text));
             let allow_dedup = match msg.role {
@@ -811,6 +821,7 @@ impl TranscriptIndex {
                     self.push_std_turn(TranscriptMessage {
                         role: TranscriptRole::User,
                         text: truncate_utf8(&clean, MAX_MESSAGE_BYTES),
+                        thought: None,
                         ts_ms,
                         tools: Vec::new(),
                         kind: None,
@@ -912,6 +923,7 @@ impl TranscriptIndex {
                 self.push_std_turn(TranscriptMessage {
                     role: TranscriptRole::Assistant,
                     text: truncate_utf8(&body, MAX_MESSAGE_BYTES),
+                    thought: None,
                     ts_ms,
                     tools: attached,
                     kind: chunk_kind,
@@ -974,6 +986,7 @@ impl TranscriptIndex {
                         self.push_std_turn(TranscriptMessage {
                             role,
                             text: truncate_utf8(&clean, MAX_MESSAGE_BYTES),
+                            thought: None,
                             ts_ms,
                             tools: Vec::new(),
                             kind: None,
@@ -992,6 +1005,7 @@ impl TranscriptIndex {
                     self.push_std_turn(TranscriptMessage {
                         role,
                         text: truncate_utf8(&clean, MAX_MESSAGE_BYTES),
+                        thought: None,
                         ts_ms,
                         tools: attached,
                         kind: codex_phase_kind(payload),
@@ -1024,6 +1038,7 @@ impl TranscriptIndex {
                     self.push_std_turn(TranscriptMessage {
                         role: TranscriptRole::User,
                         text: truncate_utf8(&clean, MAX_MESSAGE_BYTES),
+                        thought: None,
                         ts_ms,
                         tools: Vec::new(),
                         kind: None,
@@ -1042,6 +1057,7 @@ impl TranscriptIndex {
                         self.push_std_turn(TranscriptMessage {
                             role: TranscriptRole::Assistant,
                             text: truncate_utf8(&clean, MAX_MESSAGE_BYTES),
+                            thought: None,
                             ts_ms,
                             tools: attached,
                             kind: codex_phase_kind(payload),
@@ -1061,6 +1077,7 @@ impl TranscriptIndex {
                         self.push_std_turn(TranscriptMessage {
                             role: TranscriptRole::Assistant,
                             text: truncate_utf8(&clean, MAX_MESSAGE_BYTES),
+                            thought: None,
                             ts_ms,
                             tools: attached,
                             kind: Some(TranscriptMessageKind::Final),
@@ -1159,6 +1176,7 @@ impl TranscriptIndex {
                         msg: TranscriptMessage {
                             role: TranscriptRole::User,
                             text: truncate_utf8(&clean, MAX_MESSAGE_BYTES),
+                            thought: None,
                             ts_ms,
                             tools: Vec::new(),
                             kind: None,
@@ -1235,6 +1253,7 @@ impl TranscriptIndex {
                         msg: TranscriptMessage {
                             role: TranscriptRole::Assistant,
                             text: truncate_utf8(content, MAX_MESSAGE_BYTES),
+                            thought: None,
                             ts_ms,
                             tools: attached,
                             kind: Some(turn_kind),
@@ -1263,6 +1282,7 @@ impl TranscriptIndex {
                             msg: TranscriptMessage {
                                 role: TranscriptRole::Assistant,
                                 text: truncate_utf8(&tc_text, MAX_MESSAGE_BYTES),
+                                thought: None,
                                 ts_ms,
                                 tools: attached,
                                 kind: Some(tc_kind),
@@ -1292,6 +1312,7 @@ impl TranscriptIndex {
                             msg: TranscriptMessage {
                                 role: TranscriptRole::System,
                                 text: truncate_utf8(&msg_text, MAX_MESSAGE_BYTES),
+                                thought: None,
                                 ts_ms,
                                 tools: Vec::new(),
                                 kind: None,
@@ -1328,6 +1349,7 @@ impl TranscriptIndex {
                         msg: TranscriptMessage {
                             role: TranscriptRole::Assistant,
                             text: truncate_utf8(&format!("[错误] {err_text}"), MAX_MESSAGE_BYTES),
+                            thought: None,
                             ts_ms,
                             tools: attached,
                             kind: None,
@@ -1380,16 +1402,37 @@ impl TranscriptIndex {
         }
         match kind {
             "user/message" => {
-                self.pending_tools.clear();
-                self.pending_delegation = None;
+                let source_kind = obj
+                    .pointer("/data/source/kind")
+                    .or_else(|| obj.pointer("/data/message/source/kind"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .unwrap_or("");
+                if matches!(
+                    source_kind,
+                    "time-context" | "skill-catalog" | "runtime-context" | "agent-instructions"
+                ) {
+                    return;
+                }
+                let is_system_notice =
+                    !source_kind.is_empty() && !matches!(source_kind, "user" | "user-approval");
+                if !is_system_notice {
+                    self.pending_tools.clear();
+                    self.pending_delegation = None;
+                }
                 let content = obj
                     .pointer("/data/message/content")
                     .or_else(|| obj.pointer("/data/content"));
                 if let Some(val) = content {
                     if let Some(clean) = extract_dsh_user_text(val) {
                         self.push_std_turn(TranscriptMessage {
-                            role: TranscriptRole::User,
+                            role: if is_system_notice {
+                                TranscriptRole::System
+                            } else {
+                                TranscriptRole::User
+                            },
                             text: truncate_utf8(&clean, MAX_MESSAGE_BYTES),
+                            thought: None,
                             ts_ms,
                             tools: Vec::new(),
                             kind: None,
@@ -1477,16 +1520,16 @@ impl TranscriptIndex {
                 for name in own_tools {
                     push_unique(&mut attached, &name);
                 }
+                let thought_opt = (!reasonings.is_empty())
+                    .then(|| truncate_utf8(&reasonings.join("\n\n"), MAX_MESSAGE_BYTES));
                 let msg_text = if !texts.is_empty() {
-                    texts.join("\n\n")
-                } else if !reasonings.is_empty() {
-                    reasonings.join("\n\n")
+                    truncate_utf8(&texts.join("\n\n"), MAX_MESSAGE_BYTES)
                 } else {
                     String::new()
                 };
-                if !msg_text.is_empty() || !attached.is_empty() {
+                if !msg_text.is_empty() || thought_opt.is_some() || !attached.is_empty() {
                     let turn_kind =
-                        if has_tool_calls || (texts.is_empty() && !reasonings.is_empty()) {
+                        if has_tool_calls || (msg_text.is_empty() && thought_opt.is_some()) {
                             Some(TranscriptMessageKind::Intermediate)
                         } else if !msg_text.is_empty() {
                             Some(TranscriptMessageKind::Final)
@@ -1495,7 +1538,8 @@ impl TranscriptIndex {
                         };
                     self.push_std_turn(TranscriptMessage {
                         role: TranscriptRole::Assistant,
-                        text: truncate_utf8(&msg_text, MAX_MESSAGE_BYTES),
+                        text: msg_text,
+                        thought: thought_opt,
                         ts_ms,
                         tools: attached,
                         kind: turn_kind,
@@ -1611,6 +1655,7 @@ impl TranscriptIndex {
         TranscriptMessage {
             role: TranscriptRole::Assistant,
             text: String::new(),
+            thought: None,
             ts_ms: self.turns.last().and_then(|t| t.msg.ts_ms),
             tools: self.pending_tools.clone(),
             kind: None,
@@ -6436,6 +6481,34 @@ not valid json at all
             // Step 2: text + tool-call (`read_file`), must NOT inherit Step 1's `bash`!
             serde_json::json!({
                 "type": "assistant/message",
+                "time": 1_766_100_006_500u64,
+                "data": {
+                    "message": {
+                        "content": [
+                            {"type": "thinking", "thinking": "配置文件指向 acp profile，继续检查插件清单"},
+                            {"type": "tool-call", "name": "grep", "id": "call_1b"}
+                        ]
+                    }
+                }
+            }),
+            serde_json::json!({
+                "type": "user/message",
+                "time": 1_766_100_007_000u64,
+                "data": {
+                    "source": {"kind": "time-context", "form": "snapshot"},
+                    "content": [{"type": "text", "text": "Current local time snapshot"}]
+                }
+            }),
+            serde_json::json!({
+                "type": "user/message",
+                "time": 1_766_100_007_500u64,
+                "data": {
+                    "source": {"kind": "tool-jobs", "form": "notice"},
+                    "content": [{"type": "text", "text": "background job bash-123 finished [status: completed, exit code: 0]."}]
+                }
+            }),
+            serde_json::json!({
+                "type": "assistant/message",
                 "time": 1_766_100_008_000u64,
                 "data": {
                     "message": {
@@ -6468,6 +6541,7 @@ not valid json at all
                 "data": {
                     "message": {
                         "content": [
+                            {"type": "thinking", "thinking": "配置与源码均已确认，整理修复结论"},
                             {"type": "text", "text": "根因已定位并修复完成。"}
                         ]
                     }
@@ -6484,7 +6558,7 @@ not valid json at all
             idx.feed_dsh_turn(ev);
         }
 
-        assert_eq!(idx.turns.len(), 4);
+        assert_eq!(idx.turns.len(), 6);
 
         let u0 = &idx.turns[0].msg;
         assert_eq!(u0.role, TranscriptRole::User);
@@ -6494,21 +6568,44 @@ not valid json at all
         let s1 = &idx.turns[1].msg;
         assert_eq!(s1.role, TranscriptRole::Assistant);
         assert_eq!(s1.ts_ms, Some(1_766_100_005_000));
-        assert_eq!(s1.text, "先用 bash 检查一下配置文件");
+        assert_eq!(s1.text, "");
+        assert_eq!(s1.thought.as_deref(), Some("先用 bash 检查一下配置文件"));
         assert_eq!(s1.tools, vec!["bash".to_string()]);
         assert_eq!(s1.kind, Some(TranscriptMessageKind::Intermediate));
         assert_eq!(s1.model.as_deref(), Some("deepseek-v4.1-flash-1214"));
         assert_eq!(s1.effort.as_deref(), Some("high"));
 
-        let s2 = &idx.turns[2].msg;
+        // Consecutive empty-text CoT tool steps must NOT collapse into `s1`!
+        let s1b = &idx.turns[2].msg;
+        assert_eq!(s1b.role, TranscriptRole::Assistant);
+        assert_eq!(s1b.ts_ms, Some(1_766_100_006_500));
+        assert_eq!(s1b.text, "");
+        assert_eq!(
+            s1b.thought.as_deref(),
+            Some("配置文件指向 acp profile，继续检查插件清单")
+        );
+        assert_eq!(s1b.tools, vec!["grep".to_string()]);
+        assert_eq!(s1b.kind, Some(TranscriptMessageKind::Intermediate));
+
+        // Background `tool-jobs` notice becomes `TranscriptRole::System` (not `User`), while `time-context` is skipped!
+        let bg_notice = &idx.turns[3].msg;
+        assert_eq!(bg_notice.role, TranscriptRole::System);
+        assert!(bg_notice.text.contains("background job bash-123 finished"));
+
+        let s2 = &idx.turns[4].msg;
         assert_eq!(s2.ts_ms, Some(1_766_100_008_000));
         assert_eq!(s2.text, "继续读取源码确认");
+        assert_eq!(s2.thought, None);
         assert_eq!(s2.tools, vec!["read_file".to_string()]);
         assert_eq!(s2.kind, Some(TranscriptMessageKind::Intermediate));
 
-        let s3 = &idx.turns[3].msg;
+        let s3 = &idx.turns[5].msg;
         assert_eq!(s3.ts_ms, Some(1_766_100_012_000));
         assert_eq!(s3.text, "根因已定位并修复完成。");
+        assert_eq!(
+            s3.thought.as_deref(),
+            Some("配置与源码均已确认，整理修复结论")
+        );
         assert!(s3.tools.is_empty());
         assert_eq!(s3.kind, Some(TranscriptMessageKind::Final));
         assert_eq!(s3.model.as_deref(), Some("kimi-k3.1-pro"));

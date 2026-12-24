@@ -1559,6 +1559,8 @@ pub(crate) struct SshDiscoveryState {
     pub(crate) last_emitted_watermarks: HashMap<SessionId, TranscriptWatermark>,
     /// Last emitted live-tail content hash per local pane id (for `DaemonEvent::Output` `live_tail` updates).
     pub(crate) last_emitted_tail_hash: HashMap<PaneId, u64>,
+    /// Last hub timestamp (`now_hub`) at which a full `.zstd` archive was mirrored over SSH per remote path.
+    pub(crate) last_zstd_mirror_ms: HashMap<String, u64>,
 }
 
 type RemoteDshDesktopCache = HashMap<
@@ -1654,6 +1656,12 @@ impl SshDiscoveryState {
                             | SessionState::NeedsInput
                     )
                 });
+                // Active DSH bridge panes render in-place spinner frames and mid-turn `[thought]`
+                // chunks without incrementing tmux `history_size` until the visible viewport fills;
+                // never stagger/skip active DSH captures across 4 ticks.
+                if is_active && self.pane_agent.get(*pane) == Some(&AgentKind::Dsh) {
+                    return false;
+                }
                 !(is_active && (pane_numeric_id(pane).wrapping_add(tick)) % 4 == 0)
             })
             .map(|(pane, e)| {
@@ -2033,7 +2041,7 @@ pub fn parse_ssh_compound_v2_output(
             if let Some(p) = cur_pane.take() {
                 if p.as_str() == pid_raw.trim() {
                     out.captured_tails
-                        .insert(p, trim_and_cap_tail(&cur_buf, 36, MAX_CAPTURE_BYTES));
+                        .insert(p, trim_and_cap_tail(&cur_buf, 64, MAX_CAPTURE_BYTES));
                 }
             }
             cur_buf.clear();
@@ -4233,7 +4241,8 @@ fn is_retryable_conduit_err(err: &TmuxError) -> bool {
 /// `50 ms` post-check (cutting LAN dispatch from ~600 ms to ~90 ms), while longer or multi-line
 /// prompts retain full adaptive paste-burst settling (`120 ms` post-check + stuck-paste retry).
 pub(crate) fn fast_ssh_dispatch_timings(configured_settle_ms: u64, text: &str) -> (u64, u64) {
-    let is_short_single_line = !text.contains('\n') && text.chars().count() <= 160;
+    let is_short_single_line =
+        !text.contains('\n') && text.chars().count() <= 80 && text.len() <= 160;
     if configured_settle_ms == 0 {
         return (0, 50);
     }
@@ -4787,11 +4796,11 @@ AWK_OUT=$(
       is_agent = 0
       is_agy = 0
       if (bl != "starfane" && bl != "baton" && index(ll, "starfane mcp") == 0 && index(ll, "baton mcp") == 0) {{
-        if (bl == "claude" || bl == "codex" || bl == "agy" || (bl in extra_bin) || bl ~ /^[0-9]+\.[0-9]+\.[0-9]+$/) {{
+        if (bl == "claude" || bl == "codex" || bl == "agy" || bl == "dsh" || (bl in extra_bin) || bl ~ /^[0-9]+\.[0-9]+\.[0-9]+$/) {{
           is_agent = 1
           if (bl == "agy") is_agy = 1
         }} else if (bl == "node" || bl == "sh" || bl == "bash" || bl == "zsh" || bl == "dash" || bl == "python" || bl == "python3" || bl == "bun" || bl == "deno") {{
-          if (ll ~ /(^|[ \t\/])claude([ \t]|$)/ || ll ~ /(^|[ \t\/])codex([ \t]|$)/) {{
+          if (ll ~ /(^|[ \t\/])claude([ \t]|$)/ || ll ~ /(^|[ \t\/])codex([ \t]|$)/ || ll ~ /(^|[ \t\/])dsh([ \t]|$)/ || index(ll, "dsh-bridge") > 0 || index(ll, "dsh-session") > 0) {{
             is_agent = 1
           }}
           if (ll ~ /(^|[ \t\/])agy([ \t]|$)/) {{
@@ -4836,7 +4845,7 @@ AWK_OUT=$(
       pid_str = pane_root[rpid]
       pc = tolower(pane_cmd[pid_str])
       sub(/^.*\//, "", pc)
-      if (pc == "claude" || pc == "codex" || pc == "agy" || (pc in extra_bin) || pc ~ /^[0-9]+\.[0-9]+\.[0-9]+$/) {{
+      if (pc == "claude" || pc == "codex" || pc == "agy" || pc == "dsh" || (pc in extra_bin) || pc ~ /^[0-9]+\.[0-9]+\.[0-9]+$/) {{
         agent_panes[pid_str] = 1
       }}
     }}
@@ -4886,7 +4895,7 @@ if [ -n "$PANES_OUT" ]; then
       continue
     fi
     printf '__SF_TAIL_BEGIN__ %s\n' "$_p_id"
-    {tmux} capture-pane -p -t "$_p_id" -S -36 2>/dev/null || true
+    {tmux} capture-pane -p -J -t "$_p_id" -S -64 2>/dev/null || true
     printf '\n__SF_TAIL_END__ %s\n' "$_p_id"
   done <<__SF_PANES_EOF__
 $PANES_US
@@ -5395,7 +5404,7 @@ if [ $? -ne 0 ] || [ -z "$M" ]; then
 else
   printf '__SF_DIRTY_META__ %s\t%s\n' "$P" "$M"
   printf '__SF_TAIL_BEGIN__ %s\n' "$P"
-  {tmux} capture-pane -p -t "$P" -S -36 2>/dev/null || true
+  {tmux} capture-pane -p -J -t "$P" -S -64 2>/dev/null || true
   printf '\n__SF_TAIL_END__ %s\n' "$P"
 fi
 "##,
@@ -6499,6 +6508,51 @@ printf 'POST_META:%s\n__SF_POST__\n%s\n__SF_POST_END__\n' "$POST_META" "$POST"
                 remaining_mirror.push((pane, agent, remote_path, stat_opt));
             }
 
+            // Throttle multi-MB full-file `.zstd` downloads while a DSH pane is actively `Working`
+            // so `ConduitLane` does not block real-time `live_tail` `[thought]` updates every 1.5s
+            // pumping 4-8 MB of base64. As soon as cooldown expires or the pane transitions out of
+            // `Working` (`Idle` / `NeedsPermission` / `Error`), `r.last_stat` is still behind and
+            // triggers an immediate full `.zstd` mirror sync.
+            if !remaining_mirror.is_empty() {
+                let ds = self.discovery.lock().unwrap_or_else(|p| p.into_inner());
+                remaining_mirror.retain(|(pane, agent, remote_path, stat_opt)| {
+                    let is_zstd = remote_path.ends_with(".zstd") || remote_path.ends_with(".zst");
+                    if !is_zstd {
+                        return true;
+                    }
+                    let is_working = ds
+                        .pane_watch
+                        .get(pane)
+                        .is_some_and(|w| w.state == SessionState::Working);
+                    if !is_working {
+                        return true;
+                    }
+                    let sz = stat_opt.map(|s| s.size).unwrap_or(0);
+                    let cooldown_ms: u64 = if sz < 256 * 1024 {
+                        0
+                    } else if sz < 1024 * 1024 {
+                        3_500
+                    } else {
+                        7_000
+                    };
+                    if cooldown_ms == 0 {
+                        return true;
+                    }
+                    let Some(&last_ms) = ds.last_zstd_mirror_ms.get(remote_path) else {
+                        return true;
+                    };
+                    if now_hub.saturating_sub(last_ms) < cooldown_ms
+                        && self
+                            .mirror
+                            .cached_remote_stat(self.host_id.as_str(), *agent, remote_path)
+                            .is_some()
+                    {
+                        return false;
+                    }
+                    true
+                });
+            }
+
             // Cap synchronous per-sync cold/delta mirror pulls at top-8 active sessions;
             // older dormant sessions still mirror on-demand via `fetch_transcript`.
             if remaining_mirror.len() > SSH_WARM_TOP_N {
@@ -6534,6 +6588,13 @@ printf 'POST_META:%s\n__SF_POST__\n%s\n__SF_POST_END__\n' "$POST_META" "$POST"
                     .await
                 {
                     Ok((metrics, model, effort, sync_res)) => {
+                        if remote_path.ends_with(".zstd") || remote_path.ends_with(".zst") {
+                            self.discovery
+                                .lock()
+                                .unwrap_or_else(|p| p.into_inner())
+                                .last_zstd_mirror_ms
+                                .insert(remote_path.clone(), now_hub);
+                        }
                         let resolved_stat = stat_opt.or_else(|| {
                             self.mirror.cached_remote_stat(
                                 self.host_id.as_str(),
@@ -6848,6 +6909,9 @@ printf 'POST_META:%s\n__SF_POST__\n%s\n__SF_POST_END__\n' "$POST_META" "$POST"
                     meta,
                 } in resolved_archives
                 {
+                    if meta.title.is_none() && meta.last_message.is_none() {
+                        continue;
+                    }
                     let local_sid = SessionId::new(&dsh_sid);
                     let qualified_sid = qualify_host_session(&self.host_id, &local_sid);
                     if sessions.iter().any(|s| s.session_id == qualified_sid) {
@@ -7906,7 +7970,7 @@ fn parse_dirty_panes_output(stdout: &str) -> ParsedDirtyPanes {
             if let Some(p) = cur_pane.take() {
                 if p.as_str() == pid_raw.trim() {
                     out.captured_tails
-                        .insert(p, trim_and_cap_tail(&cur_buf, 36, MAX_CAPTURE_BYTES));
+                        .insert(p, trim_and_cap_tail(&cur_buf, 64, MAX_CAPTURE_BYTES));
                 }
             }
             cur_buf.clear();
@@ -11061,6 +11125,20 @@ printf 'OK:%s:%s\n' "{cols}" "{out_h}"
                         } else {
                             "confirmed"
                         };
+                        {
+                            let mut ds = self.discovery.lock().unwrap_or_else(|p| p.into_inner());
+                            ds.tail_cache.remove(local_pane);
+                            if !starfane_tmux::is_bare_slash_command(&clean_text) {
+                                if let Some(w) = ds.pane_watch.get_mut(local_pane) {
+                                    w.stable_ticks = 0;
+                                    if w.state == SessionState::Idle {
+                                        w.state = SessionState::Working;
+                                        w.state_since_ms = id::now_ms();
+                                    }
+                                    w.last_event_ms = id::now_ms();
+                                }
+                            }
+                        }
                         return Ok(DeliveryReport {
                             level: DeliveryLevel::L2Inject,
                             status: DeliveryStatus::Delivered,
@@ -11075,6 +11153,11 @@ printf 'OK:%s:%s\n' "{cols}" "{out_h}"
                     } else {
                         "confirmed"
                     };
+                    self.discovery
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .tail_cache
+                        .remove(local_pane);
                     Ok(DeliveryReport {
                         level: DeliveryLevel::L2Inject,
                         status: DeliveryStatus::Delivered,
@@ -19209,13 +19292,14 @@ CLAUDE_SESS 9001 13 100 {remote_now_s}\n\
         let cap_log = root.join("captures.log");
         let pane1 = pane_row("%1", 50000, "zsh", "/home/u/repo");
         let pane2 = pane_row("%2", 60000, "zsh", "/home/u/shell");
+        let pane3 = pane_row("%3", 70000, "node", "/home/u/einsia");
         let fake_tmux = shim_bin.join("fake-tmux");
         std::fs::write(
             &fake_tmux,
             format!(
                 r#"#!/bin/sh
 if [ "$1" = "list-panes" ]; then
-  printf '%s\n%s\n' '{pane1}' '{pane2}'
+  printf '%s\n%s\n%s\n' '{pane1}' '{pane2}' '{pane3}'
   exit 0
 fi
 if [ "$1" = "capture-pane" ]; then
@@ -19238,6 +19322,8 @@ cat <<'EOF'
   120 50000 00:10 bash -c claude
 50000     1 01:00 -zsh
 60000     1 02:00 -zsh
+70000     1 01:30 -zsh
+70010 70000 01:29 node /Users/xiling/.cache/starfane/dsh-bridge-008568cfb59bac14.mjs --resume dd133784
  3003     1 00:30 /usr/local/bin/agy --model gemini-4-neon-high
  3004     1 00:02 /usr/local/bin/agy --model gemini-4-neon-high
 90001     1 10:00 /usr/sbin/unrelated-system-daemon --noise
@@ -19305,8 +19391,12 @@ EOF
             "unrelated system daemon 90001 must be filtered out"
         );
 
-        // Agent pane %1 WAS captured; pure-shell pane %2 was SKIPPED (`include_shell_panes == false`)!
+        // Agent panes %1 (Claude) and %3 (DSH bridge) WERE captured; pure-shell pane %2 was SKIPPED!
         assert!(res.captured_tails.contains_key(&PaneId::new("%1")));
+        assert!(
+            res.captured_tails.contains_key(&PaneId::new("%3")),
+            "dsh-bridge pane %3 must be included in AGENT_PANES tail capture"
+        );
         assert!(
             !res.captured_tails.contains_key(&PaneId::new("%2")),
             "pure-shell pane %2 must be skipped when include_shell_panes == false"

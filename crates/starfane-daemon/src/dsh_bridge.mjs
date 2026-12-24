@@ -3,7 +3,7 @@
 // Auto-staged to ~/.cache/starfane/dsh-bridge-*.mjs on SSH hosts without a `starfane` CLI binary.
 // Zero external dependencies; runs on Node.js >= 18 (including DSH's own bundled Node runtime).
 
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -17,6 +17,8 @@ const MAX_IMAGES_PER_PROMPT = 8;
 const NON_TTY_PASTE_COALESCE_MS = 450;
 const ESC_DISAMBIGUATE_MS = 25;
 const IDLE_CTRL_C_EXIT_WINDOW_MS = 2000;
+const SPINNER_TICK_MS = 240;
+const DESKTOP_LOCK_IDLE_QUIET_MS = 15000;
 const SPINNER_FRAMES = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
 const PASTE_START = '\x1b[200~';
 const PASTE_END = '\x1b[201~';
@@ -84,6 +86,177 @@ function resolveDshBinary(explicit) {
   if (explicit) return explicit;
   if (fs.existsSync(DEFAULT_MACOS_DSH)) return DEFAULT_MACOS_DSH;
   return 'dsh';
+}
+
+export function encodeDshWorkspaceSlug(cwdPath) {
+  const trimmed = String(cwdPath || '').replace(/\/+$/, '');
+  const body = trimmed.replace(/^\/+/, '').replace(/\//g, '-');
+  return `--${body}--`;
+}
+
+export function classifyDesktopLockHolders(holderPids, psOutput, activeZstdWrite = false) {
+  if (!Array.isArray(holderPids) || holderPids.length === 0) {
+    return { action: 'no_holders', killPids: [] };
+  }
+  const procMap = new Map();
+  const childrenMap = new Map();
+  for (const rawLine of String(psOutput || '').split('\n')) {
+    const m = rawLine.trim().match(/^(\d+)\s+(\d+)\s+(.*)$/);
+    if (!m) continue;
+    const pid = Number(m[1]);
+    const ppid = Number(m[2]);
+    const cmd = m[3] || '';
+    procMap.set(pid, { ppid, cmd });
+    if (!childrenMap.has(ppid)) childrenMap.set(ppid, []);
+    childrenMap.get(ppid).push({ pid, cmd });
+  }
+
+  const killPids = [];
+  for (const rawPid of holderPids) {
+    const pid = Number(rawPid);
+    const info = procMap.get(pid);
+    if (!info) return { action: 'non_desktop', pid };
+    const { ppid, cmd } = info;
+    const isCliOrAcp = cmd.includes('--profile acp')
+      || cmd.includes('--profile=acp')
+      || cmd.includes('dsh-session')
+      || cmd.includes('dsh-bridge');
+    const isDesktop = !isCliOrAcp && (cmd.includes('DeepSeek Harness.app') || cmd.includes('dsh-desktop-host'));
+    if (!isDesktop) return { action: 'non_desktop', pid };
+
+    const kids = childrenMap.get(pid) || [];
+    if (kids.some((k) => !k.cmd.includes('DeepSeek Harness Helper'))) {
+      return { action: 'busy_desktop', pid, reason: 'Desktop has active child tool/command processes' };
+    }
+    if (activeZstdWrite) {
+      return { action: 'busy_desktop', pid, reason: 'Desktop modified a locked session archive within the last 15s' };
+    }
+    if (ppid > 1) {
+      const pInfo = procMap.get(ppid);
+      if (pInfo?.cmd?.includes('DeepSeek Harness.app/Contents/MacOS/DeepSeek Harness') && !killPids.includes(ppid)) {
+        killPids.push(ppid);
+      }
+    }
+    if (!killPids.includes(pid)) killPids.push(pid);
+  }
+  return { action: 'release', killPids };
+}
+
+function findDshSessionLockPath(cwdPath, sid) {
+  if (!sid || sid.includes('/') || sid.includes('\\') || sid.includes('..')) return null;
+  const sessionsRoot = path.join(os.homedir(), '.dsh', 'sessions');
+  const direct = path.join(sessionsRoot, encodeDshWorkspaceSlug(cwdPath), sid, 'session.lock');
+  if (fs.existsSync(direct)) return direct;
+  try {
+    for (const ent of fs.readdirSync(sessionsRoot, { withFileTypes: true })) {
+      if (!ent.isDirectory()) continue;
+      const cand = path.join(sessionsRoot, ent.name, sid, 'session.lock');
+      if (fs.existsSync(cand)) return cand;
+    }
+  } catch {}
+  return null;
+}
+
+function parseLsofPids(stdout) {
+  const myPid = process.pid;
+  const out = [];
+  for (const line of String(stdout || '').split('\n')) {
+    if (line.startsWith('p')) {
+      const pid = Number(line.slice(1).trim());
+      if (Number.isInteger(pid) && pid > 1 && pid !== myPid && !out.includes(pid)) {
+        out.push(pid);
+      }
+    }
+  }
+  return out;
+}
+
+function readLsofHolderPids(lockPath) {
+  try {
+    const out = execFileSync('lsof', ['-F', 'p', '--', lockPath], {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+      timeout: 3000,
+    });
+    return parseLsofPids(out);
+  } catch (e) {
+    if (typeof e?.stdout === 'string') return parseLsofPids(e.stdout);
+    return [];
+  }
+}
+
+async function tryReleaseIdleDesktopSessionLock(sid, cwdPath) {
+  if (process.platform === 'win32') return { released: false };
+  const lockPath = findDshSessionLockPath(cwdPath, sid);
+  if (!lockPath) return { released: false };
+  const holderPids = readLsofHolderPids(lockPath);
+  if (!holderPids.length) return { released: true };
+
+  let activeZstdWrite = false;
+  try {
+    const filesOut = execFileSync('lsof', ['-a', '-p', holderPids.join(','), '-Fn'], {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+      timeout: 3000,
+    });
+    const now = Date.now();
+    for (const line of filesOut.split('\n')) {
+      if (!line.startsWith('n') || !line.endsWith('/session.lock')) continue;
+      const zstdCand = path.join(path.dirname(line.slice(1)), 'session.v4.jsonl.zstd');
+      try {
+        const st = fs.statSync(zstdCand);
+        if (now - st.mtimeMs < DESKTOP_LOCK_IDLE_QUIET_MS) {
+          activeZstdWrite = true;
+          break;
+        }
+      } catch {}
+    }
+  } catch {}
+
+  let psOut = '';
+  try {
+    psOut = execFileSync('ps', ['-axo', 'pid=,ppid=,command='], {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+      timeout: 3000,
+    });
+  } catch (e) {
+    return { released: false, reason: `failed to inspect process table: ${e.message}` };
+  }
+
+  const decision = classifyDesktopLockHolders(holderPids, psOut, activeZstdWrite);
+  if (decision.action === 'no_holders') return { released: true };
+  if (decision.action === 'non_desktop') {
+    return {
+      released: false,
+      reason: `session \`${sid}\` is currently owned by another active CLI/ACP process (pid ${decision.pid})`,
+    };
+  }
+  if (decision.action === 'busy_desktop') {
+    return {
+      released: false,
+      reason: `session \`${sid}\` is locked by DeepSeek Harness Desktop (pid ${decision.pid}: ${decision.reason})`,
+    };
+  }
+
+  process.stderr.write(
+    `[deepseek-harness] releasing idle DeepSeek Harness.app session.lock for ${sid} (pids=${decision.killPids.join(',')})...\n`,
+  );
+  for (const kpid of decision.killPids) {
+    try { process.kill(kpid, 'SIGTERM'); } catch {}
+  }
+  for (let step = 0; step < 25; step += 1) {
+    await new Promise((r) => setTimeout(r, 200));
+    if (readLsofHolderPids(lockPath).length === 0) {
+      return { released: true };
+    }
+    if (step === 8) {
+      for (const hpid of holderPids) {
+        try { process.kill(hpid, 'SIGTERM'); } catch {}
+      }
+    }
+  }
+  return { released: false, reason: `timed out waiting for idle DeepSeek Harness.app to release ${lockPath}` };
 }
 
 function parseChoiceProviderAndModel(rawValue, fallbackGroup) {
@@ -317,13 +490,26 @@ export function extractLocalImageCandidates(text) {
   return rawCandidates;
 }
 
-export function buildPromptBlocks(text, cwd) {
+export function isAcpImageUnsupportedError(errOrMsg) {
+  const msg = String(errOrMsg?.message ?? errOrMsg ?? '');
+  return /inline image prompts were not advertised|does not declare image input|could not be (?:resolved|verified) for image input|no attachment store is mounted/i.test(msg);
+}
+
+export function formatImagePathFallbackPrompt(text, imagePaths) {
+  const raw = String(text || '');
+  if (!Array.isArray(imagePaths) || !imagePaths.length) return raw;
+  return `${raw}\n\n[System note: Current model route does not accept inline vision image blocks; local image file(s) are saved on disk and can be inspected via tools: ${imagePaths.join(', ')}]`;
+}
+
+export function buildPromptBlocks(text, cwd, opts = {}) {
+  const allowInlineImages = opts?.allowInlineImages !== false;
   const candidates = extractLocalImageCandidates(text);
   const seenCanon = new Set();
   const imageBlocks = [];
+  const imagePaths = [];
 
   for (const rawCand of candidates) {
-    if (imageBlocks.length >= MAX_IMAGES_PER_PROMPT) break;
+    if (imagePaths.length >= MAX_IMAGES_PER_PROMPT) break;
     const cleaned = rawCand.replace(/^['"]+|['"]+$/g, '').trim();
     if (!hasImageExtension(cleaned)) continue;
     const resolved = expandCandidatePath(cleaned, cwd);
@@ -351,13 +537,19 @@ export function buildPromptBlocks(text, cwd) {
     const mimeType = detectImageMimeMagic(buf);
     if (!mimeType) continue;
     seenCanon.add(canon);
-    imageBlocks.push({
-      type: 'image',
-      data: buf.toString('base64'),
-      mimeType,
-    });
+    imagePaths.push(canon);
+    if (allowInlineImages) {
+      imageBlocks.push({
+        type: 'image',
+        data: buf.toString('base64'),
+        mimeType,
+      });
+    }
   }
 
+  if (!allowInlineImages && imagePaths.length > 0) {
+    return [{ type: 'text', text: formatImagePathFallbackPrompt(text, imagePaths) }];
+  }
   return [...imageBlocks, { type: 'text', text: String(text || '') }];
 }
 
@@ -734,7 +926,7 @@ async function main() {
     spinnerIdx = 0;
     renderSpinnerFrame();
     if (isStdoutTty) {
-      spinnerTimer = setInterval(renderSpinnerFrame, 120);
+      spinnerTimer = setInterval(renderSpinnerFrame, SPINNER_TICK_MS);
       if (typeof spinnerTimer.unref === 'function') spinnerTimer.unref();
     }
   };
@@ -890,12 +1082,14 @@ async function main() {
     if (activeTurnHandler) activeTurnHandler.onClose(code);
   });
 
+  let acpImagePromptEnabled = false;
   try {
-    await rpcCall('initialize', {
+    const initRes = await rpcCall('initialize', {
       protocolVersion: 1,
       clientCapabilities: {},
       clientInfo: { name: 'starfane-dsh-bridge', version: '2' },
     });
+    acpImagePromptEnabled = initRes?.agentCapabilities?.promptCapabilities?.image === true;
   } catch (e) {
     process.stderr.write(`dsh-bridge: initialize failed: ${e.message}\n`);
     cleanExit(1);
@@ -929,9 +1123,27 @@ async function main() {
 
   let sessVal;
   try {
-    sessVal = opts.resume
-      ? await rpcCall('session/resume', { sessionId: opts.resume, cwd, mcpServers: [] })
-      : await rpcCall('session/new', { cwd, mcpServers: [] });
+    if (opts.resume) {
+      try {
+        sessVal = await rpcCall('session/resume', { sessionId: opts.resume, cwd, mcpServers: [] });
+      } catch (firstErr) {
+        const msg = String(firstErr?.message || firstErr || '');
+        if (msg.includes('already owned by an active write handle') || msg.includes('session.lock')) {
+          const rel = await tryReleaseIdleDesktopSessionLock(opts.resume, cwd);
+          if (rel.released) {
+            sessVal = await rpcCall('session/resume', { sessionId: opts.resume, cwd, mcpServers: [] });
+          } else if (rel.reason) {
+            throw new Error(`${msg} (${rel.reason})`);
+          } else {
+            throw firstErr;
+          }
+        } else {
+          throw firstErr;
+        }
+      }
+    } else {
+      sessVal = await rpcCall('session/new', { cwd, mcpServers: [] });
+    }
   } catch (e) {
     process.stderr.write(`dsh-bridge: session setup failed: ${e.message}\n`);
     cleanExit(1);
@@ -1026,9 +1238,18 @@ async function main() {
     process.stdin.resume();
     process.stdout.write('\x1b[?2004h');
 
+    let echoBuf = '';
+    const flushEchoBuf = () => {
+      if (echoBuf.length > 0) {
+        process.stdout.write(echoBuf);
+        echoBuf = '';
+      }
+    };
+
     rawCtrl = new RawInputController({
       onEvent(ev) {
         if (permState) {
+          flushEchoBuf();
           const ps = permState;
           if (ev.type === 'up') {
             if (!ps.buf) {
@@ -1096,6 +1317,7 @@ async function main() {
         }
 
         if (inTurn) {
+          flushEchoBuf();
           if (ev.type === 'escape') {
             cancelActiveTurn('Esc');
             return;
@@ -1128,6 +1350,7 @@ async function main() {
 
         // Idle prompt handling
         if (ev.type === 'ctrl_c') {
+          flushEchoBuf();
           handleIdleCtrlC();
           return;
         }
@@ -1136,6 +1359,7 @@ async function main() {
           return;
         }
         if (ev.type === 'ctrl_d') {
+          flushEchoBuf();
           if (draft.length === 0) {
             stdinClosed = true;
             pushSubmittedLine(null);
@@ -1143,12 +1367,14 @@ async function main() {
           return;
         }
         if (ev.type === 'ctrl_u') {
+          echoBuf = '';
           draft = '';
           lastIdleCtrlCMs = 0;
           process.stdout.write('\r\x1b[K❯ ');
           return;
         }
         if (ev.type === 'backspace') {
+          flushEchoBuf();
           if (draft.length > 0) {
             const chars = Array.from(draft);
             const popped = chars.pop();
@@ -1161,6 +1387,7 @@ async function main() {
           return;
         }
         if (ev.type === 'alt_enter') {
+          flushEchoBuf();
           lastIdleCtrlCMs = 0;
           draft += '\n';
           process.stdout.write('\n');
@@ -1169,16 +1396,17 @@ async function main() {
         if (ev.type === 'paste_char') {
           lastIdleCtrlCMs = 0;
           draft += ev.char;
-          process.stdout.write(ev.char);
+          echoBuf += ev.char;
           return;
         }
         if (ev.type === 'char') {
           lastIdleCtrlCMs = 0;
           draft += ev.char;
-          process.stdout.write(ev.char);
+          echoBuf += ev.char;
           return;
         }
         if (ev.type === 'enter') {
+          flushEchoBuf();
           lastIdleCtrlCMs = 0;
           process.stdout.write('\n');
           const submitted = draft;
@@ -1188,7 +1416,10 @@ async function main() {
       },
     });
 
-    process.stdin.on('data', (chunk) => rawCtrl.feedBuffer(chunk));
+    process.stdin.on('data', (chunk) => {
+      rawCtrl.feedBuffer(chunk);
+      flushEchoBuf();
+    });
     process.stdin.on('end', () => {
       rawCtrl.close();
       stdinClosed = true;
@@ -1559,7 +1790,14 @@ async function main() {
       },
     };
 
-    const promptBlocks = buildPromptBlocks(input, cwd);
+    const fullBlocks = buildPromptBlocks(input, cwd, { allowInlineImages: true });
+    const hasInlineImages = fullBlocks.some((b) => b.type === 'image');
+    const promptBlocks = (!acpImagePromptEnabled && hasInlineImages)
+      ? buildPromptBlocks(input, cwd, { allowInlineImages: false })
+      : fullBlocks;
+    if (!acpImagePromptEnabled && hasInlineImages) {
+      process.stdout.write('\n[deepseek-harness] 当前模型不支持原生多模态图片直传，已自动转为传递本地图片路径\n');
+    }
     showSpinner();
     try {
       await rpcCall('session/prompt', {
@@ -1567,8 +1805,23 @@ async function main() {
         prompt: promptBlocks,
       });
     } catch (e) {
-      clearSpinner();
-      process.stderr.write(`\n[dsh] turn error: ${e.message}\n`);
+      if (hasInlineImages && acpImagePromptEnabled && isAcpImageUnsupportedError(e)) {
+        clearSpinner();
+        process.stdout.write('\n[deepseek-harness] 当前模型不支持原生多模态图片直传，已自动降级为传递本地图片路径重试\n');
+        showSpinner();
+        try {
+          await rpcCall('session/prompt', {
+            sessionId,
+            prompt: buildPromptBlocks(input, cwd, { allowInlineImages: false }),
+          });
+        } catch (retryErr) {
+          clearSpinner();
+          process.stderr.write(`\n[dsh] turn error: ${retryErr.message}\n`);
+        }
+      } else {
+        clearSpinner();
+        process.stderr.write(`\n[dsh] turn error: ${e.message}\n`);
+      }
     }
     clearSpinner();
     activeTurnHandler = null;

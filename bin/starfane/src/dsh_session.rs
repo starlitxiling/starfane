@@ -24,7 +24,8 @@ const MAX_IMAGES_PER_PROMPT: usize = 8;
 const NON_TTY_PASTE_COALESCE_MS: u64 = 450;
 const ESC_DISAMBIGUATE_MS: u64 = 25;
 const IDLE_CTRL_C_EXIT_WINDOW_MS: u64 = 2_000;
-const SPINNER_TICK_MS: u64 = 120;
+const SPINNER_TICK_MS: u64 = 240;
+const DESKTOP_LOCK_IDLE_QUIET_SECS: u64 = 15;
 const PASTE_START: &str = "\x1b[200~";
 const PASTE_END: &str = "\x1b[201~";
 const SPINNER_FRAMES: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
@@ -352,6 +353,265 @@ fn dsh_transcript_path(cwd: &Path, session_id: &str) -> Option<String> {
             .to_string_lossy()
             .into_owned(),
     )
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DesktopLockDecision {
+    NoHolders,
+    Release { kill_pids: Vec<u32> },
+    NonDesktopHolder { pid: u32 },
+    BusyDesktop { pid: u32, reason: &'static str },
+}
+
+/// Pure classifier deciding whether open `session.lock` holder PIDs belong exclusively to an
+/// **idle** `DeepSeek Harness.app` Desktop GUI instance (0 active child tool processes and no
+/// recent `.zstd` writes) vs another CLI/ACP session or a busy Desktop task.
+pub fn classify_desktop_lock_holders(
+    holder_pids: &[u32],
+    ps_output: &str,
+    active_zstd_write: bool,
+) -> DesktopLockDecision {
+    if holder_pids.is_empty() {
+        return DesktopLockDecision::NoHolders;
+    }
+    let mut proc_map: HashMap<u32, (u32, &str)> = HashMap::new();
+    let mut children_map: HashMap<u32, Vec<(u32, &str)>> = HashMap::new();
+    for raw in ps_output.lines() {
+        let trimmed = raw.trim_start();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let mut it = trimmed.split_whitespace();
+        let Some(pid) = it.next().and_then(|s| s.parse::<u32>().ok()) else {
+            continue;
+        };
+        let Some(ppid) = it.next().and_then(|s| s.parse::<u32>().ok()) else {
+            continue;
+        };
+        let rest_start = trimmed
+            .find(char::is_whitespace)
+            .and_then(|i| {
+                let after_pid = trimmed[i..].trim_start();
+                after_pid.find(char::is_whitespace).map(|j| {
+                    let offset = trimmed.len() - after_pid.len() + j;
+                    trimmed[offset..].trim_start()
+                })
+            })
+            .unwrap_or("");
+        proc_map.insert(pid, (ppid, rest_start));
+        children_map
+            .entry(ppid)
+            .or_default()
+            .push((pid, rest_start));
+    }
+
+    let mut kill_pids: Vec<u32> = Vec::new();
+    for &pid in holder_pids {
+        let Some(&(ppid, cmd)) = proc_map.get(&pid) else {
+            return DesktopLockDecision::NonDesktopHolder { pid };
+        };
+        let is_cli_or_acp = cmd.contains("--profile acp")
+            || cmd.contains("--profile=acp")
+            || cmd.contains("dsh-session")
+            || cmd.contains("dsh-bridge");
+        let is_desktop = !is_cli_or_acp
+            && (cmd.contains("DeepSeek Harness.app") || cmd.contains("dsh-desktop-host"));
+        if !is_desktop {
+            return DesktopLockDecision::NonDesktopHolder { pid };
+        }
+        if let Some(kids) = children_map.get(&pid) {
+            let has_tool_child = kids
+                .iter()
+                .any(|(_, kcmd)| !kcmd.contains("DeepSeek Harness Helper"));
+            if has_tool_child {
+                return DesktopLockDecision::BusyDesktop {
+                    pid,
+                    reason: "Desktop has active child tool/command processes",
+                };
+            }
+        }
+        if active_zstd_write {
+            return DesktopLockDecision::BusyDesktop {
+                pid,
+                reason: "Desktop modified a locked session archive within the last 15s",
+            };
+        }
+        if ppid > 1 {
+            if let Some(&(_, pcmd)) = proc_map.get(&ppid) {
+                if pcmd.contains("DeepSeek Harness.app/Contents/MacOS/DeepSeek Harness")
+                    && !kill_pids.contains(&ppid)
+                {
+                    kill_pids.push(ppid);
+                }
+            }
+        }
+        if !kill_pids.contains(&pid) {
+            kill_pids.push(pid);
+        }
+    }
+    DesktopLockDecision::Release { kill_pids }
+}
+
+fn find_dsh_session_lock_path(cwd: &Path, session_id: &str) -> Option<PathBuf> {
+    if session_id.is_empty()
+        || session_id.contains('/')
+        || session_id.contains('\\')
+        || session_id.contains("..")
+    {
+        return None;
+    }
+    let home = PathBuf::from(std::env::var_os("HOME")?);
+    let sessions_root = home.join(".dsh").join("sessions");
+    let direct = sessions_root
+        .join(encode_dsh_workspace_slug(cwd))
+        .join(session_id)
+        .join("session.lock");
+    if direct.is_file() {
+        return Some(direct);
+    }
+    if let Ok(entries) = std::fs::read_dir(&sessions_root) {
+        for ent in entries.flatten() {
+            let cand = ent.path().join(session_id).join("session.lock");
+            if cand.is_file() {
+                return Some(cand);
+            }
+        }
+    }
+    None
+}
+
+fn parse_lsof_pids(stdout: &str) -> Vec<u32> {
+    let my_pid = std::process::id();
+    let mut out = Vec::new();
+    for line in stdout.lines() {
+        if let Some(rest) = line.strip_prefix('p') {
+            if let Ok(pid) = rest.trim().parse::<u32>() {
+                if pid > 1 && pid != my_pid && !out.contains(&pid) {
+                    out.push(pid);
+                }
+            }
+        }
+    }
+    out
+}
+
+#[cfg(unix)]
+async fn try_release_idle_desktop_session_lock(
+    cwd: &Path,
+    session_id: &str,
+) -> Result<bool, String> {
+    let Some(lock_path) = find_dsh_session_lock_path(cwd, session_id) else {
+        return Ok(false);
+    };
+    let lsof_out = Command::new("lsof")
+        .arg("-F")
+        .arg("p")
+        .arg("--")
+        .arg(&lock_path)
+        .output()
+        .await
+        .map_err(|e| format!("failed to run lsof on {}: {e}", lock_path.display()))?;
+    let holder_pids = parse_lsof_pids(&String::from_utf8_lossy(&lsof_out.stdout));
+    if holder_pids.is_empty() {
+        return Ok(true);
+    }
+
+    let pids_csv = holder_pids
+        .iter()
+        .map(u32::to_string)
+        .collect::<Vec<_>>()
+        .join(",");
+    let mut active_zstd_write = false;
+    if let Ok(files_out) = Command::new("lsof")
+        .args(["-a", "-p", &pids_csv, "-Fn"])
+        .output()
+        .await
+    {
+        let now_sys = std::time::SystemTime::now();
+        for line in String::from_utf8_lossy(&files_out.stdout).lines() {
+            let Some(p) = line.strip_prefix('n') else {
+                continue;
+            };
+            if !p.ends_with("/session.lock") {
+                continue;
+            }
+            let zstd_cand = Path::new(p).with_file_name("session.v4.jsonl.zstd");
+            if let Ok(meta) = std::fs::metadata(&zstd_cand) {
+                if let Ok(mtime) = meta.modified() {
+                    if now_sys
+                        .duration_since(mtime)
+                        .is_ok_and(|d| d.as_secs() < DESKTOP_LOCK_IDLE_QUIET_SECS)
+                    {
+                        active_zstd_write = true;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    let ps_out = Command::new("ps")
+        .args(["-axo", "pid=,ppid=,command="])
+        .output()
+        .await
+        .map_err(|e| format!("failed to inspect process table: {e}"))?;
+    let ps_text = String::from_utf8_lossy(&ps_out.stdout);
+
+    match classify_desktop_lock_holders(&holder_pids, &ps_text, active_zstd_write) {
+        DesktopLockDecision::NoHolders => Ok(true),
+        DesktopLockDecision::NonDesktopHolder { pid } => Err(format!(
+            "session `{session_id}` is currently owned by another active CLI/ACP process (pid {pid})"
+        )),
+        DesktopLockDecision::BusyDesktop { pid, reason } => Err(format!(
+            "session `{session_id}` is locked by DeepSeek Harness Desktop (pid {pid}: {reason}); close or finish the task in Desktop first"
+        )),
+        DesktopLockDecision::Release { kill_pids } => {
+            eprintln!(
+                "[deepseek-harness] releasing idle DeepSeek Harness.app session.lock for {session_id} (pids={kill_pids:?})..."
+            );
+            for &kpid in &kill_pids {
+                let _ = std::process::Command::new("kill")
+                    .args(["-TERM", &kpid.to_string()])
+                    .status();
+            }
+            for step in 0..25u8 {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                let probe = Command::new("lsof")
+                    .arg("-F")
+                    .arg("p")
+                    .arg("--")
+                    .arg(&lock_path)
+                    .output()
+                    .await;
+                let remaining = match probe {
+                    Ok(o) => parse_lsof_pids(&String::from_utf8_lossy(&o.stdout)),
+                    Err(_) => Vec::new(),
+                };
+                if remaining.is_empty() {
+                    return Ok(true);
+                }
+                if step == 8 {
+                    for &hpid in &holder_pids {
+                        let _ = std::process::Command::new("kill")
+                            .args(["-TERM", &hpid.to_string()])
+                            .status();
+                    }
+                }
+            }
+            Err(format!(
+                "timed out waiting for idle DeepSeek Harness.app to release {}",
+                lock_path.display()
+            ))
+        }
+    }
+}
+
+#[cfg(not(unix))]
+async fn try_release_idle_desktop_session_lock(
+    _cwd: &Path,
+    _session_id: &str,
+) -> Result<bool, String> {
+    Ok(false)
 }
 
 #[derive(Debug, Clone)]
@@ -821,13 +1081,42 @@ fn extract_local_image_candidates(text: &str) -> Vec<String> {
     out
 }
 
+fn is_acp_image_unsupported_error(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("inline image prompts were not advertised")
+        || lower.contains("does not declare image input")
+        || lower.contains("could not be resolved for image input")
+        || lower.contains("could not be verified for image input")
+        || lower.contains("no attachment store is mounted")
+}
+
+fn format_image_path_fallback_prompt(text: &str, image_paths: &[String]) -> String {
+    if image_paths.is_empty() {
+        return text.to_string();
+    }
+    format!(
+        "{text}\n\n[System note: Current model route does not accept inline vision image blocks; local image file(s) are saved on disk and can be inspected via tools: {}]",
+        image_paths.join(", ")
+    )
+}
+
+#[cfg(test)]
 fn build_prompt_content_blocks(text: &str, cwd: &Path) -> Vec<Value> {
+    build_prompt_content_blocks_with_opts(text, cwd, true)
+}
+
+fn build_prompt_content_blocks_with_opts(
+    text: &str,
+    cwd: &Path,
+    allow_inline_images: bool,
+) -> Vec<Value> {
     let candidates = extract_local_image_candidates(text);
     let mut seen_canon: HashSet<PathBuf> = HashSet::new();
     let mut blocks: Vec<Value> = Vec::new();
+    let mut image_paths: Vec<String> = Vec::new();
 
     for cand in candidates {
-        if blocks.len() >= MAX_IMAGES_PER_PROMPT {
+        if image_paths.len() >= MAX_IMAGES_PER_PROMPT {
             break;
         }
         if !has_supported_image_ext(&cand) {
@@ -854,12 +1143,22 @@ fn build_prompt_content_blocks(text: &str, cwd: &Path) -> Vec<Value> {
         let Some(mime) = detect_image_mime_magic(&bytes) else {
             continue;
         };
+        image_paths.push(canon.to_string_lossy().into_owned());
         seen_canon.insert(canon);
-        blocks.push(json!({
-            "type": "image",
-            "data": encode_base64(&bytes),
-            "mimeType": mime,
-        }));
+        if allow_inline_images {
+            blocks.push(json!({
+                "type": "image",
+                "data": encode_base64(&bytes),
+                "mimeType": mime,
+            }));
+        }
+    }
+
+    if !allow_inline_images && !image_paths.is_empty() {
+        return vec![json!({
+            "type": "text",
+            "text": format_image_path_fallback_prompt(text, &image_paths),
+        })];
     }
 
     blocks.push(json!({
@@ -1570,6 +1869,7 @@ struct InteractiveConsole {
     pipe_in_bracket: bool,
     pipe_deadline: Option<Instant>,
     draft: String,
+    echo_buf: String,
     submitted_queue: VecDeque<String>,
     last_idle_ctrl_c_ms: u64,
     stdin_eof: bool,
@@ -1586,6 +1886,7 @@ impl InteractiveConsole {
             pipe_in_bracket: false,
             pipe_deadline: None,
             draft: String::new(),
+            echo_buf: String::new(),
             submitted_queue: VecDeque::new(),
             last_idle_ctrl_c_ms: 0,
             stdin_eof: false,
@@ -1661,6 +1962,14 @@ impl InteractiveConsole {
         }
     }
 
+    fn flush_echo_buf(&mut self) {
+        if !self.echo_buf.is_empty() {
+            print!("{}", self.echo_buf);
+            self.echo_buf.clear();
+            let _ = io::stdout().flush();
+        }
+    }
+
     fn handle_packet(&mut self, pkt: StdinPacket, in_turn: bool) -> ConsoleSignal {
         match pkt {
             StdinPacket::RawChunk(chunk) => {
@@ -1672,6 +1981,7 @@ impl InteractiveConsole {
                         sig = next;
                     }
                 }
+                self.flush_echo_buf();
                 sig
             }
             StdinPacket::PipeLine(raw_line) => self.apply_pipe_line(raw_line),
@@ -1776,13 +2086,17 @@ impl InteractiveConsole {
 
         // Idle prompt handling
         match ev {
-            RawInputEvent::CtrlC => self.handle_os_ctrl_c(false),
+            RawInputEvent::CtrlC => {
+                self.flush_echo_buf();
+                self.handle_os_ctrl_c(false)
+            }
             RawInputEvent::Escape
             | RawInputEvent::PasteStart
             | RawInputEvent::PasteEnd
             | RawInputEvent::Up
             | RawInputEvent::Down => ConsoleSignal::None,
             RawInputEvent::CtrlD => {
+                self.flush_echo_buf();
                 if self.draft.is_empty() {
                     self.stdin_eof = true;
                     ConsoleSignal::ExitSession
@@ -1791,6 +2105,7 @@ impl InteractiveConsole {
                 }
             }
             RawInputEvent::CtrlU => {
+                self.echo_buf.clear();
                 self.draft.clear();
                 self.last_idle_ctrl_c_ms = 0;
                 print!("\r\x1b[K❯ ");
@@ -1798,6 +2113,7 @@ impl InteractiveConsole {
                 ConsoleSignal::None
             }
             RawInputEvent::Backspace => {
+                self.flush_echo_buf();
                 if let Some(popped) = self.draft.pop() {
                     if popped != '\n' {
                         let seq = if is_wide_terminal_char(popped) {
@@ -1812,6 +2128,7 @@ impl InteractiveConsole {
                 ConsoleSignal::None
             }
             RawInputEvent::AltEnter => {
+                self.flush_echo_buf();
                 self.last_idle_ctrl_c_ms = 0;
                 self.draft.push('\n');
                 println!();
@@ -1821,11 +2138,11 @@ impl InteractiveConsole {
             RawInputEvent::PasteChar(ch) | RawInputEvent::Char { ch, .. } => {
                 self.last_idle_ctrl_c_ms = 0;
                 self.draft.push(ch);
-                print!("{ch}");
-                let _ = io::stdout().flush();
+                self.echo_buf.push(ch);
                 ConsoleSignal::None
             }
             RawInputEvent::Enter => {
+                self.flush_echo_buf();
                 self.last_idle_ctrl_c_ms = 0;
                 println!();
                 let _ = io::stdout().flush();
@@ -2432,7 +2749,7 @@ async fn run_dsh_session_async(args: DshSessionArgs) -> i32 {
         }
     };
 
-    if let Err(e) = acp
+    let init_val = match acp
         .call(
             "initialize",
             json!({
@@ -2443,22 +2760,53 @@ async fn run_dsh_session_async(args: DshSessionArgs) -> i32 {
         )
         .await
     {
-        eprintln!("starfane dsh-session: initialize failed: {e}");
-        return 1;
-    }
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("starfane dsh-session: initialize failed: {e}");
+            return 1;
+        }
+    };
+    let acp_image_prompt_enabled = init_val
+        .pointer("/agentCapabilities/promptCapabilities/image")
+        .and_then(Value::as_bool)
+        == Some(true);
 
     let mcp_servers = build_mcp_server_entries();
     let cwd_str = cwd.to_string_lossy().into_owned();
     let sess_res = if let Some(ref rid) = args.resume {
-        acp.call(
-            "session/resume",
-            json!({
-                "sessionId": rid,
-                "cwd": cwd_str,
-                "mcpServers": mcp_servers,
-            }),
-        )
-        .await
+        let first = acp
+            .call(
+                "session/resume",
+                json!({
+                    "sessionId": rid,
+                    "cwd": cwd_str,
+                    "mcpServers": mcp_servers,
+                }),
+            )
+            .await;
+        match first {
+            Err(ref err)
+                if err.contains("already owned by an active write handle")
+                    || err.contains("session.lock") =>
+            {
+                match try_release_idle_desktop_session_lock(&cwd, rid).await {
+                    Ok(true) => {
+                        acp.call(
+                            "session/resume",
+                            json!({
+                                "sessionId": rid,
+                                "cwd": cwd_str,
+                                "mcpServers": mcp_servers,
+                            }),
+                        )
+                        .await
+                    }
+                    Ok(false) => first,
+                    Err(lock_reason) => Err(format!("{err} ({lock_reason})")),
+                }
+            }
+            other => other,
+        }
     } else {
         acp.call(
             "session/new",
@@ -2843,9 +3191,21 @@ async fn run_dsh_session_async(args: DshSessionArgs) -> i32 {
             continue;
         }
 
-        // Run one ACP prompt turn (with image content blocks + ephemeral busy spinner).
+        // Run one ACP prompt turn (with image content blocks + automatic path fallback when model lacks vision).
         emit_dsh_event(&emit_ctx, "UserPromptSubmit", None, None, None, None);
-        let prompt_blocks = build_prompt_content_blocks(&next_input, &cwd);
+        let full_blocks = build_prompt_content_blocks_with_opts(&next_input, &cwd, true);
+        let has_inline_images = full_blocks
+            .iter()
+            .any(|b| b.get("type").and_then(Value::as_str) == Some("image"));
+        let mut retried_without_images = !acp_image_prompt_enabled && has_inline_images;
+        let prompt_blocks = if retried_without_images {
+            println!(
+                "\n[deepseek-harness] 当前模型不支持原生多模态图片直传，已自动转为传递本地图片路径"
+            );
+            build_prompt_content_blocks_with_opts(&next_input, &cwd, false)
+        } else {
+            full_blocks
+        };
         let mut prompt_rx = acp.start_request(
             "session/prompt",
             json!({
@@ -2883,6 +3243,23 @@ async fn run_dsh_session_async(args: DshSessionArgs) -> i32 {
                     match res {
                         Ok(Ok(_val)) => {}
                         Ok(Err(err_msg)) => {
+                            if !was_cancelled
+                                && has_inline_images
+                                && !retried_without_images
+                                && is_acp_image_unsupported_error(&err_msg)
+                            {
+                                retried_without_images = true;
+                                println!("\n[deepseek-harness] 当前模型不支持原生多模态图片直传，已自动降级为传递本地图片路径重试");
+                                prompt_rx = acp.start_request(
+                                    "session/prompt",
+                                    json!({
+                                        "sessionId": session_id,
+                                        "prompt": build_prompt_content_blocks_with_opts(&next_input, &cwd, false),
+                                    }),
+                                );
+                                console.spinner.show();
+                                continue;
+                            }
                             if !was_cancelled {
                                 turn_error = Some(err_msg.clone());
                                 eprintln!("\n[dsh] turn error: {err_msg}");
@@ -3461,6 +3838,20 @@ mod tests {
         assert_eq!(blocks[0]["mimeType"], "image/png");
         assert_eq!(blocks[0]["data"], encode_base64(&png_bytes));
         assert_eq!(blocks[1]["type"], "text");
+
+        let fallback_blocks = build_prompt_content_blocks_with_opts(&prompt, &dir, false);
+        assert_eq!(fallback_blocks.len(), 1);
+        assert_eq!(fallback_blocks[0]["type"], "text");
+        assert!(fallback_blocks[0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("does not accept inline vision image blocks"));
+        assert!(is_acp_image_unsupported_error(
+            "Invalid params: inline image prompts were not advertised by this connection"
+        ));
+        assert!(is_acp_image_unsupported_error(
+            "model \"deepseek-flash\" does not declare image input"
+        ));
         let _ = std::fs::remove_dir_all(&dir);
 
         let mut usage = UsageSnapshot::default();
@@ -3527,5 +3918,42 @@ mod tests {
             ..base
         };
         assert!(effective_permission_mode(&bad).is_err());
+    }
+
+    #[test]
+    fn desktop_lock_classifier_releases_only_idle_desktop_and_protects_busy_or_cli_holders() {
+        let ps_idle = "\
+24407     1 /Applications/DeepSeek Harness.app/Contents/MacOS/DeepSeek Harness
+24427 24407 /Applications/DeepSeek Harness.app/Contents/Frameworks/DeepSeek Harness Helper.app/Contents/MacOS/DeepSeek Harness Helper --type=gpu-process
+24669 24407 /Applications/DeepSeek Harness.app/Contents/MacOS/DeepSeek Harness --expose-internals /Applications/DeepSeek Harness.app/Contents/Resources/app.asar/dsh/node_modules/@deepseek-ai/dsh-desktop-host/lib/index.js
+";
+        assert_eq!(
+            classify_desktop_lock_holders(&[24669], ps_idle, false),
+            DesktopLockDecision::Release {
+                kill_pids: vec![24407, 24669]
+            }
+        );
+
+        // Recent `.zstd` write (< 15s) -> refuse release!
+        assert!(matches!(
+            classify_desktop_lock_holders(&[24669], ps_idle, true),
+            DesktopLockDecision::BusyDesktop { pid: 24669, .. }
+        ));
+
+        // Active child tool process under `dsh-desktop-host` -> refuse release!
+        let ps_busy_child = format!("{ps_idle}31002 24669 /bin/zsh -c adb devices\n");
+        assert!(matches!(
+            classify_desktop_lock_holders(&[24669], &ps_busy_child, false),
+            DesktopLockDecision::BusyDesktop { pid: 24669, .. }
+        ));
+
+        // Another CLI `dsh --profile acp` session holding `session.lock` -> refuse release!
+        let ps_cli = "\
+41000 40999 /Applications/DeepSeek Harness.app/Contents/Resources/runtime/cli/bin/dsh --profile acp
+";
+        assert_eq!(
+            classify_desktop_lock_holders(&[41000], ps_cli, false),
+            DesktopLockDecision::NonDesktopHolder { pid: 41000 }
+        );
     }
 }

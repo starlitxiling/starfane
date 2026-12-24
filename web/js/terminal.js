@@ -1138,6 +1138,9 @@ export function parseInteractivePrompt(rawText, agent = '') {
 const TRAILING_OPEN_URL_RE = /(?:https?:\/\/|file:\/\/\/)[^\s<>"'`\u3000-\u303F\uFF01-\uFF65]*$/i;
 const URL_CONT_START_RE = /^[A-Za-z0-9\-._~:/?#%@&=+;]/;
 const NEW_URL_START_RE = /^(?:https?:\/\/|file:\/\/)/i;
+const DSH_CLI_BANNER_RE = /^\[deepseek-harness\]\s+(?:session=|permissions=|connected\b|current\s+|available\s+|usage:|commands:|switched\s+|note:|releasing\s+idle\b|当前模型不支持原生)/i;
+const DSH_TURN_ERROR_RE = /^\[dsh\]\s*(?:turn\s+)?error:\s*(.+)$/i;
+const DSH_OUTPUT_BLOCK_START_RE = /^(?:\s*[❯›](?:\s|$)|\[thought\](?:\s|$)|●(?:\s|$)|\s*⎿(?:\s|$)|\[(?:dsh|deepseek-harness|permission)\]|────{3,}|\s*[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]\s*Thinking|\^C\b|Esc\s*\[)/i;
 
 function isUrlWrapContinuation(prev, nextTrim) {
   if (!prev || !nextTrim) return false;
@@ -1154,6 +1157,7 @@ function joinTerminalWrappedLine(prev, nextTrim) {
 }
 
 export function cleanTerminalToMarkdown(raw, _agent) {
+  const isDsh = String(_agent || '').toLowerCase() === 'dsh';
   const cleaned = formatTerminalText(raw);
   const lines = cleaned.split('\n').map((l) => l.replace(/\s+$/, ''));
   while (lines.length > 0) {
@@ -1180,6 +1184,18 @@ export function cleanTerminalToMarkdown(raw, _agent) {
     if (inFence) {
       out.push(l);
       continue;
+    }
+    if (isDsh) {
+      const trimDsh = l.trim();
+      if (DSH_CLI_BANNER_RE.test(trimDsh)) continue;
+      const dshErr = trimDsh.match(DSH_TURN_ERROR_RE);
+      if (dshErr) {
+        out.push(L(`> ⚠️ **DSH 执行错误**：${dshErr[1].trim()}`, `> ⚠️ **DSH turn error**: ${dshErr[1].trim()}`));
+        lastKind = 'quote';
+        lastRawIndent = 0;
+        lastRawLen = 0;
+        continue;
+      }
     }
     if (TUI_CHROME_RE.test(l) || EMPTY_PROMPT_RE.test(l) || WORKED_FOR_RE.test(l)) continue;
     if (PURE_BOX_RE.test(l)) {
@@ -1309,7 +1325,9 @@ export function parseTerminalTurns(raw, agent) {
     if (!t.trim() || PURE_BOX_RE.test(t) || EMPTY_PROMPT_RE.test(t) || TUI_CHROME_RE.test(t) || WORKED_FOR_RE.test(t)) lines.pop();
     else break;
   }
-  const isAgy = String(agent || '').toLowerCase() === 'agy';
+  const normAgent = String(agent || '').toLowerCase();
+  const isAgy = normAgent === 'agy';
+  const isDsh = normAgent === 'dsh';
   const turns = [];
   let buf = [];
   const flushAsst = () => {
@@ -1327,9 +1345,35 @@ export function parseTerminalTurns(raw, agent) {
       && !/^[❯›>]+(?:\s+[❯›>]+)*$/.test(pm[1].trim())
       && !isTuiMenuSelectionLine(lines, i, pm[1])
     ) {
+      let promptText = pm[1].trim();
+      if (isDsh) {
+        let j = i + 1;
+        while (j < lines.length) {
+          const nextRaw = lines[j];
+          const nextTrim = nextRaw.trim();
+          if (
+            !nextTrim
+            || PURE_BOX_RE.test(nextTrim)
+            || EMPTY_PROMPT_RE.test(nextTrim)
+            || TUI_CHROME_RE.test(nextTrim)
+            || WORKED_FOR_RE.test(nextTrim)
+            || DSH_OUTPUT_BLOCK_START_RE.test(nextRaw)
+          ) {
+            break;
+          }
+          const prevRaw = lines[j - 1];
+          if (!/\s$/.test(prevRaw) && (prevRaw.length >= 50 || /[\u4e00-\u9fff\u3000-\u303f\uff00-\uffefA-Za-z0-9/_.\])-]$/.test(prevRaw))) {
+            promptText += nextTrim;
+          } else {
+            promptText = `${promptText}\n${nextTrim}`;
+          }
+          j++;
+        }
+        i = j - 1;
+      }
       flushAsst();
-      turns.push({ role: 'user', text: pm[1].trim() });
-      prevNonEmpty = l.trim();
+      turns.push({ role: 'user', text: promptText });
+      prevNonEmpty = lines[i].trim() || l.trim();
       continue;
     }
     const agyPrompt = isAgy && PURE_BOX_RE.test(prevNonEmpty) ? l.match(/^\s*>\s+(.+)$/) : null;
