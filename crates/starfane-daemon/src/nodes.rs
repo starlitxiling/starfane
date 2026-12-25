@@ -40,8 +40,8 @@ use starfane_proto::{
 };
 use starfane_tmux::{
     adaptive_paste_settle_ms, build_snapshot, cap_page_bytes, capture_zellij_backup_sessions,
-    classify_panes_with_git_lookup, detect_blocking_startup_prompt, detect_codex_update_prompt,
-    detect_folder_trust_prompt, detect_interactive_permission_prompt,
+    classify_panes_with_git_lookup, detect_auth_login_prompt, detect_blocking_startup_prompt,
+    detect_codex_update_prompt, detect_folder_trust_prompt, detect_interactive_permission_prompt,
     detect_interactive_question_prompt, is_paste_stuck_in_prompt, is_user_watching,
     is_zellij_pane_id, parse_clients, parse_panes, parse_zellij_clients_text, parse_zellij_pane_id,
     parse_zellij_panes_json, parse_zellij_tabs_json, qualify_host_pane, qualify_host_session,
@@ -101,6 +101,81 @@ const WATCH_MAX_LINE_KEEP_BYTES: usize = 4 * 1024;
 
 /// Remote non-interactive `$PATH` + UTF-8 locale bootstrap prepended to SSH POSIX `/bin/sh` scripts.
 pub(crate) use starfane_tmux::REMOTE_SHELL_ENV_BOOTSTRAP as REMOTE_PATH_BOOTSTRAP;
+
+/// POSIX `/bin/sh` helper propagating user proxy settings (`http_proxy` / `https_proxy` /
+/// `all_proxy` / `no_proxy` from `~/.zshenv`, `~/.zprofile`, `~/.profile`, `~/.zshrc`, `~/.bashrc`)
+/// and `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1` into both the current shell and any live `tmux`
+/// server/session before spawning, waking, or suspending remote agent panes.
+///
+/// Prevents two recurring remote macOS/Linux issues:
+/// 1. `tmux new-window -- agy` bypassing interactive `~/.zshrc` proxy exports and timing out on
+///    `oauth2.googleapis.com` during silent token refresh (forcing spurious OAuth re-logins).
+/// 2. Split-brain OAuth storage on macOS between Keychain (local desktop panes without `SSH_CLIENT`)
+///    and `~/.gemini/antigravity-cli/antigravity-oauth-token-unified` (SSH panes).
+pub(crate) const REMOTE_TMUX_AGENT_ENV_SYNC_FN: &str = r#"sf_sync_tmux_agent_env() {
+  _sf_tsess="${1:-}"
+  [ "$#" -gt 0 ] && shift
+  if [ -z "${https_proxy:-}${HTTPS_PROXY:-}${http_proxy:-}${HTTP_PROXY:-}${all_proxy:-}${ALL_PROXY:-}" ]; then
+    for _rc in "$HOME/.zshenv" "$HOME/.zprofile" "$HOME/.profile" "$HOME/.zshrc" "$HOME/.bashrc"; do
+      [ -r "$_rc" ] || continue
+      while IFS= read -r _ln || [ -n "$_ln" ]; do
+        _trim="${_ln#"${_ln%%[![:space:]]*}"}"
+        case "$_trim" in
+          ''|'#'*) continue ;;
+          *proxy=*|*PROXY=*|*AGY_CLI_FORCE_FILE_TOKEN_STORAGE=*) ;;
+          *) continue ;;
+        esac
+        for _tok in $_trim; do
+          case "$_tok" in
+            '#'*) break ;;
+            export) continue ;;
+            http_proxy=*|https_proxy=*|all_proxy=*|no_proxy=*|HTTP_PROXY=*|HTTPS_PROXY=*|ALL_PROXY=*|NO_PROXY=*|AGY_CLI_FORCE_FILE_TOKEN_STORAGE=*)
+              _k="${_tok%%=*}"
+              _v="${_tok#*=}"
+              _v="${_v%;}"
+              _v="${_v%\"}"; _v="${_v#\"}"
+              _v="${_v%\'}"; _v="${_v#\'}"
+              case "$_v" in
+                '${'*':-'*'}')
+                  _v="${_v#*:-}"
+                  _v="${_v%\}}"
+                  ;;
+              esac
+              case "$_v" in
+                ''|*'$'*|*'`'*|*'('*|*')'*|*' '*|*';'*|*'&'*|*'|'*) continue ;;
+              esac
+              eval "_cur=\${$_k:-}"
+              if [ -z "$_cur" ]; then
+                export "$_k=$_v"
+              fi
+              ;;
+          esac
+        done
+      done < "$_rc"
+    done
+  fi
+  if [ -n "${https_proxy:-}${HTTPS_PROXY:-}${http_proxy:-}${HTTP_PROXY:-}${all_proxy:-}${ALL_PROXY:-}" ]; then
+    if [ -z "${no_proxy:-}" ] && [ -z "${NO_PROXY:-}" ]; then
+      export no_proxy="127.0.0.1,localhost,::1"
+      export NO_PROXY="127.0.0.1,localhost,::1"
+    fi
+  fi
+  if [ -z "${AGY_CLI_FORCE_FILE_TOKEN_STORAGE:-}" ]; then
+    export AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1
+  fi
+  if [ "$#" -gt 0 ] && "$@" list-sessions >/dev/null 2>&1; then
+    for _ev in AGY_CLI_FORCE_FILE_TOKEN_STORAGE http_proxy https_proxy all_proxy no_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY NO_PROXY; do
+      eval "_val=\${$_ev:-}"
+      if [ -n "$_val" ]; then
+        "$@" set-environment -g "$_ev" "$_val" 2>/dev/null || true
+        if [ -n "$_sf_tsess" ]; then
+          "$@" set-environment -t "=$_sf_tsess" "$_ev" "$_val" 2>/dev/null || true
+        fi
+      fi
+    done
+  fi
+}
+"#;
 
 /// Portable POSIX `stat` wrapper honoring `SF_STAT_MODE` (`bsd` / `gnu`) detected once by
 /// `PersistentSshConduit` (falling back cleanly to auto-detect on one-shot `SshExec`).
@@ -2679,6 +2754,16 @@ fn apply_ssh_pane_tail_watch(
             SessionState::NeedsInput,
             EventKind::NeedsInput,
             "tmux_startup_modal_heuristic",
+            reason,
+        );
+    }
+
+    if let Some(reason) = detect_auth_login_prompt(agent, tail) {
+        return apply_prompt(
+            entry,
+            SessionState::NeedsInput,
+            EventKind::NeedsInput,
+            "tmux_auth_prompt_heuristic",
             reason,
         );
     }
@@ -5714,14 +5799,14 @@ fi
             .collect::<Vec<_>>()
             .join(" ");
         format!(
-            r##"{bootstrap}
-REMOTE_NOW_S=$(date +%s)
+            r##"{bootstrap}{env_sync}REMOTE_NOW_S=$(date +%s)
 REMOTE_SPAWN_MS=$((REMOTE_NOW_S * 1000))
 SF_TAB=$(printf '\t')
 FMT="#{{pane_id}}${{SF_TAB}}#{{session_name}}:#{{window_index}}.#{{pane_index}}${{SF_TAB}}#{{session_name}}-#{{window_name}}"
 SESS={sess_q}
 WIN={win_q}
 CWD={cwd_q}
+sf_sync_tmux_agent_env "$SESS" {tmux}
 if {tmux} has-session -t "=$SESS" 2>/dev/null; then
   OUT=$({tmux} new-window -d -P -F "$FMT" -n "$WIN" -c "$CWD" -e "STARFANE_SPAWNED_AT_MS=$REMOTE_SPAWN_MS" -t "=$SESS:" -- {argv_q} 2>&1) || {{ printf '%s\n' "$OUT" >&2; exit 11; }}
 else
@@ -5760,6 +5845,7 @@ printf 'SPAWN_MS=%s\n' "$REMOTE_SPAWN_MS"
 printf 'SPAWN_OUT=%s\n' "$OUT"
 "##,
             bootstrap = REMOTE_PATH_BOOTSTRAP,
+            env_sync = REMOTE_TMUX_AGENT_ENV_SYNC_FN,
             sess_q = sess_q,
             win_q = win_q,
             cwd_q = cwd_q,
@@ -5880,7 +5966,7 @@ case "$_pre_lc" in
 esac
 if [ "$_has_chat" = "0" ]; then
   case "$_pre_lc" in
-    *"trust this folder?"*|*"do you trust the contents of this directory?"*|*"do you trust the contents of this folder?"*|*"folder access"*|*"trust and continue"*|*"update available"*)
+    *"trust this folder?"*|*"do you trust the contents of this directory?"*|*"do you trust the contents of this folder?"*|*"folder access"*|*"trust and continue"*|*"update available"*|*"sign in with chatgpt"*|*"enter this one-time code"*)
       printf 'STATUS:MODAL_BLOCK\n__SF_PRE__\n%s\n__SF_PRE_END__\n' "$PRE"
       exit 0
       ;;
@@ -5894,7 +5980,7 @@ case "$_pre_lc" in
 esac
 if [ "$_has_chat" = "0" ]; then
   case "$_pre_lc" in
-    *"do you trust the files in this folder?"*|*"is this a project you created or one you trust?"*|*"quick safety check"*|*"yes, i trust this folder"*)
+    *"do you trust the files in this folder?"*|*"is this a project you created or one you trust?"*|*"quick safety check"*|*"yes, i trust this folder"*|*"paste code here if prompted"*|*"select login method"*)
       printf 'STATUS:MODAL_BLOCK\n__SF_PRE__\n%s\n__SF_PRE_END__\n' "$PRE"
       exit 0
       ;;
@@ -5908,7 +5994,7 @@ case "$_pre_lc" in
 esac
 if [ "$_has_chat" = "0" ]; then
   case "$_pre_lc" in
-    *"do you trust the contents of this project?"*|*"trust this workspace"*|*"trust this folder"*|*"yes, i trust this folder"*)
+    *"do you trust the contents of this project?"*|*"trust this workspace"*|*"trust this folder"*|*"yes, i trust this folder"*|*"enter the authorization code"*|*"paste the authorization code"*|*"select login method:"*|*"token exchange failed"*|*"malformed auth code"*)
       printf 'STATUS:MODAL_BLOCK\n__SF_PRE__\n%s\n__SF_PRE_END__\n' "$PRE"
       exit 0
       ;;
@@ -8750,8 +8836,7 @@ pub(crate) fn build_remote_respawn_pane_script(
         .collect::<Vec<_>>()
         .join(" ");
     format!(
-        r##"{bootstrap}
-REMOTE_NOW_S=$(date +%s)
+        r##"{bootstrap}{env_sync}REMOTE_NOW_S=$(date +%s)
 _ms=$((REMOTE_NOW_S * 1000))
 SF_TAB=$(printf '\t')
 RAW_CWD={cwd_q}
@@ -8761,12 +8846,15 @@ case "$RAW_CWD" in
   *) DIR="$RAW_CWD" ;;
 esac
 [ -n "$DIR" ] && [ -d "$DIR" ] || DIR="$HOME"
+_psess=$({tmux} display-message -p -t {pane_q} '#{{session_name}}' 2>/dev/null || true)
+sf_sync_tmux_agent_env "$_psess" {tmux}
 {tmux} respawn-pane -k -t {pane_q} -c "$DIR" -e STARFANE_SPAWNED_AT_MS="$_ms" -- {argv_q} || exit $?
 _meta=$({tmux} display-message -p -t {pane_q} "#{{session_name}}:#{{window_index}}.#{{pane_index}}${{SF_TAB}}#{{session_name}}-#{{window_name}}" 2>/dev/null || true)
 printf 'SPAWN_MS=%s\n' "$_ms"
 printf 'PANE_META=%s\n' "$_meta"
 "##,
         bootstrap = REMOTE_PATH_BOOTSTRAP,
+        env_sync = REMOTE_TMUX_AGENT_ENV_SYNC_FN,
         cwd_q = cwd_q,
         tmux = tmux_cmd,
         pane_q = pane_q,
@@ -8802,8 +8890,7 @@ pub(crate) fn build_remote_spawn_resumed_window_script(
         .collect::<Vec<_>>()
         .join(" ");
     format!(
-        r##"{bootstrap}
-REMOTE_NOW_S=$(date +%s)
+        r##"{bootstrap}{env_sync}REMOTE_NOW_S=$(date +%s)
 _ms=$((REMOTE_NOW_S * 1000))
 SF_TAB=$(printf '\t')
 FMT="#{{pane_id}}${{SF_TAB}}#{{session_name}}:#{{window_index}}.#{{pane_index}}${{SF_TAB}}#{{session_name}}-#{{window_name}}"
@@ -8817,6 +8904,7 @@ case "$RAW_CWD" in
 esac
 [ -n "$DIR" ] && [ -d "$DIR" ] || DIR="$HOME"
 WIN="$BASE_WIN"
+sf_sync_tmux_agent_env "$SESS" {tmux}
 if {tmux} has-session -t "=$SESS" 2>/dev/null; then
   _existing=$({tmux} list-windows -t "=$SESS" -F '#{{window_name}}' 2>/dev/null || true)
   _n=2
@@ -8855,6 +8943,7 @@ printf 'SPAWN_MS=%s\n' "$_ms"
 printf 'SPAWN_OUT=%s\n' "$OUT"
 "##,
         bootstrap = REMOTE_PATH_BOOTSTRAP,
+        env_sync = REMOTE_TMUX_AGENT_ENV_SYNC_FN,
         sess_q = sess_q,
         win_q = win_q,
         cwd_q = cwd_q,
@@ -11775,13 +11864,15 @@ print(json.dumps(out))
             let cwd_q = shell_single_quote(cwd_dir);
             let spawn_ms = id::now_ms();
             let script = format!(
-                "{bootstrap}DIR={cwd_q}\n[ -n \"$DIR\" ] && [ -d \"$DIR\" ] || DIR=\"$HOME\"\n\
+                "{bootstrap}{env_sync}DIR={cwd_q}\n[ -n \"$DIR\" ] && [ -d \"$DIR\" ] || DIR=\"$HOME\"\n\
+                 sf_sync_tmux_agent_env {sess_q} {tmux}\n\
                  if ! {tmux} has-session -t {sess_q} 2>/dev/null; then\n\
                    {tmux} new-session -d -s {sess_q} -n {win_q} -c \"$DIR\" -e STARFANE_SPAWNED_AT_MS={spawn_ms} -P -F '#{{pane_id}}\t#{{session_name}}:#{{window_index}}.#{{pane_index}}' -- /bin/sh -lc {cmd_q}\n\
                  else\n\
                    {tmux} new-window -t {sess_q} -n {win_q} -c \"$DIR\" -e STARFANE_SPAWNED_AT_MS={spawn_ms} -P -F '#{{pane_id}}\t#{{session_name}}:#{{window_index}}.#{{pane_index}}' -- /bin/sh -lc {cmd_q}\n\
                  fi\n",
                 bootstrap = REMOTE_PATH_BOOTSTRAP,
+                env_sync = REMOTE_TMUX_AGENT_ENV_SYNC_FN,
                 cmd_q = shell_single_quote(&quoted_cmd),
             );
             let out = self
@@ -12382,8 +12473,9 @@ printf 'BEFORE=%s\nAFTER=%s\nRC=%s\n===OUT===\n%s\n' "$_before" "$_after" "$_rc"
                 .map(|d| format!(" -c {}", shell_single_quote(d)))
                 .unwrap_or_default();
             let script = format!(
-                "{bootstrap}{tmux} respawn-pane -k -t {pane}{cwd_opt} -- /bin/sh -lc {waiter}\n",
+                "{bootstrap}{env_sync}_psess=$({tmux} display-message -p -t {pane} '#{{session_name}}' 2>/dev/null || true)\nsf_sync_tmux_agent_env \"$_psess\" {tmux}\n{tmux} respawn-pane -k -t {pane}{cwd_opt} -- /bin/sh -lc {waiter}\n",
                 bootstrap = REMOTE_PATH_BOOTSTRAP,
+                env_sync = REMOTE_TMUX_AGENT_ENV_SYNC_FN,
                 tmux = self.tmux_cmd_prefix(),
                 pane = shell_single_quote(local_pane.as_str()),
                 waiter = shell_single_quote(&effective_waiter),
@@ -12575,13 +12667,15 @@ printf 'DSH_BIN=%s\nNODE_BIN=%s\nHOME=%s\nREADY=%s\n' "$_DSH_BIN" "$_NODE_BIN" "
             let tmux = self.tmux_cmd_prefix();
             let spawn_ms = id::now_ms();
             let script = format!(
-                "{bootstrap}DIR={cwd_q}\n[ -n \"$DIR\" ] && [ -d \"$DIR\" ] || DIR=\"$HOME\"\n\
+                "{bootstrap}{env_sync}DIR={cwd_q}\n[ -n \"$DIR\" ] && [ -d \"$DIR\" ] || DIR=\"$HOME\"\n\
+                 sf_sync_tmux_agent_env {sess_q} {tmux}\n\
                  if ! {tmux} has-session -t {sess_q} 2>/dev/null; then\n\
                    {tmux} new-session -d -s {sess_q} -n {win_q} -c \"$DIR\" -e STARFANE_SPAWNED_AT_MS={spawn_ms} -P -F '#{{pane_id}}' -- /bin/sh -lc {cmd_q}\n\
                  else\n\
                    {tmux} new-window -t {sess_q} -n {win_q} -c \"$DIR\" -e STARFANE_SPAWNED_AT_MS={spawn_ms} -P -F '#{{pane_id}}' -- /bin/sh -lc {cmd_q}\n\
                  fi\n",
                 bootstrap = REMOTE_PATH_BOOTSTRAP,
+                env_sync = REMOTE_TMUX_AGENT_ENV_SYNC_FN,
                 cmd_q = shell_single_quote(&quoted_cmd),
             );
             let out = self
@@ -21533,5 +21627,70 @@ plugins:
         assert!(bridge_rel.starts_with(".cache/starfane/dsh-bridge-"));
         assert!(bridge_rel.ends_with(".mjs"));
         assert_ne!(bridge_rel, ".cache/starfane/dsh-bridge-v2.mjs");
+    }
+
+    #[test]
+    fn remote_tmux_agent_env_sync_extracts_zshrc_proxies_and_forces_unified_agy_file_tokens() {
+        let dir = std::env::temp_dir().join(format!("sf-env-sync-{}", id::new_id("T")));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join(".zshrc"),
+            "# comment export https_proxy=http://bad:9999\n\
+             export https_proxy=http://127.0.0.1:7890 http_proxy=\"${http_proxy:-http://127.0.0.1:7890}\"\n\
+             export TDL_PROXY=\"socks5://127.0.0.1:7890\"\n",
+        )
+        .unwrap();
+        let fake_tmux_log = dir.join("tmux.log");
+        let fake_tmux = dir.join("fake-tmux");
+        std::fs::write(
+            &fake_tmux,
+            format!(
+                "#!/bin/sh\nif [ \"$1\" = \"list-sessions\" ]; then exit 0; fi\nprintf '%s\\n' \"$*\" >> '{}'\n",
+                fake_tmux_log.display()
+            ),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&fake_tmux, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        let probe_script = format!(
+            "{}sf_sync_tmux_agent_env 'starfane-sessions' '{}'\nprintf 'AGY=%s\\nHTTP=%s\\nHTTPS=%s\\n' \"${{AGY_CLI_FORCE_FILE_TOKEN_STORAGE:-}}\" \"${{http_proxy:-}}\" \"${{https_proxy:-}}\"\n",
+            REMOTE_TMUX_AGENT_ENV_SYNC_FN,
+            fake_tmux.display()
+        );
+        let out = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg(&probe_script)
+            .env_clear()
+            .env("HOME", &dir)
+            .env("PATH", "/usr/bin:/bin")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{:?}", out);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(stdout.contains("AGY=1"), "{stdout}");
+        assert!(stdout.contains("HTTP=http://127.0.0.1:7890"), "{stdout}");
+        assert!(stdout.contains("HTTPS=http://127.0.0.1:7890"), "{stdout}");
+
+        let logged = std::fs::read_to_string(&fake_tmux_log).unwrap();
+        assert!(
+            logged.contains("set-environment -g AGY_CLI_FORCE_FILE_TOKEN_STORAGE 1"),
+            "{logged}"
+        );
+        assert!(
+            logged.contains("set-environment -g https_proxy http://127.0.0.1:7890"),
+            "{logged}"
+        );
+        assert!(
+            logged.contains(
+                "set-environment -t =starfane-sessions https_proxy http://127.0.0.1:7890"
+            ),
+            "{logged}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

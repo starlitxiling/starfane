@@ -35,7 +35,7 @@ use crate::nodes::{
     validate_tmux_pane_id, zellij_suspend_resume_argv, HostCircuitBreaker, HostProbeOutcome,
     NodeProvider, NodeSnapshot, RemoteFileRead, RemoteSessionLookup, RemoteSpawnOutcome,
     RemoteSpawnReq, SshDiscoveryState, SshSpawnedPaneMeta, StagedFileCache, DSH_BRIDGE_SCRIPT,
-    REMOTE_FILE_READ_PY, REMOTE_PATH_BOOTSTRAP, REMOTE_SF_STAT_FN,
+    REMOTE_FILE_READ_PY, REMOTE_PATH_BOOTSTRAP, REMOTE_SF_STAT_FN, REMOTE_TMUX_AGENT_ENV_SYNC_FN,
 };
 use crate::remote_mirror::{RemoteFileStat, RemoteTranscriptMirror};
 use starfane_proto::{
@@ -2338,14 +2338,14 @@ printf '\n__SF_PF_AGENT_CFG__\n'
                 .collect::<Vec<_>>()
                 .join(" ");
             let spawn_script = format!(
-                r##"{bootstrap}
-REMOTE_NOW_S=$(date +%s)
+                r##"{bootstrap}{env_sync}REMOTE_NOW_S=$(date +%s)
 REMOTE_SPAWN_MS=$((REMOTE_NOW_S * 1000))
 SF_TAB=$(printf '\t')
 FMT="#{{pane_id}}${{SF_TAB}}#{{session_name}}:#{{window_index}}.#{{pane_index}}${{SF_TAB}}#{{session_name}}-#{{window_name}}"
 SESS={sess_q}
 WIN={win_q}
 CWD={cwd_q}
+sf_sync_tmux_agent_env "$SESS" {tmux_cmd}
 if {tmux_cmd} has-session -t "=$SESS" 2>/dev/null; then
   OUT=$({tmux_cmd} new-window -d -P -F "$FMT" -n "$WIN" -c "$CWD" -e "STARFANE_SPAWNED_AT_MS=$REMOTE_SPAWN_MS" -t "=$SESS:" -- {argv_q} 2>&1) || {{ printf '%s\n' "$OUT" >&2; exit 11; }}
 else
@@ -2365,6 +2365,7 @@ printf 'SPAWN_MS=%s\n' "$REMOTE_SPAWN_MS"
 printf 'SPAWN_OUT=%s\n' "$OUT"
 "##,
                 bootstrap = REMOTE_PATH_BOOTSTRAP,
+                env_sync = REMOTE_TMUX_AGENT_ENV_SYNC_FN,
             );
             let sp_out = self
                 .exec_remote_script(&spawn_script, self.transport.timeout())

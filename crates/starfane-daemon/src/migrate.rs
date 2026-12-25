@@ -4664,14 +4664,14 @@ printf '__SF_WINS__\n'
 
             // RTT 2: Atomic remote tmux window spawn.
             let spawn_script = format!(
-                r##"{bootstrap}
-REMOTE_NOW_S=$(date +%s)
+                r##"{bootstrap}{env_sync}REMOTE_NOW_S=$(date +%s)
 REMOTE_SPAWN_MS=$((REMOTE_NOW_S * 1000))
 SF_TAB=$(printf '\t')
 FMT="#{{pane_id}}${{SF_TAB}}#{{session_name}}:#{{window_index}}.#{{pane_index}}${{SF_TAB}}#{{session_name}}-#{{window_name}}"
 SESS={sess_q}
 WIN={win_q}
 CWD={cwd_q}
+sf_sync_tmux_agent_env "$SESS" {tmux}
 if {tmux} has-session -t "=$SESS" 2>/dev/null; then
   OUT=$({tmux} new-window -d -P -F "$FMT" -n "$WIN" -c "$CWD" -e "STARFANE_SPAWNED_AT_MS=$REMOTE_SPAWN_MS" -t "=$SESS:" -- {argv_q} 2>&1) || {{ printf '%s\n' "$OUT" >&2; exit 11; }}
 else
@@ -4709,6 +4709,7 @@ fi
 printf 'SPAWN_OUT=%s\n' "$OUT"
 "##,
                 bootstrap = REMOTE_PATH_WITH_NVM_BOOTSTRAP,
+                env_sync = crate::nodes::REMOTE_TMUX_AGENT_ENV_SYNC_FN,
                 sess_q = sess_q,
                 win_q = win_q,
                 cwd_q = cwd_q,
