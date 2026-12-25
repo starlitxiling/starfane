@@ -4967,7 +4967,9 @@ impl Adapter {
                         (!title_hint.is_empty()).then_some(title_hint),
                     );
                 }
-                Ok(true) => {}
+                Ok(true) => {
+                    core.clear_feishu_unread_for_turn(&sid, state_since_ms);
+                }
                 Err(e) => {
                     log::warn!(
                         "feishu: unread read-status check for {sid} (msg {message_id}) failed, skipping escalation: {e}"

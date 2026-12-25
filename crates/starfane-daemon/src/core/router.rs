@@ -133,6 +133,9 @@ impl Core {
         {
             return;
         }
+        if notice_kind == NoticeKind::TurnComplete && !is_p2p_fallback && !is_reply_waiter {
+            self.record_turn_unread_to_inbox(session);
+        }
         let bypass_throttle = is_p2p_fallback || is_reply_waiter;
         if !bypass_throttle && self.in_cooldown(&session.session_id, ev.kind) {
             return;
@@ -545,6 +548,112 @@ impl Core {
         self.mark_dirty();
         self.refresh_attention();
         true
+    }
+
+    /// Immediately surface a newly completed, unread interactive turn in the Web Inbox
+    /// (`attention::TURN_UNREAD`) before Feishu's away-digest delay (`away_digest_after_secs`).
+    ///
+    /// Shares the `feishu_unread_inbox` lifecycle (with empty `message_id`) so reading the turn
+    /// on Web clears both the Inbox entry and the pending Feishu away timer, while leaving it
+    /// unread for 10 minutes smoothly pushes to Feishu without creating duplicate Inbox cards.
+    pub(crate) fn record_turn_unread_to_inbox(&self, session: &SessionRecord) -> bool {
+        let state_since_ms = session.state_since_ms;
+        if state_since_ms == 0 {
+            return false;
+        }
+        {
+            let mut st = lock(&self.inner.state);
+            let Some(cur) = st.sessions.get(&session.session_id) else {
+                return false;
+            };
+            if cur.is_subagent
+                || cur.state != SessionState::Idle
+                || cur.state_since_ms != state_since_ms
+            {
+                return false;
+            }
+            if st.is_session_auto_spawned(cur)
+                || (super::state::is_non_tmux_background_session(cur) && cur.stage.is_none())
+                || st.is_p2p_fallback_session(cur)
+            {
+                return false;
+            }
+            if st
+                .web_seen_turns
+                .get(&session.session_id)
+                .copied()
+                .unwrap_or(0)
+                >= state_since_ms
+            {
+                return false;
+            }
+            if st.feishu_unread_inbox.iter().any(|item| {
+                item.session_id == session.session_id && item.state_since_ms == state_since_ms
+            }) {
+                return false;
+            }
+            st.feishu_unread_inbox
+                .retain(|item| item.session_id != session.session_id);
+            while st.feishu_unread_inbox.len() >= MAX_FEISHU_UNREAD_INBOX_ITEMS {
+                if let Some((oldest_idx, _)) = st
+                    .feishu_unread_inbox
+                    .iter()
+                    .enumerate()
+                    .min_by_key(|(idx, item)| (item.escalated_ms, *idx))
+                {
+                    st.feishu_unread_inbox.remove(oldest_idx);
+                } else {
+                    break;
+                }
+            }
+            st.feishu_unread_inbox
+                .push(super::state::FeishuUnreadInboxItem {
+                    session_id: session.session_id.clone(),
+                    state_since_ms,
+                    message_id: String::new(),
+                    title: None,
+                    sent_ms: state_since_ms,
+                    escalated_ms: id::now_ms(),
+                });
+        }
+        self.mark_dirty();
+        self.refresh_attention();
+        true
+    }
+
+    /// Clear any unread Inbox alert for `session_id` up to `state_since_ms` once Feishu confirms
+    /// the recipient has read the pushed reply card.
+    pub fn clear_feishu_unread_for_turn(
+        &self,
+        session_id: &SessionId,
+        state_since_ms: u64,
+    ) -> bool {
+        if state_since_ms == 0 {
+            return false;
+        }
+        let (removed, seen_advanced) = {
+            let mut st = lock(&self.inner.state);
+            let before = st.feishu_unread_inbox.len();
+            st.feishu_unread_inbox.retain(|item| {
+                !(item.session_id == *session_id && item.state_since_ms <= state_since_ms)
+            });
+            let removed = st.feishu_unread_inbox.len() != before;
+            let entry = st.web_seen_turns.entry(session_id.clone()).or_insert(0);
+            let seen_advanced = if state_since_ms > *entry {
+                *entry = state_since_ms;
+                true
+            } else {
+                false
+            };
+            (removed, seen_advanced)
+        };
+        if removed {
+            self.mark_dirty();
+        }
+        if removed || seen_advanced {
+            self.refresh_attention();
+        }
+        removed
     }
 
     /// Clear any escalated unread Feishu Inbox alert for `session_id` (e.g. after Feishu interaction).
@@ -3343,6 +3452,193 @@ esac
             .try_recv()
             .expect("real tmux NeedsPermission must still notify");
         assert_eq!(tmux_perm.kind, NoticeKind::Blocked);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn turn_complete_records_turn_unread_immediately_and_escalates_or_clears() {
+        let dir = std::env::temp_dir().join(format!("starfane-turn-unread-{}", id::new_id("T")));
+        let mut cfg = StarfaneConfig::default();
+        cfg.feishu.enabled = true;
+        cfg.notify.away_digest_after_secs = 600;
+        cfg.notify.cooldown_secs = 0;
+        let core = Core::new(&DaemonConfig {
+            socket: dir.join("starfane.sock"),
+            state_dir: dir.join("state"),
+            web_dir: None,
+            config: cfg,
+            foreground: true,
+        })
+        .unwrap();
+        let mut rx = core.take_notice_rx().unwrap();
+
+        let mk_turn_ev = |sid: &SessionId, pane: &str, msg: &str| NormalizedEvent {
+            v: PROTO_VERSION,
+            id: EventId::new(id::new_id("E")),
+            ts_ms: id::now_ms(),
+            agent: AgentKind::Agy,
+            custom_agent: None,
+            kind: EventKind::TurnComplete,
+            confidence: Confidence::Exact,
+            session_id: sid.clone(),
+            subagent_id: None,
+            pane: Some(PaneId::new(pane)),
+            cwd: Some("/Users/wujie/Work/workflow".into()),
+            model: None,
+            native_event: "AfterAgent".into(),
+            transcript_path: None,
+            bind_token: None,
+            detail: EventDetail {
+                last_message: Some(msg.to_string()),
+                ..EventDetail::default()
+            },
+        };
+
+        let mut s1 = mk_session(
+            "turn-u1",
+            Some("%61"),
+            Some("win-1"),
+            "/Users/wujie/Work/workflow",
+        );
+        s1.state = SessionState::Idle;
+        s1.state_since_ms = 10_000;
+        let mut s2 = mk_session(
+            "turn-u2",
+            Some("%62"),
+            Some("win-2"),
+            "/Users/wujie/Work/workflow",
+        );
+        s2.state = SessionState::Idle;
+        s2.state_since_ms = 20_000;
+        let mut s_feishu = mk_session(
+            "turn-waiter",
+            Some("%63"),
+            Some("win-3"),
+            "/Users/wujie/Work/workflow",
+        );
+        s_feishu.state = SessionState::Idle;
+        s_feishu.state_since_ms = 30_000;
+        {
+            let mut st = super::super::lock(&core.inner.state);
+            st.sessions.insert(s1.session_id.clone(), s1.clone());
+            st.sessions.insert(s2.session_id.clone(), s2.clone());
+            st.sessions
+                .insert(s_feishu.session_id.clone(), s_feishu.clone());
+        }
+
+        // 1. Normal TurnComplete immediately enters Web Inbox as TURN_UNREAD and queues 10-min Feishu notice.
+        core.on_session_event(
+            &s1,
+            &mk_turn_ev(&s1.session_id, "%61", "第一轮回复"),
+            None,
+            false,
+        )
+        .await;
+        assert!(
+            rx.try_recv().is_err(),
+            "normal TurnComplete must wait 10 min before pushing to Feishu"
+        );
+        let attn1 = core.snapshot().attention;
+        assert!(
+            attn1.iter().any(|a| a.kind == attention::TURN_UNREAD
+                && a.session_id.as_ref() == Some(&s1.session_id)),
+            "expected immediate TURN_UNREAD in Web attention, got: {attn1:?}"
+        );
+        assert!(super::super::lock(&core.inner.state)
+            .pending_away_notices
+            .contains_key(&s1.session_id));
+
+        // 2. Reading s1 on Web clears TURN_UNREAD immediately AND cancels the 10-min Feishu push.
+        let seen_out = core
+            .mark_session_seen(&s1.session_id, Some(10_000), true)
+            .unwrap();
+        assert!(seen_out.suppressed_pending);
+        assert!(!core
+            .snapshot()
+            .attention
+            .iter()
+            .any(|a| a.session_id.as_ref() == Some(&s1.session_id)));
+        core.flush_away_digest_at(id::now_ms() + 601_000, false)
+            .await;
+        assert!(
+            rx.try_recv().is_err(),
+            "Web-read session must never push to Feishu after 10 min"
+        );
+
+        // 3. Unread s2 stays in TURN_UNREAD, pushes to Feishu after 10 min without duplicating cards,
+        //    upgrades in-place to FEISHU_UNREAD if unread on Feishu, and clears if read on Feishu.
+        core.on_session_event(
+            &s2,
+            &mk_turn_ev(&s2.session_id, "%62", "待阅输出"),
+            None,
+            false,
+        )
+        .await;
+        let due_ms = super::super::lock(&core.inner.state)
+            .pending_away_notices
+            .get(&s2.session_id)
+            .expect("s2 away notice queued")
+            .due_ms;
+        core.flush_away_digest_at(due_ms + 1, false).await;
+        let pushed = rx
+            .try_recv()
+            .expect("unread session must push to Feishu after 10 min");
+        assert!(pushed.body_md.contains("待阅输出"));
+        let attn_after_push: Vec<_> = core
+            .snapshot()
+            .attention
+            .into_iter()
+            .filter(|a| a.session_id.as_ref() == Some(&s2.session_id))
+            .collect();
+        assert_eq!(
+            attn_after_push.len(),
+            1,
+            "must not duplicate Inbox card at 10m push"
+        );
+        assert_eq!(attn_after_push[0].kind, attention::TURN_UNREAD);
+
+        assert!(core.escalate_feishu_unread_to_inbox(
+            &s2.session_id,
+            20_000,
+            "om_feishu_msg_2",
+            due_ms + 1,
+            None,
+        ));
+        let attn_upgraded: Vec<_> = core
+            .snapshot()
+            .attention
+            .into_iter()
+            .filter(|a| a.session_id.as_ref() == Some(&s2.session_id))
+            .collect();
+        assert_eq!(attn_upgraded.len(), 1);
+        assert_eq!(attn_upgraded[0].kind, attention::FEISHU_UNREAD);
+
+        assert!(core.clear_feishu_unread_for_turn(&s2.session_id, 20_000));
+        assert!(!core
+            .snapshot()
+            .attention
+            .iter()
+            .any(|a| a.session_id.as_ref() == Some(&s2.session_id)));
+
+        // 4. Direct Feishu conversation (`feishu_reply_waiter`) pushes with 0 delay and does not inject TURN_UNREAD.
+        core.mark_feishu_reply_waiter(Some(&s_feishu.session_id), s_feishu.pane.as_ref());
+        core.on_session_event(
+            &s_feishu,
+            &mk_turn_ev(&s_feishu.session_id, "%63", "飞书直连秒回"),
+            None,
+            false,
+        )
+        .await;
+        let fast_reply = rx
+            .try_recv()
+            .expect("Feishu reply waiter must push immediately");
+        assert!(fast_reply.body_md.contains("飞书直连秒回"));
+        assert!(!core
+            .snapshot()
+            .attention
+            .iter()
+            .any(|a| a.session_id.as_ref() == Some(&s_feishu.session_id)));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

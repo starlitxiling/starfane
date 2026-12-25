@@ -2322,9 +2322,21 @@ export function inboxItems() {
     blocked: 4,
     needs_human_finding: 5,
     delivery_unconfirmed: 6,
-    feishu_unread: 7,
+    turn_unread: 7,
+    feishu_unread: 8,
   };
-  return items.sort((a, b) => (prio[a.kind] ?? 9) - (prio[b.kind] ?? 9) || (a.since || 0) - (b.since || 0));
+  return items.sort((a, b) => (prio[a.kind] ?? 10) - (prio[b.kind] ?? 10) || (a.since || 0) - (b.since || 0));
+}
+
+export function sessionUnreadAttentionKind(sessionId) {
+  if (!sessionId || !Array.isArray(S.attention) || !S.attention.length) return '';
+  for (let i = 0; i < S.attention.length; i++) {
+    const a = S.attention[i];
+    if (a && a.session_id === sessionId && (a.kind === 'turn_unread' || a.kind === 'feishu_unread')) {
+      return a.kind;
+    }
+  }
+  return '';
 }
 
 export function alertCount() {

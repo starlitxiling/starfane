@@ -738,6 +738,7 @@ pub mod attention {
     pub const NEEDS_HUMAN_FINDING: &str = "needs_human_finding";
     pub const TRIAGE_READY: &str = "triage_ready";
     pub const DELIVERY_UNCONFIRMED: &str = "delivery_unconfirmed";
+    pub const TURN_UNREAD: &str = "turn_unread";
     pub const FEISHU_UNREAD: &str = "feishu_unread";
 }
 

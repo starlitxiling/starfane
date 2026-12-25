@@ -113,6 +113,7 @@ let lastModalWant = null;
 // Active-foreground dwell read-receipt & presence controller (matches backend 90s watch window).
 const WEB_ACTIVE_WINDOW_MS = 90_000;
 const WEB_SEEN_DWELL_MS = 1_500;
+const WEB_TURN_AUTO_SEEN_GRACE_MS = 15_000;
 const WEB_PRESENCE_THROTTLE_MS = 30_000;
 const WEB_MOUSEMOVE_THROTTLE_MS = 2_000;
 const WEB_SEEN_CACHE_MAX = 256;
@@ -125,10 +126,19 @@ let seenDwellTarget = null;
 let lastPresence = { sid: '', ts: 0 };
 const reportedSeenMap = new Map();
 
+function isWindowFocused() {
+  return typeof document.hasFocus !== 'function' || document.hasFocus();
+}
+
 function isUserActivelyPresent(now = Date.now()) {
   return document.visibilityState === 'visible'
+    && isWindowFocused()
     && lastUserActivityMs > 0
     && (now - lastUserActivityMs) <= WEB_ACTIVE_WINDOW_MS;
+}
+
+function hasFreshActivityForTurn(stateMs) {
+  return lastUserActivityMs > 0 && lastUserActivityMs >= (stateMs - WEB_TURN_AUTO_SEEN_GRACE_MS);
 }
 
 function clearWebSeenDwell() {
@@ -184,7 +194,7 @@ function syncWebSeen() {
   const sid = cur.session_id;
   if (cur.state === 'idle' || cur.state === 'error') {
     const stateMs = Number(cur.state_since_ms || cur.last_event_ms || 0);
-    if (stateMs > 0 && (reportedSeenMap.get(sid) || 0) < stateMs) {
+    if (stateMs > 0 && (reportedSeenMap.get(sid) || 0) < stateMs && hasFreshActivityForTurn(stateMs)) {
       if (seenDwellTimer && seenDwellTarget?.sid === sid && seenDwellTarget?.stateMs === stateMs) {
         return;
       }
@@ -199,7 +209,7 @@ function syncWebSeen() {
         if (latest.state !== 'idle' && latest.state !== 'error') return;
         const latestMs = Number(latest.state_since_ms || latest.last_event_ms || 0);
         const fireNow = Date.now();
-        if (latestMs !== stateMs || !isUserActivelyPresent(fireNow)) return;
+        if (latestMs !== stateMs || !isUserActivelyPresent(fireNow) || !hasFreshActivityForTurn(stateMs)) return;
         if ((reportedSeenMap.get(sid) || 0) >= stateMs) return;
         setReportedSeen(sid, stateMs);
         lastPresence = { sid, ts: fireNow };
@@ -209,7 +219,9 @@ function syncWebSeen() {
       return;
     }
     clearWebSeenDwell();
-    maybeSendPresence(sid, now);
+    if (stateMs <= 0 || (reportedSeenMap.get(sid) || 0) >= stateMs) {
+      maybeSendPresence(sid, now);
+    }
     return;
   }
 
@@ -322,7 +334,8 @@ function computeNonWsViewSig() {
   }).join('|');
   const pipeMin = allPipelines().map((p) => `${p.id}:${p.status}:${p.current_stage || ''}:${p.updated_ms || 0}`).join('|');
   const revMin = [...S.reviews.values()].map((r) => `${r.id}:${(r.findings || []).filter((f) => f.falsifier?.verdict === 'needs_human' && !f.feedback).length}`).join('|');
-  return hashStr(`${head}|${alertCount()}|${sessSig}|${pipeMin}|${revMin}|${[...UI.open].sort().join(',')}`);
+  const attnSig = (S.attention || []).map((a) => `${a.kind}:${a.session_id || ''}:${a.pipeline_id || ''}:${a.review_id || ''}:${a.since_ms || 0}:${a.title || ''}`).join(';');
+  return hashStr(`${head}|${alertCount()}|${attnSig}|${sessSig}|${pipeMin}|${revMin}|${[...UI.open].sort().join(',')}`);
 }
 
 function setFocusMode(on) {
@@ -512,6 +525,7 @@ function go(view, arg) {
 }
 
 function openSession(id) {
+  lastUserActivityMs = Date.now();
   const prevSid = UI.selSession;
   onLeaveSession(prevSid, id);
   UI.selSession = id;
@@ -892,6 +906,9 @@ async function boot() {
     pollHealth();
     syncStateSilent({ refreshActive: true });
     refreshActiveOnResume();
+  });
+  window.addEventListener('blur', () => {
+    clearWebSeenDwell();
   });
   window.addEventListener('focus', () => {
     const now = Date.now();

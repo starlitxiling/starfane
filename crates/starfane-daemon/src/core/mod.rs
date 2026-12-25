@@ -6592,6 +6592,12 @@ pub(crate) fn compute_attention(st: &State) -> Vec<AttentionItem> {
         {
             continue;
         }
+        let is_feishu_escalated = !item.message_id.trim().is_empty();
+        let kind = if is_feishu_escalated {
+            attention::FEISHU_UNREAD
+        } else {
+            attention::TURN_UNREAD
+        };
         let title = item
             .title
             .as_deref()
@@ -6599,14 +6605,19 @@ pub(crate) fn compute_attention(st: &State) -> Vec<AttentionItem> {
             .filter(|t| !t.is_empty())
             .map(str::to_string)
             .unwrap_or_else(|| {
+                let suffix = if is_feishu_escalated {
+                    "飞书推送未读"
+                } else {
+                    "新回复待阅"
+                };
                 format!(
-                    "{}@{} 飞书推送未读",
+                    "{}@{} {suffix}",
                     cur.agent,
                     cur.pane.as_ref().map(|p| p.as_str()).unwrap_or("?")
                 )
             });
         items.push(AttentionItem {
-            kind: attention::FEISHU_UNREAD.into(),
+            kind: kind.into(),
             title,
             pipeline_id: None,
             session_id: Some(item.session_id.clone()),

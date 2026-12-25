@@ -46,7 +46,7 @@
  .dot-restarting{background:var(--amber);will-change:opacity;animation:pulse 1s ease-in-out infinite}
  .dot-down,.dot-error,.dot-failed,.dot-blocked,.dot-fail,.dot-fabricated,.dot-disproved{background:var(--red)}
  .dot-needs_human,.dot-pending_falsifier,.dot-suspended{background:var(--plum)}
- .dot-feishu_unread{background:var(--sky)}
+ .dot-turn_unread,.dot-feishu_unread{background:var(--sky)}
  .dot-idle,.dot-offline,.dot-interrupted,.dot-pending,.dot-ended,.dot-cancelled,.dot-skipped,.dot-unknown{background:var(--dim)}
  .conn-pill{font-family:inherit}
  .conn-pill.is-down,.conn-pill.is-connecting,.conn-pill.is-restarting{cursor:pointer}

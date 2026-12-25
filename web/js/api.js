@@ -2736,6 +2736,10 @@ export async function closeSessionApi(sessionId, { isSplitPane = false } = {}) {
   });
 }
 
+function isUnreadAttentionKind(kind) {
+  return kind === 'turn_unread' || kind === 'feishu_unread';
+}
+
 /** Best-effort silent POST reporting foreground Web view presence or turn read-receipt. */
 export async function markSessionSeenApi(sessionId, { seenStateSinceMs = null, watching = true, silent = true } = {}) {
   const sid = String(sessionId || '').trim();
@@ -2747,8 +2751,12 @@ export async function markSessionSeenApi(sessionId, { seenStateSinceMs = null, w
   };
   try {
     const res = await api('POST', `/api/sessions/${encodeURIComponent(sid)}/seen`, body);
-    if (!watching && Number.isFinite(seenMs) && seenMs > 0 && S.attention.length) {
-      S.attention = S.attention.filter((a) => !(a.kind === 'feishu_unread' && a.session_id === sid));
+    if (Number.isFinite(seenMs) && seenMs > 0 && S.attention.length) {
+      const next = S.attention.filter((a) => !(isUnreadAttentionKind(a.kind) && a.session_id === sid));
+      if (next.length !== S.attention.length) {
+        S.attention = next;
+        APP.schedule();
+      }
     }
     return res;
   } catch (e) {
@@ -2757,11 +2765,15 @@ export async function markSessionSeenApi(sessionId, { seenStateSinceMs = null, w
   }
 }
 
-/** Dismiss all escalated unread Feishu notices from the Web Inbox without touching blockers or approvals. */
+/** Dismiss all unread turn / Feishu notices from the Web Inbox without touching blockers or approvals. */
 export async function dismissAllFeishuUnreadApi() {
   const res = await api('POST', '/api/attention/feishu-unread/dismiss-all', {});
   if (S.attention.length) {
-    S.attention = S.attention.filter((a) => a.kind !== 'feishu_unread');
+    const next = S.attention.filter((a) => !isUnreadAttentionKind(a.kind));
+    if (next.length !== S.attention.length) {
+      S.attention = next;
+      APP.schedule();
+    }
   }
   return res;
 }

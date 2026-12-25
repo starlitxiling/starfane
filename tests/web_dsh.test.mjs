@@ -974,3 +974,69 @@ test('Tier-2 inline and staged Starfane handoffs fold as Agent Handoff system ca
   UI.showSystemWakes = false;
 });
 
+test('turn_unread immediately enters Web Inbox, increments alertCount, renders 10-min escalation hint & sidebar sky dot', async () => {
+  const { viewInbox } = await import('../web/js/views.js');
+  const { alertCount, inboxItems, sessionUnreadAttentionKind } = await import('../web/js/store.js');
+
+  S.sessions.clear();
+  S.attention = [];
+  const sid1 = 'local:tmux-%91';
+  const sid2 = 'mac-xiling:tmux-%92';
+  upsertSession({
+    session_id: sid1,
+    host_id: 'local',
+    pane: '%91',
+    agent: 'agy',
+    state: 'idle',
+    state_since_ms: 50_000,
+    tmux_target: 'work:1.0',
+    tmux_label: 'api-refactor',
+    last_message: '已完成接口重构并通过全部单测。',
+  });
+  upsertSession({
+    session_id: sid2,
+    host_id: 'mac-xiling',
+    pane: 'mac-xiling:%92',
+    agent: 'codex',
+    state: 'idle',
+    state_since_ms: 60_000,
+    tmux_target: 'ml:2.0',
+    tmux_label: 'eval-run',
+    last_message: '评测指标汇总完成。',
+  });
+  S.attention = [
+    { kind: 'turn_unread', session_id: sid1, title: 'agy@%91 新回复待阅', since_ms: 50_000 },
+    { kind: 'feishu_unread', session_id: sid2, title: 'codex@mac-xiling:%92 飞书推送未读', since_ms: 60_000 },
+  ];
+
+  assert.equal(sessionUnreadAttentionKind(sid1), 'turn_unread');
+  assert.equal(sessionUnreadAttentionKind(sid2), 'feishu_unread');
+  assert.equal(alertCount(), 2);
+  const items = inboxItems();
+  assert.equal(items.length, 2);
+  assert.equal(items[0].kind, 'turn_unread');
+  assert.equal(items[1].kind, 'feishu_unread');
+
+  const inboxNode = viewInbox();
+  docBody.replaceChildren(inboxNode);
+  assert.ok(inboxNode.textContent.includes('新回复待阅'));
+  assert.ok(inboxNode.textContent.includes('未读超 10 分钟将自动推送飞书'));
+  assert.ok(inboxNode.textContent.includes('全部标为已读 (2)'));
+  assert.ok(inboxNode.textContent.includes('已完成接口重构并通过全部单测。'));
+
+  UI.view = 'workspace';
+  UI.selSession = sid1;
+  UI.collapsedGroups.clear();
+  const W = createWorkspaceShell();
+  docBody.replaceChildren(W.errSlot, W.grid);
+  patchWorkspace(W);
+  const unreadDot = W.sideList.querySelector('.dot-turn_unread');
+  assert.ok(unreadDot, 'sidebar session card must render sky-blue .dot-turn_unread for unread completed turn');
+  assert.equal(unreadDot.title, '新回复待阅');
+
+  // Clearing S.attention reverts the sidebar dot back to .dot-idle cleanly.
+  S.attention = [];
+  patchWorkspace(W);
+  assert.equal(W.sideList.querySelector('.dot-turn_unread'), null);
+  assert.equal(alertCount(), 0);
+});

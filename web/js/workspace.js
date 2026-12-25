@@ -156,6 +156,7 @@ import {
   sessionHoverFullTitle,
   sessionLabel,
   sessionModelDisplay,
+  sessionUnreadAttentionKind,
   sessionWindowTitle,
   short,
   shortPaneId,
@@ -4182,6 +4183,7 @@ function reconcileSidebarItem(W, s, group, splitWindowKeys, curId, lang, seenIte
   const hostNameVal = S.hosts.get(hostOf(s))?.display_name || '';
   const showEndedVal = Boolean(UI.showEnded);
   const autoIdsRef = S.autoSpawnedIds;
+  const unreadKind = s.state === 'idle' ? sessionUnreadAttentionKind(s.session_id) : '';
 
   if (
     entry.cardSig
@@ -4194,6 +4196,7 @@ function reconcileSidebarItem(W, s, group, splitWindowKeys, curId, lang, seenIte
     && entry.lastCurId === curId
     && entry.lastShowEnded === showEndedVal
     && entry.lastAutoIdsRef === autoIdsRef
+    && entry.lastUnreadKind === unreadKind
     && entry.lastHostName === hostNameVal
     && entry.lastSyncRef === S.sync
     && entry.lastSplitWindowKeysRef === splitWindowKeys
@@ -4228,6 +4231,7 @@ function reconcileSidebarItem(W, s, group, splitWindowKeys, curId, lang, seenIte
   entry.lastChildSelId = childSelId;
   entry.lastShowEnded = showEndedVal;
   entry.lastAutoIdsRef = autoIdsRef;
+  entry.lastUnreadKind = unreadKind;
   entry.lastAutoSpawned = isAutoSpawned;
   entry.lastHostName = hostNameVal;
   entry.lastSyncRef = S.sync;
@@ -4245,7 +4249,7 @@ function reconcileSidebarItem(W, s, group, splitWindowKeys, curId, lang, seenIte
     ? `${grp.sync.status || ''}:${grp.sync.paused ? 1 : 0}:${grp.sync.paused_by_suspend ? 1 : 0}:${grp.sync.conflicts_count || 0}:${grp.sync.local_path || ''}`
     : '';
 
-  const cardSig = `${lang}|${group || ''}|${s.state}|${s.rollover_to || ''}|${sel ? 1 : 0}|${s.agent}|${s.tmux_label || ''}|${s.tmux_target || ''}|${s.git_root || ''}|${s.cwd || ''}|${s.pane || ''}|${s.model || ''}|${s.effort || ''}|${mux}|${isAutoSpawned ? 1 : 0}|${s.discovered_only ? 1 : 0}|${subCount}|${subs.length}|${subsOpen ? 1 : 0}|${closable ? 1 : 0}|${isSplit ? 1 : 0}|${pctVal ?? ''}|${tpsVal ?? ''}|${ttftVal ?? ''}|${s.metrics?.avg_ttft_ms ?? ''}|${computeHostLabel}|${syncBadgeState}|${hashStr(s.last_message || '')}`;
+  const cardSig = `${lang}|${group || ''}|${s.state}|${unreadKind}|${s.rollover_to || ''}|${sel ? 1 : 0}|${s.agent}|${s.tmux_label || ''}|${s.tmux_target || ''}|${s.git_root || ''}|${s.cwd || ''}|${s.pane || ''}|${s.model || ''}|${s.effort || ''}|${mux}|${isAutoSpawned ? 1 : 0}|${s.discovered_only ? 1 : 0}|${subCount}|${subs.length}|${subsOpen ? 1 : 0}|${closable ? 1 : 0}|${isSplit ? 1 : 0}|${pctVal ?? ''}|${tpsVal ?? ''}|${ttftVal ?? ''}|${s.metrics?.avg_ttft_ms ?? ''}|${computeHostLabel}|${syncBadgeState}|${hashStr(s.last_message || '')}`;
   if (entry.cardSig !== cardSig) {
     entry.cardSig = cardSig;
     const fullTitle = s.tmux_label || s.tmux_target || base(s.git_root || s.cwd);
@@ -4262,8 +4266,12 @@ function reconcileSidebarItem(W, s, group, splitWindowKeys, curId, lang, seenIte
     const wantCardCls = `ws-item${sel ? ' sel' : ''}${s.state === 'suspended' ? ' is-suspended' : ''}`;
     if (entry.cardBtn.className !== wantCardCls) entry.cardBtn.className = wantCardCls;
 
-    const wantDotCls = `dot dot-${s.state}`;
-    const wantDotTip = stateText(s.state);
+    const wantDotCls = `dot dot-${unreadKind || s.state}`;
+    const wantDotTip = unreadKind === 'feishu_unread'
+      ? L('飞书推送未读', 'Unread on Feishu')
+      : (unreadKind === 'turn_unread'
+        ? L('新回复待阅', 'Unread reply')
+        : stateText(s.state));
     if (entry.dotEl.className !== wantDotCls) entry.dotEl.className = wantDotCls;
     if (entry.dotEl.title !== wantDotTip) entry.dotEl.title = wantDotTip;
 
@@ -4533,10 +4541,13 @@ function reconcileSidebarGroup(W, hbId, g, list, isCollapsed, activeRootId, curI
     ? null
     : (list.find((s) => ['needs_permission', 'needs_input', 'error'].includes(s.state))
       || list.find((s) => s.state === 'working'));
+  const groupUnreadKind = (!attnSess && g !== NON_TMUX_GROUP)
+    ? (list.map((s) => (s.state === 'idle' ? sessionUnreadAttentionKind(s.session_id) : '')).find(Boolean) || '')
+    : '';
   const activeList = list.filter((s) => s.state !== 'ended');
   const suspCount = activeList.filter((s) => s.state === 'suspended').length;
   const allSuspended = activeList.length > 0 && suspCount === activeList.length;
-  const headSig = `${lang}|${isCollapsed ? 1 : 0}|${hasSel ? 1 : 0}|${attnSess?.state || ''}|${allSuspended ? 1 : 0}|${suspCount}/${activeList.length}|${list.length}|${groupDisplayName(g)}`;
+  const headSig = `${lang}|${isCollapsed ? 1 : 0}|${hasSel ? 1 : 0}|${attnSess?.state || ''}|${groupUnreadKind}|${allSuspended ? 1 : 0}|${suspCount}/${activeList.length}|${list.length}|${groupDisplayName(g)}`;
   if (entry.headSig !== headSig) {
     entry.headSig = headSig;
     const wantGroupCls = `ws-group${isCollapsed ? ' is-collapsed' : ' is-open'}${hasSel ? ' has-sel' : ''}${allSuspended ? ' is-all-suspended' : ''}`;
@@ -4548,6 +4559,13 @@ function reconcileSidebarGroup(W, hbId, g, list, isCollapsed, activeRootId, curI
     if (isCollapsed && attnSess) {
       const wantAttnCls = `dot dot-${attnSess.state}`;
       const wantAttnTip = stateText(attnSess.state);
+      if (entry.attnDotEl.className !== wantAttnCls) entry.attnDotEl.className = wantAttnCls;
+      if (entry.attnDotEl.title !== wantAttnTip) entry.attnDotEl.title = wantAttnTip;
+    } else if (isCollapsed && groupUnreadKind) {
+      const wantAttnCls = `dot dot-${groupUnreadKind}`;
+      const wantAttnTip = groupUnreadKind === 'feishu_unread'
+        ? L('有飞书未读回复', 'Unread Feishu reply')
+        : L('有新回复待阅', 'Unread reply');
       if (entry.attnDotEl.className !== wantAttnCls) entry.attnDotEl.className = wantAttnCls;
       if (entry.attnDotEl.title !== wantAttnTip) entry.attnDotEl.title = wantAttnTip;
     } else if (isCollapsed && allSuspended) {
