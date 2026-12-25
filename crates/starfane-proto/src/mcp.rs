@@ -414,7 +414,7 @@ pub fn mcp_tool_schemas() -> Value {
         ),
         tool(
             "create_handoff",
-            "Deliver work, incident context, or a review request directly to another agent session via starfane (including across hosts) — NEVER tell the user to copy-paste to another agent when you can call this tool. First find a live (non-suspended) target via list_sessions (or launch one with spawn_session), then pass its session_id in 'to'. Cross-host sessions do not share your local filesystem: cite repo-relative paths/lines, set include_diff=true when helpful, or let the recipient inspect files via session_files / read_session_file / session_git_diff. Pipeline implement->review stages require self_test; ad-hoc cross-agent reviews do not.",
+            "Deliver work, incident context, or a review request directly to another agent session via starfane (including across hosts) — NEVER tell the user to copy-paste to another agent when you can call this tool. For code/doc reviews or checks (intent='review'), ALWAYS spawn a brand-new zero-context session in 'starfane-sessions' via spawn_session(reuse_idle=false) first and pass that new session_id in 'to' — NEVER hijack an existing human-owned session (if the spawned session hits login/trust approval, report it to the user instead of rerouting to another session). Cross-host sessions do not share your local filesystem: cite repo-relative paths/lines, set include_diff=true when helpful, or let the recipient inspect files via session_files / read_session_file / session_git_diff. Pipeline implement->review stages require self_test; ad-hoc cross-agent reviews do not.",
             json!({
                 "to": {
                     "type": "object",
@@ -433,6 +433,8 @@ pub fn mcp_tool_schemas() -> Value {
                 "refs": string_array(),
                 "self_test": test_run(),
                 "include_diff": boolean_desc("When true, attach a bounded git diff summary and patch from the caller's workspace (secrets excluded)."),
+                "allow_cross_project": boolean_desc("Default false. Keep false for code reviews and same-project work (never commandeer a human session in an unrelated project; call spawn_session instead). Set true ONLY when the user explicitly asked to contact a session in another repository."),
+                "allow_human_session": boolean_desc("Default false. Reviews/checks (intent='review') must target a newly spawned 'starfane-sessions' worker, NEVER the user's own sessions outside 'starfane-sessions'. Set true ONLY when the user explicitly named that exact existing window/pane/session."),
                 "from_session": from_session()
             }),
             &["to", "intent", "mode", "summary", "body_md"],
@@ -516,7 +518,7 @@ pub fn mcp_tool_schemas() -> Value {
         ),
         tool(
             "spawn_session",
-            "Spawn a live interactive coding-agent session (claude, codex, agy, or dsh) in a tmux window when no suitable idle session exists in list_sessions. Prefer reusing an existing idle peer via create_handoff (or pass reuse_idle=true when prompt is omitted) instead of opening duplicate windows. Use list_hosts to inspect available hosts, [agents] routing policies, and synced project paths; note that remote hosts have separate filesystems from your local cwd. Newly spawned windows default to auto-managed lifecycle (idle auto-suspend / per-host LRU cap).",
+            "Spawn a live interactive coding-agent session (claude, codex, agy, or dsh) in the dedicated 'starfane-sessions' tmux session group. For code/doc reviews, audits, or blind checks, ALWAYS leave reuse_idle=false (the default) so a brand-new zero-context session is created in 'starfane-sessions' (never reuse or hijack the user's own sessions). Use list_hosts to inspect available hosts, [agents] routing policies, and synced project paths; note that remote hosts have separate filesystems from your local cwd. Newly spawned windows default to auto-managed lifecycle (idle auto-suspend / per-host LRU cap).",
             json!({
                 "agent": {
                     "type": "string",

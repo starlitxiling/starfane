@@ -243,6 +243,7 @@ const {
   hashMessage,
   hashStr,
   hydrateSessions,
+  isSystemWakePrompt,
   pickDefaultSession,
   upsertSession,
 } = await import('../web/js/store.js');
@@ -898,3 +899,78 @@ test('DSH ACP image fallback, soft-wrapped prompt joining, 0-msg optimistic reco
   assert.ok(optCardEl.textContent.includes('执行报错'));
   assert.ok(optCardEl.textContent.includes('恢复到输入框重发'));
 });
+
+test('Tier-2 inline and staged Starfane handoffs fold as Agent Handoff system cards and never pollute human prompts', () => {
+  const inlineHandoff = [
+    '[starfane handoff H-01MAMBZQ81SBW5ECZ86KX9B1MR]',
+    'from: agy (mac-xiling:tmux-%76) | intent: Review | mode: ReadOnly',
+    '',
+    'summary: 盲审 AIHT2027 Topic 7.1 完整立项 RFC 与双人报名表单提案',
+    '',
+    '## 盲审委派：AIHT2027 Topic 7.1 立项方案',
+  ].join('\n');
+  const stagedHandoff = 'starfane handoff H-01MAMCK0SWEKMD22XJNJ2AGEA7 (agy -> mac-xiling:tmux-%76): 盲审报告续篇（5.6KB 无截断） — 完整交接已写入 /Users/xiling/.local/state/starfane/inputs/handoff-H-1.md，请直接读取该文件处理';
+
+  assert.equal(isSystemWakePrompt({ role: 'user', text: inlineHandoff }), true);
+  assert.equal(isSystemWakePrompt({ role: 'user', text: stagedHandoff }), true);
+  assert.equal(isSystemWakePrompt({ role: 'user', text: '为什么这里有 [starfane handoff H-01MAMBZQ81SBW5ECZ86KX9B1MR]？' }), false);
+
+  const sid = 'mac-xiling:tmux-%76';
+  const sess = {
+    session_id: sid,
+    host_id: 'mac-xiling',
+    pane: 'mac-xiling:%76',
+    agent: 'agy',
+    state: 'idle',
+    model: 'gemini-4-neon-high',
+    effort: 'high',
+    tmux_target: 'opensource:1.0',
+    tmux_label: 'modelscope',
+  };
+  S.sessions.clear();
+  S.transcripts.clear();
+  upsertSession(sess);
+
+  const tr = {
+    state: 'ok',
+    source: 'transcript',
+    startSeq: 0,
+    totalMessages: 4,
+    messages: [
+      { role: 'user', text: '研究一下课题7.1和7.2', ts_ms: 1000 },
+      { role: 'assistant', text: '好的，已完成初稿。', ts_ms: 2000 },
+      { role: 'user', text: inlineHandoff, ts_ms: 3000 },
+      { role: 'user', text: stagedHandoff, ts_ms: 4000 },
+    ],
+    userPrompts: [
+      { seq: 0, idx: 1, text: '研究一下课题7.1和7.2', ts_ms: 1000 },
+      { seq: 2, idx: 2, text: inlineHandoff, ts_ms: 3000 },
+      { seq: 3, idx: 3, text: stagedHandoff, ts_ms: 4000 },
+    ],
+    hash: 'h-tier2',
+    updatedMs: 4000,
+  };
+  S.transcripts.set(sid, tr);
+
+  const prompts = collectUserPrompts(sess, tr);
+  assert.equal(prompts.length, 1, 'Tier-2 handoffs must be filtered out of 提问目录');
+  assert.equal(prompts[0].text, '研究一下课题7.1和7.2');
+
+  UI.view = 'workspace';
+  UI.outputMode = 'reading';
+  UI.selSession = sid;
+  UI.showSystemWakes = true;
+  const W = createWorkspaceShell();
+  docBody.replaceChildren(W.errSlot, W.grid);
+  patchWorkspace(W);
+
+  const sysCards = W.grid.querySelectorAll('.system');
+  assert.equal(sysCards.length, 2, 'both Tier-2 handoffs must render as folded .msg-card.system cards');
+  assert.ok(sysCards[0].textContent.includes('Agent 交接 · agy'));
+  assert.ok(sysCards[0].textContent.includes('盲审 AIHT2027 Topic 7.1 完整立项 RFC 与双人报名表单提案'));
+  assert.ok(sysCards[1].textContent.includes('Agent 交接 · agy'));
+  const userCards = W.grid.querySelectorAll('.user');
+  assert.equal(userCards.length, 1, 'only real human prompt should render as .msg-card.user');
+  UI.showSystemWakes = false;
+});
+

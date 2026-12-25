@@ -347,6 +347,68 @@ fn detect_codex_update_prepared(
     hit.then_some("codex waiting on update prompt")
 }
 
+/// Detect OAuth login / authorization-code entry / token-exchange error modals across
+/// AGY, Claude Code, and Codex so Starfane never classifies an unauthenticated CLI as `Idle`
+/// or pastes a handoff payload into an OAuth authorization-code input prompt.
+pub fn detect_auth_login_prompt(agent: AgentKind, text: &str) -> Option<&'static str> {
+    if agent == AgentKind::Shell || agent == AgentKind::Dsh {
+        return None;
+    }
+    let prep = PreparedPromptInput::new(text)?;
+    detect_auth_login_prepared(agent, &prep)
+}
+
+fn detect_auth_login_prepared(
+    agent: AgentKind,
+    prep: &PreparedPromptInput<'_>,
+) -> Option<&'static str> {
+    if prep.has_bottom_chrome {
+        return None;
+    }
+    let single_line = prep.non_empty.len() == 1;
+    let lower = prep.lower.as_str();
+
+    match agent {
+        AgentKind::Agy => {
+            let has_code_entry = lower.contains("enter the authorization code")
+                || lower.contains("please enter the authorization code")
+                || lower.contains("paste the authorization code")
+                || (lower.contains("authorization code")
+                    && (lower.contains("sign in")
+                        || lower.contains("oauth")
+                        || lower.contains("remote ssh session detected")));
+            let has_login_menu = lower.contains("select login method:")
+                || (lower.contains("sign in with google")
+                    && (lower.contains("other sign-in options")
+                        || lower.contains("navigate")
+                        || single_line));
+            let has_oauth_error = (lower.contains("token exchange failed")
+                || lower.contains("malformed auth code")
+                || lower.contains("oauth callback error")
+                || lower.contains("missing authorization code"))
+                && (lower.contains("got an error:")
+                    || lower.contains("press any key to go back")
+                    || lower.contains("press enter to retry")
+                    || single_line);
+            (has_code_entry || has_login_menu || has_oauth_error)
+                .then_some("agy waiting for oauth sign-in")
+        }
+        AgentKind::Claude => {
+            let hit = lower.contains("paste code here if prompted")
+                || (lower.contains("select login method")
+                    && (lower.contains("claude account") || lower.contains("anthropic console")));
+            hit.then_some("claude waiting for oauth sign-in")
+        }
+        AgentKind::Codex => {
+            let hit = (lower.contains("sign in with chatgpt")
+                && (lower.contains("api key") || lower.contains("device code") || single_line))
+                || (lower.contains("enter this one-time code") && lower.contains("device"));
+            hit.then_some("codex waiting for oauth sign-in")
+        }
+        AgentKind::Dsh | AgentKind::Shell => None,
+    }
+}
+
 fn strip_ansi_escapes_cow<'a>(text: &'a str) -> std::borrow::Cow<'a, str> {
     if !text.contains('\x1b') {
         std::borrow::Cow::Borrowed(text)
@@ -1356,6 +1418,7 @@ pub fn parse_interactive_prompt(agent: AgentKind, text: &str) -> Option<ParsedIn
     }
     if detect_folder_trust_prompt(agent, text).is_some()
         || detect_codex_update_prompt(agent, text).is_some()
+        || detect_auth_login_prompt(agent, text).is_some()
     {
         return None;
     }
@@ -1593,6 +1656,9 @@ pub fn is_heuristic_interactive_prompt_reason(reason: Option<&str>) -> bool {
                 | "claude waiting for mcp server approval"
                 | "agy waiting for folder trust approval"
                 | "codex waiting on update prompt"
+                | "agy waiting for oauth sign-in"
+                | "claude waiting for oauth sign-in"
+                | "codex waiting for oauth sign-in"
                 | "command permission awaiting approval in AGY"
                 | "command permission awaiting approval in Claude"
                 | "command permission awaiting approval in Codex"
@@ -1605,8 +1671,8 @@ pub fn is_heuristic_interactive_prompt_reason(reason: Option<&str>) -> bool {
 }
 
 /// Detect any interactive blocking prompt (folder-trust confirmation, Codex `Update available`,
-/// interactive command/tool permission approval, or active question chooser across
-/// Claude/Codex/AGY) where L2 text injection must be blocked.
+/// OAuth sign-in / authorization-code modal, interactive command/tool permission approval,
+/// or active question chooser across Claude/Codex/AGY) where L2 text injection must be blocked.
 pub fn detect_blocking_startup_prompt(agent: AgentKind, text: &str) -> Option<&'static str> {
     if agent == AgentKind::Shell {
         return None;
@@ -1616,6 +1682,9 @@ pub fn detect_blocking_startup_prompt(agent: AgentKind, text: &str) -> Option<&'
         return Some(hit);
     }
     if let Some(hit) = detect_codex_update_prepared(agent, &prep) {
+        return Some(hit);
+    }
+    if let Some(hit) = detect_auth_login_prepared(agent, &prep) {
         return Some(hit);
     }
     let clean = strip_ansi_escapes_cow(text);

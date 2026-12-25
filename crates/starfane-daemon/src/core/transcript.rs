@@ -2874,6 +2874,11 @@ fn contains_ascii_word(haystack: &str, needle: &str) -> bool {
     false
 }
 
+fn starts_with_ascii_ci(s: &str, prefix: &str) -> bool {
+    s.get(..prefix.len())
+        .is_some_and(|p| p.eq_ignore_ascii_case(prefix))
+}
+
 pub(crate) fn is_system_wake_user_text(raw: &str) -> bool {
     let collapsed: String = raw.split_whitespace().collect::<Vec<_>>().join(" ");
     if collapsed.is_empty() {
@@ -2896,6 +2901,20 @@ pub(crate) fn is_system_wake_user_text(raw: &str) -> bool {
     } else {
         collapsed.as_str()
     };
+    if starts_with_ascii_ci(after_slash, "[starfane handoff h-")
+        && after_slash.contains(']')
+        && (after_slash.contains("from: ")
+            || after_slash.contains("intent: ")
+            || after_slash.contains("summary: "))
+    {
+        return true;
+    }
+    if starts_with_ascii_ci(after_slash, "starfane handoff h-")
+        && after_slash.contains(" -> ")
+        && (after_slash.contains("): ") || after_slash.contains("完整交接已写入"))
+    {
+        return true;
+    }
     if let Some(body) = after_slash
         .get(..9)
         .filter(|pfx| pfx.eq_ignore_ascii_case("starfane:"))
@@ -6755,6 +6774,16 @@ not valid json at all
         ));
         assert!(is_system_wake_user_text(
             "starfane: 【任务交接】请调用 read_inbox 查看"
+        ));
+        // Tier-2 inline and staged-file handoffs must classify as system wakes (never human prompts).
+        assert!(is_system_wake_user_text(
+            "[starfane handoff H-01MAMBZQ81SBW5ECZ86KX9B1MR]\nfrom: agy (mac-xiling:tmux-%76) | intent: Review | mode: ReadOnly\n\nsummary: 盲审 AIHT2027 Topic 7.1"
+        ));
+        assert!(is_system_wake_user_text(
+            "starfane handoff H-01MAMCK0SWEKMD22XJNJ2AGEA7 (agy -> mac-xiling:tmux-%76): 盲审报告续篇 — 完整交接已写入 /Users/xiling/.local/state/starfane/inputs/handoff-H-1.md，请直接读取该文件处理"
+        ));
+        assert!(!is_system_wake_user_text(
+            "为什么这里出现了 [starfane handoff H-01MAMBZQ81SBW5ECZ86KX9B1MR]？"
         ));
     }
 

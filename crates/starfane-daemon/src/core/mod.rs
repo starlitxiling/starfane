@@ -9458,7 +9458,7 @@ mod push_tests {
             stage: None,
             unread_inbox: 0,
             confidence: Confidence::Exact,
-            tmux_target: Some("work:0.0".into()),
+            tmux_target: Some("starfane-sessions:0.0".into()),
             tmux_label: None,
             discovered_only: false,
             transcript_path: None,
@@ -9497,6 +9497,8 @@ mod push_tests {
                 todo: Vec::new(),
                 refs: Vec::new(),
                 include_diff: Some(false),
+                allow_cross_project: None,
+                allow_human_session: None,
             })
             .await
             .unwrap();
@@ -9536,6 +9538,8 @@ mod push_tests {
                     todo: Vec::new(),
                     refs: Vec::new(),
                     include_diff: Some(false),
+                    allow_cross_project: None,
+                    allow_human_session: None,
                 })
                 .await
                 .unwrap();
@@ -9689,5 +9693,199 @@ mod push_tests {
             ),
             esc
         );
+    }
+
+    #[tokio::test]
+    async fn create_handoff_blocks_cross_project_session_hijack_unless_explicit_or_reply() {
+        let dir = std::env::temp_dir().join(format!("sf-xproj-guard-{}", id::new_id("T")));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut cfg = StarfaneConfig::default();
+        cfg.paths.tmux = "/usr/bin/false".into();
+        cfg.zellij.enabled = false;
+        let core = Core::new(&DaemonConfig {
+            state_dir: dir.join("state"),
+            socket: dir.join("state/starfaned.sock"),
+            config: cfg,
+            web_dir: None,
+            foreground: true,
+        })
+        .unwrap();
+
+        let mk_sess = |sid: &str, pane: &str, target: &str, ws: &str| SessionRecord {
+            session_id: SessionId::new(sid),
+            agent: AgentKind::Agy,
+            custom_agent: None,
+            pane: Some(PaneId::new(pane)),
+            pane_resolution: PaneResolution::Env,
+            cwd: Some(ws.into()),
+            git_root: Some(ws.into()),
+            model: Some("gemini-4-carbon-high".into()),
+            effort: Some("high".into()),
+            state: SessionState::Idle,
+            state_since_ms: id::now_ms() - 5_000,
+            last_event_id: None,
+            last_event_ms: id::now_ms() - 5_000,
+            last_message: None,
+            last_error: None,
+            parent_session_id: None,
+            is_subagent: false,
+            subagent_count: 0,
+            active_subagents: 0,
+            stage: None,
+            unread_inbox: 0,
+            confidence: Confidence::Exact,
+            tmux_target: Some(target.into()),
+            tmux_label: None,
+            discovered_only: false,
+            transcript_path: None,
+            metrics: None,
+            host_id: None,
+            host_display_name: None,
+            mux_kind: None,
+            resume_id: None,
+            suspended_at_ms: None,
+            recovery: None,
+            service_tier: None,
+            agy_orchestrator: None,
+            rollover_from: None,
+            rollover_to: None,
+        };
+
+        let s_modelscope = mk_sess(
+            "tmux-%76",
+            "%76",
+            "opensource:1.0",
+            "/Users/xiling/Work/modelscope",
+        );
+        let s_same_repo_human = mk_sess(
+            "tmux-%77",
+            "%77",
+            "opensource:2.0",
+            "/Users/xiling/Work/modelscope",
+        );
+        let s_cpa = mk_sess(
+            "tmux-%26",
+            "%26",
+            "codex:2.0",
+            "/Users/xiling/Work/chatgpt-register",
+        );
+        let s_starfane_rev = mk_sess(
+            "tmux-%78",
+            "%78",
+            "starfane-sessions:0.0",
+            "/Users/xiling/Work/modelscope",
+        );
+        {
+            let mut st = lock(&core.inner.state);
+            st.sessions
+                .insert(s_modelscope.session_id.clone(), s_modelscope.clone());
+            st.sessions.insert(
+                s_same_repo_human.session_id.clone(),
+                s_same_repo_human.clone(),
+            );
+            st.sessions.insert(s_cpa.session_id.clone(), s_cpa.clone());
+            st.sessions
+                .insert(s_starfane_rev.session_id.clone(), s_starfane_rev.clone());
+        }
+
+        // 1. Review handoff into another human session (BOTH cross-project `codex:2.0` AND
+        // same-project `opensource:2.0` outside `starfane-sessions`) MUST be rejected!
+        for human_target in [&s_cpa, &s_same_repo_human] {
+            let blocked = core
+                .create_handoff(HandoffDraft {
+                    from_session: s_modelscope.session_id.clone(),
+                    to: HandoffTarget {
+                        session_id: Some(human_target.session_id.clone()),
+                        ..Default::default()
+                    },
+                    intent: HandoffIntent::Review,
+                    mode: AccessMode::ReadOnly,
+                    summary: "盲审 AIHT2027".into(),
+                    body_md: "review".into(),
+                    todo: Vec::new(),
+                    refs: Vec::new(),
+                    self_test: None,
+                    include_diff: Some(false),
+                    allow_cross_project: None,
+                    allow_human_session: None,
+                })
+                .await
+                .expect_err("review handoff to human-owned session must be blocked");
+            assert_eq!(blocked.code, ErrorCode::Conflict);
+            assert!(blocked.message.contains("review handoff blocked"));
+        }
+        assert!(lock(&core.inner.state).handoffs.is_empty());
+
+        // 2. Non-review (`Ask`) cross-project hijack is ALSO blocked without `allow_cross_project`.
+        let blocked_ask = core
+            .create_handoff(HandoffDraft {
+                from_session: s_modelscope.session_id.clone(),
+                to: HandoffTarget {
+                    session_id: Some(s_cpa.session_id.clone()),
+                    ..Default::default()
+                },
+                intent: HandoffIntent::Ask,
+                mode: AccessMode::ReadOnly,
+                summary: "ask".into(),
+                body_md: "ask".into(),
+                todo: Vec::new(),
+                refs: Vec::new(),
+                self_test: None,
+                include_diff: Some(false),
+                allow_cross_project: None,
+                allow_human_session: None,
+            })
+            .await
+            .expect_err("cross-project Ask must be blocked");
+        assert_eq!(blocked_ask.code, ErrorCode::Conflict);
+        assert!(blocked_ask
+            .message
+            .contains("cross-project handoff blocked"));
+
+        // 3. Dedicated `starfane-sessions` review target in the same project succeeds cleanly!
+        core.create_handoff(HandoffDraft {
+            from_session: s_modelscope.session_id.clone(),
+            to: HandoffTarget {
+                session_id: Some(s_starfane_rev.session_id.clone()),
+                ..Default::default()
+            },
+            intent: HandoffIntent::Review,
+            mode: AccessMode::ReadOnly,
+            summary: "starfane-sessions review".into(),
+            body_md: "review".into(),
+            todo: Vec::new(),
+            refs: Vec::new(),
+            self_test: None,
+            include_diff: Some(false),
+            allow_cross_project: None,
+            allow_human_session: None,
+        })
+        .await
+        .expect("starfane-sessions review target must be allowed");
+
+        // 4. And callback reply from `starfane-sessions:0.0` back to the human caller `opensource:1.0`
+        // succeeds automatically on the established thread without needing `allow_human_session`!
+        core.create_handoff(HandoffDraft {
+            from_session: s_starfane_rev.session_id.clone(),
+            to: HandoffTarget {
+                session_id: Some(s_modelscope.session_id.clone()),
+                ..Default::default()
+            },
+            intent: HandoffIntent::Review,
+            mode: AccessMode::ReadOnly,
+            summary: "盲审完成回传".into(),
+            body_md: "report".into(),
+            todo: Vec::new(),
+            refs: Vec::new(),
+            self_test: None,
+            include_diff: Some(false),
+            allow_cross_project: None,
+            allow_human_session: None,
+        })
+        .await
+        .expect("callback reply from starfane-sessions reviewer back to caller must succeed");
+
+        core.request_shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

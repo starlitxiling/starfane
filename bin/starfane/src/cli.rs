@@ -1083,6 +1083,8 @@ fn handoff(ctx: &Ctx, a: HandoffArgs) -> R<()> {
             refs: Vec::new(),
             self_test: None,
             include_diff: None,
+            allow_cross_project: None,
+            allow_human_session: None,
         },
     })?;
     if ctx.json {

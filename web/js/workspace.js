@@ -1487,23 +1487,51 @@ function parseSystemCardText(rawText) {
   const firstLine = (nl >= 0 ? txt.slice(0, nl) : txt).trim();
   const rest = (nl >= 0 ? txt.slice(nl + 1) : '').trim();
   let tag = L('系统消息', 'System');
+  let customTag = false;
   let body = txt;
+  let previewOverride = '';
   if (firstLine.startsWith('[后台任务') && firstLine.endsWith(']')) {
     const inner = firstLine.slice(1, -1);
     tag = L(inner, inner.replace(/^后台任务/, 'Background Task').replace(/：/g, ': '));
+    customTag = true;
     body = rest || txt;
   } else if (firstLine === '[Swarm 通知]') {
     tag = L('Swarm 通知', 'Swarm Notice');
+    customTag = true;
     body = rest || txt;
+  } else if (/^\[starfane handoff H-[A-Z0-9_-]+\]$/i.test(firstLine)) {
+    const fromMatch = /^from:\s*([^\s(|]+)/im.exec(rest);
+    const fromAgent = fromMatch ? fromMatch[1].trim() : '';
+    tag = fromAgent
+      ? L(`Agent 交接 · ${fromAgent}`, `Handoff · ${fromAgent}`)
+      : L('Agent 交接', 'Agent Handoff');
+    customTag = true;
+    const sumMatch = /^summary:\s*(.+)$/im.exec(rest);
+    if (sumMatch && sumMatch[1].trim()) {
+      previewOverride = sumMatch[1].trim();
+    }
+    body = txt;
   } else {
-    const m = /^\[来自 ([^\]]+) 消息\]$/.exec(firstLine);
-    if (m) {
-      tag = `Agent · ${m[1]}`;
-      body = rest || txt;
+    const stagedMatch = /^starfane handoff (H-[A-Z0-9_-]+)\s+\(([^)\s]+)\s*->\s*([^)]+)\):\s*([\s\S]+)$/i.exec(txt);
+    if (stagedMatch) {
+      const fromAgent = stagedMatch[2].trim();
+      tag = fromAgent
+        ? L(`Agent 交接 · ${fromAgent}`, `Handoff · ${fromAgent}`)
+        : L('Agent 交接', 'Agent Handoff');
+      customTag = true;
+      previewOverride = stagedMatch[4].replace(/\s+/g, ' ').trim();
+      body = txt;
+    } else {
+      const m = /^\[来自 ([^\]]+) 消息\]$/.exec(firstLine);
+      if (m) {
+        tag = `Agent · ${m[1]}`;
+        customTag = true;
+        body = rest || txt;
+      }
     }
   }
-  const preview = body.replace(/\s+/g, ' ').trim();
-  return { tag, preview, body };
+  const preview = previewOverride || body.replace(/\s+/g, ' ').trim();
+  return { tag, customTag, preview, body };
 }
 
 const INTERMEDIATE_COLLAPSE_LINES = 6;
@@ -1656,11 +1684,14 @@ function buildCotBlock(sessionId, cotKey, thoughtText, defaultOpen) {
 function renderMessageCard(s, msg, absSeq, userIdx = null, hasLaterAssistantInTurn = false, ctx = null, isActiveDshTurn = false) {
   if (msg.role === 'system' || isSystemWakePrompt(msg)) {
     const sysKey = `sys:${s.session_id}:${absSeq}:${msg.ts_ms || 0}`;
-    const rawSysText = isSystemWakePrompt(msg)
-      ? String(msg.text || '').replace(/^\s*(?:\/[a-z0-9_-]+\s+)?starfane:\s*/i, '')
+    const isWake = isSystemWakePrompt(msg);
+    const rawSysText = isWake
+      ? String(msg.text || '')
+        .replace(/^\s*\/[a-z0-9_-]+\s+(?=(?:starfane:\s|\[?starfane handoff\s+H-))/i, '')
+        .replace(/^\s*starfane:\s*/i, '')
       : msg.text;
     const parsed = parseSystemCardText(rawSysText);
-    const tag = isSystemWakePrompt(msg) ? L('系统唤醒', 'System Wake') : parsed.tag;
+    const tag = parsed.customTag ? parsed.tag : (isWake ? L('系统唤醒', 'System Wake') : parsed.tag);
     const { preview, body } = parsed;
     const initiallyOpen = UI.open.has(sysKey);
     let bodyRendered = false;

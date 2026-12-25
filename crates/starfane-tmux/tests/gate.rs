@@ -7,12 +7,13 @@
 use starfane_proto::{AgentKind, GateCheck, PaneId, PaneResolution, SessionState, StageKind};
 use starfane_tmux::{
     adaptive_paste_settle_ms, check_injection_gate, check_injection_gate_with_screen,
-    detect_blocking_startup_prompt, detect_codex_update_prompt, detect_folder_trust_prompt,
-    detect_interactive_permission_prompt, detect_interactive_question_prompt,
-    is_bare_slash_command, is_heuristic_interactive_prompt_reason, is_paste_stuck_in_prompt,
-    is_user_watching, parse_client_line, parse_clients, parse_pane_line, parse_panes,
-    pid_ancestors, resolve_pane, validate_pointer_text, ClientInfo, GateConfig, PaneHint, PaneInfo,
-    PaneStatus, SpawnWindow, Tmux, TmuxError, FIELD_SEP,
+    detect_auth_login_prompt, detect_blocking_startup_prompt, detect_codex_update_prompt,
+    detect_folder_trust_prompt, detect_interactive_permission_prompt,
+    detect_interactive_question_prompt, is_bare_slash_command,
+    is_heuristic_interactive_prompt_reason, is_paste_stuck_in_prompt, is_user_watching,
+    parse_client_line, parse_clients, parse_pane_line, parse_panes, pid_ancestors, resolve_pane,
+    validate_pointer_text, ClientInfo, GateConfig, PaneHint, PaneInfo, PaneStatus, SpawnWindow,
+    Tmux, TmuxError, FIELD_SEP,
 };
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -2717,4 +2718,137 @@ auto · Gemini Neon · high";
         settle >= 350,
         "expected >=350ms settle for 726-byte CJK paste, got {settle}"
     );
+}
+
+#[test]
+fn dst_gate_oauth_and_startup_modal_never_injects_and_allows_normal_chat_scrollback() {
+    struct SplitMix64(u64);
+    impl SplitMix64 {
+        fn next_u64(&mut self) -> u64 {
+            self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = self.0;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^ (z >> 31)
+        }
+        fn gen_range(&mut self, upper: usize) -> usize {
+            (self.next_u64() as usize) % upper
+        }
+    }
+
+    let agy_oauth_err = "     ▄▀▀▄\n    ▀▀▀▀▀▀\n\n Got an error: token exchange failed: oauth2: \"invalid_grant\" \"Malformed auth code.\"\n\n Press any key to go back.\n\n  shift+up/down Navigate";
+    let agy_oauth_code =
+        "Antigravity CLI\nremote SSH session detected\nPaste the authorization code below:\n> ";
+    let agy_login_menu =
+        "Antigravity CLI\nSelect login method:\n> Sign in with Google\n  Other sign-in options";
+    let claude_oauth = "Claude Code\nSelect login method\n❯ Claude account with subscription\n  Anthropic Console account";
+    let codex_oauth = "OpenAI Codex\nSign in with ChatGPT\n› 1. Sign in with ChatGPT\n  2. Provide API key\n  3. Device code";
+
+    assert_eq!(
+        detect_auth_login_prompt(AgentKind::Agy, agy_oauth_err),
+        Some("agy waiting for oauth sign-in")
+    );
+    assert_eq!(
+        detect_blocking_startup_prompt(AgentKind::Agy, agy_oauth_code),
+        Some("agy waiting for oauth sign-in")
+    );
+    assert!(is_heuristic_interactive_prompt_reason(
+        detect_auth_login_prompt(AgentKind::Agy, agy_login_menu)
+    ));
+
+    let modals: &[(AgentKind, &str, &str)] = &[
+        (AgentKind::Agy, agy_oauth_err, "  shift+up/down Navigate"),
+        (AgentKind::Agy, agy_oauth_code, "> "),
+        (AgentKind::Agy, agy_login_menu, "> Sign in with Google"),
+        (
+            AgentKind::Claude,
+            claude_oauth,
+            "❯ Claude account with subscription",
+        ),
+        (AgentKind::Codex, codex_oauth, "› 1. Sign in with ChatGPT"),
+    ];
+
+    let cfg = GateConfig::default();
+    for seed in 0..48u64 {
+        let mut rng = SplitMix64(0x0A17_6A7E_0000_0000 ^ seed);
+        let mut now_s = 50_000u64;
+        let mut trace: Vec<String> = Vec::new();
+
+        for step in 0..60usize {
+            now_s += (rng.gen_range(30) as u64) + 1;
+            let (agent, modal_screen, cursor_line) = modals[rng.gen_range(modals.len())];
+            let mut p = pane("%78");
+            p.session_name = "starfane-sessions".into();
+            p.pane_active = rng.gen_range(3) != 0;
+            p.window_active = rng.gen_range(3) != 0;
+            let attached = rng.gen_range(3) == 0;
+            p.session_attached = u32::from(attached);
+            let clients = if attached {
+                let age = rng.gen_range(40) as u64;
+                vec![client("starfane-sessions", now_s.saturating_sub(age))]
+            } else {
+                Vec::new()
+            };
+
+            let is_modal = rng.gen_range(2) == 0;
+            if is_modal {
+                let rep = check_injection_gate_with_screen(
+                    &p,
+                    &clients,
+                    SessionState::Idle,
+                    agent,
+                    cursor_line,
+                    Some(modal_screen),
+                    &cfg,
+                    now_s,
+                );
+                trace.push(format!(
+                    "step={step} modal=true agent={agent} passed={}",
+                    rep.passed
+                ));
+                if trace.len() > 8 {
+                    trace.remove(0);
+                }
+                assert!(
+                    !rep.passed && rep.failed_checks().contains(&GateCheck::InputEmpty),
+                    "DST OAuth modal injection leak: seed={seed} step={step} agent={agent} rep={rep:?} trace={trace:?}"
+                );
+            } else {
+                // Historical conversation merely quotes OAuth text above live bottom chat chrome.
+                let (idle_prompt, footer) = match agent {
+                    AgentKind::Agy => (
+                        "> ",
+                        "? for shortcuts                      auto · Gemini Carbon · high",
+                    ),
+                    AgentKind::Claude => ("❯ ", "? for shortcuts"),
+                    _ => ("› ", "100% context left · ? for shortcuts"),
+                };
+                let normal_chat = format!(
+                    "Earlier error log:\n{modal_screen}\n────────────────────────\n{idle_prompt}\n────────────────────────\n{footer}"
+                );
+                assert_eq!(
+                    detect_auth_login_prompt(agent, &normal_chat),
+                    None,
+                    "DST false-positive OAuth modal on normal chat: seed={seed} step={step} agent={agent} trace={trace:?}"
+                );
+                let watching = is_user_watching(&p, &clients, now_s, cfg.user_inactive_secs);
+                let rep = check_injection_gate_with_screen(
+                    &p,
+                    &clients,
+                    SessionState::Idle,
+                    agent,
+                    idle_prompt,
+                    Some(&normal_chat),
+                    &cfg,
+                    now_s,
+                );
+                if watching {
+                    assert!(
+                        !rep.passed && rep.failed_checks().contains(&GateCheck::UserInactive),
+                        "DST focus safety violated: seed={seed} step={step} rep={rep:?} trace={trace:?}"
+                    );
+                }
+            }
+        }
+    }
 }

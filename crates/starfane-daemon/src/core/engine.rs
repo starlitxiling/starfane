@@ -1396,6 +1396,7 @@ impl Core {
             .get(&target)
             .cloned()
             .ok_or_else(|| ApiError::not_found(format!("session {target}")))?;
+        self.ensure_handoff_target_isolation(&from, &target_session, &draft)?;
         self.store_handoff(&packet, &from);
 
         let inbox_item = InboxItem {
@@ -1941,6 +1942,116 @@ impl Core {
         updated
     }
 
+    fn ensure_handoff_target_isolation(
+        &self,
+        from: &SessionRecord,
+        target: &SessionRecord,
+        draft: &HandoffDraft,
+    ) -> Result<(), ApiError> {
+        if draft.to.stage.is_some() || from.session_id == target.session_id {
+            return Ok(());
+        }
+        if let (Some(fs), Some(ts)) = (&from.stage, &target.stage) {
+            if fs.pipeline_id == ts.pipeline_id {
+                return Ok(());
+            }
+        }
+
+        let target_label = target
+            .tmux_target
+            .as_deref()
+            .or_else(|| target.pane.as_ref().map(|p| p.as_str()))
+            .unwrap_or(target.session_id.as_str());
+
+        let (
+            has_prior_thread,
+            target_used_by_other_handoff,
+            target_is_auto_spawned,
+            project_matches,
+        ) = {
+            let st = lock(&self.inner.state);
+            let prior = st.handoffs.values().any(|h| {
+                (h.from.session_id == target.session_id
+                    && h.to.session_id.as_ref() == Some(&from.session_id))
+                    || (h.from.session_id == from.session_id
+                        && h.to.session_id.as_ref() == Some(&target.session_id))
+            });
+            let used_elsewhere = !prior
+                && st.handoffs.values().any(|h| {
+                    h.from.session_id == target.session_id
+                        || h.to.session_id.as_ref() == Some(&target.session_id)
+                });
+            let is_auto = st.is_session_auto_spawned(target);
+            let proj_ok = match (
+                session_primary_workspace_norm(from),
+                session_primary_workspace_norm(target),
+            ) {
+                (Some(from_ws), Some(target_ws))
+                    if !is_neutral_scratch_workspace(&from_ws)
+                        && !is_neutral_scratch_workspace(&target_ws) =>
+                {
+                    let fwd = ProjectSessionMatcher::for_session(&st, from, &from_ws)
+                        .matches_session(target);
+                    let rev = !fwd
+                        && ProjectSessionMatcher::for_session(&st, target, &target_ws)
+                            .matches_session(from);
+                    if fwd || rev {
+                        Ok(())
+                    } else {
+                        Err((from_ws, target_ws))
+                    }
+                }
+                _ => Ok(()),
+            };
+            (prior, used_elsewhere, is_auto, proj_ok)
+        };
+
+        if has_prior_thread {
+            return Ok(());
+        }
+
+        // Guard 1: Reviews/checks (`intent == Review`) must run in a brand-new `starfane-sessions`
+        // session — NEVER hijacking a human-owned session outside `starfane-sessions` or reusing a
+        // dirty reviewer session from a previous handoff, unless explicitly authorized by the user.
+        if draft.intent == HandoffIntent::Review
+            && (!target_is_auto_spawned || target_used_by_other_handoff)
+            && draft.allow_human_session != Some(true)
+        {
+            let ws_hint = session_primary_workspace_norm(from).unwrap_or_default();
+            let reason_kind = if !target_is_auto_spawned {
+                "an existing human-owned session outside `starfane-sessions`"
+            } else {
+                "a non-fresh `starfane-sessions` worker already used by an earlier handoff"
+            };
+            return Err(ApiError::new(
+                ErrorCode::Conflict,
+                format!(
+                    "review handoff blocked: target session {} ({}) is {}. Reviews/checks MUST run in a brand-new zero-context `starfane-sessions` session — call spawn_session(agent={:?}, project_root={:?}, reuse_idle=false) first and hand off to that new session (if the new session needs login/trust approval, report it to the user instead of hijacking another session). Set allow_human_session=true ONLY when the user explicitly named that exact window/pane.",
+                    target.session_id,
+                    target_label,
+                    reason_kind,
+                    target.agent.as_str(),
+                    ws_hint,
+                ),
+            ));
+        }
+
+        // Guard 2: Cross-project handoffs are blocked across ALL intents unless explicitly opted in.
+        if draft.allow_cross_project != Some(true) {
+            if let Err((from_ws, target_ws)) = project_matches {
+                return Err(ApiError::new(
+                    ErrorCode::Conflict,
+                    format!(
+                        "cross-project handoff blocked: target session {} ({}) belongs to unrelated workspace {:?} (caller workspace: {:?}). Call spawn_session(project_root={:?}, reuse_idle=false) to launch a dedicated session in `starfane-sessions` instead of hijacking another project's session, or set allow_cross_project=true ONLY when the user explicitly asked to contact that other repository's session.",
+                        target.session_id, target_label, target_ws, from_ws, from_ws
+                    ),
+                ));
+            }
+        }
+
+        Ok(())
+    }
+
     fn resolve_handoff_target(
         &self,
         to: &HandoffTarget,
@@ -2177,6 +2288,8 @@ impl Core {
                     todo: Vec::new(),
                     self_test: None,
                     include_diff: Some(false),
+                    allow_cross_project: Some(true),
+                    allow_human_session: Some(true),
                 };
                 match self.create_handoff(callback_draft).await {
                     Ok(cb) => {
@@ -2750,6 +2863,41 @@ fn join_cross_os_subpath(root: &str, rel: &str) -> String {
         rel.replace('\\', "/")
     };
     format!("{root}{sep}{clean_rel}")
+}
+
+fn session_primary_workspace_norm(s: &SessionRecord) -> Option<String> {
+    let host = s.effective_host_id();
+    s.git_root
+        .as_deref()
+        .or(s.cwd.as_deref())
+        .map(|p| normalize_cross_os_path(super::strip_host_colon_prefix(p, host)))
+        .filter(|p| !p.is_empty())
+}
+
+fn is_neutral_scratch_workspace(norm_path: &str) -> bool {
+    let clean = norm_path.trim().trim_end_matches(['/', '\\']);
+    if clean.is_empty() || clean == "~" {
+        return true;
+    }
+    if matches!(clean, "/tmp" | "/private/tmp" | "/var/tmp" | "/root") {
+        return true;
+    }
+    if clean.contains("/.agent_session") || clean.contains("\\.agent_session") {
+        return true;
+    }
+    let base = cross_os_basename(clean);
+    if base.eq_ignore_ascii_case(".agent_session") || base.eq_ignore_ascii_case("default-workspace")
+    {
+        return true;
+    }
+    let parts: Vec<&str> = clean
+        .split(['/', '\\'])
+        .filter(|seg| !seg.is_empty())
+        .collect();
+    matches!(
+        parts.as_slice(),
+        ["Users", _] | ["home", _] | [_, "Users", _]
+    )
 }
 
 struct ProjectSessionMatcher {

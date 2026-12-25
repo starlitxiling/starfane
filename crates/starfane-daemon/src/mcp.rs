@@ -37,8 +37,8 @@ Starfane connects live coding-agent sessions (claude, codex, agy) across tmux/ze
 Sending work / handoffs / review requests:\n\
 - When the user asks to hand off, forward context/incidents to, consult, or have another agent or model (e.g. claude, opus, sonnet, codex, gpt-5, agy, or another pane/window/host) review or continue work, NEVER ask the user to copy-paste.\n\
 - Follow this sequence directly:\n\
-  1. Call `list_sessions` (optionally filtered by `project` or `host_id`) to find a live target session (prefer non-ended, non-suspended, and prefer reusing an already-idle peer in the same project/host before spawning new windows). Call `list_hosts` to inspect configured hosts, `[agents]` routing policies, known project roots, and active Mutagen sync mappings.\n\
-  2. Only if no suitable awake idle session exists (or parallel isolation is required), call `spawn_session` (`agent`, `host_id`, `model`, `effort`, `project_root`; pass `reuse_idle=true` when unsure). Remote hosts have isolated filesystems: pass `project_root` on the target host (local synced paths are mapped automatically via active Mutagen syncs).\n\
+  1. For reviews, checks, or blind audits (`intent=\"review\"`), ALWAYS spawn a brand-new zero-context session in `starfane-sessions` via `spawn_session` (`agent`, `host_id`, `model`, `effort`, `project_root`, `reuse_idle=false`) — NEVER reuse or hijack the user's own existing sessions outside `starfane-sessions`. Only target an existing human session from `list_sessions` when the user explicitly named that specific window/pane/session. Call `list_hosts` to inspect configured hosts, `[agents]` routing policies, known project roots, and active Mutagen sync mappings.\n\
+  2. If a newly spawned `starfane-sessions` window is blocked on OAuth login or folder trust, STOP and report that to the user — NEVER fall back to hijacking another existing session. Remote hosts have isolated filesystems: pass `project_root` on the target host (local synced paths are mapped automatically via active Mutagen syncs).\n\
   3. Call `create_handoff` with `to: { session_id }`, structured full context in `body_md`, a concise `summary`, `intent` (`review` | `ask` | `continue` | `implement` | `fyi`), `mode` (`read_only` | `write`), and `include_diff: true` when sharing local uncommitted changes. Note: ad-hoc cross-agent reviews (outside a formal pipeline) do NOT require `self_test`.\n\
   4. Report the `handoff_id`, target (`tmux_target` / `model`), and `delivery.status` to the user.\n\
 \n\
@@ -1252,7 +1252,7 @@ impl<T: Transport> McpServer<T> {
                     .filter(|s| !s.is_empty())
                     .map(str::to_string)
             });
-            (resolved, explicit_project_root.clone())
+            (resolved.clone(), resolved)
         };
 
         if reuse_idle && prompt.is_none() {
@@ -1266,6 +1266,7 @@ impl<T: Transport> McpServer<T> {
             let proj_filter = reuse_proj_filter.as_deref();
             let explicit_filter = explicit_project_root.as_deref();
             let model_filter = model.as_deref().map(|m| m.to_ascii_lowercase());
+            let target_pool = tmux_session.as_deref().unwrap_or("starfane-sessions");
             if let Some(matched) = sessions
                 .into_iter()
                 .filter(|s| {
@@ -1275,29 +1276,48 @@ impl<T: Transport> McpServer<T> {
                         && s.pane.is_some()
                         && s.effective_host_id() == effective_host.as_str()
                         && Some(&s.session_id) != from_session.as_ref()
+                        && is_reusable_pool_session(s, target_pool)
                 })
-                .filter(|s| {
-                    proj_filter.is_none_or(|p| {
-                        [Some(p), explicit_filter]
+                .filter(|s| match proj_filter {
+                    Some(p) => [Some(p), explicit_filter]
+                        .into_iter()
+                        .flatten()
+                        .any(|target_p| {
+                            let p_base = Path::new(target_p).file_name().and_then(|n| n.to_str());
+                            [s.git_root.as_deref(), s.cwd.as_deref()]
+                                .into_iter()
+                                .flatten()
+                                .any(|cand| {
+                                    cand == target_p
+                                        || Path::new(cand).starts_with(Path::new(target_p))
+                                        || p_base.is_some_and(|b| {
+                                            Path::new(cand)
+                                                .file_name()
+                                                .and_then(|n| n.to_str())
+                                                .is_some_and(|cb| cb.eq_ignore_ascii_case(b))
+                                        })
+                                })
+                        }),
+                    None if targets_remote => {
+                        // Remote spawn without `project_root` or sync mapping defaults to
+                        // `~/.agent_session`; never hijack an unrelated remote project repo.
+                        let mut has_any_path = false;
+                        let mut has_scratch = false;
+                        for cand in [s.git_root.as_deref(), s.cwd.as_deref()]
                             .into_iter()
                             .flatten()
-                            .any(|target_p| {
-                                let p_base =
-                                    Path::new(target_p).file_name().and_then(|n| n.to_str());
-                                [s.git_root.as_deref(), s.cwd.as_deref()]
-                                    .into_iter()
-                                    .flatten()
-                                    .any(|cand| {
-                                        cand == target_p
-                                            || p_base.is_some_and(|b| {
-                                                Path::new(cand)
-                                                    .file_name()
-                                                    .and_then(|n| n.to_str())
-                                                    .is_some_and(|cb| cb.eq_ignore_ascii_case(b))
-                                            })
-                                    })
-                            })
-                    })
+                        {
+                            let trimmed = trim_trailing_slash(cand.trim());
+                            if !trimmed.is_empty() {
+                                has_any_path = true;
+                                if is_mcp_scratchpad_workspace(trimmed) {
+                                    has_scratch = true;
+                                }
+                            }
+                        }
+                        !has_any_path || has_scratch
+                    }
+                    None => true,
                 })
                 .filter(|s| {
                     model_filter.as_deref().is_none_or(|m| {
@@ -1562,6 +1582,44 @@ fn trim_trailing_slash(p: &str) -> &str {
     } else {
         p.trim_end_matches('/')
     }
+}
+
+/// Only sessions inside the managed `starfane-sessions` (or explicitly requested `tmux_session`)
+/// pool are eligible for `spawn_session(reuse_idle=true)`. Human-owned tmux windows (`codex:2.0`,
+/// `opensource:1.0`, `zyj:1.0`, etc.) must NEVER be hijacked by `reuse_idle`.
+fn is_reusable_pool_session(s: &SessionRecord, target_pool: &str) -> bool {
+    if let Some(target) = s.tmux_target.as_deref().filter(|t| !t.is_empty()) {
+        let target_pfx = format!("{target_pool}:");
+        return target.starts_with(&target_pfx);
+    }
+    if let Some(label) = s.tmux_label.as_deref().filter(|l| !l.is_empty()) {
+        let label_pfx = format!("{target_pool}-");
+        return label.starts_with(&label_pfx);
+    }
+    true
+}
+
+fn is_mcp_scratchpad_workspace(raw: &str) -> bool {
+    let clean = trim_trailing_slash(raw.trim());
+    if clean.is_empty() || clean == "/" || clean == "~" {
+        return true;
+    }
+    if matches!(clean, "/tmp" | "/private/tmp" | "/var/tmp" | "/root") {
+        return true;
+    }
+    if clean.contains("/.agent_session") || clean.ends_with("\\.agent_session") {
+        return true;
+    }
+    let base = Path::new(clean)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("");
+    if base.eq_ignore_ascii_case(".agent_session") || base.eq_ignore_ascii_case("default-workspace")
+    {
+        return true;
+    }
+    let parts: Vec<&str> = clean.split('/').filter(|seg| !seg.is_empty()).collect();
+    matches!(parts.as_slice(), ["Users", _] | ["home", _])
 }
 
 fn map_path_via_syncs(syncs: &[HostSyncSummary], host_id: &str, raw_path: &str) -> Option<String> {
@@ -3050,5 +3108,70 @@ mod tests {
         assert_eq!(r_unmapped["isError"], true, "{r_unmapped}");
         let err_txt = r_unmapped["content"][0]["text"].as_str().unwrap_or("");
         assert!(err_txt.contains("/srv/work/other"), "{err_txt}");
+
+        // 4. Omitting `project_root` on local or remote `spawn_session(reuse_idle=true)` must NEVER
+        // hijack an unrelated project's idle human session (`chatgpt-register` vs `modelscope`).
+        let mut s_no_hijack = McpServer::new(
+            AgentKind::Agy,
+            CallerEnv {
+                cwd: Some("/Users/alice/Work/modelscope".into()),
+                ..CallerEnv::default()
+            },
+            StubTransport {
+                calls: Vec::new(),
+                responder: Box::new(|cmd| match cmd {
+                    DaemonCommand::ListHosts { .. } => Ok(json!({
+                        "hosts": [{
+                            "id": "local",
+                            "display_name": "Local",
+                            "kind": "local",
+                            "status": "online",
+                            "known_projects": [
+                                "/Users/alice/Work/chatgpt-register",
+                                "/Users/alice/Work/modelscope"
+                            ]
+                        }],
+                        "agent_policies": {},
+                        "syncs": []
+                    })),
+                    DaemonCommand::ListSessions { .. } => Ok(json!([{
+                        "session_id": "tmux-%26",
+                        "agent": "agy",
+                        "host_id": "local",
+                        "pane": "%26",
+                        "tmux_target": "codex:2.0",
+                        "state": "idle",
+                        "model": "gemini-4-carbon-high",
+                        "effort": "high",
+                        "cwd": "/Users/alice/Work/modelscope",
+                        "git_root": "/Users/alice/Work/modelscope",
+                        "last_event_ms": 9000
+                    }])),
+                    DaemonCommand::SpawnSession { project_root, .. } => {
+                        Ok(json!({ "session_id": "tmux-%78", "cwd": project_root }))
+                    }
+                    _ => Ok(json!({})),
+                }),
+            },
+        );
+        let r_no_hijack = call_tool(
+            &mut s_no_hijack,
+            "spawn_session",
+            json!({
+                "agent": "agy",
+                "model": "gemini-4-carbon-high",
+                "effort": "high",
+                "reuse_idle": true
+            }),
+        );
+        assert_eq!(r_no_hijack["isError"], false, "{r_no_hijack}");
+        assert_eq!(r_no_hijack["structuredContent"]["session_id"], "tmux-%78");
+        assert!(matches!(
+            s_no_hijack.transport.calls.last(),
+            Some(DaemonCommand::SpawnSession {
+                project_root: Some(p),
+                ..
+            }) if p == "/Users/alice/Work/modelscope"
+        ));
     }
 }

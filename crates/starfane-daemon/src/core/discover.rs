@@ -1170,6 +1170,12 @@ fn classify_heuristic_prompt(agent: AgentKind, tail: &str) -> Option<HeuristicPr
             native_event: "tmux_startup_modal_heuristic",
         });
     }
+    if let Some(reason) = starfane_tmux::detect_auth_login_prompt(agent, tail) {
+        return Some(HeuristicPromptMatch::Input {
+            reason,
+            native_event: "tmux_auth_prompt_heuristic",
+        });
+    }
     if let Some(reason) = starfane_tmux::detect_interactive_permission_prompt(agent, tail) {
         return Some(HeuristicPromptMatch::Permission {
             reason,

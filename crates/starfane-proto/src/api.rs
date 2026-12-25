@@ -500,6 +500,10 @@ pub struct HandoffDraft {
     pub self_test: Option<TestRun>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub include_diff: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allow_cross_project: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allow_human_session: Option<bool>,
 }
 
 /// Request body for `POST /api/peer/handoffs/deliver` (Hub -> Peer handoff deposit).

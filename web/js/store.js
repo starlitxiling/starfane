@@ -808,6 +808,12 @@ export function isSystemWakePrompt(msgOrText) {
   }
   const preview = String(raw || '').replace(/\s+/g, ' ').trim();
   if (!preview) return false;
+  if (/^(?:\/[a-z0-9_-]+\s+)?\[starfane handoff H-[A-Z0-9_-]+\]/i.test(preview)) {
+    return /\b(?:from|intent|summary):\s/i.test(preview);
+  }
+  if (/^(?:\/[a-z0-9_-]+\s+)?starfane handoff H-[A-Z0-9_-]+\s+\([^)]*->[^)]*\):/i.test(preview)) {
+    return true;
+  }
   if (/^(?:\/[a-z0-9_-]+\s+)?starfane:\s*/i.test(preview)) {
     return /\b(?:read_inbox|ack_handoff|submit_review|submit_triage|submit_falsifier_verdict|report_milestone)\b/i.test(preview)
       || /(?:^|\s)(?:新消息（M-|来自\s+\S+\s+的交接（H-|请验收\b|待证伪\b|任务\s+\S+|Stage\s+\S+:)/.test(preview)
